@@ -740,54 +740,108 @@ pub fn session_configs(plans: &[&ProgramPlan]) -> Vec<SessionConfig> {
         .collect()
 }
 
-/// The extents of the hub of `plans` (SPEC §13.4), from `[tuning.gpu]`: how many there may
-/// be, and the pinned host memory each has.
-///
-/// The slab is what the batch of any format a program may code needs to use a whole extent
-/// (its ladder's formats and the rasters it may follow its input to); a format met later
-/// that would need more gets a smaller batch (`tb_m2v_encoder::tick::quantum`). The number,
-/// when `max_extents` does not give it, is twice what the programs' own formats need and
-/// four more: room for every program in two formats at once, and for programs a reload adds.
-pub fn extent_setup(
-    plans: &[&ProgramPlan],
-    plan: crate::config::ExtentPlan,
-) -> Result<crate::memory::ExtentSetup, String> {
+/// The device memory the extents of a card may cover: 64 GiB, more than a card has
+/// (`admit::Saved::MOST` is the same). The number of extents there may be is this over the
+/// extent's size: the card's memory bounds what is mapped, not a number set at start.
+pub const EXTENTS_SPAN: u64 = 64 << 30;
+
+/// The device memory the extents of the reference device may cover at least: 4 GiB (16
+/// extents of the usual size). Its memory is the process's own, zero pages that come when
+/// they are written, but the address space is asked of the system in one piece: what a
+/// test or an offline run may map, on a machine with a few gigabytes.
+pub const REF_SPAN: u64 = 4 << 30;
+
+/// A session of format `f` as the extents count it: what a batch's layout is made from (its
+/// size and scan), whatever the program.
+fn format_config(f: Format) -> SessionConfig {
+    let (w, h) = f.size();
+    let (fps_n, fps_d) = f.fps();
+    SessionConfig {
+        w,
+        h,
+        fps_n,
+        fps_d,
+        interlaced: f.interlaced(),
+        tff: true,
+        gop: f.gop(),
+        m: 3,
+        capacity: 1,
+        aspect: f.aspect_ratio_information(),
+        ..SessionConfig::default()
+    }
+}
+
+/// Why a program of `plans` cannot be coded in extents of `ext_len` bytes, if one cannot:
+/// one session of a format it may code (its own, its ladder's, the rasters it may follow
+/// its input to) does not fit one extent.
+pub fn formats_fit_extents(plans: &[&ProgramPlan], ext_len: u64) -> Result<(), String> {
     let opt = encoder_options();
-    let mut slab_len = 0;
     for p in plans.iter().filter(|p| p.codec == CodecPlan::Mpeg2) {
-        for f in p.ladder.iter().flat_map(|f| f.rasters().iter().chain([f])) {
-            let (host, q) = tb_m2v_encoder::tick::slab_bytes(
-                &session_config(&p.at(*f), 0, 1),
-                &opt,
-                plan.bytes,
-            )
-            .map_err(|e| format!("{}: {e}", f.name()))?;
+        for f in p
+            .ladder
+            .iter()
+            .flat_map(|f| f.rasters().iter().chain([f]))
+            .chain([&p.format])
+        {
+            let (_, q) =
+                tb_m2v_encoder::tick::slab_bytes(&session_config(&p.at(*f), 0, 1), &opt, ext_len)
+                    .map_err(|e| format!("{}: {e}", f.name()))?;
             if q == 0 {
                 return Err(format!(
                     "one {} session does not fit an extent of {} MiB ([tuning.gpu] extent_mib)",
                     f.name(),
-                    plan.bytes >> 20
+                    ext_len >> 20
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// The extents of the hub of `plans` (SPEC §13.4), from `[tuning.gpu]`: how many there may
+/// be, and the host memory each has. `card`: the hub's device is a card.
+///
+/// The number is not a limit an operator sets, and does not come from the programs at
+/// start: on a card it is what [`EXTENTS_SPAN`] holds, so the card's own memory is what
+/// bounds the extents mapped (the driver is asked for each, and the card's one account
+/// grants it); on the reference device what [`REF_SPAN`] holds, or twice what the programs
+/// need and four if that is more. An extent that is not mapped costs no device memory, and no host
+/// memory either: the slabs are the part of the host arena that is page-locked slab by
+/// slab, as extents are made, and given back with them (`memory`).
+///
+/// The slab is what the batch of any format the server codes needs to use a whole extent
+/// ([`Format::all`]): a program a reload brings finds the same room as one of the start.
+/// (Until 2026-12-03 it was sized for the formats of the programs at start, and a format
+/// met later got a smaller batch.)
+pub fn extent_setup(
+    plans: &[&ProgramPlan],
+    plan: crate::config::ExtentPlan,
+    card: bool,
+) -> Result<crate::memory::ExtentSetup, String> {
+    let opt = encoder_options();
+    formats_fit_extents(plans, plan.bytes)?;
+    let mut slab_len = 0;
+    for f in Format::all() {
+        // (a format that does not fit an extent is refused where a program asks for it)
+        if let Ok((host, q)) = tb_m2v_encoder::tick::slab_bytes(&format_config(f), &opt, plan.bytes)
+            && q > 0
+        {
             slab_len = slab_len.max(host);
         }
     }
     let need = extents_needed(plans, plan.bytes)?;
-    let cap = match plan.max {
-        0 => 2 * need + 4,
-        n => n as usize,
+    let cap = if card {
+        usize::try_from(EXTENTS_SPAN / plan.bytes.max(1)).unwrap_or(usize::MAX)
+    } else {
+        usize::try_from(REF_SPAN / plan.bytes.max(1))
+            .unwrap_or(0)
+            .max(2 * need + 4)
     };
-    if cap < need + plan.spare as usize {
-        return Err(format!(
-            "[tuning.gpu] max_extents = {cap}: the programs need {need} extents of {} MiB and \
-             spare_extents {}",
-            plan.bytes >> 20,
-            plan.spare
-        ));
-    }
     Ok(crate::memory::ExtentSetup {
         plan,
-        cap: cap.max(plan.at_start as usize),
+        cap: cap
+            .max(plan.at_start as usize)
+            .max(need + plan.spare as usize),
         slab_len: slab_len.div_ceil(4096) * 4096,
         floor: crate::memory::FREE_FLOOR,
     })
@@ -824,17 +878,29 @@ pub fn extents_needed(plans: &[&ProgramPlan], ext_len: u64) -> Result<usize, Str
         .sum::<usize>())
 }
 
+/// The hub's arenas, and how the host arena is divided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HubArenas {
+    /// The arenas' sizes.
+    pub sizes: ArenaSizes,
+    /// Bytes at the head of the host arena that are in use from the start (page-locked when
+    /// the device is made): the tables, the conversion's scratch and staging area, the H.264
+    /// programs' pictures. The rest, the tail, is the extents' slabs: locked slab by slab.
+    pub host_head: u64,
+}
+
 /// The hub's base arenas (what is sized at start; the sessions' device memory is in extents
 /// beyond the device arena): for the conversion of live inputs' pictures, if any,
 /// `conv_bytes` of the device arena, the scratch that goes with them, and `stage_bytes` of
 /// both arenas; `pictures` (device, host) for the H.264 programs' pictures
-/// ([`h264_picture_bytes`]); and in the host arena the extents' slabs and the tables.
+/// ([`h264_picture_bytes`]); and in the host arena the tables and, as its tail, the extents'
+/// slabs (address space for every extent there may be; memory for those that are mapped).
 pub fn hub_arena_sizes(
     ext: &crate::memory::ExtentSetup,
     conv_bytes: u64,
     stage_bytes: u64,
     pictures: (u64, u64),
-) -> ArenaSizes {
+) -> HubArenas {
     // (the converter's classes are in an extent, `DevConv::new`: only its staging area is
     // in the device arena)
     let (conv_dev, conv_host) = match conv_bytes {
@@ -844,9 +910,14 @@ pub fn hub_arena_sizes(
             devconv::SCRATCH + stage_bytes + (1 << 20),
         ),
     };
-    ArenaSizes {
-        device: conv_dev + pictures.0 + (1 << 20),
-        host: ext.cap as u64 * ext.slab_len + conv_host + pictures.1 + (1 << 20),
+    // (whole pages, so that the tail begins at one)
+    let host_head = (conv_host + pictures.1 + (1 << 20)).div_ceil(4096) * 4096;
+    HubArenas {
+        sizes: ArenaSizes {
+            device: conv_dev + pictures.0 + (1 << 20),
+            host: host_head + ext.cap as u64 * ext.slab_len,
+        },
+        host_head,
     }
 }
 
@@ -6340,34 +6411,82 @@ mod extent_tests {
         );
         // 16 / 4 + 32 / 9 + 16 / 25, each rounded up, and the picture converter's
         assert_eq!(extents_needed(&plans, ext.bytes).unwrap(), 4 + 4 + 1 + 1);
-        let setup = extent_setup(&plans, ext).unwrap();
+        // on a card there are as many extents as 64 GiB hold: the card's memory is what
+        // bounds those mapped, not a number set at start (it was twice the ten and four)
+        let on_card = extent_setup(&plans, ext, true).unwrap();
+        assert_eq!(on_card.cap, 256);
+        // on the reference device, whose memory is the process's own: what 4 GiB hold, or
+        // twice what the programs need and four
+        let setup = extent_setup(&plans, ext, false).unwrap();
         assert_eq!(setup.cap, 2 * 10 + 4);
+        let sd = lineup(&[(4, "480i")]);
+        assert_eq!(
+            extent_setup(&super::extent_tests::plans(&sd), ext, false)
+                .unwrap()
+                .cap,
+            16
+        );
+        let big = lineup(&[(64, "1080i")]);
+        assert_eq!(
+            extent_setup(&super::extent_tests::plans(&big), ext, false)
+                .unwrap()
+                .cap,
+            2 * 17 + 4
+        );
         // the base arena has no part that grows with the programs any more: with the
         // converter, its staging area and a megabyte (it was 64 MiB and 32 MiB a program)
+        let arenas = hub_arena_sizes(&setup, crate::devconv::device_bytes(64), 32 << 20, (0, 0));
+        assert_eq!(arenas.sizes.device, 34 << 20);
+        // the host arena: a head in use from the start, whole pages, and as its tail a slab
+        // for every extent there may be (address space until the extent is made)
+        assert_eq!(arenas.host_head % 4096, 0);
         assert_eq!(
-            hub_arena_sizes(&setup, crate::devconv::device_bytes(64), 32 << 20, (0, 0)).device,
-            34 << 20
+            arenas.sizes.host,
+            arenas.host_head + setup.cap as u64 * setup.slab_len
         );
+        assert_eq!(setup.slab_len % 4096, 0);
+        // the slab is the same whatever the programs: a plant of 480-line programs has the
+        // room for a batch of 1080 lines that a reload brings
+        let sd = lineup(&[(4, "480i")]);
+        assert_eq!(
+            extent_setup(&super::extent_tests::plans(&sd), ext, false)
+                .unwrap()
+                .slab_len,
+            setup.slab_len
+        );
+        // (and what the extents count of a format is what a program's session of it is)
+        for f in Format::all() {
+            let of_plan = session_config(&plans[0].at(f), 0, 1);
+            assert_eq!(
+                tb_m2v_encoder::tick::slab_bytes(&format_config(f), &opt, ext.bytes).unwrap(),
+                tb_m2v_encoder::tick::slab_bytes(&of_plan, &opt, ext.bytes).unwrap(),
+                "{}",
+                f.name()
+            );
+            assert!(format_config(f).same_format(&of_plan), "{}", f.name());
+        }
         // the slab holds the largest batch's host memory, and is far below the extent
         assert!(
             setup.slab_len > 24 << 20 && setup.slab_len < 26 << 20,
             "{}",
             setup.slab_len
         );
-        // the reload's count is the same function
+        // a reload does not count extents: it refuses only a format that fits none
         let limits = crate::reload::Limits::of(&plant);
-        assert_eq!(limits.extents, setup.cap);
+        assert_eq!(limits.extent_bytes, ext.bytes);
         assert!(limits.fit(&plant).is_empty());
+        assert!(limits.fit(&big).is_empty());
         // In an encoder with these extents: nine are taken by the sixty-four sessions, and
         // every program can hold a second session at any rung of its ladder at once (more
         // than any sequence of switches asks: the hub makes one at a time).
         let base = hub_arena_sizes(&setup, 0, 0, (0, 0));
-        let mut enc = Encoder::new(opt, base);
+        let mut enc = Encoder::new(opt, base.sizes);
         enc.set_extents(tb_m2v_encoder::ExtentSpec {
-            device: tb_device::DevBuf::new(base.device, setup.cap as u64 * ext.bytes),
+            device: tb_device::DevBuf::new(base.sizes.device, setup.cap as u64 * ext.bytes),
             ext_len: ext.bytes,
             slab_len: setup.slab_len,
             cap: setup.cap,
+            slabs: None,
         })
         .unwrap();
         for k in 0..setup.cap {
@@ -6391,18 +6510,31 @@ mod extent_tests {
     }
 
     /// A format one session of which does not fit an extent is refused at start with the
-    /// numbers; `max_extents` below what the programs need likewise.
+    /// numbers, and at a reload likewise. (Until 2026-12-03 a number of extents below what
+    /// the programs need, `max_extents`, was refused too: there is no such number now.)
     #[test]
-    fn extents_too_small_or_too_few_are_refused_at_start() {
+    fn extents_too_small_are_refused_at_start() {
         let plant = lineup(&[(8, "1080i")]);
         let plans = plans(&plant);
         let mut ext = plant.extents;
         ext.bytes = 32 << 20;
-        let e = extent_setup(&plans, ext).unwrap_err();
-        assert!(e.contains("does not fit an extent of 32 MiB"), "{e}");
-        let mut ext = plant.extents;
-        ext.max = 2;
-        let e = extent_setup(&plans, ext).unwrap_err();
-        assert!(e.contains("the programs need 3 extents"), "{e}");
+        for card in [false, true] {
+            let e = extent_setup(&plans, ext, card).unwrap_err();
+            assert!(e.contains("does not fit an extent of 32 MiB"), "{e}");
+        }
+        let limits = crate::reload::Limits {
+            extent_bytes: 32 << 20,
+            ..crate::reload::Limits::of(&plant)
+        };
+        let r: Vec<String> = limits.fit(&plant).iter().map(ToString::to_string).collect();
+        assert!(
+            r.len() == 1 && r[0].contains("does not fit an extent of 32 MiB"),
+            "{r:?}"
+        );
+        // a plant of 480-line programs in such extents starts, and its slab is what its
+        // formats need (a format that fits no extent is not counted)
+        let sd = lineup(&[(4, "480i")]);
+        let setup = extent_setup(&super::extent_tests::plans(&sd), ext, true).unwrap();
+        assert!(setup.slab_len > 0 && setup.cap == 2048, "{setup:?}");
     }
 }

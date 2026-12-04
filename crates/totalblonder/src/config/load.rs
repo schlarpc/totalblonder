@@ -381,12 +381,6 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             "{extent_mib}: 64 to 1024 (one session of 1080 lines takes about 62)"
         )));
     }
-    let (max_extents, l) = cx.or(&tgpu.key("max_extents"), &f.tuning.gpu.max_extents, 0);
-    if max_extents > 256 {
-        return Err(l.err(format!(
-            "{max_extents}: at most 256 (0: twice what the programs need)"
-        )));
-    }
     let (spare_extents, l) = cx.or(
         &tgpu.key("spare_extents"),
         &f.tuning.gpu.spare_extents,
@@ -938,7 +932,6 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         spare_sessions,
         extents: ExtentPlan {
             bytes: extent_mib << 20,
-            max: max_extents,
             spare: spare_extents,
             at_start: extents_at_start,
             move_bytes: move_mib << 20,

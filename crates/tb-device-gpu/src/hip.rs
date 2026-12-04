@@ -176,6 +176,8 @@ bindings! {
     fn hipFree(*mut c_void);
     fn hipHostMalloc(*mut *mut c_void, usize, c_uint);
     fn hipFreeHost(*mut c_void);
+    fn hipHostRegister(*mut c_void, usize, c_uint);
+    fn hipHostUnregister(*mut c_void);
     fn hipMemcpyHtoDAsync(hipDeviceptr_t, *const c_void, usize, hipStream_t);
     fn hipMemcpyDtoHAsync(*mut c_void, hipDeviceptr_t, usize, hipStream_t);
     fn hipMemcpyDtoDAsync(hipDeviceptr_t, hipDeviceptr_t, usize, hipStream_t);
@@ -375,6 +377,15 @@ impl sys::Api for Hip {
     unsafe fn host_free(&self, ptr: *mut c_void) -> Status {
         // SAFETY: the caller's contract (`sys::Api`).
         unsafe { (self.0.hipFreeHost)(ptr) }
+    }
+    unsafe fn host_register(&self, ptr: *mut c_void, len: usize) -> Status {
+        // SAFETY: the caller's contract (`sys::Api`).
+        // (`hipHostRegisterDefault`: mapped and portable)
+        unsafe { (self.0.hipHostRegister)(ptr, len, 0) }
+    }
+    unsafe fn host_unregister(&self, ptr: *mut c_void) -> Status {
+        // SAFETY: the caller's contract (`sys::Api`).
+        unsafe { (self.0.hipHostUnregister)(ptr) }
     }
     unsafe fn mem_info(&self, free: &mut usize, total: &mut usize) -> Status {
         // SAFETY: the caller's contract (`sys::Api`).

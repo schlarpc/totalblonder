@@ -6,8 +6,13 @@
 //! part with a driver in it:
 //!
 //! - a **memory thread** owns the driver calls: it allocates and clears an extent, frees
-//!   one, and reads the card's free memory. It grants an allocation by the card's one
-//!   account (`tb_pool::budget::Budget`, SPEC §13.4, objective 7): only when the free memory
+//!   one, and reads the card's free memory. With an extent it page-locks the extent's slab
+//!   of the host arena, where that arena is address space until it is used
+//!   (`tb_device_gpu::GpuDevice::new_lazy`), and with the extent the slab's lock ends and
+//!   its pages go back to the system: so an extent that is not mapped costs no host memory
+//!   either, and there is no number of extents to set at start. It grants an allocation by
+//!   the card's one account (`tb_pool::budget::Budget`, SPEC §13.4, objective 7): only when
+//!   the free memory
 //!   holds the extent beside everything promised to decoders that have yet to take their
 //!   memory and the floor that stays free. The promises are the decoders' ledger's
 //!   (`admit::Decoders`); the hub publishes them here whenever they change
@@ -51,7 +56,23 @@ pub trait ExtentSource: Send {
     fn unmake(&mut self, mem: ExtentMem);
     /// The card's free and total memory now, if the driver says.
     fn mem_bytes(&mut self) -> Option<(u64, u64)>;
+    /// Page-locks a range of the device's host arena (`SurfaceDevice::host_range`) that
+    /// comes into use. `Err`: not locked; the range works all the same, more slowly.
+    fn pin(&mut self, _r: &HostRange) -> Result<(), String> {
+        Ok(())
+    }
+    /// A range goes out of use: its lock (`locked`: [`ExtentSource::pin`] took it) ends and
+    /// its pages go back to the system. Nothing reads or writes the range from when the hub
+    /// hands it over until it is locked again.
+    fn unpin(&mut self, _r: &HostRange, _locked: bool) {}
 }
+
+/// Pages of the hub's host arena that are locked when they come into use and given back
+/// when they go out of use: an extent's host slab, an H.264 program's picture.
+pub use tb_device_gpu::HostRange;
+
+/// A range of host memory in use, and whether its lock was taken.
+type Pinned = Option<(HostRange, bool)>;
 
 /// The hub's setup of its extents: what the arenas were sized with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,8 +88,10 @@ pub struct ExtentSetup {
 }
 
 enum Req {
-    Make,
-    Unmake(ExtentMem),
+    /// Extent `k`: its device memory, and its host slab locked.
+    Make { k: usize, slab: Option<HostRange> },
+    /// An extent's device memory is freed and its host slab given back.
+    Unmake { mem: ExtentMem, slab: Pinned },
     /// Something to do off the tick thread (a write of the state file).
     Job(Box<dyn FnOnce() + Send>),
 }
@@ -87,7 +110,11 @@ struct CardMemory {
 const READ_EVERY: Duration = Duration::from_secs(1);
 
 enum Rep {
-    Made(ExtentMem),
+    Made {
+        k: usize,
+        mem: ExtentMem,
+        slab: Pinned,
+    },
     Refused(String),
 }
 
@@ -135,6 +162,11 @@ pub struct Memory {
     idle_since: Option<u64>,
     /// A switch waits for room: one more extent than `spare` is wanted until it is there.
     wanted: bool,
+    /// The host slab of each mapped extent, where slabs are locked by range, and whether its
+    /// lock was taken.
+    slabs: Vec<Pinned>,
+    /// A slab that could not be locked was said so.
+    unlocked_said: bool,
     stats: MemoryStats,
 }
 
@@ -173,7 +205,7 @@ fn serve(
         };
         match req {
             Req::Job(f) => f(),
-            Req::Make => {
+            Req::Make { k, slab } => {
                 // The card's one account, as it is now: the floor, and what the decoders'
                 // ledger has promised. (Nothing here is a promise: the extent is taken at
                 // once, and is in the next read of the free memory.)
@@ -193,7 +225,21 @@ fn serve(
                     _ => Ok(()),
                 };
                 let rep = match granted.and_then(|()| src.make(len)) {
-                    Ok(mem) => Rep::Made(mem),
+                    Ok(mem) => Rep::Made {
+                        k,
+                        mem,
+                        // (its host slab with it: locked for the copies of its sessions)
+                        slab: slab.map(|r| {
+                            let locked = match src.pin(&r) {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    tracing::debug!(extent = k, "host slab not locked: {e}");
+                                    false
+                                }
+                            };
+                            (r, locked)
+                        }),
+                    },
                     Err(e) => Rep::Refused(e),
                 };
                 if tx.send(rep).is_err() {
@@ -201,8 +247,13 @@ fn serve(
                 }
                 read(&mut src);
             }
-            Req::Unmake(mem) => {
+            Req::Unmake { mem, slab } => {
                 src.unmake(mem);
+                // (the hub unmapped the extent when no plan was in flight, and lays nothing
+                // out in its slab until the extent is made again, after this)
+                if let Some((r, locked)) = slab {
+                    src.unpin(&r, locked);
+                }
                 read(&mut src);
             }
         }
@@ -219,16 +270,33 @@ impl Memory {
         let Some(src) = eng.dev_mut().extent_source() else {
             return Ok(None);
         };
+        Self::start_with(eng, setup, src)
+    }
+
+    /// [`Memory::start`] with `src` as what makes the extents.
+    fn start_with<D: SurfaceDevice>(
+        eng: &mut Engine<D>,
+        setup: ExtentSetup,
+        src: Box<dyn ExtentSource>,
+    ) -> Result<Option<Memory>, String> {
         let range: DevBuf = eng
             .dev_mut()
             .set_extents(setup.plan.bytes, setup.cap)
             .ok_or("the device makes no extents")?;
+        // The slabs are the tail of the host arena (`video::hub_arena_sizes`): where the
+        // arena is page-locked by range, the part that is locked slab by slab, as extents
+        // come and go. (An arena whose tail is not free: the encoder places them.)
+        let slabs = (setup.cap as u64)
+            .checked_mul(setup.slab_len)
+            .and_then(|n| eng.enc_mut().reserve_host_tail(n))
+            .map(|b| b.off);
         eng.enc_mut()
             .set_extents(ExtentSpec {
                 device: range,
                 ext_len: setup.plan.bytes,
                 slab_len: setup.slab_len,
                 cap: setup.cap,
+                slabs,
             })
             .map_err(|e| format!("extents: {e}"))?;
         eng.enc_mut().set_move_budget(setup.plan.move_bytes);
@@ -256,6 +324,8 @@ impl Memory {
             starved: false,
             idle_since: None,
             wanted: false,
+            slabs: (0..setup.cap).map(|_| None).collect(),
+            unlocked_said: false,
             stats: MemoryStats::default(),
         }))
     }
@@ -291,22 +361,49 @@ impl Memory {
         let _ = self.tx.send(Req::Job(Box::new(f)));
     }
 
-    /// Has the device and the encoder take an extent the thread made. `false`: no extent is
-    /// unmapped (the memory goes back).
-    fn adopt<D: SurfaceDevice>(&mut self, eng: &mut Engine<D>, mem: ExtentMem) -> bool {
+    /// Asks the memory thread for the lowest extent that is not mapped: its device memory,
+    /// and its host slab locked where slabs are locked by range. `false`: every extent is
+    /// mapped, or the thread is gone.
+    fn ask<D: SurfaceDevice>(&mut self, eng: &Engine<D>) -> bool {
         let Some(k) = eng.enc().unmapped_extent() else {
-            let _ = self.tx.send(Req::Unmake(mem));
             return false;
         };
+        let slab = eng
+            .enc()
+            .extent_slab(k)
+            .and_then(|b| eng.dev().host_range(b));
+        self.tx.send(Req::Make { k, slab }).is_ok()
+    }
+
+    /// Has the device and the encoder take extent `k` as the thread made it. `false`: it is
+    /// not taken (the memory goes back).
+    fn adopt<D: SurfaceDevice>(
+        &mut self,
+        eng: &mut Engine<D>,
+        k: usize,
+        mem: ExtentMem,
+        slab: Pinned,
+    ) -> bool {
         if let Err(mem) = eng.dev_mut().extent_adopt(k, mem) {
-            let _ = self.tx.send(Req::Unmake(mem));
+            let _ = self.tx.send(Req::Unmake { mem, slab });
             return false;
         }
         if !eng.enc_mut().extent_map(k) {
             if let Some(mem) = eng.dev_mut().extent_release(k) {
-                let _ = self.tx.send(Req::Unmake(mem));
+                let _ = self.tx.send(Req::Unmake { mem, slab });
             }
             return false;
+        }
+        if matches!(slab, Some((_, false))) && !self.unlocked_said {
+            self.unlocked_said = true;
+            tracing::warn!(
+                extent = k,
+                "an extent's host memory could not be page-locked: the copies of its \
+                 sessions to and from the card are slower"
+            );
+        }
+        if let Some(s) = self.slabs.get_mut(k) {
+            *s = slab;
         }
         self.stats.made += 1;
         true
@@ -346,19 +443,18 @@ impl Memory {
     fn make_now<D: SurfaceDevice>(&mut self, eng: &mut Engine<D>) -> Result<(), String> {
         if eng.enc().unmapped_extent().is_none() {
             return Err(format!(
-                "all {} extents are in use ([tuning.gpu] max_extents)",
-                self.setup.cap
+                "all {} extents are in use ({} MiB)",
+                self.setup.cap,
+                (self.setup.cap as u64 * self.setup.plan.bytes) >> 20
             ));
         }
-        if !self.pending {
-            self.tx
-                .send(Req::Make)
-                .map_err(|_| "the memory thread is gone")?;
+        if !self.pending && !self.ask(eng) {
+            return Err("the memory thread is gone".to_owned());
         }
         self.pending = false;
         match self.rx.recv_timeout(START_WAIT) {
-            Ok(Rep::Made(mem)) => {
-                if self.adopt(eng, mem) {
+            Ok(Rep::Made { k, mem, slab }) => {
+                if self.adopt(eng, k, mem, slab) {
                     Ok(())
                 } else {
                     Err("the device did not take an extent".to_owned())
@@ -374,10 +470,10 @@ impl Memory {
     /// Never waits.
     pub fn poll<D: SurfaceDevice>(&mut self, eng: &mut Engine<D>, now: u64) {
         match self.rx.try_recv() {
-            Ok(Rep::Made(mem)) => {
+            Ok(Rep::Made { k, mem, slab }) => {
                 self.pending = false;
                 self.starved = false;
-                self.adopt(eng, mem);
+                self.adopt(eng, k, mem, slab);
             }
             Ok(Rep::Refused(e)) => {
                 self.pending = false;
@@ -403,7 +499,7 @@ impl Memory {
         if st.spare < want {
             self.idle_since = None;
             if !self.pending && now >= self.ask_at && st.mapped < st.cap {
-                self.pending = self.tx.send(Req::Make).is_ok();
+                self.pending = self.ask(eng);
             }
             return;
         }
@@ -425,7 +521,8 @@ impl Memory {
         }
         match eng.dev_mut().extent_release(k) {
             Some(mem) => {
-                let _ = self.tx.send(Req::Unmake(mem));
+                let slab = self.slabs.get_mut(k).and_then(Option::take);
+                let _ = self.tx.send(Req::Unmake { mem, slab });
                 self.stats.given_back += 1;
                 self.idle_since = None;
             }
@@ -509,7 +606,6 @@ mod tests {
         let setup = ExtentSetup {
             plan: ExtentPlan {
                 bytes,
-                max: CAP as u32,
                 spare,
                 at_start: 0,
                 move_bytes: 1 << 30,
@@ -587,8 +683,8 @@ mod tests {
         assert_eq!(mem.stats().made, 3);
     }
 
-    /// When every extent is in use, the start says so with the setting's name; on air the
-    /// session is not opened and nothing waits.
+    /// When every extent is in use, the start says so with the numbers; on air the session
+    /// is not opened and nothing waits.
     #[test]
     fn no_extent_left_is_an_answer_not_a_wait() {
         let (mut eng, mut mem) = rig(0);
@@ -598,7 +694,7 @@ mod tests {
             eng.enc_mut().open(&c).unwrap();
         }
         let e = mem.room_now(&mut eng, &c).unwrap_err();
-        assert!(e.contains("max_extents"), "{e}");
+        assert!(e.contains("extents are in use"), "{e}");
         assert!(!mem.may_open(&eng, &c, true));
         mem.poll(&mut eng, 0);
         assert!(!mem.pending);
@@ -660,7 +756,7 @@ mod tests {
                 &thread_tx,
             );
         });
-        tx.send(Req::Make).unwrap();
+        tx.send(Req::Make { k: 0, slab: None }).unwrap();
         let rep = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(tx);
         t.join().unwrap();
@@ -682,10 +778,148 @@ mod tests {
                 &thread_tx,
             );
         });
-        tx.send(Req::Make).unwrap();
+        tx.send(Req::Make { k: 0, slab: None }).unwrap();
         let rep = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(tx);
         t.join().unwrap();
-        assert!(matches!(rep, Rep::Made(_)));
+        assert!(matches!(rep, Rep::Made { k: 0, .. }));
+    }
+
+    /// What the source of [`pinning`] saw: each lock taken (the range's address and bytes)
+    /// and each range given back (and whether it was said to be locked).
+    #[derive(Debug, Default)]
+    struct Seen {
+        pins: Vec<(usize, u64)>,
+        unpins: Vec<(usize, u64, bool)>,
+        /// The lock of the range at this address is refused.
+        refuse: Option<usize>,
+    }
+
+    struct Pinning(Arc<std::sync::Mutex<Seen>>);
+    impl ExtentSource for Pinning {
+        fn make(&mut self, _len: u64) -> Result<ExtentMem, String> {
+            Ok(Box::new(()))
+        }
+        fn unmake(&mut self, _mem: ExtentMem) {}
+        fn mem_bytes(&mut self) -> Option<(u64, u64)> {
+            None
+        }
+        fn pin(&mut self, r: &HostRange) -> Result<(), String> {
+            let mut s = self.0.lock().unwrap();
+            s.pins.push((r.addr(), r.len()));
+            if s.refuse == Some(s.pins.len()) {
+                return Err("refused".to_owned());
+            }
+            Ok(())
+        }
+        fn unpin(&mut self, r: &HostRange, locked: bool) {
+            self.0
+                .lock()
+                .unwrap()
+                .unpins
+                .push((r.addr(), r.len(), locked));
+        }
+    }
+
+    /// An extent's host slab is a holding: locked once when the extent is made, by the
+    /// memory thread, held while the extent is mapped, and given back once, when the extent
+    /// goes back to the driver, with the word whether its lock was taken (SPEC §13.4). The
+    /// slabs held are those of the mapped extents, each a whole number of pages of the
+    /// slab's length. A slab whose lock is refused is used all the same, and given back as
+    /// not locked.
+    #[test]
+    fn a_slab_is_locked_with_its_extent_and_given_back_with_it() {
+        let opt = EncoderOptions::default();
+        let lay = |n| BatchLayout::new(&format(), n, false).unwrap();
+        let bytes = ((lay(3).dev_bytes + lay(4).dev_bytes) / 2).div_ceil(4096) * 4096;
+        let slab_len = (4 * lay(4).host_bytes).div_ceil(4096) * 4096;
+        let dev = RefDevice::new(ArenaSizes {
+            device: 1 << 20,
+            host: (1 << 20) + CAP as u64 * slab_len,
+        })
+        .unwrap();
+        let mut eng = Engine::new(dev, opt, 5.0);
+        let setup = ExtentSetup {
+            plan: ExtentPlan {
+                bytes,
+                spare: 0,
+                at_start: 0,
+                move_bytes: 1 << 30,
+            },
+            cap: CAP,
+            slab_len,
+            floor: FREE_FLOOR,
+        };
+        let seen = Arc::new(std::sync::Mutex::new(Seen {
+            // (the second lock asked for is refused)
+            refuse: Some(2),
+            ..Seen::default()
+        }));
+        let mut mem = Memory::start_with(&mut eng, setup, Box::new(Pinning(seen.clone())))
+            .unwrap()
+            .unwrap();
+        // the slabs are the tail of the host arena, one after another
+        let slab = |eng: &Engine<RefDevice>, k| eng.enc().extent_slab(k).unwrap();
+        assert_eq!(slab(&eng, 0).off, 1 << 20);
+        assert_eq!(slab(&eng, 1).off, (1 << 20) + slab_len);
+        assert_eq!(eng.enc().extent_slab(CAP), None);
+        let c = format();
+        // two extents: three sessions each
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            mem.room_now(&mut eng, &c).unwrap();
+            ids.push(eng.enc_mut().open(&c).unwrap());
+        }
+        let held = |mem: &Memory| -> Vec<(usize, u64, bool)> {
+            mem.slabs
+                .iter()
+                .flatten()
+                .map(|(r, l)| (r.addr(), r.len(), *l))
+                .collect()
+        };
+        {
+            let s = seen.lock().unwrap();
+            assert_eq!(s.pins.len(), 2, "{s:?}");
+            assert!(s.unpins.is_empty(), "{s:?}");
+            assert!(s.pins.iter().all(|p| p.1 == slab_len));
+            // held: both, the second as not locked
+            assert_eq!(
+                held(&mem),
+                vec![
+                    (s.pins[0].0, slab_len, true),
+                    (s.pins[1].0, slab_len, false)
+                ]
+            );
+        }
+        assert!(mem.slabs[0].is_some() && mem.slabs[1].is_some() && mem.slabs[2].is_none());
+        // the sessions of the second extent close; after a while it goes back, and its slab
+        // with it, once, as it was held
+        eng.enc_mut().close(ids[3]).unwrap();
+        let mut now = 0;
+        mem.poll(&mut eng, now);
+        now += GIVE_BACK_AFTER + 1;
+        mem.poll(&mut eng, now);
+        assert_eq!(mem.stats().given_back, 1);
+        assert!(mem.slabs[1].is_none());
+        let first = seen.lock().unwrap().pins.clone();
+        // (the memory thread takes it in its turn)
+        for _ in 0..2000 {
+            if !seen.lock().unwrap().unpins.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            seen.lock().unwrap().unpins,
+            vec![(first[1].0, slab_len, false)]
+        );
+        // the extent made again: its slab locked again, and held
+        mem.want();
+        mem.poll(&mut eng, now);
+        settle(&mut mem, &mut eng, now);
+        let s = seen.lock().unwrap();
+        assert_eq!((s.pins.len(), s.unpins.len()), (3, 1), "{s:?}");
+        assert_eq!(held(&mem).len(), 2);
+        assert_eq!(held(&mem)[1], (s.pins[2].0, slab_len, true));
     }
 }

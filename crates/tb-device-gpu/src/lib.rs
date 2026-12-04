@@ -67,7 +67,8 @@ use runtime::{Handle, Status};
 pub use runtime::{IPC_HANDLE_BYTES, Runtime};
 use tb_device::plan::{EventId, Op, Plan, StreamId};
 use tb_device::{
-    ArenaSizes, Completion, DevBuf, Device, DeviceError, ExtentMap, Kernel, Nanos, Segment, Ticket,
+    ArenaSizes, Completion, DevBuf, Device, DeviceError, ExtentMap, HostBuf, Kernel, Nanos,
+    Segment, Ticket,
 };
 pub use wait::WaitMode;
 use wait::{Schedule, WaitStats};
@@ -199,6 +200,125 @@ pub enum GpuError {
     /// [`GpuDevice::set_extents`] was refused.
     #[error("extents: {0}")]
     Extents(&'static str),
+    /// The host arena of [`GpuDevice::new_lazy`] could not be mapped.
+    #[error("the host arena: {0}")]
+    HostArena(&'static str),
+}
+
+/// The page size the host arena's ranges are whole numbers of.
+const PAGE: usize = 4096;
+
+/// A host arena that is a mapping of this process's own ([`GpuDevice::new_lazy`]): private,
+/// anonymous, zero pages until written. It lives while the adapter or any [`HostRange`] of it
+/// does, so a range named to another thread is never an address the system gave to
+/// something else.
+#[derive(Debug)]
+struct HostMap {
+    base: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the value is an address and a length of a mapping that lives as long as the value;
+// it has no interior state. What is done to the memory through it is each caller's to justify.
+unsafe impl Send for HostMap {}
+// SAFETY: as above.
+unsafe impl Sync for HostMap {}
+
+impl HostMap {
+    fn new(len: usize) -> Option<Self> {
+        // SAFETY: a new private anonymous mapping at an address the system picks; no existing
+        // mapping is touched. `MAP_NORESERVE`: no swap is set aside for pages nobody writes.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED || p.is_null() {
+            return None;
+        }
+        // A child process does not get the mapping (the server starts its workers by fork):
+        // page-locked pages are not copied for it, and it could not use them. As the
+        // runtime's own pinned allocations are. (Advice: a kernel that refuses it changes
+        // nothing here.)
+        // SAFETY: the range is the mapping just made.
+        unsafe {
+            libc::madvise(p, len, libc::MADV_DONTFORK);
+        }
+        Some(Self {
+            base: p.cast(),
+            len,
+        })
+    }
+
+    /// Gives every page back to the system: the arena reads as zeros again.
+    fn zero(&self) {
+        // SAFETY: the range is this mapping, private and anonymous: `MADV_DONTNEED` drops its
+        // pages, and the next read of each finds zeros. Called from `setup`, when no plan is
+        // in flight and no reference into the arena is alive (`&mut self` of the adapter).
+        unsafe {
+            libc::madvise(self.base.cast(), self.len, libc::MADV_DONTNEED);
+        }
+    }
+}
+
+impl Drop for HostMap {
+    fn drop(&mut self) {
+        // SAFETY: the mapping `new` made, unmapped once, when the last holder has gone.
+        unsafe {
+            libc::munmap(self.base.cast(), self.len);
+        }
+    }
+}
+
+/// Whole pages of a host arena made by [`GpuDevice::new_lazy`], named for another thread
+/// ([`GpuDevice::host_range`]): what [`ExtentMaker::pin`] page-locks and
+/// [`ExtentMaker::unpin`] gives back. It keeps the arena's mapping alive.
+#[derive(Debug, Clone)]
+pub struct HostRange {
+    map: std::sync::Arc<HostMap>,
+    off: usize,
+    len: usize,
+}
+
+impl HostRange {
+    /// Pages of no arena: `len` bytes (rounded up to whole pages) of a mapping of their own.
+    /// A stand-in where the host arena is not page-locked by range (the reference device),
+    /// so that what takes and gives back ranges runs there as on a card. `None`: no bytes,
+    /// or the system gave no address space.
+    pub fn detached(len: u64) -> Option<Self> {
+        let len = usize::try_from(len).ok()?.checked_next_multiple_of(PAGE)?;
+        if len == 0 {
+            return None;
+        }
+        Some(Self {
+            map: std::sync::Arc::new(HostMap::new(len)?),
+            off: 0,
+            len,
+        })
+    }
+    /// The address of the first byte: what names the range (two ranges of one arena that
+    /// are alive at once and start at one address are the same pages).
+    pub fn addr(&self) -> usize {
+        self.map.base.addr() + self.off
+    }
+    /// Bytes.
+    pub fn len(&self) -> u64 {
+        self.len as u64
+    }
+    /// No bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    fn ptr(&self) -> *mut c_void {
+        // SAFETY: `off + len` lies inside the mapping (`GpuDevice::host_range` checked it),
+        // which lives while `self.map` does.
+        unsafe { self.map.base.add(self.off).cast() }
+    }
 }
 
 /// Device memory outside the arena that this adapter shares with another process: memory it
@@ -304,6 +424,13 @@ pub struct GpuDevice<R: Runtime> {
     arenas: ArenaSizes,
     dev_base: u64,
     host_base: *mut u8,
+    /// The host arena when it is a mapping of this process's own, page-locked by range
+    /// ([`GpuDevice::new_lazy`]); `None`: one pinned allocation of the runtime.
+    host_map: Option<std::sync::Arc<HostMap>>,
+    /// Bytes at the head of a mapped host arena that `setup` page-locks.
+    host_pinned: u64,
+    /// The head of a mapped host arena is registered with the runtime now.
+    host_head_registered: bool,
     /// The extents beyond the device arena; none until `set_extents`.
     ext: ExtentMap,
     /// Address and length of each extent's allocation; (0, 0): not mapped.
@@ -368,6 +495,50 @@ impl<R: Runtime> GpuDevice<R> {
     /// Make an adapter on device `ordinal` of runtime `R` with arenas of these sizes and the
     /// kernels of `image` (normally `&R::IMAGE`). The device arena is cleared.
     pub fn new(ordinal: i32, arenas: ArenaSizes, image: &KernelImage) -> Result<Self, GpuError> {
+        Self::make(ordinal, arenas, image, None)
+    }
+
+    /// [`GpuDevice::new`] with a host arena that costs memory only where it is used: the
+    /// arena is a mapping of the process's own (pages come when they are first written), of
+    /// which the first `pinned` bytes (rounded up to whole pages) are page-locked here, as
+    /// the whole arena of [`GpuDevice::new`] is. The rest is page-locked by range, when it
+    /// comes into use, and given back when it goes out of use: [`GpuDevice::host_range`],
+    /// [`ExtentMaker::pin`], [`ExtentMaker::unpin`]. A range that is not page-locked works
+    /// all the same, more slowly (the runtime copies through memory of its own). So the
+    /// arena may be as large as anything could ever need: what nobody uses is address space.
+    pub fn new_lazy(
+        ordinal: i32,
+        arenas: ArenaSizes,
+        image: &KernelImage,
+        pinned: u64,
+    ) -> Result<Self, GpuError> {
+        Self::make(ordinal, arenas, image, Some(pinned))
+    }
+
+    fn make(
+        ordinal: i32,
+        arenas: ArenaSizes,
+        image: &KernelImage,
+        lazy: Option<u64>,
+    ) -> Result<Self, GpuError> {
+        let (host_map, host_pinned) = match lazy {
+            None => (None, 0),
+            Some(pinned) => {
+                let len = usize::try_from(arenas.host.max(1))
+                    .ok()
+                    .and_then(|n| n.checked_next_multiple_of(PAGE))
+                    .ok_or(GpuError::HostArena("its length"))?;
+                let map = HostMap::new(len).ok_or(GpuError::HostArena(
+                    "the system gave no address space for it",
+                ))?;
+                let head = pinned
+                    .min(arenas.host)
+                    .checked_next_multiple_of(PAGE as u64)
+                    .ok_or(GpuError::HostArena("its length"))?
+                    .min(len as u64);
+                (Some(std::sync::Arc::new(map)), head)
+            }
+        };
         let api = R::load().map_err(|detail| GpuError::Driver {
             runtime: R::NAME,
             detail,
@@ -388,6 +559,9 @@ impl<R: Runtime> GpuDevice<R> {
             arenas,
             dev_base: 0,
             host_base: std::ptr::null_mut(),
+            host_map,
+            host_pinned,
+            host_head_registered: false,
             ext: ExtentMap::none(arenas.device),
             ext_mem: Vec::new(),
             in_flight: Vec::with_capacity(MAX_IN_FLIGHT),
@@ -540,6 +714,27 @@ impl<R: Runtime> GpuDevice<R> {
         }
         let (addr, len) = std::mem::take(&mut self.ext_mem[k]);
         Some(Extent { addr, len })
+    }
+
+    /// The pages of region `b` of a host arena made by [`GpuDevice::new_lazy`], for
+    /// [`ExtentMaker::pin`] and [`ExtentMaker::unpin`]. `None`: the arena is one pinned
+    /// allocation ([`GpuDevice::new`]), or `b` is not whole pages beyond the head that the
+    /// adapter page-locked itself, or has no bytes.
+    pub fn host_range(&self, b: HostBuf) -> Option<HostRange> {
+        let map = self.host_map.as_ref()?;
+        let (off, len) = (usize::try_from(b.off).ok()?, usize::try_from(b.len).ok()?);
+        let end = off.checked_add(len)?;
+        (len > 0
+            && off % PAGE == 0
+            && len % PAGE == 0
+            && b.off >= self.host_pinned
+            && end <= map.len
+            && b.off + b.len <= self.arenas.host)
+            .then(|| HostRange {
+                map: map.clone(),
+                off,
+                len,
+            })
     }
 
     /// What makes and frees the allocations of extents on another thread, with a load of the
@@ -929,13 +1124,39 @@ impl<R: Runtime> GpuDevice<R> {
             let mut base = 0;
             self.ck("device alloc", self.api.mem_alloc(&mut base, dev_len))?;
             self.dev_base = base;
-            self.ck(
-                "pinned host alloc",
-                self.api
-                    .host_alloc(&mut host, self.arenas.host.max(1) as usize),
-            )?;
-            self.host_base = host.cast();
-            std::ptr::write_bytes(self.host_base, 0, self.arenas.host as usize);
+            match self.host_map.clone() {
+                None => {
+                    self.ck(
+                        "pinned host alloc",
+                        self.api
+                            .host_alloc(&mut host, self.arenas.host.max(1) as usize),
+                    )?;
+                    self.host_base = host.cast();
+                    std::ptr::write_bytes(self.host_base, 0, self.arenas.host as usize);
+                }
+                // A mapping of our own: zeros (new, or after a restore given back to the
+                // system, which hands zero pages out again), its head page-locked. Without
+                // the lock the arena works all the same, more slowly: said, not fatal.
+                Some(map) => {
+                    map.zero();
+                    self.host_base = map.base;
+                    if self.host_pinned > 0 {
+                        let s = self
+                            .api
+                            .host_register(map.base.cast(), self.host_pinned as usize);
+                        self.host_head_registered = s == SUCCESS;
+                        if s != SUCCESS {
+                            tracing::warn!(
+                                runtime = R::NAME,
+                                status = s,
+                                bytes = self.host_pinned,
+                                "the host arena's head could not be page-locked: copies \
+                                 to and from the card go through the runtime's own memory"
+                            );
+                        }
+                    }
+                }
+            }
             self.ck(
                 "memset",
                 self.api
@@ -965,7 +1186,14 @@ impl<R: Runtime> GpuDevice<R> {
                     }
                 }
             }
-            if !self.host_base.is_null() {
+            if let Some(map) = self.host_map.as_ref() {
+                // (the mapping stays, for a restore and for the ranges others hold; what the
+                // runtime had page-locked of it by range goes with the context)
+                if self.host_head_registered {
+                    let _ = api.host_unregister(map.base.cast());
+                    self.host_head_registered = false;
+                }
+            } else if !self.host_base.is_null() {
                 let _ = api.host_free(self.host_base.cast());
                 self.host_base = std::ptr::null_mut();
             }
@@ -1660,6 +1888,52 @@ impl<R: Runtime> ExtentMaker<R> {
         let s = unsafe { self.api.mem_free(mem.addr) };
         if s != SUCCESS {
             return Err(self.error("device free", s));
+        }
+        Ok(())
+    }
+
+    /// Page-lock a range of the adapter's host arena, so that copies between it and the card
+    /// are as with pinned memory. Milliseconds: on a thread that may wait. The range works
+    /// without it, more slowly.
+    pub fn pin(&mut self, r: &HostRange) -> Result<(), GpuError> {
+        self.ready()?;
+        // SAFETY: the context is current on this thread (`ready`). The range is whole pages
+        // of a mapping that `r` keeps alive; registering it changes none of its bytes, so
+        // whatever reads or writes it meanwhile is not disturbed.
+        let s = unsafe { self.api.host_register(r.ptr(), r.len) };
+        if s != SUCCESS {
+            return Err(self.error("host register", s));
+        }
+        Ok(())
+    }
+
+    /// End the page lock of a range ([`ExtentMaker::pin`]; a range that was never locked is
+    /// taken too) and give its pages back to the system: it reads as zeros afterwards, and
+    /// costs no memory until it is written again.
+    ///
+    /// The protocol (as for a download, whose region is not read before its completion): the
+    /// range is out of use. No plan in flight names it, and its owner neither reads nor
+    /// writes it from the moment it hands the range over until it is in use again. The
+    /// mapping itself stays (the range keeps it), so the worst a breach does is zeros read
+    /// or a write lost.
+    pub fn unpin(&mut self, r: &HostRange, locked: bool) -> Result<(), GpuError> {
+        let s = if locked {
+            self.ready()?;
+            // SAFETY: the context is current on this thread; the range was registered at
+            // this address by `pin` (`locked`), and no copy uses it (the protocol above). A
+            // range that was not registered is refused by the runtime with a status.
+            unsafe { self.api.host_unregister(r.ptr()) }
+        } else {
+            SUCCESS
+        };
+        // SAFETY: whole pages of a private anonymous mapping that `r` keeps alive: the call
+        // unmaps nothing, it drops the pages' contents (zeros at the next read), which by
+        // the protocol above nobody reads or writes now.
+        unsafe {
+            libc::madvise(r.ptr(), r.len, libc::MADV_DONTNEED);
+        }
+        if s != SUCCESS {
+            return Err(self.error("host unregister", s));
         }
         Ok(())
     }

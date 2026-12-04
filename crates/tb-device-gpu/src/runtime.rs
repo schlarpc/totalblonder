@@ -130,6 +130,12 @@ pub(crate) mod sys {
         /// Pinned host memory.
         unsafe fn host_alloc(&self, ptr: &mut *mut c_void, len: usize) -> Status;
         unsafe fn host_free(&self, ptr: *mut c_void) -> Status;
+        /// Page-lock `len` bytes of host memory the process mapped itself, so that copies to
+        /// and from the device are as with memory of `host_alloc`. `ptr` and `len` are whole
+        /// pages, of no range registered already.
+        unsafe fn host_register(&self, ptr: *mut c_void, len: usize) -> Status;
+        /// Undo a `host_register` of the range that starts at `ptr`.
+        unsafe fn host_unregister(&self, ptr: *mut c_void) -> Status;
         unsafe fn mem_info(&self, free: &mut usize, total: &mut usize) -> Status;
         unsafe fn memset_d8(&self, dst: u64, byte: u8, len: usize, stream: Handle) -> Status;
         unsafe fn htod(&self, dst: u64, src: *const c_void, len: usize, stream: Handle) -> Status;

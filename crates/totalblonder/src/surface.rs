@@ -23,7 +23,7 @@
 //! regions, surfaces, or nothing) from the hub's thread, where the device lives, to the decoder
 //! threads.
 
-use crate::memory::{ExtentMem, ExtentSource};
+use crate::memory::{ExtentMem, ExtentSource, HostRange};
 use std::os::fd::AsFd;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -347,6 +347,13 @@ pub trait SurfaceDevice: TickDevice {
     fn extent_release(&mut self, _k: usize) -> Option<ExtentMem> {
         None
     }
+    /// The pages of region `b` of the host arena, where the arena is page-locked by range
+    /// (`tb_device_gpu::GpuDevice::new_lazy`): what the [`SurfaceDevice::extent_source`]
+    /// locks when the region comes into use and gives back when it goes out of use. `None`:
+    /// the whole arena is there from the start (nothing to do).
+    fn host_range(&self, _b: tb_device::HostBuf) -> Option<HostRange> {
+        None
+    }
 }
 
 /// The extents of a card: the adapter's maker, on the memory thread.
@@ -368,6 +375,14 @@ impl<R: Runtime + Send> ExtentSource for CardExtents<R> {
     }
     fn mem_bytes(&mut self) -> Option<(u64, u64)> {
         self.0.mem_info()
+    }
+    fn pin(&mut self, r: &HostRange) -> Result<(), String> {
+        self.0.pin(r).map_err(|e| e.to_string())
+    }
+    fn unpin(&mut self, r: &HostRange, locked: bool) {
+        if let Err(e) = self.0.unpin(r, locked) {
+            tracing::warn!("host memory was not unlocked: {e}");
+        }
     }
 }
 
@@ -406,6 +421,9 @@ impl<R: Runtime + Send> SurfaceDevice for GpuDevice<R> {
     }
     fn extent_release(&mut self, k: usize) -> Option<ExtentMem> {
         GpuDevice::extent_release(self, k).map(|m| Box::new(m) as ExtentMem)
+    }
+    fn host_range(&self, b: tb_device::HostBuf) -> Option<HostRange> {
+        GpuDevice::host_range(self, b)
     }
     fn export(&mut self, len: u64) -> Option<Result<(ShareId, [u8; IPC_HANDLE_BYTES]), String>> {
         match self.share_export(len) {
@@ -450,6 +468,11 @@ impl SurfaceDevice for RefDevice {
     fn extent_release(&mut self, k: usize) -> Option<ExtentMem> {
         RefDevice::extent_release(self, k).then(|| Box::new(()) as ExtentMem)
     }
+    /// (Its host arena is all there: pages of their own stand in, so that the ranges are
+    /// taken and given back here as on a card.)
+    fn host_range(&self, b: tb_device::HostBuf) -> Option<HostRange> {
+        HostRange::detached(b.len)
+    }
 }
 
 impl<D: SurfaceDevice> SurfaceDevice for Guarded<D> {
@@ -482,6 +505,9 @@ impl<D: SurfaceDevice> SurfaceDevice for Guarded<D> {
     }
     fn extent_release(&mut self, k: usize) -> Option<ExtentMem> {
         self.inner_mut().extent_release(k)
+    }
+    fn host_range(&self, b: tb_device::HostBuf) -> Option<HostRange> {
+        self.inner().host_range(b)
     }
 }
 

@@ -3862,11 +3862,10 @@ says (below). *restart*: refused.
   (the MPEG-2 session's shed priority, the governor, the decoder placement through a shared
   `decode::Priority`) and its subtitle file: in place.
 - A program's format, ceiling, film mode, raster, ladder and x264 preset and threads: a switch,
-  within what the hub was built for at start (`reload::Limits`): the MPEG-2 programs' own
-  formats must need fewer extents than the hub has
-  (one is left to switch in; below), and an H.264 program's largest picture must fit the
-  picture memory it was given. A format of any frame period will do ("The hub's tick",
-  below). For a program that passes its input through (its gates are
+  within what the hub was built for at start (`reload::Limits`): an H.264 program's largest
+  picture must fit the picture memory it was given. A format of any frame period will do
+  ("The hub's tick", below), and the MPEG-2 programs take as many extents as the card has
+  memory for ("The card's memory", below: no number of them is set at start). For a program that passes its input through (its gates are
   made for its format): in three steps, below ("Passthrough").
 - **The PMT's video entry [built 2026-12-01]**: the codec (MPEG-2 to H.264 and back), an
   H.264 level, the captions (on, off, from the input, their language: the caption service
@@ -3975,6 +3974,7 @@ says (below). *restart*: refused.
   |---|---|---|---|
   | The base arena | the server | the picture converter's staging area (32 MiB), the H.264 programs' pictures | at start |
   | **Extents**: blocks of `[tuning.gpu] extent_mib` (256), each a driver allocation of its own | the server | the sessions that are open; one for the picture converter's classes | mapped and unmapped at run time, by the memory thread (the converter's at start) |
+  | An extent's **host slab**: page-locked host memory for its batch (24.8 MiB at 256 MiB) | the server | the largest batch of any format the server codes | locked when its extent is made and given back with it, by the memory thread **[2026-12-03]** |
   | Picture regions: one per input decoded on the card (CUDA) | the server, written by the worker | the inputs: what their pictures needed in the last run (size, bit depth, the pictures the pipeline holds), one size for all | at start (not yet: on air, when an input's format changes) |
   | The decoders' own memory | the driver, inside the worker processes | not ours to size: measured, and admitted by the measurement | when a worker opens a decoder |
 
@@ -4256,9 +4256,62 @@ says (below). *restart*: refused.
   ready: 2,816 MiB mapped, where the pool held 3,628 MiB and the converter 2,112 MiB beside it. The 13 slots free in those extents
   (4 of 720p, 9 of 480i) serve switches into those formats without another extent; a
   program stepping to a format none is coding takes the spare extent, and another is asked
-  for. The hub has 24 extents there (twice the ten and four), each with a host slab of
-  24.8 MiB of pinned memory set aside at start (595 MiB in all); the device memory of the 13 extents not mapped
-  is the driver's, for decoders.
+  for. Until 2026-12-03 the hub had 24 extents there (twice the ten and four), each with a
+  host slab of 24.8 MiB of pinned memory set aside at start (595 MiB in all); the device
+  memory of the 13 extents not mapped was the driver's, for decoders.
+
+  *No number of extents is set [changed 2026-12-03].* That number (`[tuning.gpu]
+  max_extents`; by default twice what the programs at start needed, and four) was a limit
+  of the start: a reload whose MPEG-2 programs needed as many extents or more was refused,
+  and the plant had to be started again. What made it a limit was the host slabs: pinned
+  memory cannot be had for extents nobody may ever map. Now:
+
+  - *On a card there are as many extents as 64 GiB hold* (`video::EXTENTS_SPAN`: 256 at
+    256 MiB; more than a card has). The card's memory bounds what is mapped: each extent
+    is asked of the driver and granted by the card's one account, as before. The key
+    `max_extents` is gone.
+  - *The host arena is address space until it is used*
+    (`tb_device_gpu::GpuDevice::new_lazy`). It is a mapping of the process's own. Its
+    head (the tables, the converter's scratch and staging area, the H.264 programs'
+    pictures) is page-locked when the device is made, as the whole arena was. Its tail
+    is the slabs, one for every extent there may be (`video::hub_arena_sizes`,
+    `Encoder::reserve_host_tail`). The memory thread locks a slab when it makes the
+    extent (`cuMemHostRegister`, `hipHostRegister`: `ExtentMaker::pin`) and, when the
+    extent goes back to the driver, ends the lock and gives the slab's pages back to the
+    system (`ExtentMaker::unpin`, `MADV_DONTNEED`). The tick thread makes none of these
+    calls. A slab is a holding of its extent: locked once, held while the extent is
+    mapped, given back once, with the word whether the lock was taken
+    (`memory::tests::a_slab_is_locked_with_its_extent_and_given_back_with_it`). A lock the
+    runtime refuses is said once in the log, and the slab is used all the same: copies
+    from memory that is not locked go through the runtime's own, more slowly.
+  - *The slab is the same for every line-up*: what the largest batch of any format the
+    server codes needs (`Format::all`). It was sized for the formats of the programs at
+    start, so a plant of 480-line programs gave a 1080i program that a reload brought a
+    smaller batch, or none.
+  - *The reference device* has its memory in the process: as many extents as 4 GiB hold
+    (16 at 256 MiB), or twice what the programs need and four if that is more
+    (`video::REF_SPAN`). Tests and offline runs.
+  - *A reload does not count extents.* It refuses only a format one session of which fits
+    no extent (`video::formats_fit_extents`: `extent_mib` too small, which no memory
+    cures). A session that finds no room waits for an extent and says so, and decoders
+    leave the card for it ("Who gives", below): that was so for a switch, and is now so
+    for every program a reload adds.
+
+  Run on bagel (RX 7900 XTX, HIP, 2026-12-03). `tb-device-gpu` `tests/plumbing.rs`
+  `hip::a_lazy_host_arena_is_locked_by_range`: copies to the card and back are right from
+  the head, from a locked range and from a range that is not locked; a host arena of
+  1 GiB adds nothing to the process until a range is used; a range of 32 MiB locked,
+  written and given back twenty times is in the process while it is locked and not after
+  (381 MiB against 348 to 361 MiB of the process), and reads as zeros; HIP refuses a copy that crosses
+  the end of a locked range (status 1), which no buffer of the hub does (a batch lies in
+  its slab, the head is one range). `tests/reload.rs`
+  `programs_join_past_the_extents_of_the_start`: a plant of three 480i programs in
+  extents of 64 MiB (two extents in use; it had eight) takes two carriers with five
+  1080i and four 720p programs by reload, nine extents; every new program is on air and
+  `tb-m2v-verify` clean, and the two carriers that were there are byte for byte those of
+  a run without the reload. **Not run on NVIDIA:** `cuMemHostRegister` beside the encoder,
+  what a lock of 25 MiB takes there, and whether a copy from a slab whose lock was refused
+  holds up a launch.
 
   *Measured* (bagel, RX 7900 XTX, HIP, 2026-12-02; `tb-m2venc --driver-churn`, `tb-m2venc
   memtime`). Beside twelve 720p sessions coded in real time, a second thread took, cleared
@@ -4312,7 +4365,7 @@ says (below). *restart*: refused.
     without moves on the model device, frames in host memory and the overlapped upload
     included. The hub's (`memory::Memory` and its thread, with its taking, keeping spare and
     giving back tested on the reference device, `memory::tests`; `video::extent_setup`,
-    `reload::Limits` by extents; `[tuning.gpu] extent_mib`, `max_extents`, `spare_extents`,
+    `reload::Limits` by extents (until 2026-12-03); `[tuning.gpu] extent_mib`, `spare_extents`,
     `extents_at_start`, `move_mib`). The pool of 2026-12-02 is gone (`tb_pool::Class`,
     `tb_m2v_encoder::pool`, `[tuning.gpu] raster_sessions`; `spare_sessions` is the H.264
     pictures' alone). The server's reload and film tests on the AMD card with it: 16 passed (`TB_RELOAD_TEST_GPU=hip`, `TB_FILM_TEST_GPU=hip`, 2026-12-02).
@@ -4751,7 +4804,7 @@ when it starts and one when it ends, and it is counted once, by how it ended.
 |---|---|
 | Programs and carriers are vectors indexed by place, in threads and metric labels (the hub's sessions, the statmux's programs, the mux's programs, the audio tracks, the table thread's lineups) | **Keyed by id** (`crate::ids`, 2026-12-01): a program is a `ProgramId` (given once per process; kept by a reload for a program that stays on its carrier at its number, `ids::carry`), a carrier its `CarrierId`, a track its `TrackId` (program and PID). Every `CarrierMsg`, every call into `tb-mux` (`ProgramKey`, audio by PID) and `tb-statmux` (`ProgramKey`), the audio tracks, the PMT switches (by program number and PID), the hub's statmux (per carrier id), the overload governor and the live wiring use them. Metric labels say the program number. Programs join and leave by reload (below) |
 | The hub's tick is the shortest period of the formats at start | **Fixed** (2026-12-03): 1001/60000 s for every line-up, of which every format's frame period is a whole number; the hub works at the ticks of its stride and at those a program is due at ("The hub's tick", above). No format is refused for its frame period |
-| The hub's extents and its H.264 picture slots are counted at start | **Counted** (2026-12-01; extents since 2026-12-02, above): `Limits::fit` counts the extents the new plan's MPEG-2 programs need in their own formats against those the hub has, one left to switch in, and its H.264 pictures against the slots (`[tuning.gpu] spare_sessions` more than the programs at start), and refuses with the numbers; whether the card has the memory is asked of the driver when a session opens. A reload's switch is serialized, and a program is not switched again until its last switch's stream has been on air half a second |
+| The hub's extents and its H.264 picture slots are counted at start | **The extents are not counted** (2026-12-03): there are as many as the card has memory for, each with its host slab locked when it is made; whether the card has the memory is asked of the driver when a session opens, and a session that finds none waits ("No number of extents is set", above). `Limits::fit` refuses a format one session of which fits no extent, and counts the new plan's H.264 pictures against the slots (`[tuning.gpu] spare_sessions` more than the programs at start), and refuses with the numbers. A reload's switch is serialized, and a program is not switched again until its last switch's stream has been on air half a second |
 | A program's PMT video entry (stream_type, AVC level, caption service descriptor) is fixed | **Dynamic** (2026-12-01): held in the tables, switched at the new stream's first access unit |
 | The statmux controller's program list, floors and weights | Limits through `set_limits` (floors checked against the pool), tuning through `set_tuning`; membership through `add_program` (funded as a need, others lowered first) and `remove_program` (the share back at the last access unit's DTS), 2026-12-01 |
 | The overload governor exists only with a ladder and `enabled` | It is always made (off, or with nothing to step, it decides nothing), and takes new settings (`set_plan`) |

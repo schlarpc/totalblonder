@@ -1548,20 +1548,21 @@ struct VideoStart {
 }
 
 /// The extents of the hub of `plant` (SPEC §13.4): how many there may be and the host
-/// memory each has (`video::extent_setup`), as `reload::Limits` counts them.
+/// memory each has (`video::extent_setup`).
 fn hub_extents(plant: &Plant) -> anyhow::Result<crate::memory::ExtentSetup> {
     let plans: Vec<&crate::config::ProgramPlan> = plant
         .carriers
         .iter()
         .flat_map(|c| c.programs.iter())
         .collect();
-    video::extent_setup(&plans, plant.extents).map_err(|e| anyhow::anyhow!("GPU memory: {e}"))
+    video::extent_setup(&plans, plant.extents, plant.video != VideoDevice::Ref)
+        .map_err(|e| anyhow::anyhow!("GPU memory: {e}"))
 }
 
 /// The base arenas of the hub of `plant`: the picture conversion's memory `conv` (device and
 /// staging bytes) when live pictures are converted on the card, the H.264 programs' pictures,
 /// and the host slabs of its extents ([`hub_extents`]).
-fn hub_arenas(plant: &Plant, conv: Option<(u64, u64)>) -> anyhow::Result<tb_device::ArenaSizes> {
+fn hub_arenas(plant: &Plant, conv: Option<(u64, u64)>) -> anyhow::Result<video::HubArenas> {
     let plans: Vec<&crate::config::ProgramPlan> = plant
         .carriers
         .iter()
@@ -1572,12 +1573,14 @@ fn hub_arenas(plant: &Plant, conv: Option<(u64, u64)>) -> anyhow::Result<tb_devi
     let pictures = video::h264_picture_bytes(&plans, conv.is_some(), plant.spare_sessions);
     let arenas = video::hub_arena_sizes(&ext, conv_bytes, stage_bytes, pictures);
     tracing::info!(
-        device = arenas.device,
-        host = arenas.host,
+        device = arenas.sizes.device,
+        host = arenas.sizes.host,
+        host_at_start = arenas.host_head,
         extent_bytes = ext.plan.bytes,
-        extents = ext.cap,
+        extents_at_most = ext.cap,
         slab_bytes = ext.slab_len,
-        "video arenas"
+        "video arenas (the host arena beyond its head is address space: an extent's slab \
+         takes memory when the extent is made)"
     );
     Ok(arenas)
 }
@@ -1588,9 +1591,12 @@ fn hub_arenas(plant: &Plant, conv: Option<(u64, u64)>) -> anyhow::Result<tb_devi
 /// thread ends.
 fn open_video(
     plant: &Plant,
-    arenas: tb_device::ArenaSizes,
+    arenas: video::HubArenas,
     (crew, stop): (&Crew, &Arc<AtomicBool>),
 ) -> anyhow::Result<VideoStart> {
+    // (on a card the host arena is a mapping of which the head is page-locked now and the
+    // extents' slabs as they are made: `tb_device_gpu::GpuDevice::new_lazy`)
+    let (arenas, head) = (arenas.sizes, arenas.host_head);
     fn wait<D: crate::surface::SurfaceDevice>(
         dev: D,
         card: CardOf,
@@ -1612,16 +1618,18 @@ fn open_video(
                 let _ = tx.send(Err(format!("reference device: {e}")));
             }
         },
-        VideoDevice::Cuda(gpu) => match CudaDevice::new(gpu as i32, arenas, &Cuda::IMAGE) {
-            Ok(d) => {
-                let card = Some((d.identity(), d.image().digest()));
-                wait(guarded(d), card, &tx, &go_rx)
+        VideoDevice::Cuda(gpu) => {
+            match CudaDevice::new_lazy(gpu as i32, arenas, &Cuda::IMAGE, head) {
+                Ok(d) => {
+                    let card = Some((d.identity(), d.image().digest()));
+                    wait(guarded(d), card, &tx, &go_rx)
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(format!("CUDA device {gpu}: {e}")));
+                }
             }
-            Err(e) => {
-                let _ = tx.send(Err(format!("CUDA device {gpu}: {e}")));
-            }
-        },
-        VideoDevice::Hip(gpu) => match HipDevice::new(gpu as i32, arenas, &Hip::IMAGE) {
+        }
+        VideoDevice::Hip(gpu) => match HipDevice::new_lazy(gpu as i32, arenas, &Hip::IMAGE, head) {
             Ok(d) => {
                 let card = Some((d.identity(), d.image().digest()));
                 wait(guarded(d), card, &tx, &go_rx)

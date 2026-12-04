@@ -1406,6 +1406,16 @@ impl Encoder {
         Some(HostBuf::new(off, len))
     }
 
+    /// Take `len` bytes at the end of what is free of the host arena out of the encoder's
+    /// hands, for the caller's own use (the part of the arena that is page-locked by range:
+    /// the extents' slabs, [`ExtentSpec::slabs`], and the H.264 programs' pictures): taken
+    /// before anything else, they are the arena's tail, one below the other. `None` when the
+    /// highest free range is shorter. The region is not given back.
+    pub fn reserve_host_tail(&mut self, len: u64) -> Option<HostBuf> {
+        let off = self.host_alloc.take_tail(len)?;
+        Some(HostBuf::new(off, len))
+    }
+
     /// Take `len` bytes of the device arena out of the encoder's hands, for the caller's own use
     /// (the conversion path's tables and intermediate planes, frames held on the device): no
     /// batch is laid out there. `None` when the arena has no free range of that size. The

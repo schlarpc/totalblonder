@@ -233,6 +233,8 @@ bindings! {
     fn cuMemFree_v2(CUdeviceptr);
     fn cuMemHostAlloc(*mut *mut c_void, usize, c_uint);
     fn cuMemFreeHost(*mut c_void);
+    fn cuMemHostRegister_v2(*mut c_void, usize, c_uint);
+    fn cuMemHostUnregister(*mut c_void);
     fn cuMemcpyHtoDAsync_v2(CUdeviceptr, *const c_void, usize, CUstream);
     fn cuMemcpyDtoHAsync_v2(*mut c_void, CUdeviceptr, usize, CUstream);
     fn cuMemcpyDtoDAsync_v2(CUdeviceptr, CUdeviceptr, usize, CUstream);
@@ -406,6 +408,14 @@ impl sys::Api for Cuda {
     unsafe fn host_free(&self, ptr: *mut c_void) -> Status {
         // SAFETY: the caller's contract (`sys::Api`).
         unsafe { (self.0.cuMemFreeHost)(ptr) }
+    }
+    unsafe fn host_register(&self, ptr: *mut c_void, len: usize) -> Status {
+        // SAFETY: the caller's contract (`sys::Api`).
+        unsafe { (self.0.cuMemHostRegister_v2)(ptr, len, 0) }
+    }
+    unsafe fn host_unregister(&self, ptr: *mut c_void) -> Status {
+        // SAFETY: the caller's contract (`sys::Api`).
+        unsafe { (self.0.cuMemHostUnregister)(ptr) }
     }
     unsafe fn mem_info(&self, free: &mut usize, total: &mut usize) -> Status {
         // SAFETY: the caller's contract (`sys::Api`).

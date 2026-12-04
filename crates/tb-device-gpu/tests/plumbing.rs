@@ -756,6 +756,171 @@ fn extents_come_and_go_from_a_second_thread<R: Card + Send>() {
     );
 }
 
+/// A host arena that is address space until it is used ([`GpuDevice::new_lazy`]): its head
+/// is page-locked when the adapter is made, a range beyond it by a maker on another thread
+/// when it comes into use, and given back when it goes out of use.
+///
+/// - Copies to the card and back are right from the head, from a range that is locked,
+///   and from a range that is not (the runtime copies through its own memory).
+/// - The arena costs memory only where it is written: 1 GiB of it adds nothing to the
+///   process until a range is used, a used range adds its bytes, and a range given back
+///   takes them away again and reads as zeros.
+/// - What `host_range` names: whole pages beyond the head, inside the arena; nothing of
+///   an arena that is one pinned allocation.
+fn a_lazy_host_arena_is_locked_by_range<R: Card + Send>() {
+    let _card = card();
+    const HEAD: u64 = 1 << 20;
+    const RANGE: u64 = 32 << 20;
+    let arenas = ArenaSizes {
+        device: 80 << 20,
+        host: 1 << 30,
+    };
+    let rss0 = rss_kib();
+    let mut dev = GpuDevice::<R>::new_lazy(0, arenas, &R::IMAGE, HEAD).unwrap();
+    assert_eq!(dev.host().len() as u64, arenas.host);
+    let made = rss_kib();
+    println!("rss: {rss0} KiB before, {made} KiB with the adapter (host arena 1 GiB)");
+    assert!(
+        made < rss0 + (700 << 10),
+        "the arena's pages are there before they are used"
+    );
+    // what is named: whole pages beyond the head, inside the arena
+    let at = |off: u64, len: u64| HostBuf::new(off, len);
+    assert!(
+        dev.host_range(at(0, 4096)).is_none(),
+        "the head is the adapter's"
+    );
+    assert!(dev.host_range(at(HEAD + 1, 4096)).is_none());
+    assert!(dev.host_range(at(HEAD, 4097)).is_none());
+    assert!(dev.host_range(at(HEAD, 0)).is_none());
+    assert!(dev.host_range(at(arenas.host - 4096, 8192)).is_none());
+    let a = at(HEAD, RANGE);
+    let b = at(HEAD + RANGE, RANGE);
+    let (ra, rb) = (dev.host_range(a).unwrap(), dev.host_range(b).unwrap());
+    assert_eq!((ra.len(), rb.len()), (RANGE, RANGE));
+    assert_eq!(rb.addr(), ra.addr() + RANGE as usize);
+
+    // the maker on its own thread, as beside a tick loop
+    let mut maker = dev.extent_maker().unwrap();
+    let (ask, asked) = std::sync::mpsc::channel::<(tb_device_gpu::HostRange, bool, bool)>();
+    let (answer, answers) = std::sync::mpsc::channel::<Result<(), GpuError>>();
+    let worker = std::thread::spawn(move || {
+        for (r, pin, locked) in asked {
+            let res = if pin {
+                maker.pin(&r)
+            } else {
+                maker.unpin(&r, locked)
+            };
+            if answer.send(res).is_err() {
+                break;
+            }
+        }
+    });
+    let pin = |r: &tb_device_gpu::HostRange, pin: bool, locked: bool| {
+        ask.send((r.clone(), pin, locked)).unwrap();
+        answers.recv().unwrap()
+    };
+    pin(&ra, true, false).unwrap();
+    println!("rss: {} KiB with 32 MiB locked", rss_kib());
+
+    // a round trip from each: the head, the locked range, the range that is not locked
+    // (each copy inside one of them: a copy across the end of a locked range is the
+    // runtime's to refuse, and HIP does)
+    let d = DevBuf::new(1 << 20, 1 << 20);
+    for (k, (h, back)) in [
+        (at(4096, 256 << 10), at(512 << 10, 256 << 10)),
+        (at(a.off + 8192, 1 << 20), at(a.off + (2 << 20), 1 << 20)),
+        (at(b.off + 8192, 1 << 20), at(b.off + (2 << 20), 1 << 20)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (i, x) in h.of_mut(dev.host_mut()).unwrap().iter_mut().enumerate() {
+            *x = (i as u8).wrapping_mul(31).wrapping_add(k as u8 + 1);
+        }
+        let d = DevBuf::new(d.off, h.len);
+        let mut p = Plan::new();
+        p.main(Op::Upload { dst: d, src: h });
+        p.main(Op::Download { dst: back, src: d });
+        let t = dev.submit(&p).unwrap();
+        assert_eq!(dev.wait(t, None).status, Ok(()), "range {k}");
+        let (src, dst) = (h.of(dev.host()).unwrap(), back.of(dev.host()).unwrap());
+        assert!(src == dst, "range {k}: the bytes came back changed");
+    }
+    let used = rss_kib();
+    // given back: the lock ends, the pages go, the ranges read as zeros
+    pin(&ra, false, true).unwrap();
+    pin(&rb, false, false).unwrap();
+    let back = rss_kib();
+    println!("rss: {used} KiB in use, {back} KiB given back");
+    assert!(back < used, "nothing went back: {back} KiB");
+    assert!(a.of(dev.host()).unwrap().iter().all(|x| *x == 0));
+    assert!(b.of(dev.host()).unwrap().iter().all(|x| *x == 0));
+    // Taken and given back twenty times, the whole range written each time: locked, its
+    // 32 MiB are in the process; given back, they are not, and nothing is left behind.
+    let h = at(a.off, 1 << 20);
+    let (mut least_locked, mut most_back) = (u64::MAX, 0);
+    let mut backs = Vec::new();
+    for round in 0..20u8 {
+        pin(&ra, true, false).unwrap();
+        a.of_mut(dev.host_mut()).unwrap().fill(round + 1);
+        let mut p = Plan::new();
+        p.main(Op::Upload { dst: d, src: h });
+        p.main(Op::Download {
+            dst: at(a.off + (4 << 20), 1 << 20),
+            src: d,
+        });
+        let t = dev.submit(&p).unwrap();
+        assert_eq!(dev.wait(t, None).status, Ok(()));
+        assert!(
+            at(a.off + (4 << 20), 1 << 20)
+                .of(dev.host())
+                .unwrap()
+                .iter()
+                .all(|x| *x == round + 1)
+        );
+        least_locked = least_locked.min(rss_kib());
+        pin(&ra, false, true).unwrap();
+        most_back = most_back.max(rss_kib());
+        backs.push(rss_kib());
+        assert!(a.of(dev.host()).unwrap().iter().all(|x| *x == 0));
+    }
+    println!(
+        "20 rounds of 32 MiB: at least {least_locked} KiB locked, at most {most_back} KiB \
+         given back ({back} KiB before them); after each round: {backs:?}"
+    );
+    assert!(
+        most_back + (16 << 10) <= least_locked,
+        "a range given back is still in the process"
+    );
+    // (what the runtime keeps for itself moves by megabytes from round to round; the least
+    // of the last rounds is not above the least of the first: nothing is left behind)
+    let least = |v: &[u64]| v.iter().copied().min().unwrap_or(0);
+    assert!(
+        least(&backs[15..]) < least(&backs[..5]) + (4 << 10),
+        "the rounds left memory behind: {backs:?}"
+    );
+    pin(&ra, true, false).unwrap();
+    // the same range locked twice is the runtime's to refuse; the adapter goes on
+    println!(
+        "a second lock of a locked range: {:?}",
+        pin(&ra, true, false)
+    );
+    pin(&ra, false, true).unwrap();
+    drop(ask);
+    worker.join().unwrap();
+    // a restore: the arena is zeros, its head locked again, and copies work
+    h.of_mut(dev.host_mut()).unwrap().fill(1);
+    dev.restore().unwrap();
+    assert!(dev.host().iter().step_by(4096).all(|x| *x == 0));
+    let out = selftest::run(&mut dev).unwrap();
+    assert_eq!(selftest::digest(&out), selftest::EXPECTED_DIGEST);
+    // an arena that is one pinned allocation names nothing
+    drop(dev);
+    let dev = GpuDevice::<R>::new(0, selftest::ARENAS, &R::IMAGE).unwrap();
+    assert!(dev.host_range(at(1 << 20, 4096)).is_none());
+}
+
 /// Every test above, on one runtime.
 macro_rules! tests_on {
     ($m:ident, $rt:ty, $why:literal) => {
@@ -833,6 +998,12 @@ macro_rules! tests_on {
             #[ignore = $why]
             fn extents_come_and_go_from_a_second_thread() {
                 super::extents_come_and_go_from_a_second_thread::<$rt>();
+            }
+
+            #[test]
+            #[ignore = $why]
+            fn a_lazy_host_arena_is_locked_by_range() {
+                super::a_lazy_host_arena_is_locked_by_range::<$rt>();
             }
 
             #[test]

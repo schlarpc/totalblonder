@@ -1814,6 +1814,113 @@ fn a_720p_program_joins_a_plant_that_had_none() {
     assert!(!audio_es(&r.ts[0], aud_d).is_empty(), "d's audio is on air");
 }
 
+/// A carrier `id` with the programs `v` (id, video), numbered from 1; each program's channel
+/// and source_id from its id's first byte, as [`plant_of`] has them.
+fn carrier_of(id: u8, v: &[(&str, &str)]) -> String {
+    let mut s = format!("[[carrier]]\nid = {id}\ndestination = \"udp://239.1.1.{id}:5000\"\n");
+    for (k, (p, video)) in v.iter().enumerate() {
+        s += &format!(
+            "[[carrier.program]]\nnumber = {n}\nid = \"{p}\"\nshort_name = \"{u}\"\n\
+             virtual_channel = \"20.{c}\"\nsource_id = {c}\nvideo = {{ {video} }}\n\
+             audio = [ {{ rate_kbps = 192 }} ]\n",
+            n = k + 1,
+            c = u16::from(p.as_bytes()[0]),
+            u = p.to_uppercase(),
+        );
+    }
+    s
+}
+
+/// MPEG-2 programs past the extents the hub had at start are added by reload (SPEC §13.4).
+/// Until 2026-12-03 the hub had a number of extents set at start (`[tuning.gpu]
+/// max_extents`: by default twice what the programs at start needed, and four), each with
+/// host memory set aside for it, and a reload whose programs needed as many or more was
+/// refused: the plant had to be restarted.
+///
+/// A plant of three 480-line programs in extents of 64 MiB (one session of 1080 lines to an
+/// extent, two of 720p) starts with two extents in use, and had eight. Two carriers are
+/// added with five 1080i and four 720p programs: nine extents for the sessions and the
+/// converter's, more than the eight.
+///
+/// - The reload is applied; every new program goes on air: its video in its format from a
+///   sequence header, `tb-m2v-verify` clean; `tb-ts-verify` finds nothing at S1 to S3 on the
+///   new carriers.
+/// - The programs that did not change show nothing: carriers 1 and 2 are byte-identical to
+///   the run without the reload.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn programs_join_past_the_extents_of_the_start() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let secs = 16.0;
+    let base = plant_of(&gpu, false, &[(1, "a"), (2, "b")], &[(1, "c")])
+        .replace("[statmux]", "extent_mib = 64\n[statmux]");
+    let hd = "format = \"1080i\", max_kbps = 6000, ladder = []";
+    let p60 = "format = \"720p\", max_kbps = 6000, ladder = []";
+    let c3 = [("d", hd), ("e", hd), ("f", hd), ("g", hd), ("h", hd)];
+    let c4 = [("i", p60), ("j", p60), ("k", p60), ("l", p60)];
+    let more = format!("{base}{}{}", carrier_of(3, &c3), carrier_of(4, &c4));
+    // what the start needed, what the new plan needs, and what the hub had until 2026-12-03
+    let need = |text: &str| {
+        let plant = totalblonder::config::load(text).unwrap();
+        let plans: Vec<&totalblonder::config::ProgramPlan> =
+            plant.carriers.iter().flat_map(|c| &c.programs).collect();
+        totalblonder::video::extents_needed(&plans, plant.extents.bytes).unwrap()
+    };
+    let (at_start, now) = (need(&base), need(&more));
+    eprintln!(
+        "extents: {at_start} at start, {now} with the new programs; the hub had {}",
+        2 * at_start + 4
+    );
+    assert_eq!((at_start, now), (2, 9));
+    assert!(now >= 2 * at_start + 4, "the new plan fits the old number");
+
+    let none = run(d, "x-none", &base, &[], secs);
+    let r = run(d, "x-more", &base, &[(2.0, more)], secs);
+    assert_eq!(r.results, vec!["applied"]);
+    for k in 0..2 {
+        assert!(r.ts[k] == none.ts[k], "carrier {} differs", k + 1);
+        clean(&r.ts[k], &format!("carrier {}", k + 1));
+    }
+    for (c, programs, size) in [
+        (3u8, c3.len(), (1920, 1088, 4)),
+        (4, c4.len(), (1280, 720, 7)),
+    ] {
+        let f = r
+            .files
+            .get(&c)
+            .unwrap_or_else(|| panic!("carrier {c}'s file"));
+        clean(f, &format!("carrier {c}"));
+        for n in 1..=programs as u16 {
+            let [_, vid, aud] = pids_of(n);
+            let pes = demux(f, vid);
+            let first = pes.iter().map(|p| p.pts).min();
+            eprintln!(
+                "carrier {c} program {n}: {} pictures, the first at {:?} s",
+                pes.len(),
+                first.map(|t| t as f64 / 90_000.0)
+            );
+            assert!(
+                pes.len() >= 30,
+                "carrier {c} program {n}: {} pictures",
+                pes.len()
+            );
+            m2v_clean(f, vid, 1);
+            let sizes = m2v_sizes(f, vid);
+            assert_eq!(sizes.len(), 1, "carrier {c} program {n}: {sizes:?}");
+            assert_eq!((sizes[0].0, sizes[0].2), (size.0, size.2), "{sizes:?}");
+            assert!(sizes[0].1 == size.1 || sizes[0].1 == 1080, "{sizes:?}");
+            let es: Vec<u8> = pes.into_iter().flat_map(|p| p.data).collect();
+            assert!(es.starts_with(&[0, 0, 1, 0xB3]), "carrier {c} program {n}");
+            assert!(
+                !demux(f, aud).is_empty(),
+                "carrier {c} program {n}: no sound"
+            );
+        }
+    }
+}
+
 /// Membership changes in quick succession, as a storm makes them (found by one, SPEC §13.4):
 /// a program taken off before it has started (it never goes on air, nothing of it is left
 /// behind), and a program moved to another number on its carrier, its channel and source_id

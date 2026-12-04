@@ -55,6 +55,10 @@ static_assert(tb_eq(TB_STR(cuMemHostAlloc), "cuMemHostAlloc"), "cuMemHostAlloc i
 static_assert(std::is_same<decltype(static_cast<CUresult (*)(void**, size_t, unsigned int)>(&cuMemHostAlloc)), CUresult (*)(void**, size_t, unsigned int)>::value, "type of cuMemHostAlloc");
 static_assert(tb_eq(TB_STR(cuMemFreeHost), "cuMemFreeHost"), "cuMemFreeHost is not cuMemFreeHost in cuda.h");
 static_assert(std::is_same<decltype(static_cast<CUresult (*)(void*)>(&cuMemFreeHost)), CUresult (*)(void*)>::value, "type of cuMemFreeHost");
+static_assert(tb_eq(TB_STR(cuMemHostRegister), "cuMemHostRegister_v2"), "cuMemHostRegister is not cuMemHostRegister_v2 in cuda.h");
+static_assert(std::is_same<decltype(static_cast<CUresult (*)(void*, size_t, unsigned int)>(&cuMemHostRegister)), CUresult (*)(void*, size_t, unsigned int)>::value, "type of cuMemHostRegister_v2");
+static_assert(tb_eq(TB_STR(cuMemHostUnregister), "cuMemHostUnregister"), "cuMemHostUnregister is not cuMemHostUnregister in cuda.h");
+static_assert(std::is_same<decltype(static_cast<CUresult (*)(void*)>(&cuMemHostUnregister)), CUresult (*)(void*)>::value, "type of cuMemHostUnregister");
 static_assert(tb_eq(TB_STR(cuMemcpyHtoDAsync), "cuMemcpyHtoDAsync_v2"), "cuMemcpyHtoDAsync is not cuMemcpyHtoDAsync_v2 in cuda.h");
 static_assert(std::is_same<decltype(static_cast<CUresult (*)(CUdeviceptr, const void*, size_t, CUstream)>(&cuMemcpyHtoDAsync)), CUresult (*)(CUdeviceptr, const void*, size_t, CUstream)>::value, "type of cuMemcpyHtoDAsync_v2");
 static_assert(tb_eq(TB_STR(cuMemcpyDtoHAsync), "cuMemcpyDtoHAsync_v2"), "cuMemcpyDtoHAsync is not cuMemcpyDtoHAsync_v2 in cuda.h");

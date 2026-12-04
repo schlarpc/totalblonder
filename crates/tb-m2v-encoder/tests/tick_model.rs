@@ -2103,6 +2103,7 @@ fn extents_rig(opt: EncoderOptions, c: &SessionConfig, q: u32, cap: usize, budge
         ext_len,
         slab_len,
         cap,
+        slabs: None,
     };
     assert_eq!(
         tb_m2v_encoder::tick::quantum(c, &opt, ext_len, slab_len)

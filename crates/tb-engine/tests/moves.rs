@@ -191,6 +191,7 @@ fn spec(range: DevBuf, ext_len: u64, slab_len: u64) -> ExtentSpec {
         ext_len,
         slab_len,
         cap: CAP,
+        slabs: None,
     }
 }
 

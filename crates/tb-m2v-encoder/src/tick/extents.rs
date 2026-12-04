@@ -45,6 +45,10 @@ pub struct ExtentSpec {
     pub slab_len: u64,
     /// How many extents there are, mapped or not.
     pub cap: usize,
+    /// Where the slabs lie when the caller keeps their range of the host arena itself
+    /// ([`Encoder::reserve_host_tail`]): the offset of the first, `cap` of them one after
+    /// another. `None`: they are taken from the host arena when the extents are set.
+    pub slabs: Option<u64>,
 }
 
 /// What the extents hold ([`Encoder::extent_stats`]).
@@ -300,12 +304,21 @@ impl Encoder {
                 .ok_or_else(|| full(tables_len, self.host_alloc.free_bytes()))?;
             self.h_tables = Some(HostBuf::new(off, size_of::<Tables>() as u64));
         }
-        let host0 = if slabs == 0 {
-            0
-        } else {
-            self.host_alloc
+        let host0 = match spec.slabs {
+            // (the caller's own range: it must lie in the arena)
+            Some(off) => {
+                if off.checked_add(slabs).is_none_or(|e| e > self.arenas.host) {
+                    return Err(EncoderError::Config(
+                        "the extents' host slabs lie beyond the host arena",
+                    ));
+                }
+                off
+            }
+            None if slabs == 0 => 0,
+            None => self
+                .host_alloc
                 .take(slabs)
-                .ok_or_else(|| full(slabs, self.host_alloc.free_bytes()))?
+                .ok_or_else(|| full(slabs, self.host_alloc.free_bytes()))?,
         };
         self.ext = Some(Extents {
             spec,
@@ -366,6 +379,16 @@ impl Encoder {
         }
         let (off, _) = tb_pool::extents::extent_range(x.spec.device.off, x.spec.ext_len, k as u64)?;
         Some(DevBuf::new(off, x.spec.ext_len))
+    }
+
+    /// The host slab of extent `k`: the pinned host memory its batch lies in.
+    pub fn extent_slab(&self, k: usize) -> Option<HostBuf> {
+        let x = self.ext.as_ref()?;
+        if k >= x.spec.cap || x.spec.slab_len == 0 {
+            return None;
+        }
+        let (off, _) = tb_pool::extents::extent_range(x.host0, x.spec.slab_len, k as u64)?;
+        Some(HostBuf::new(off, x.spec.slab_len))
     }
 
     /// What the extents hold. `None`: the encoder has no extents.

@@ -260,9 +260,6 @@ pub const DEFAULT_MOVE_MIB: u64 = 64;
 pub struct ExtentPlan {
     /// Bytes of one extent (`extent_mib`).
     pub bytes: u64,
-    /// The most extents there may be (`max_extents`; 0: twice what the programs' own formats
-    /// need, and four).
-    pub max: u32,
     /// Extents that hold nothing kept mapped (`spare_extents`).
     pub spare: u32,
     /// Extents mapped before the first tick and never given back (`extents_at_start`).

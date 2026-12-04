@@ -1983,8 +1983,37 @@ of CPU a second before and 40.7, 39.8 and 41.2 ms now. Ticks that ended late: 0,
 before, 14, 2 and 2 now, on a machine that was building and running other GPU tests
 between and during the runs: no difference can be read from them.
 
+*And a plant with 59.94 Hz programs* (eight 1080i, sixteen 720p and eight 480i programs,
+measured the same way; its ticks were 1/59.94 s before too): 3,596 or 3,597 ticks in the
+60 s with both builds; the ticks' work 238, 238 and 251 ms a second before, 243, 272 and
+238 ms now; the hub's thread 62.3, 60.3 and 63.2 ms of CPU a second before, 62.0, 65.3 and
+61.7 ms now; late ticks 4, 4 and 61 before, 15, 20 and 7 now (the same machine, as busy).
+
 *Not measured:* a plant after a 59.94 Hz program has joined it, whose 29.97 Hz programs
 are all due at the even ticks (SPEC §13.4, "Not done"); anything on the RTX 2000 Ada.
+
+**The MPEG-2 programs' extents.** The hub had a number of extents set at start
+(`[tuning.gpu] max_extents`: by default twice what the programs at start needed, and
+four), because each had pinned host memory set aside for it; a reload whose MPEG-2
+programs needed as many or more was refused. There is no such number now. The host
+arena is address space until it is used; an extent's host slab is page-locked when the
+extent is made and given back with it; on a card there may be as many extents as 64 GiB
+hold, and the card's memory is what bounds those mapped (SPEC §13.4, "No number of
+extents is set"). `max_extents` is gone from the configuration.
+
+| Check | Result |
+|---|---|
+| MPEG-2 programs past the extents of the start (`tests/reload.rs` `programs_join_past_the_extents_of_the_start`) | A plant of three 480i programs in extents of 64 MiB (two in use; it had eight) takes two carriers with five 1080i and four 720p programs by reload: nine extents. Applied; every new program on air in its format from a sequence header, `tb-m2v-verify` clean; `tb-ts-verify` nothing at S1 to S3; the two carriers that were there byte for byte those of a run without the reload |
+| The host arena locked by range, on the card (`tb-device-gpu` `tests/plumbing.rs` `hip::a_lazy_host_arena_is_locked_by_range`) | Copies to the card and back right from the head, from a locked range and from a range that is not locked. A host arena of 1 GiB adds nothing to the process until a range is used. A range of 32 MiB locked, written and given back twenty times: 381 MiB in the process while locked, 348 to 361 MiB after (the runtime's own share moves by megabytes), no growth over the rounds, zeros read after. A copy across the end of a locked range is refused by HIP (status 1): no buffer of the hub crosses one |
+| A slab is a holding of its extent (`memory::tests::a_slab_is_locked_with_its_extent_and_given_back_with_it`, reference device) | Locked once when the extent is made, held while it is mapped, given back once with the word whether the lock was taken; a refused lock is used all the same |
+| The bindings against the vendors' headers (`kernels/cuda-api`, `kernels/hip-api`) | `cuMemHostRegister_v2`, `cuMemHostUnregister`, `hipHostRegister`, `hipHostUnregister` compile against `cuda.h` and `hip_runtime_api.h` as declared |
+| The encoder's golden vectors (`crates/tb-golden/vectors/generate.sh --check`) | 26 files, no difference |
+| The server's tests on the card (`TB_RELOAD_TEST_GPU=hip`, `TB_FILM_TEST_GPU=hip`, ignored ones included); the card's own (`tb-device-gpu` `plumbing`, `hip::`) | 278 of 280 passed (`verify_dir` without running; the two that failed need `EQAM_WORK`); 14 of 14 |
+
+*Not run:* anything on NVIDIA. `cuMemHostRegister` was never called by this code on a
+card: what a lock of a slab (24.8 MiB) takes there, and beside the encoder, is not known.
+A lock the runtime refuses leaves the slab in use without it (said once in the log), and
+what the copies from such a slab cost on CUDA is not measured either.
 
 ### 1.7 The modulator
 

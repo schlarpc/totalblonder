@@ -48,6 +48,10 @@ static_assert(tb_eq(TB_STR(hipHostMalloc), "hipHostMalloc"), "hipHostMalloc is n
 static_assert(std::is_same<decltype(static_cast<hipError_t (*)(void**, size_t, unsigned int)>(&hipHostMalloc)), hipError_t (*)(void**, size_t, unsigned int)>::value, "type of hipHostMalloc");
 static_assert(tb_eq(TB_STR(hipFreeHost), "hipFreeHost"), "hipFreeHost is not hipFreeHost in hip/hip_runtime_api.h");
 static_assert(std::is_same<decltype(static_cast<hipError_t (*)(void*)>(&hipFreeHost)), hipError_t (*)(void*)>::value, "type of hipFreeHost");
+static_assert(tb_eq(TB_STR(hipHostRegister), "hipHostRegister"), "hipHostRegister is not hipHostRegister in hip/hip_runtime_api.h");
+static_assert(std::is_same<decltype(static_cast<hipError_t (*)(void*, size_t, unsigned int)>(&hipHostRegister)), hipError_t (*)(void*, size_t, unsigned int)>::value, "type of hipHostRegister");
+static_assert(tb_eq(TB_STR(hipHostUnregister), "hipHostUnregister"), "hipHostUnregister is not hipHostUnregister in hip/hip_runtime_api.h");
+static_assert(std::is_same<decltype(static_cast<hipError_t (*)(void*)>(&hipHostUnregister)), hipError_t (*)(void*)>::value, "type of hipHostUnregister");
 static_assert(tb_eq(TB_STR(hipMemcpyHtoDAsync), "hipMemcpyHtoDAsync"), "hipMemcpyHtoDAsync is not hipMemcpyHtoDAsync in hip/hip_runtime_api.h");
 static_assert(std::is_same<decltype(static_cast<hipError_t (*)(hipDeviceptr_t, const void*, size_t, hipStream_t)>(&hipMemcpyHtoDAsync)), hipError_t (*)(hipDeviceptr_t, const void*, size_t, hipStream_t)>::value, "type of hipMemcpyHtoDAsync");
 static_assert(tb_eq(TB_STR(hipMemcpyDtoHAsync), "hipMemcpyDtoHAsync"), "hipMemcpyDtoHAsync is not hipMemcpyDtoHAsync in hip/hip_runtime_api.h");

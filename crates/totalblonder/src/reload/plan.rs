@@ -11,15 +11,14 @@ use crate::config::{
     AudioPlan, CarrierPlan, CodecPlan, OverloadPlan, Plant, ProgramPlan, StatmuxPlan,
 };
 
-/// What the hub was built for at start, which a reload must fit in: the MPEG-2 sessions its
-/// arenas have room for, the H.264 picture memory it took. (Not its tick: that is the same
-/// for every line-up, `video::HUB_TICK`, and every format is a whole number of it.)
+/// What the hub was built for at start, which a reload must fit in: the size of its extents
+/// (one session of a format must fit one), the H.264 picture memory it took. (Not its tick:
+/// that is the same for every line-up, `video::HUB_TICK`, and every format is a whole number
+/// of it. Not a number of extents: there are as many as the card has memory for, and a
+/// session that finds none waits for one, SPEC §13.4.)
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Limits {
-    /// The extents the hub's encoder has, mapped or not (`video::extent_setup`), and the
-    /// bytes of one: the MPEG-2 sessions' memory (SPEC §13.4).
-    pub extents: usize,
-    /// Bytes of one extent.
+    /// Bytes of one extent (`[tuning.gpu] extent_mib`, which needs a restart).
     pub extent_bytes: u64,
     /// The H.264 picture slots the hub took at start, bytes each, largest first: one for each
     /// H.264 program's largest format (`video::h264_picture_bytes_of`), and the spare ones of
@@ -46,34 +45,24 @@ impl Limits {
             .collect();
         h264_slots.sort_unstable_by(|a, b| b.cmp(a));
         Limits {
-            extents: crate::video::extent_setup(&plans, plant.extents).map_or(0, |e| e.cap),
             extent_bytes: plant.extents.bytes,
             h264_slots,
             spare: plant.spare_sessions,
         }
     }
 
-    /// Why the hub cannot hold `plant`'s programs, if it cannot: the extents its MPEG-2
-    /// programs need in their own formats, with one to switch in, against the extents the hub
-    /// has (their host memory was set aside at start); and its H.264 programs' pictures
-    /// against the slots taken at start. Whether the card has the memory for the extents is
-    /// not known here: it is asked of the driver when a session opens (SPEC §13.4).
+    /// Why the hub cannot hold `plant`'s programs, if it cannot: a format one session of
+    /// which does not fit an extent (no card's memory cures that); and its H.264 programs'
+    /// pictures against the slots taken at start. How many extents the MPEG-2 programs
+    /// need is not counted: whether the card has the memory is asked of the driver when a
+    /// session opens, and a session that finds none waits, while the decoders that can leave
+    /// the card do (SPEC §13.4). (Until 2026-12-03 the extents were counted against a number
+    /// set at start, `[tuning.gpu] max_extents`, and a plan past it was refused.)
     pub fn fit(&self, plant: &Plant) -> Vec<Refusal> {
         let plans: Vec<&ProgramPlan> = plant.carriers.iter().flat_map(|c| &c.programs).collect();
         let mut v = Vec::new();
-        match crate::video::extents_needed(&plans, self.extent_bytes) {
-            Ok(n) if n < self.extents => {}
-            Ok(n) => v.push(refuse(
-                "MPEG-2 sessions",
-                format!(
-                    "the new plan's programs need {n} extents of {} MiB and one to switch in; \
-                     the hub has {} ([tuning.gpu] max_extents; 0 is twice what the programs \
-                     needed at start, and four)",
-                    self.extent_bytes >> 20,
-                    self.extents
-                ),
-            )),
-            Err(e) => v.push(refuse("MPEG-2 sessions", e)),
+        if let Err(e) = crate::video::formats_fit_extents(&plans, self.extent_bytes) {
+            v.push(refuse("MPEG-2 sessions", e));
         }
         let mut need: Vec<u64> = plans
             .iter()
@@ -1804,9 +1793,11 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert!(r.iter().any(|r| r.contains("pass_block")), "{r:?}");
-        // with a hub of fewer extents than the programs need and one to switch in
-        let mut l = Limits::of(&a);
-        l.extents = 1;
+        // with extents one session of a format does not fit
+        let l = Limits {
+            extent_bytes: 1 << 20,
+            ..Limits::of(&a)
+        };
         let s = with("services = [\"s\", \"t\"]\nswitch_every_s = 5\n");
         let r: Vec<String> = plan(&a, &s, &l)
             .unwrap_err()
@@ -1914,14 +1905,21 @@ mod tests {
             ", format = \"1080i\", max_kbps = 15000, ladder = []",
         );
         assert!(run(&a, &up).is_ok());
-        // the extents are counted: a hub with as many as the programs need has none to
-        // switch in
+        // the extents are not counted (until 2026-12-03: against `max_extents`, refused
+        // past it): a plan fits whatever number its programs need, and only a format one
+        // session of which fits no extent is refused
         let plant = crate::config::load(&up).unwrap();
-        let mut l = Limits::of(&plant);
+        let l = Limits::of(&plant);
         assert!(l.fit(&plant).is_empty());
-        l.extents = 1;
-        let r: Vec<String> = l.fit(&plant).iter().map(ToString::to_string).collect();
-        assert!(r.len() == 1 && r[0].contains("extents"), "{r:?}");
+        let small = Limits {
+            extent_bytes: 32 << 20,
+            ..l
+        };
+        let r: Vec<String> = small.fit(&plant).iter().map(ToString::to_string).collect();
+        assert!(
+            r.len() == 1 && r[0].contains("does not fit an extent"),
+            "{r:?}"
+        );
     }
 
     /// A program's tracks change one at a time in an order whose every state keeps the

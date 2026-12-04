@@ -354,7 +354,6 @@ pub(super) struct TuneGpu {
     pub time_at_start: O<bool>,
     pub spare_sessions: O<u32>,
     pub extent_mib: O<u64>,
-    pub max_extents: O<u32>,
     pub spare_extents: O<u32>,
     pub extents_at_start: O<u32>,
     pub move_mib: O<u64>,

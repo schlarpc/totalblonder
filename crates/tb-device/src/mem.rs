@@ -243,6 +243,22 @@ impl ArenaAlloc {
         Some(off)
     }
 
+    /// Take `len` bytes from the end of the highest free range, if it has them: what is
+    /// taken so lies above everything [`ArenaAlloc::take`] hands out while the ranges below
+    /// last. Returns the offset.
+    pub fn take_tail(&mut self, len: u64) -> Option<u64> {
+        let &(off, n) = self.free.last()?;
+        if len == 0 || n < len {
+            return None;
+        }
+        if n == len {
+            self.free.pop();
+        } else if let Some(last) = self.free.last_mut() {
+            last.1 = n - len;
+        }
+        Some(off + n - len)
+    }
+
     /// Give back `len` bytes at `off` (a range obtained from [`ArenaAlloc::take`]).
     pub fn give(&mut self, off: u64, len: u64) {
         let i = self.free.partition_point(|&(o, _)| o < off);
@@ -282,6 +298,30 @@ mod tests {
         a.give(600, 250);
         assert_eq!(a, ArenaAlloc::new(1000));
         assert_eq!(a.take(1001), None);
+    }
+
+    #[test]
+    fn the_tail_is_taken_from_the_end() {
+        let mut a = ArenaAlloc::new(1000);
+        assert_eq!(a.take_tail(0), None);
+        assert_eq!(a.take_tail(1001), None);
+        assert_eq!(a.take_tail(300), Some(700));
+        // the rest is taken from the front as before, and never reaches into the tail
+        assert_eq!(a.take(100), Some(0));
+        assert_eq!(a.take(601), None);
+        // the next tail lies below the first, at the end of what is free
+        assert_eq!(a.take_tail(200), Some(500));
+        assert_eq!(a.take(400), Some(100));
+        assert_eq!(a.free_bytes(), 0);
+        assert_eq!(a.take_tail(1), None);
+        // the highest free range is the one asked: no lower one is searched
+        let mut b = ArenaAlloc::new(1000);
+        let x = b.take(1000).unwrap();
+        b.give(x, 500);
+        b.give(900, 100);
+        assert_eq!(b.take_tail(200), None);
+        assert_eq!(b.take_tail(100), Some(900));
+        assert_eq!(b.take_tail(500), Some(0));
     }
 
     #[test]
