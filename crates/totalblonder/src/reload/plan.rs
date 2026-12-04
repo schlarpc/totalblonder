@@ -190,7 +190,7 @@ pub struct Plan {
     /// The experiment (`--experiment FILE`, GUIDE §13), when its file changed: the new one, or
     /// none. The hub and the muxes take it at once.
     pub experiment: Option<Option<crate::config::ExperimentPlan>>,
-    /// What changes beside the signal path (telemetry, the control API): made anew and replaced whole, no
+    /// What changes beside the signal path (telemetry, the control API, the state file): made anew and replaced whole, no
     /// carrier touched ([`crate::reload::beside`]).
     pub beside: crate::reload::beside::BesideChange,
 }
@@ -988,6 +988,10 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         m.control = new.control;
         out.beside.control = Some(new.control);
     }
+    if old.state != new.state {
+        m.state.clone_from(&new.state);
+        out.beside.state = Some(new.state.clone());
+    }
     // the experiment (its own file): the hub's settings and the muxes' guard, at once; its
     // passthrough block is in the gates, which are made with it
     if old.experiment != new.experiment {
@@ -1107,11 +1111,6 @@ pub fn differences(a: &Plant, b: &Plant) -> Vec<Refusal> {
         spare_cpu_cores,
         "spare CPU cores",
         "the decoder placement is set up at start"
-    );
-    field!(
-        state,
-        "[state] file",
-        "versions and source ids stay in the file started with"
     );
     field!(
         device,
@@ -1639,6 +1638,18 @@ mod tests {
             run(&off, &a).unwrap().beside.control,
             Some("127.0.0.1:8090".parse().ok())
         );
+        // the state file: named, moved, no longer named
+        let s1 = a.replace("[statmux]", "[state]\nfile = \"/s/1.json\"\n[statmux]");
+        let s2 = a.replace("[statmux]", "[state]\nfile = \"/s/2.json\"\n[statmux]");
+        assert_eq!(
+            run(&a, &s1).unwrap().beside.state,
+            Some(Some("/s/1.json".into()))
+        );
+        assert_eq!(
+            run(&s1, &s2).unwrap().beside.state,
+            Some(Some("/s/2.json".into()))
+        );
+        assert_eq!(run(&s2, &a).unwrap().beside.state, Some(None));
     }
 
     /// What needs a restart is refused whole, each part with its reason.

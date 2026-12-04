@@ -3724,6 +3724,8 @@ holds only what must survive a restart:
 
 Without a state file nothing is kept; the server warns and exports `state_persisted 0`. The
 TOML file is the source of the lineup and of all settings; the state file never overrides it.
+A reload moves the state file with nothing lost, or stops or starts keeping one (§13.4,
+"Beside the signal path").
 No media is written to disk except failed probe captures (§11.1).
 
 ### 13.4 Reloading the configuration **[built 2026-12-01]**
@@ -4835,9 +4837,27 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     (`0.0.0.0:8090` for `127.0.0.1:8090`) is not free. Move to another port, or restart.
     Turned off, nothing listens; `--reload` (the reload socket) and `SIGHUP` still reload,
     and can turn it on again.
+  - *The state file* (`[state] file`; `tables::StateSlot`). No user of the file keeps its
+    path: the table thread, the video hub's memory thread, the kernel timing and the
+    reload ask the slot for the file when they write, and hold the slot's lock while they
+    do. The move has two steps. First the new file is checked as a start checks it (none
+    of the running source ids is another service's there), takes in everything the old
+    file holds, member by member (`StateFile::adopt`: the versions of each transport
+    stream, each source id, the card's measurements), and records the running source ids.
+    What the new file already held and the old one does not is kept. A source id that the
+    two files give to different services is refused. This step shows that the new file
+    can be written; on an error nothing has changed, and a file the step made is removed.
+    Then, under the slot's lock, the old file's content is taken in once more (a save
+    between the steps) and the slot names the new file. No write goes to the old file
+    after that, and the table thread saves every version it holds to the new file at once
+    (within 50 ms). The old file is left as it is. The source ids of programs the same
+    reload adds are recorded in the new file once the reload is applied. A plant that had
+    no state file gets one the same way (every version on air is saved at once); one
+    that names none any more keeps nothing from then on (`state_persisted 0`). The hub's
+    tick thread takes no lock for this: it hands its write to the memory thread as before.
 - Refused, needing a restart: the output's time base and its interfaces' sockets
   (`output`, pacing, interfaces), the GPU, the decoder pool, the
-  state file, the modulator's settings but
+  modulator's settings but
   `clear_slots`, turning the statmux on or off, `[input]
   decode`, the first HLS input of a plant with no schedule file. (An experiment is not configuration:
   its own file, `--experiment`, is read again at each reload and applied at once, but for a
@@ -4847,7 +4867,7 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   for it in 2026-12-01 were the work to do, a load without a lock in the event's path and
   the old exporters' shutdown on a thread of its own); the control API (2026-12-03, above:
   the old listener answers the request it has before it closes, and `--reload` finds the
-  server by the file's path). Each that stays, and why:
+  server by the file's path); the state file (2026-12-03, above). Each that stays, and why:
   - *`statmux.enabled`*: it is every carrier's rate model, not a setting of it. The
     configuration's budget counts each program at its `min_kbps` or at its `max_kbps`
     (`config::load`), each mux sends video at the controller's rates or at the program's
@@ -4945,7 +4965,7 @@ inherited keys are named under `defaults`.
 | `gpu.index` | restart | the GPU and its arenas are set up at start |
 | `control.enabled` | beside |  |
 | `control.bind` | beside |  |
-| `state.file` | restart | table versions and source ids are kept in the state file the server started with |
+| `state.file` | beside |  |
 | `statmux.enabled` | restart | turning the statmux on or off changes every carrier's rate model |
 | `overload.enabled` | in place |  |
 | `overload.recover_s` | in place |  |

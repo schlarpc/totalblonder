@@ -15,10 +15,17 @@ pub struct Parts {
     pub exporters: crate::telemetry::Exporters,
     /// The control API's listener.
     pub api: crate::control::Api,
+    /// The state file, as its users reach it.
+    pub state: crate::tables::StateSlot,
 }
 
 impl Beside for Parts {
-    fn prepare(&mut self, change: &BesideChange, _new: &Plant) -> Result<Commit, String> {
+    fn prepare(
+        &mut self,
+        change: &BesideChange,
+        running: &Plant,
+        _new: &Plant,
+    ) -> Result<Commit, String> {
         let mut commits: Vec<Commit> = Vec::new();
         if let Some(t) = &change.telemetry {
             commits.push(
@@ -32,6 +39,15 @@ impl Beside for Parts {
                 self.api
                     .prepare(addr)
                     .map_err(|e| format!("[control]: {e}"))?,
+            );
+        }
+        if let Some(path) = &change.state {
+            // (the source ids in use are the running plan's; those of programs this reload
+            // adds are recorded once it is applied, `crate::reload`)
+            commits.push(
+                self.state
+                    .prepare(path.clone(), &crate::runtime::source_ids(running))
+                    .map_err(|e| format!("[state] file: {e}"))?,
             );
         }
         Ok(Box::new(move || {

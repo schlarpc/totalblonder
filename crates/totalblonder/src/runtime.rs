@@ -1829,6 +1829,7 @@ fn kernel_choice(plant: &Plant, card: &CardOf) -> (KernelsSet, Option<bool>) {
 /// disturbs the output.
 fn calibrate(
     plant: &Plant,
+    state: &tables::StateSlot,
     busy: &Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<Result<String, String>>> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1836,11 +1837,13 @@ fn calibrate(
         return None;
     }
     let cfgs = crate::calibration::formats(plant);
+    // (the state file of now: a reload may have moved it since the start)
     let (kind, file, busy2) = (
         plant.video,
-        plant.state.clone().map(tables::StateFile::new),
+        state.path().map(tables::StateFile::new),
         busy.clone(),
     );
+    let state = state.clone();
     tracing::warn!(
         "GPU kernels: timing on air on request (POST /api/gpu/calibrate); the output is \
          disturbed while it runs (two to four seconds)"
@@ -1849,6 +1852,18 @@ fn calibrate(
         .name("video-calibrate".into())
         .spawn(move || {
             let r = crate::calibration::time_and_keep(kind, &cfgs, file.as_ref(), unix_now());
+            // (a reload moved the state file during the seconds of the timing: the choice
+            // follows it)
+            state.with(|now| {
+                if let (Some(now), Some(was)) = (now, &file)
+                    && now.path() != was.path()
+                    && let Err(e) = now.adopt(Some(was))
+                {
+                    tracing::warn!(
+                        "GPU kernels: the choice was not kept in the new state file: {e}"
+                    );
+                }
+            });
             busy2.store(false, Relaxed);
             r.map(|line| format!("{CALIBRATE_WARNING}\n{line}\n"))
                 .inspect_err(|e| {
@@ -1873,11 +1888,16 @@ const CALIBRATE_WARNING: &str = "warning: timed on air beside the running encode
 
 /// `POST /api/gpu/calibrate`: times the transform kernel's sizes now, on air (it disturbs
 /// the output), and keeps the choice for the next start (`crate::calibration`).
-fn register_calibrate(reg: &mut Registry, plant: &Plant, busy: &Arc<AtomicBool>) {
-    let (plant, busy) = (plant.clone(), busy.clone());
+fn register_calibrate(
+    reg: &mut Registry,
+    plant: &Plant,
+    state: &tables::StateSlot,
+    busy: &Arc<AtomicBool>,
+) {
+    let (plant, state, busy) = (plant.clone(), state.clone(), busy.clone());
     reg.add_action(
         "/api/gpu/calibrate",
-        Arc::new(move |_: &str| match calibrate(&plant, &busy) {
+        Arc::new(move |_: &str| match calibrate(&plant, &state, &busy) {
             None => (
                 "409 Conflict",
                 "a timing of the transform kernel is running\n".to_owned(),
@@ -2505,7 +2525,7 @@ pub fn run_with(
                     decoders: 0,
                     region_bytes: 0,
                     worker_bytes: 0,
-                    state: None,
+                    state: tables::StateSlot::default(),
                     conv_bytes: crate::devconv::device_bytes(programs),
                     stage_bytes: crate::devconv::stage_bytes(programs),
                     keep: false,
@@ -2556,7 +2576,7 @@ pub fn run_with(
                 schedule: plant.schedule.clone(),
                 leap: plant.leap,
                 period: 10 * HZ,
-                file: plant.state.clone().map(tables::StateFile::new),
+                file: tables::StateSlot::new(plant.state.clone()),
                 make_schedule: make_schedule(
                     None,
                     false,
@@ -2798,9 +2818,13 @@ pub fn run_with(
             let unix0 = RealClock::new(epoch, stop.clone()).unix_nanos_at(0);
             let built = build_carriers(&plant, unix0)?;
             let mut reg = Registry::default();
+            // The state file as its users reach it: a reload moves it (SPEC §13.4).
+            let state = tables::StateSlot::new(plant.state.clone());
             // 1 when table versions and source ids are kept across restarts ([state])
-            reg.gauge("state_persisted", vec![])
-                .set(u64::from(plant.state.is_some()));
+            reg.add("state_persisted", vec![], {
+                let s = state.clone();
+                Value::Probe(Arc::new(move || u64::from(s.path().is_some())))
+            });
             // an experiment is never for production: a gauge and /healthz say it is set
             let board = crate::pass::PassBoard::default();
             let book = crate::pass::PassBook::new(board.clone(), Some(reg.handle()));
@@ -2902,7 +2926,7 @@ pub fn run_with(
                     decoders: link.decoders,
                     region_bytes: plant.card.map_or(0, |c| c.region_bytes),
                     worker_bytes: crate::surface::worker_device_bytes(plant.inputs_per_worker),
-                    state: plant.state.clone().map(tables::StateFile::new),
+                    state: state.clone(),
                     conv_bytes,
                     stage_bytes,
                     keep: plant.card.is_some(),
@@ -2982,7 +3006,7 @@ pub fn run_with(
                 schedule: plant.schedule.clone(),
                 leap: plant.leap,
                 period: 10 * HZ,
-                file: plant.state.clone().map(tables::StateFile::new),
+                file: state.clone(),
                 make_schedule: make_schedule(
                     Some(feeds.clone()),
                     has_hls,
@@ -3185,7 +3209,7 @@ pub fn run_with(
                     .set(u64::from(t));
             }
             if plant.video != VideoDevice::Ref {
-                register_calibrate(&mut reg, &plant, &Arc::new(AtomicBool::new(false)));
+                register_calibrate(&mut reg, &plant, &state, &Arc::new(AtomicBool::new(false)));
             }
             let reg = Arc::new(reg);
             // Beside the signal path (SPEC §13.4): what a reload replaces whole while the
@@ -3213,7 +3237,11 @@ pub fn run_with(
                      the file names instead (is another server running this file?)"
                 );
             }
-            reloader.beside = Some(Box::new(crate::beside::Parts { exporters, api }));
+            reloader.beside = Some(Box::new(crate::beside::Parts {
+                exporters,
+                api,
+                state,
+            }));
             *locked(&shared.pacers) = (0..groups.len()).map(|_| None).collect();
             for (i, g) in groups.into_iter().enumerate() {
                 if g.is_empty() {

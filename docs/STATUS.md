@@ -2118,6 +2118,28 @@ Each part is made anew while the old one serves and then replaces it whole
     path.
   - Not run: the NixOS unit's `ExecReload` on a host (the module's evaluation is checked;
     whether the unit's sandbox lets `ExecReload` reach the abstract socket is not).
+- **The state file** (`[state] file`). Its users ask a slot for the file when they write;
+  a move writes the new file with the old one's content, then names it.
+  - **On a running server** (`tests/reload_beside.rs` `the_state_file_moves`, HIP on
+    bagel): after a rename had stepped the versions in file A, a reload named file B: B
+    held A's source ids and versions. A rename after it stepped the versions in B; a
+    program added after it had its source id recorded in B; A did not change by a byte.
+    A path that cannot be written, and a file where source id 1 was another service's:
+    invalid, nothing applied, that file untouched, B still written. No state file any
+    more: `state_persisted` 0, B left as it was. 7 reloads applied, 2 invalid. Both
+    carriers over the whole run: `tb-ts-verify` S1 to S3 0, no access unit dropped, no
+    pacer slot skipped or stale, no finding of the self-check but the one below.
+  - Unit test (`tables.rs`): a save to the old file between the two steps is in the new
+    file after the commit; what only the new file held is kept; a source id the two files
+    give to different services is refused; a file made for a move not committed is removed.
+  - **Found beside this, not fixed:** a reload that adds a program to a running carrier
+    gives the self-check's `S4 SECT-VERSION-NOOP` on that carrier: the EITs of the program
+    that stayed (table_id 0xCB, EIT-0 to EIT-7, 8 notes) step their version from 0 to 1
+    with identical content. Seen in real time on bagel (HIP) with a reload that changes
+    nothing but the program, with this tree and with c82b9f7. The offline reload tests
+    count S1 to S3 only.
+  - Not run: a move on the plant; a move during `POST /api/gpu/calibrate` (the choice
+    follows the file by the code; not tested).
 
 ### 1.7 The modulator
 

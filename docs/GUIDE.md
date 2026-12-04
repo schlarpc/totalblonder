@@ -1765,6 +1765,7 @@ server makes it in steps and does the waiting:
 | A running carrier's `destination`, `tsid` or `interface_address` | Two steps. The carrier is taken off as above: each of its channels ends with its last picture, then the stream stops. About 5 seconds after the reload (its programs' PIDs rest that long) the carrier is added as above, and each channel comes back with its first picture. A TV on one of its channels must tune again; after a new `tsid`, or on a new RF place, it needs a scan. The other carriers are not touched. The modulator's slot gets the new address only at the end (see `--dry-run`) |
 | `[tuning.output]` `carrier_rate_bps`, `pcr_interval_ms`, `null_floor_share` | These are every carrier's: every carrier is taken off, and all come back 5 seconds after the reload, as above. All channels are off for that time (about 4 seconds without a picture's packets, measured offline). The inputs, the decoders and the GPU keep running (a restart stops them too) |
 | `[input] clock` | Every program with an input: as for a new input (a freeze, a few seconds of standby or slate, its input back), all at once. Programs without an input are not touched |
+| `[state] file` | Nothing on air. The new file gets everything the old one holds (table versions, source ids, the card's measurements) and keeps what it already had; from then on the server writes there. The old file is left where it is: remove it yourself. A file in which one of your source ids is another service's is refused. Without `[state] file` and without a state directory, nothing is kept from then on |
 | `[control]` (`bind`, `enabled`) | Nothing on air. The API answers at the new address; the old address is closed once the request it is answering (the reload itself, if you asked there) has its answer. Turned off, nothing listens, and `--reload` and SIGHUP still work. The new address must be free while the old one is still open: to another address on the same port, go by another port first |
 | `[telemetry]`, `[tuning.telemetry]` (the URLs, `enabled`, `log_level`, the intervals, the resource, the headers) | Nothing on air. Logs, events and metrics go to the new collector from the reload on (the reload's own event among them). What the old exporters still held is sent to the old collector in the background; the reload does not wait for it |
 | `[modulator.program_table]` (`patch`, `check_interval_min`, `alarm_after_h`) | Nothing on air. The supervisor takes the new settings at once: turned on, it checks the patch now; turned off, it stops using telnet and FTP (§9.4) |
@@ -1790,7 +1791,7 @@ error on air, and names it:
 - `[input] decode`; the first HLS input of a plant with no schedule file (its
   guide reader is made at start);
 - the output (`[output]`, and `[tuning.output]` but the carrier rate, the PCR interval and
-  the null floor), the GPU, the decoders, the state file, the
+  the null floor), the GPU, the decoders, the
   modulator's settings but `clear_slots` (its address, mode,
   owner, RF plan), turning the statmux on or off.
 
@@ -1829,4 +1830,5 @@ seconds.
 | Know what a reload will do, in which steps | `--reload --dry-run` |
 | Send logs and metrics somewhere else, or turn them on or off | `[telemetry]`, reload (nothing on air) |
 | Move the control API, or turn it on or off | `[control]`, reload (nothing on air) |
+| Move the state file | `[state] file`, reload (nothing on air; the old file's content goes with it) |
 | Know what runs | `GET /api/config`: the plan, its generation, the last reload, whether one is in flight |

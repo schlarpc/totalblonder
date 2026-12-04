@@ -69,7 +69,7 @@ pub enum Effect {
     /// the write limits. `--reload --dry-run` lists the writes first.
     Modulator,
     /// Beside the signal path (SPEC §13.4): telemetry's exporters, the control API's
-    /// listener. The part is made anew
+    /// listener, the state file. The part is made anew
     /// while the old one serves, then replaces it whole; what cannot be made fails the reload
     /// with nothing changed. No carrier, table or stream is touched, and no thread that
     /// keeps the stream's time waits for it.
@@ -147,10 +147,7 @@ pub const KEYS: &[KeyRule] = &[
     r("gpu.index", HARDWARE),
     r("control.enabled", Beside),
     r("control.bind", Beside),
-    r(
-        "state.file",
-        Restart("table versions and source ids are kept in the state file the server started with"),
-    ),
+    r("state.file", Beside),
     // [statmux], [overload]
     r("statmux.enabled", STATMUX),
     r("overload.enabled", InPlace),

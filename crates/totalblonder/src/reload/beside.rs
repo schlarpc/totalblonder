@@ -4,7 +4,7 @@
 //!
 //! The reload stays all or nothing through two steps. [`Beside::prepare`] makes everything
 //! of the change that can fail (new exporters are built, the control API's new address is
-//! bound) while the old parts go on serving;
+//! bound, the new state file is written) while the old parts go on serving;
 //! on an error the reload is *failed* and nothing has changed. The [`Commit`] it returns
 //! cannot fail: it is run once the rest of the reload has been applied, and dropped unrun
 //! (what was made for it is ended) when the rest fails.
@@ -24,12 +24,14 @@ pub struct BesideChange {
     pub telemetry: Option<TelemetryPlan>,
     /// `[control]`: the control API's address (`Some(None)`: turned off).
     pub control: Option<Option<std::net::SocketAddr>>,
+    /// `[state] file`: the state file's path (`Some(None)`: nothing is kept any more).
+    pub state: Option<Option<std::path::PathBuf>>,
 }
 
 impl BesideChange {
     /// Nothing changes.
     pub fn is_empty(&self) -> bool {
-        self.telemetry.is_none() && self.control.is_none()
+        self.telemetry.is_none() && self.control.is_none() && self.state.is_none()
     }
 
     /// One line per action, for the reload's report.
@@ -63,6 +65,21 @@ impl BesideChange {
             ),
             None => {}
         }
+        match &self.state {
+            Some(Some(p)) => v.push(format!(
+                "state file: {}: written with everything the running state holds (table \
+                 versions, source ids, the card's measurements; what the file already holds \
+                 is kept), then every write goes there; the old file is left as it is; no \
+                 carrier is touched",
+                p.display()
+            )),
+            Some(None) => v.push(
+                "state file: none any more: table versions and source ids are not kept \
+                 across restarts (the old file is left as it is); no carrier is touched"
+                    .to_owned(),
+            ),
+            None => {}
+        }
         v
     }
 }
@@ -73,7 +90,12 @@ pub type Commit = Box<dyn FnOnce() + Send>;
 
 /// The parts of the server beside the signal path, as a reload reaches them.
 pub trait Beside: Send {
-    /// Makes everything of `change` that can fail, for the plan `new`, while what runs goes
-    /// on unchanged. `Err`: why not; nothing has changed.
-    fn prepare(&mut self, change: &BesideChange, new: &Plant) -> Result<Commit, String>;
+    /// Makes everything of `change` that can fail, for the plan `new` of a server that runs
+    /// `running`, while what runs goes on unchanged. `Err`: why not; nothing has changed.
+    fn prepare(
+        &mut self,
+        change: &BesideChange,
+        running: &Plant,
+        new: &Plant,
+    ) -> Result<Commit, String>;
 }

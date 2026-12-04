@@ -207,6 +207,183 @@ impl StateFile {
     }
 }
 
+impl StateFile {
+    /// Takes in everything the state file `from` holds, for a server that moves its state
+    /// here (a reload of `[state] file`, SPEC §13.4): each of its members replaces this
+    /// file's, key by key (the versions of each transport stream, each source id), and what
+    /// only this file holds is kept. `Err`, with nothing written: a source id that this file
+    /// gives to one service and `from` to another (the two were never the same plant's), or
+    /// the file cannot be written. Without `from`, the file is only written as it is, which
+    /// shows that it can be.
+    pub fn adopt(&self, from: Option<&StateFile>) -> Result<(), String> {
+        let _l = state_lock();
+        let mut root = self.read();
+        for (key, theirs) in from.map(StateFile::read).unwrap_or_default() {
+            match (root.get_mut(&key), theirs) {
+                (Some(serde_json::Value::Object(have)), serde_json::Value::Object(theirs)) => {
+                    for (k, v) in theirs {
+                        if key == "source_ids"
+                            && let Some(mine) = have.get(&k)
+                            && *mine != v
+                        {
+                            return Err(format!(
+                                "{}: source_id {k} is {mine}'s there, and {v}'s in the state \
+                                 this server runs with: a source_id is never reused (receivers \
+                                 keep the guide by it). Name a state file of this plant, or one \
+                                 that does not exist yet",
+                                self.path.display()
+                            ));
+                        }
+                        have.insert(k, v);
+                    }
+                }
+                (_, theirs) => {
+                    root.insert(key, theirs);
+                }
+            }
+        }
+        self.write(root)
+            .map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+}
+
+/// The state file of a running server, as its users reach it: the table thread (versions),
+/// the video hub's memory thread (what the decoders were measured to take), the kernel
+/// timing, the reload (source ids). A reload moves it, turns it on or turns it off (`[state]
+/// file`, SPEC §13.4, class *beside*), so each user asks for the file when it writes
+/// ([`StateSlot::with`]) and none keeps a path.
+///
+/// A move loses nothing, in two steps. [`StateSlot::prepare`] writes the new file with
+/// everything the old one holds (which shows the new one can be written; on an error
+/// nothing has changed). The commit, under the slot's lock, takes the old file's content in
+/// once more (what was saved between the steps) and then names the new file; the table
+/// thread saves every version it holds to it at once. A writer holds the same lock while it
+/// writes, so no write goes to the old file after the move.
+#[derive(Debug, Clone, Default)]
+pub struct StateSlot {
+    file: std::sync::Arc<std::sync::Mutex<Option<StateFile>>>,
+    /// Set by a move: the table thread saves every carrier's versions to the file of now.
+    resave: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A state file written for a move that is not made yet: removed again, if the move made
+/// it, unless the move takes it.
+struct Staged {
+    file: Option<StateFile>,
+    made: bool,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(f) = self.file.take()
+            && self.made
+        {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
+impl StateSlot {
+    /// The state file at `path` (`None`: nothing is kept).
+    pub fn new(path: Option<std::path::PathBuf>) -> Self {
+        StateSlot {
+            file: std::sync::Arc::new(std::sync::Mutex::new(path.map(StateFile::new))),
+            resave: std::sync::Arc::default(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<StateFile>> {
+        self.file.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `f` with the state file of now (`None`: there is none), which does not change
+    /// while `f` runs: for a read or a write of the file.
+    pub fn with<R>(&self, f: impl FnOnce(Option<&StateFile>) -> R) -> R {
+        f(self.lock().as_ref())
+    }
+
+    /// The file's path now.
+    pub fn path(&self) -> Option<std::path::PathBuf> {
+        self.lock().as_ref().map(|f| f.path().to_owned())
+    }
+
+    /// Whether a move asked for every version to be saved; asking clears it.
+    pub fn take_resave(&self) -> bool {
+        self.resave
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The first step of a move to `new` (`None`: the state is no longer kept) by a server
+    /// whose services hold the source ids `ids`: the new file is checked as a start checks
+    /// it (none of `ids` was another service's there), takes in the old file's content
+    /// ([`StateFile::adopt`]) and records `ids`. `Err`: why not; the server goes on with the
+    /// old file, and a file this step made is removed. The commit names the new file.
+    pub fn prepare(
+        &self,
+        new: Option<std::path::PathBuf>,
+        ids: &[(u16, String)],
+    ) -> Result<crate::reload::beside::Commit, String> {
+        let staged = match new {
+            None => Staged {
+                file: None,
+                made: false,
+            },
+            Some(path) => {
+                let made = !path.exists();
+                let staged = Staged {
+                    file: Some(StateFile::new(path)),
+                    made,
+                };
+                if let Some(f) = &staged.file {
+                    f.adopt(self.lock().as_ref())?;
+                    f.claim_source_ids(ids)?;
+                }
+                staged
+            }
+        };
+        let me = self.clone();
+        let mut staged = staged;
+        Ok(Box::new(move || {
+            let mut now = me.lock();
+            let new = staged.file.take();
+            match (&*now, &new) {
+                (old, Some(f)) => {
+                    // (what the old file took between the two steps)
+                    if let Err(e) = f.adopt(old.as_ref()) {
+                        tracing::warn!("state file: the last of the old file's content: {e}");
+                    }
+                    tracing::info!(
+                        file = %f.path().display(),
+                        from = ?old.as_ref().map(|o| o.path().display().to_string()),
+                        "state file: moved by a reload; the old file is left as it is"
+                    );
+                }
+                (Some(old), None) => tracing::warn!(
+                    file = %old.path().display(),
+                    "state file: turned off by a reload: table versions and source ids are \
+                     no longer kept across restarts"
+                ),
+                (None, None) => {}
+            }
+            *now = new;
+            me.resave.store(true, std::sync::atomic::Ordering::Relaxed);
+        }))
+    }
+}
+
+/// Saves every carrier's versions to `f`.
+fn save_versions(targets: &[TableTarget], f: &StateFile) -> std::io::Result<()> {
+    let mut locked: Vec<_> = targets
+        .iter()
+        .map(|c| (c.lineup.tsid(), c.tables.lock()))
+        .collect();
+    let mut all: Vec<(u16, &mut Versions)> = locked
+        .iter_mut()
+        .map(|(t, g)| (*t, &mut g.versions))
+        .collect();
+    f.save(&mut all)
+}
+
 /// Reports what a build left out of the tables of carrier `tsid` (`tb_psip::build::Skipped`):
 /// counted on the cycle's event, which is then a warning.
 fn report_skipped(cycle: &tb_telemetry::Wide, tsid: u16, s: tb_psip::build::Skipped) {
@@ -261,8 +438,8 @@ pub struct TablesSetup {
     pub leap: LeapSeconds,
     /// How often the tables are rebuilt, process ticks (at least a second).
     pub period: u64,
-    /// Where the versions are kept.
-    pub file: Option<StateFile>,
+    /// Where the versions are kept (a reload moves it).
+    pub file: StateSlot,
     /// The schedule's reader, made again when a reload changes its path or the ratings.
     pub make_schedule: MakeSchedule,
     /// A reload's changes, if the server takes reloads.
@@ -326,17 +503,30 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
             tracing::info!("tables: a reload's changes taken; rebuilt now");
             due = t;
         }
+        // (a reload moved the state file: every version this thread holds goes to it now)
+        if file.take_resave() {
+            file.with(|f| {
+                if let Some(f) = f
+                    && let Err(e) = save_versions(&targets, f)
+                {
+                    tracing::warn!("saving table versions to the new state file: {e}");
+                }
+            });
+        }
         if t >= due {
             let unix = clock.unix_nanos_at(t).div_euclid(1_000_000_000) as i64;
-            rebuild(
-                &mut targets,
-                &guide,
-                &ratings,
-                leap,
-                unix,
-                file.as_ref(),
-                schedule.as_mut(),
-            );
+            // (the file does not change during the build and its save)
+            file.with(|f| {
+                rebuild(
+                    &mut targets,
+                    &guide,
+                    &ratings,
+                    leap,
+                    unix,
+                    f,
+                    schedule.as_mut(),
+                );
+            });
             due = t + period.max(HZ);
         }
         t = (t + HZ / 20).min(due);
@@ -486,16 +676,8 @@ pub fn rebuild(
     if let Some(f) = file
         && targets.iter().any(|c| c.tables.lock().versions.dirty > 0)
     {
-        let mut locked: Vec<_> = targets
-            .iter()
-            .map(|c| (c.lineup.tsid(), c.tables.lock()))
-            .collect();
-        let mut all: Vec<(u16, &mut Versions)> = locked
-            .iter_mut()
-            .map(|(t, g)| (*t, &mut g.versions))
-            .collect();
         cycle.set("versions_saved", true);
-        if let Err(e) = f.save(&mut all) {
+        if let Err(e) = save_versions(targets, f) {
             tracing::warn!("saving table versions: {e}");
             cycle.error(format!("saving table versions: {e}"));
         }
@@ -541,6 +723,95 @@ mod tests {
         assert_eq!(w.stamp(k, build(2)).unwrap().0.get(), 1);
         assert_eq!(w.stamp(k, build(3)).unwrap().0.get(), 2);
         assert!(f.load(0x999).export().is_empty());
+    }
+
+    /// SPEC §13.4, class *beside*: the state file moves with nothing lost. The new file
+    /// takes the old one's versions and source ids and keeps what only it held; a save
+    /// between the two steps is carried by the commit; after it the slot names the new file
+    /// and asks for every version to be saved. A new file that gives a source id to another
+    /// service is refused with nothing changed, and a file made for a move that is not
+    /// committed is removed.
+    #[test]
+    fn the_state_file_moves_with_nothing_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.json"), dir.path().join("b.json"));
+        let ids = vec![(1u16, "news".to_owned())];
+        let old = StateFile::new(a.clone());
+        old.claim_source_ids(&[(1, "news".into()), (7, "gone".into())])
+            .unwrap();
+        old.update(
+            "versions",
+            |_| serde_json::json!({"257": [[1, 2, 3, 4, 5]]}),
+        )
+        .unwrap();
+        old.update("kernels", |_| serde_json::json!({"x": 1}))
+            .unwrap();
+        // the new file exists, with another carrier's versions and a source id of its own
+        let new = StateFile::new(b.clone());
+        new.claim_source_ids(&[(9, "other".into())]).unwrap();
+        new.update(
+            "versions",
+            |_| serde_json::json!({"999": [[9, 9, 9, 9, 9]]}),
+        )
+        .unwrap();
+        let slot = StateSlot::new(Some(a.clone()));
+        let commit = slot.prepare(Some(b.clone()), &ids).unwrap();
+        assert_eq!(slot.path(), Some(a.clone()), "not moved before the commit");
+        // (a save to the old file between the steps)
+        old.update(
+            "versions",
+            |_| serde_json::json!({"257": [[1, 2, 3, 5, 6]]}),
+        )
+        .unwrap();
+        commit();
+        assert_eq!(slot.path(), Some(b.clone()));
+        assert!(slot.take_resave() && !slot.take_resave());
+        let got = new.get("versions").unwrap();
+        assert_eq!(got["257"], serde_json::json!([[1, 2, 3, 5, 6]]));
+        assert_eq!(got["999"], serde_json::json!([[9, 9, 9, 9, 9]]));
+        let sids = new.get("source_ids").unwrap();
+        assert_eq!(
+            (&sids["1"], &sids["7"], &sids["9"]),
+            (
+                &serde_json::json!("news"),
+                &serde_json::json!("gone"),
+                &serde_json::json!("other")
+            )
+        );
+        assert_eq!(new.get("kernels"), Some(serde_json::json!({"x": 1})));
+        assert!(a.exists(), "the old file is left");
+
+        // a file that gives one of the running ids to another service: refused, untouched
+        let c = dir.path().join("c.json");
+        let other = StateFile::new(c.clone());
+        other.claim_source_ids(&[(1, "sports".into())]).unwrap();
+        let before = std::fs::read_to_string(&c).unwrap();
+        let e = slot.prepare(Some(c.clone()), &ids).err().unwrap();
+        assert!(e.contains("source_id 1"), "{e}");
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), before);
+        // one that gives a source id no longer in the plant to another service: refused too
+        std::fs::write(&c, r#"{"source_ids":{"7":"sports"}}"#).unwrap();
+        let e = slot.prepare(Some(c.clone()), &ids).err().unwrap();
+        assert!(e.contains("source_id 7"), "{e}");
+        assert_eq!(slot.path(), Some(b.clone()));
+        // a directory that cannot be written: refused
+        let e = slot.prepare(Some(dir.path().join("none/d.json")), &ids);
+        assert!(e.is_err());
+        // made and not committed: the file is removed; one that was there is left
+        let d = dir.path().join("d.json");
+        drop(slot.prepare(Some(d.clone()), &ids).unwrap());
+        assert!(!d.exists());
+        drop(slot.prepare(Some(a.clone()), &ids).unwrap());
+        assert!(a.exists());
+        // off, and on again where nothing was kept
+        slot.prepare(None, &ids).unwrap()();
+        assert_eq!(slot.path(), None);
+        slot.prepare(Some(d.clone()), &ids).unwrap()();
+        assert_eq!(slot.path(), Some(d.clone()));
+        assert_eq!(
+            StateFile::new(d).get("source_ids"),
+            Some(serde_json::json!({"1": "news"}))
+        );
     }
 
     /// A source_id once given to a service is never given to another (it was not recorded

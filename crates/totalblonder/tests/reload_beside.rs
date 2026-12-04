@@ -1,5 +1,5 @@
 //! Reloads of what is beside the signal path, on a running server (SPEC §13.4, class
-//! *beside*): telemetry's exporters, the control API's listener. Each test starts the server's own binary in real time,
+//! *beside*): telemetry's exporters, the control API's listener, the state file. Each test starts the server's own binary in real time,
 //! two carriers into files, reloads it with `totalblonder --reload` as an operator does, and
 //! shows two things: the new setting is in effect and the old one is not; and the carriers'
 //! streams across the reload have no fault (`tb-ts-verify` at S1 to S3 over each carrier's
@@ -205,7 +205,9 @@ impl Server {
 
     /// Stops the server (SIGTERM, as systemd does), and checks the carriers' streams over
     /// the whole run, reloads included: see the module documentation. Returns the log.
-    fn stop_and_check(mut self) -> String {
+    /// `known` names the self-check's rules below S3 that the run is known to break by
+    /// something other than what the test is about (none, for most tests).
+    fn stop_and_check(mut self, known: &[&str]) -> String {
         // (a few seconds of stream after the last reload)
         std::thread::sleep(Duration::from_secs(3));
         assert!(
@@ -235,7 +237,7 @@ impl Server {
         let faults: Vec<&str> = log
             .lines()
             .filter(|l| {
-                l.contains("self-check:")
+                (l.contains("self-check:") && !known.iter().any(|k| l.contains(k)))
                     || l.contains("dropped as late")
                     || l.contains("a thread the server needs")
             })
@@ -246,7 +248,7 @@ impl Server {
             .lines()
             .filter(|l| l.contains("video_aus=") && l.contains("video_dropped="))
             .collect();
-        assert_eq!(programs.len(), 2, "{log}");
+        assert!(programs.len() >= 2, "{log}");
         for l in programs {
             assert!(
                 l.contains("video_dropped=0 ") && l.contains("audio_dropped=0 "),
@@ -392,7 +394,133 @@ fn the_control_api_moves() {
             && metrics.contains("config_reload_total{result=\"invalid\"} 1"),
         "{metrics}"
     );
-    server.stop_and_check();
+    server.stop_and_check(&[]);
+}
+
+fn json(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// SPEC §13.4, class *beside*: `[state] file` changes by a reload, with nothing lost.
+///
+/// - The server runs with state file A; a rename steps a table version, saved in A.
+/// - A reload names B: B holds every version and source id A held, and the gauge still
+///   says the state is kept.
+/// - From then on every write goes to B and none to A: a rename's new versions, and the
+///   source id of a program a later reload adds.
+/// - A file that cannot be written, and one in which a running source id is another
+///   service's: invalid, nothing applied, B still the state file.
+/// - No state file any more: the gauge says so, and B is left as it is.
+///
+/// The carriers are clean throughout.
+#[test]
+#[ignore = "a real-time server: run by hand, see the module documentation"]
+fn the_state_file_moves() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let control = free_port();
+    let (a, b) = (dir.path().join("a.json"), dir.path().join("b.json"));
+    let text = |state: Option<&Path>, name: &str, more: &str| {
+        let state = state.map_or(String::new(), |p| {
+            format!("[state]\nfile = \"{}\"\n", p.display())
+        });
+        plant(
+            dir.path(),
+            &gpu,
+            &format!("[control]\nbind = \"{control}\"\n{state}"),
+        )
+        .replace("short_name = \"A\"", &format!("short_name = \"{name}\""))
+            + more
+    };
+    let series = |name: &str| -> Option<u64> {
+        let (_, m) = http(control, "GET", "/api/metrics").unwrap();
+        m.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+    };
+    let server = Server::start(dir.path(), &gpu, &text(Some(&a), "A", ""), control);
+    assert_eq!(series("state_persisted"), Some(1));
+    let r = server.reload(&text(Some(&a), "A2", ""));
+    assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
+    std::thread::sleep(Duration::from_millis(1500));
+    let in_a = json(&a);
+    assert_eq!(in_a["source_ids"], serde_json::json!({"1": "a", "2": "b"}));
+    assert_eq!(in_a["versions"].as_object().unwrap().len(), 2, "{in_a}");
+
+    // moved to B: everything A held is in B
+    let r = server.reload(&text(Some(&b), "A2", ""));
+    assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
+    assert!(r.text.contains("state file:"), "{}", r.text);
+    std::thread::sleep(Duration::from_millis(1500));
+    let in_b = json(&b);
+    assert_eq!(in_b["source_ids"], in_a["source_ids"]);
+    assert_eq!(in_b["versions"], json(&a)["versions"], "nothing lost");
+    assert_eq!(series("state_persisted"), Some(1));
+    let a_bytes = std::fs::read(&a).unwrap();
+
+    // every write goes to B now: a rename's versions, an added program's source id
+    let r = server.reload(&text(Some(&b), "A3", ""));
+    assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_ne!(
+        json(&b)["versions"],
+        in_b["versions"],
+        "the new versions are saved in B"
+    );
+    let added = "[[carrier.program]]\nnumber = 2\nid = \"c\"\nshort_name = \"C\"\n\
+                 virtual_channel = \"20.3\"\nsource_id = 3\n\
+                 video = { format = \"480i\", max_kbps = 4000 }\n\
+                 audio = [ { rate_kbps = 192 } ]\n";
+    let r = server.reload(&text(Some(&b), "A3", added));
+    assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        json(&b)["source_ids"],
+        serde_json::json!({"1": "a", "2": "b", "3": "c"})
+    );
+    assert_eq!(
+        std::fs::read(&a).unwrap(),
+        a_bytes,
+        "nothing is written to A any more"
+    );
+
+    // a file that cannot be written; a file where source id 1 is another service's
+    let r = server.reload(&text(Some(Path::new("/proc/none/state.json")), "A3", added));
+    assert!(!r.ok && r.text.contains("reload invalid"), "{}", r.text);
+    let c = dir.path().join("c.json");
+    std::fs::write(&c, r#"{"source_ids":{"1":"sports"}}"#).unwrap();
+    let r = server.reload(&text(Some(&c), "A3", added));
+    assert!(!r.ok && r.text.contains("source_id 1"), "{}", r.text);
+    assert_eq!(
+        std::fs::read_to_string(&c).unwrap(),
+        r#"{"source_ids":{"1":"sports"}}"#
+    );
+    let (_, config) = http(control, "GET", "/api/config").unwrap();
+    assert!(config.contains("b.json"), "the running plan names B");
+    // (B is still written: a rename's versions)
+    let before = json(&b);
+    let r = server.reload(&text(Some(&b), "A4", added));
+    assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_ne!(json(&b)["versions"], before["versions"]);
+
+    // no state file any more
+    let b_bytes = std::fs::read(&b).unwrap();
+    let r = server.reload(&text(None, "A4", added));
+    assert!(
+        r.ok && r.text.contains("state file: none any more"),
+        "{}",
+        r.text
+    );
+    assert_eq!(series("state_persisted"), Some(0));
+    let r = server.reload(&text(None, "A5", added));
+    assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(std::fs::read(&b).unwrap(), b_bytes, "B is left as it is");
+    // (the program added: the self-check notes, below S3, that the EITs of the program that
+    // stayed on its carrier step their version with the same content. A reload that only
+    // adds a program does the same with no state file moved; it is the add's, not the
+    // move's, and is recorded in docs/STATUS.md §1.6r)
+    server.stop_and_check(&["S4 SECT-VERSION-NOOP"]);
 }
 
 /// One request an OTLP collector took: when, its path, and its body (protobuf: the strings
@@ -613,5 +741,5 @@ fn telemetry_moves_to_new_exporters() {
         metrics.contains("config_reload_total{result=\"applied\"} 2"),
         "{metrics}"
     );
-    server.stop_and_check();
+    server.stop_and_check(&[]);
 }

@@ -938,7 +938,9 @@ impl Reloader {
         }
         if !p.beside.is_empty() && self.beside.is_none() {
             hard.push(
-                "telemetry, the control API: this run has none to replace (an offline run)".into(),
+                "telemetry, the control API, the state file: this run has none to replace (an \
+                 offline run)"
+                    .into(),
             );
         }
         (hard, waits)
@@ -1226,7 +1228,7 @@ impl Reloader {
                 // (beside the signal path: what can fail is made first, while the old parts
                 // serve; put in use once the rest is applied, ended unused if the rest fails)
                 let beside = match self.beside.as_mut().filter(|_| !p.beside.is_empty()) {
-                    Some(b) => match b.prepare(&p.beside, &new) {
+                    Some(b) => match b.prepare(&p.beside, &self.plant, &new) {
                         Ok(commit) => Some(commit),
                         Err(e) => return fail(self, &f, e),
                     },

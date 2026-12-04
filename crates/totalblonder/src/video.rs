@@ -238,8 +238,9 @@ pub struct CardSetup {
     /// Device memory a decoder worker is taken to need for each input until one was measured
     /// ([`crate::surface::worker_device_bytes`]; `crate::admit`).
     pub worker_bytes: u64,
-    /// Where what the decoders were measured to take is kept from start to start.
-    pub state: Option<crate::tables::StateFile>,
+    /// Where what the decoders were measured to take is kept from start to start (a reload
+    /// moves the state file: it is asked for at each write).
+    pub state: crate::tables::StateSlot,
     /// Bytes of the conversion path's part of the device arena
     /// ([`crate::devconv::device_bytes`], counted in the arena's size by [`arena_sizes`]).
     pub conv_bytes: u64,
@@ -2809,8 +2810,7 @@ pub fn run<D: SurfaceDevice>(
                         // the region each gets: as large as the inputs' pictures needed.
                         let saved = c
                             .state
-                            .as_ref()
-                            .and_then(|f| f.get(crate::admit::MEMBER))
+                            .with(|f| f.and_then(|f| f.get(crate::admit::MEMBER)))
                             .map(|v| crate::admit::Saved::from_json(&v))
                             .unwrap_or_default();
                         let mut l = crate::admit::Decoders::new(
@@ -3114,7 +3114,7 @@ pub fn run<D: SurfaceDevice>(
                 regions.allow(i, true);
             }
             m.set_promised(l.promised());
-            if let (Some(s), Some(file)) = (l.take_saved(), state.clone()) {
+            if let (Some(s), state) = (l.take_saved(), state.clone()) {
                 let (on, all) = l.counts();
                 tracing::info!(
                     on_card = on,
@@ -3123,10 +3123,15 @@ pub fn run<D: SurfaceDevice>(
                     region_bytes = s.region,
                     "decoders on the card: measured, and kept for the next start"
                 );
+                // (written by the memory thread, to the state file of then; no file: not kept)
                 m.job(move || {
-                    if let Err(e) = file.update(crate::admit::MEMBER, |_| s.json()) {
-                        tracing::warn!("the decoders' measurements were not kept: {e}");
-                    }
+                    state.with(|file| {
+                        if let Some(file) = file
+                            && let Err(e) = file.update(crate::admit::MEMBER, |_| s.json())
+                        {
+                            tracing::warn!("the decoders' measurements were not kept: {e}");
+                        }
+                    });
                 });
             }
         }
