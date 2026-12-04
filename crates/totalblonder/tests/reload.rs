@@ -2978,3 +2978,48 @@ fn a_carrier_is_made_anew_in_one_reload() {
         assert!(is <= 20.5, "carrier {c} after: {is:.1} ms");
     }
 }
+
+/// **A finding, not fixed** (2026-12-03): a program added to a running carrier steps the
+/// version of the EITs of the program that stays, with the same content.
+///
+/// H.222.0 §2.4.4.5: the version_number "shall be incremented by 1 modulo 32 whenever the
+/// definition of the [table] changes" (and so only then); A/65 §6.5 carries the same field
+/// in the EIT; SPEC §7.3: "versions increment across restarts and stay unchanged when
+/// content is unchanged". A receiver that sees a new version reads the table again and
+/// finds what it had. `tb-ts-verify` names it `SECT-VERSION-NOOP` (S4), which the reload
+/// tests' count at S1 to S3 does not see; the server's self-check logs it in real time
+/// (8 notes at one program added; a program taken off gives them too, docs/STATUS.md
+/// §1.6r). This test: 8 sections, EITs of both programs that stay, at the reload.
+///
+/// Offline: carrier 1 has programs a and b; a reload adds d. No section of the carrier may
+/// take a new version with the content it had.
+#[test]
+#[ignore = "a known fault, not fixed: H.222.0 §2.4.4.5 (EIT versions step with identical \
+            content when a program is added); also slow on the reference kernels"]
+fn a_program_added_steps_no_version_of_an_unchanged_table() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let base = plant_of(&gpu, false, &[(1, "a"), (2, "b")], &[(1, "c")]);
+    let added = plant_of(&gpu, false, &[(1, "a"), (2, "b"), (3, "d")], &[(1, "c")]);
+    let r = run(dir.path(), "noop", &base, &[(2.0, added)], 7.0);
+    assert_eq!(r.results, vec!["applied"]);
+    let report = tb_ts_verify::check(
+        &r.ts[0],
+        &tb_ts_verify::Options {
+            rate: Some(RATE as f64),
+            ..tb_ts_verify::Options::default()
+        },
+    );
+    let noop: Vec<String> = report
+        .details()
+        .lines()
+        .filter(|l| l.contains("SECT-VERSION-NOOP"))
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        noop.is_empty(),
+        "{} sections took a new version with identical content:\n{}",
+        noop.len(),
+        noop.join("\n")
+    );
+}
