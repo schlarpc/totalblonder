@@ -299,7 +299,11 @@ keep_decoded_on_gpu = true    # pictures decoded on the card stay on it (false: 
 decode_pool_mib = 256         # the most device memory an input gets for its pictures on the card
 inputs_per_worker = 1         # inputs a sandboxed decoder process serves (more: less memory, a crash
                               # interrupts the whole group)
-# spare_cpu_cores = 2         # cores kept idle: an input moves to software only while more are idle
+ready_workers = 4             # decoder workers kept ready ahead of the inputs that will need them: a
+                              # reload's new input or a restarted decoder takes one at once (0 to 64;
+                              # 0: none; each holds a context on the card; none with inputs_per_worker
+                              # above 1; changes by reload)
+# spare_cpu_cores = 2        # cores kept idle: an input moves to software only while more are idle
                               # (default: a quarter of the host's, 2 at least)
 
 [tuning.statmux]

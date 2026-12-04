@@ -365,6 +365,7 @@ pub(super) struct TuneDecode {
     pub keep_decoded_on_gpu: O<bool>,
     pub decode_pool_mib: O<u64>,
     pub inputs_per_worker: O<u8>,
+    pub ready_workers: O<u8>,
     pub spare_cpu_cores: O<f64>,
 }
 

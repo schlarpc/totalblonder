@@ -1640,6 +1640,10 @@ pub struct Plant {
     pub card: Option<CardPlan>,
     /// Inputs a decoder worker serves (`[video] inputs_per_worker`; 1: a worker for each).
     pub inputs_per_worker: u8,
+    /// Decoder workers kept ready ahead of the inputs that will need them (`[tuning.decode]
+    /// ready_workers`; 0: none). Not with `inputs_per_worker` above 1, where a decoder joins
+    /// a worker that runs.
+    pub ready_workers: u8,
     /// Cores the machine keeps idle: inputs move to software decoding only while more are
     /// idle (`[tuning.decode] spare_cpu_cores`; not given: a quarter of the machine's, two at
     /// least).

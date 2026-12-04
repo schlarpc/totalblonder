@@ -974,6 +974,29 @@ impl Reloader {
         (hard, waits)
     }
 
+    /// What the decoder workers made ahead have for a reload to the plan `new` (SPEC §13.4):
+    /// how many are ready, and how many of the inputs the reload starts take one at once. Said
+    /// for a reload that starts inputs, and for every dry run of a server that keeps such
+    /// workers.
+    fn ready_note(&self, new: Option<&Plant>, dry: bool) -> Option<String> {
+        let new = new?;
+        let ready = {
+            let set = self.targets.inputs.as_ref()?;
+            let set = set.lock().unwrap_or_else(|e| e.into_inner());
+            set.ready()?.clone()
+        };
+        let users = |p: &Plant| -> usize {
+            p.carriers
+                .iter()
+                .flat_map(|c| &c.programs)
+                .map(|q| usize::from(q.live.is_some()) + usize::from(q.standby.is_some()))
+                .sum()
+        };
+        let starts = users(new).saturating_sub(users(&self.plant));
+        let kept = ready.configured() > 0 || crate::inputs::ready_workers(new) > 0;
+        (kept && (starts > 0 || dry)).then(|| ready.report(starts))
+    }
+
     /// Whether the video hub has taken every reload sent to it and carried it out.
     fn hub_quiet(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1143,6 +1166,7 @@ impl Reloader {
             .and_then(|(_, n)| n.device.as_ref())
             .map(|d| d.desired.clone())
             .filter(|d| Some(d) != self.device_given.as_ref());
+        let ready_note = self.ready_note(plans.last().map(|(_, n)| n), dry);
         let mut flight = Flight {
             steps: steps.into(),
             total,
@@ -1157,11 +1181,12 @@ impl Reloader {
             } else {
                 modulator_lines(held.as_ref(), last_device.as_ref())
             },
-            notes: Vec::new(),
+            notes: ready_note.clone().into_iter().collect(),
             supervisor: replace.then_some(final_device),
             supervisor_made: None,
         };
         if dry {
+            r.notes.extend(ready_note);
             r.result = Outcome::Planned;
             r.steps = (0, total);
             r.actions = flight.pending();
@@ -1910,12 +1935,20 @@ impl Reloader {
         let mut applied = Vec::new();
         if (p.inputs
             || p.gates
+            || p.ready_workers.is_some()
             || !made.is_empty()
             || !pass.is_empty()
             || p.programs.iter().any(|c| c.gates))
             && let Some(i) = &self.targets.inputs
         {
             let mut set = i.lock().unwrap_or_else(|e| e.into_inner());
+            // (the inputs this starts take their decoders' workers when the hub has taken
+            // the programs in: `ready::CardGate::hold_for_hub`)
+            if !made.is_empty()
+                && let Some(r) = set.ready()
+            {
+                r.gate().hold_for_hub();
+            }
             for x in &made {
                 set.add_ends(x.ends.clone());
             }
@@ -2069,6 +2102,11 @@ impl Reloader {
         }
         if hub_part {
             self.hub_sent += 1;
+            if let Some(i) = &self.targets.inputs
+                && let Some(r) = i.lock().unwrap_or_else(|e| e.into_inner()).ready()
+            {
+                r.gate().hub_sent(self.hub_sent, &self.hub_progress);
+            }
             let msg = crate::video::HubReload {
                 seq: self.hub_sent,
                 progress: self.hub_progress.clone(),

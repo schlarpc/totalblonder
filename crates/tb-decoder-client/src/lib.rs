@@ -79,7 +79,7 @@ use tb_sandbox::{Confinement, Layer};
 pub use frames::{AudioFrame, Decoded, DeviceFrame, Place, Surface, VideoFrame};
 /// The protocol crate: specs, exit classes, limits and policies used in this API.
 pub use tb_decoder_proto as proto;
-pub use warm::{AlwaysFree, CHECK_MS, Discard, MAX_READY, ReadyStats, RefillGate};
+pub use warm::{AlwaysFree, CHECK_MS, Discard, MAX_READY, ReadyStats, RefillGate, TRICKLE_MS};
 
 /// A sandbox that may be less than whole: **tests and development only**.
 #[derive(Debug, Clone)]
@@ -184,6 +184,12 @@ pub struct PoolConfig {
     /// Inputs a worker serves ([`Group`]). 1 (the default): a worker of its own for each
     /// decoder. More: decoders share workers, this many to a process.
     pub shared: u8,
+    /// Milliseconds between two ready workers handed out ([`DecoderPool::set_ready_workers`];
+    /// 0, the default: none). A worker's first calls after it has its input (its decoder's
+    /// making) are calls of the driver that the driver makes one at a time for the whole
+    /// machine: with a gap, sixteen inputs that come together do not hold the driver for
+    /// half a second.
+    pub ready_gap_ms: u64,
     /// Test modes of the worker.
     #[doc(hidden)]
     pub fault: Fault,
@@ -225,6 +231,7 @@ impl PoolConfig {
             threads: 1,
             hw: HwDecode::Off,
             shared: 1,
+            ready_gap_ms: 0,
             fault: Fault::None,
         }
     }
@@ -360,6 +367,17 @@ impl DecoderPool {
     pub fn set_ready_workers(&self, wanted: usize) {
         self.warm
             .set_wanted(if self.cfg.shared > 1 { 0 } else { wanted });
+    }
+
+    /// Makes `target` workers ready now, `at_once` at a time, and returns when they are (how
+    /// many). For a caller that is not on air yet and is about to make `target` less
+    /// [`DecoderPool::set_ready_workers`] decoders: no gate is asked, each of those decoders
+    /// finds a worker, and the pool is full afterwards. 0 where decoders share workers.
+    pub fn fill_ready(&self, target: usize, at_once: usize) -> usize {
+        if self.cfg.shared > 1 {
+            return 0;
+        }
+        self.warm.prefill(target.min(4 * MAX_READY), at_once)
     }
 
     /// The gate asked before a worker made ahead opens its hardware device. Without one a
@@ -1169,6 +1187,11 @@ pub struct Decoder {
     group: Option<Arc<Group>>,
     /// The pool's workers made ahead: a worker of the decoder's own is taken from them.
     warm: Arc<warm::Warm>,
+    /// Since when this decoder waits for the pool's next worker ([`TRICKLE_MS`] at most).
+    trickle_from: Option<Millis>,
+    /// A ready worker was found unfit for this start: it does not wait for another (ready
+    /// workers whose devices do not answer are not waited for one after the other).
+    unfit: bool,
     name: String,
     epoch: Instant,
     sup: Supervisor,
@@ -1258,6 +1281,8 @@ impl Decoder {
             in_gate: false,
             group,
             warm,
+            trickle_from: None,
+            unfit: false,
             video_spec: None,
             audio_spec: None,
             out: VecDeque::new(),
@@ -1685,13 +1710,32 @@ impl Decoder {
                 // A worker made ahead, if the pool has one: it is ready now, and nothing is
                 // started. Else a worker is started, through the gate (no place in it:
                 // asked again at the next poll).
-                if !self.in_gate
+                let waited = now.saturating_sub(*self.trickle_from.get_or_insert(now));
+                if !self.in_gate && self.group.is_none() && waited < TRICKLE_MS && self.warm.held()
+                {
+                    // the pool holds the starts, or has just handed a worker out: at a
+                    // next poll
+                } else if !self.in_gate
                     && let Some(run) = self.adopt(now)
                 {
+                    self.trickle_from = None;
+                    self.unfit = false;
                     self.begin(run, now);
                     self.ready(now);
+                } else if !self.in_gate
+                    && self.group.is_none()
+                    && !self.unfit
+                    && self.warm.trickling()
+                    && waited < TRICKLE_MS
+                {
+                    // the pool's next worker is on its way: taken at a next poll
                 } else if self.in_gate || self.gate.try_enter() {
+                    self.trickle_from = None;
+                    self.unfit = false;
                     self.in_gate = true;
+                    if self.group.is_none() {
+                        self.warm.found_none();
+                    }
                     self.start(now);
                     if self.run.is_none() {
                         self.leave_gate();
@@ -1781,6 +1825,7 @@ impl Decoder {
             if let Err(why) = warm::check(&mut r) {
                 tracing::warn!(decoder = %self.name, worker = %r.name, ?why, waited_s = r.since.elapsed().as_secs(), "a ready worker is not fit for an input: discarded");
                 self.warm.discarded(why);
+                self.unfit = true;
                 // (dropped here: killed and reaped)
                 continue;
             }

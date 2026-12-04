@@ -216,6 +216,76 @@ impl RefillGate for Gate {
     }
 }
 
+/// A gate that holds the starts while its flag is set.
+struct Hold(AtomicBool);
+
+impl RefillGate for Hold {
+    fn wait(&self, stop: &AtomicBool) -> bool {
+        !stop.load(Ordering::Acquire)
+    }
+    fn hold_starts(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// While the pool's gate holds the starts no decoder takes a ready worker or starts one
+/// (the caller is at its own calls of the driver); when it lets go they take theirs, one
+/// after the other with the pool's gap between two, each ready at once when its turn comes.
+#[test]
+fn the_gate_holds_the_starts_and_handouts_keep_their_gap() {
+    let mut c = config();
+    c.ready_gap_ms = 150;
+    let p = DecoderPool::new(c).unwrap();
+    let gate = Arc::new(Hold(AtomicBool::new(true)));
+    p.set_refill_gate(gate.clone());
+    p.set_ready_workers(3);
+    until(&p, "the pool did not fill", |s| s.ready == 3);
+    let pids = p.ready_pids();
+    let mut decs: Vec<_> = (0..3)
+        .map(|i| p.spawn(&format!("held{i}")).unwrap())
+        .collect();
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(400) {
+        for d in &mut decs {
+            let _ = d.poll(Some(Instant::now() + Duration::from_millis(5)));
+            assert!(
+                !d.is_ready(),
+                "a worker was taken while the starts were held"
+            );
+        }
+    }
+    let s = p.ready_stats();
+    assert_eq!((s.handed_out, s.found_none, s.ready), (0, 0, 3), "{s:?}");
+    gate.0.store(false, Ordering::Release);
+    let t = Instant::now();
+    let mut at = Vec::new();
+    while at.len() < 3 {
+        for d in &mut decs {
+            let _ = d.poll(Some(Instant::now() + Duration::from_millis(2)));
+        }
+        let ready = decs.iter().filter(|d| d.is_ready()).count();
+        while at.len() < ready {
+            at.push(t.elapsed());
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "{at:?}");
+    }
+    eprintln!("handed out at {at:?}");
+    assert!(at[0] < Duration::from_millis(100), "{at:?}");
+    assert!(
+        at[1] >= Duration::from_millis(150) && at[2] >= Duration::from_millis(300),
+        "{at:?}"
+    );
+    let mut taken: Vec<i32> = decs.iter().filter_map(|d| d.worker_pid()).collect();
+    taken.sort_unstable();
+    let mut pids = pids;
+    pids.sort_unstable();
+    assert_eq!(
+        taken, pids,
+        "the decoders have the three workers that waited"
+    );
+    assert_eq!(p.ready_stats().found_none, 0);
+}
+
 /// The pool makes no worker ready while its gate is shut, and says that it waits; a decoder
 /// that comes meanwhile starts its own worker; fewer workers wanted ends the wait, and lets
 /// the newest ready ones go; the workers end with their pool.
@@ -242,7 +312,9 @@ fn the_gate_holds_the_refill_and_the_pool_follows_its_number() {
     until(&p, "the pool did not fill", |s| s.ready == 3);
     let pids = p.ready_pids();
     p.set_ready_workers(1);
-    let s = until(&p, "the pool did not shrink", |s| s.ready == 1);
+    let s = until(&p, "the pool did not shrink", |s| {
+        s.ready == 1 && s.discarded_surplus == 2
+    });
     assert_eq!(s.discarded_surplus, 2, "{s:?}");
     assert_eq!(p.ready_pids(), [pids[0]]);
     drop(d);
@@ -251,6 +323,96 @@ fn the_gate_holds_the_refill_and_the_pool_follows_its_number() {
         pids.iter().all(|pid| !alive(*pid)),
         "a ready worker outlived its pool"
     );
+}
+
+/// A ready worker that ends while the pool's refill waits at its gate is seen then, not
+/// when the gate opens: the pool says one fewer and counts the death.
+#[test]
+fn a_death_is_seen_while_the_refill_waits() {
+    let p = DecoderPool::new(config()).unwrap();
+    let gate = Arc::new(Gate(AtomicBool::new(true)));
+    p.set_refill_gate(gate.clone());
+    p.set_ready_workers(3);
+    until(&p, "the pool did not fill", |s| s.ready == 3);
+    gate.0.store(false, Ordering::Release);
+    let d = p.spawn("first").unwrap();
+    assert!(d.is_ready());
+    until(&p, "the keeper does not wait", |s| s.waiting == 1);
+    let pids = p.ready_pids();
+    signal(pids[1], rustix::process::Signal::KILL);
+    let s = until(&p, "the death was not seen while the gate was shut", |s| {
+        s.discarded_died == 1 && s.ready == 1
+    });
+    assert_eq!((s.waiting, s.refills), (1, 3), "{s:?}");
+    assert_eq!(p.ready_pids(), [pids[0]]);
+    gate.0.store(true, Ordering::Release);
+    until(&p, "the pool did not refill", |s| s.ready == 3);
+}
+
+/// More decoders than ready workers, once the pool has been full: the first take what is
+/// ready and the others wait for the keeper's next worker, one after the other; none starts
+/// a worker of its own. With the gate shut the pool cannot make any, and the decoders that
+/// find none start their own at once.
+#[test]
+fn more_decoders_than_ready_workers_wait_for_the_next() {
+    let p = DecoderPool::new(config()).unwrap();
+    let gate = Arc::new(Gate(AtomicBool::new(true)));
+    p.set_refill_gate(gate.clone());
+    p.set_ready_workers(2);
+    until(&p, "the pool did not fill", |s| s.ready == 2);
+    let mut decs: Vec<_> = (0..5).map(|i| p.spawn(&format!("d{i}")).unwrap()).collect();
+    for d in &mut decs {
+        assert!(d.wait_ready(Duration::from_secs(10)), "no worker");
+    }
+    let s = until(&p, "no refill", |s| s.ready == 2);
+    assert_eq!((s.handed_out, s.found_none), (5, 0), "{s:?}");
+    // the gate shuts: the two that are ready are taken, the third decoder starts its own
+    gate.0.store(false, Ordering::Release);
+    let mut more: Vec<_> = (0..3).map(|i| p.spawn(&format!("m{i}")).unwrap()).collect();
+    for d in &mut more {
+        assert!(d.wait_ready(Duration::from_secs(10)), "no worker");
+    }
+    let s = p.ready_stats();
+    assert_eq!((s.handed_out, s.found_none, s.ready), (7, 1, 0), "{s:?}");
+}
+
+/// A pool filled before its first decoders come (a server that is not on air yet): a worker
+/// for each of them and those it keeps, made three at a time; each decoder has one at once,
+/// none is started, the pool is full afterwards without making another, and the workers
+/// live on after the fill (each lives with the thread that made it).
+#[test]
+fn a_pool_filled_ahead_has_a_worker_for_every_first_decoder() {
+    let p = DecoderPool::new(config()).unwrap();
+    assert_eq!(p.fill_ready(7, 3), 7);
+    p.set_ready_workers(2);
+    let pids = p.ready_pids();
+    assert_eq!(pids.len(), 7);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        pids.iter().all(|pid| alive(*pid)),
+        "a worker ended after the fill"
+    );
+    let decs: Vec<_> = (0..5)
+        .map(|i| {
+            let d = p.spawn(&format!("first{i}")).unwrap();
+            assert!(d.is_ready(), "decoder {i} has no worker");
+            d
+        })
+        .collect();
+    let s = p.ready_stats();
+    assert_eq!(
+        (
+            s.ready,
+            s.handed_out,
+            s.found_none,
+            s.refills,
+            s.discarded_surplus
+        ),
+        (2, 5, 0, 7, 0),
+        "{s:?}"
+    );
+    assert_eq!(p.ready_pids(), pids[5..]);
+    drop(decs);
 }
 
 /// A worker that crashes at once, again and again: with ready workers the decoder is

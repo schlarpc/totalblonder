@@ -173,15 +173,20 @@ impl HwDevice {
 
 impl HwDevice {
     /// Whether the device answers now, by a little work on it (not a decode): on CUDA 4 KiB
-    /// of the context's memory are allocated, set and freed; with VA-API one surface of 64
-    /// by 64 is made and destroyed. What a worker made ahead is asked when it is handed to
-    /// an input (`ToWorker::CardCheck`): its device was opened when it started, perhaps
-    /// hours ago.
+    /// of the context's memory are set (allocated the first time, which is the context's
+    /// first use, and kept); with VA-API one surface of 64 by 64 is made and destroyed. What
+    /// a worker made ahead is asked when it is ready, so that the first use is behind it,
+    /// and again when it is handed to an input (`ToWorker::CardCheck`): its device was
+    /// opened when it started, perhaps hours ago.
     pub fn answers(&self) -> bool {
+        /// The 4 KiB of the process's one CUDA context (0: not allocated yet).
+        static PROBE: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
         match self.kind {
             HwKind::Cuda => self.cuda_context().is_some_and(|ctx| {
-                // SAFETY: `ctx` is this device's context, alive as long as `self`.
-                unsafe { tb_device_gpu::cuda::context_answers(ctx) }.is_ok()
+                let mut mem = PROBE.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: `ctx` is this device's context, alive as long as `self`; the
+                // worker has one CUDA device, so `mem` is this context's.
+                unsafe { tb_device_gpu::cuda::context_answers(ctx, &mut mem) }.is_ok()
             }),
             HwKind::Vaapi => {
                 // SAFETY: `buf` is a live device reference; the frames context made on it is

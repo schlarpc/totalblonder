@@ -418,6 +418,8 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     });
     let (inputs_per_worker, l) = cx.or(&td.key("inputs_per_worker"), &t.inputs_per_worker, 1);
     within(&l, inputs_per_worker, 1..=32, "")?;
+    let (ready_workers, l) = cx.or(&td.key("ready_workers"), &t.ready_workers, 4);
+    within(&l, ready_workers, 0..=64, "")?;
     let spare_cpu_cores = match &t.spare_cpu_cores {
         Some(c) => within(
             &td.of("spare_cpu_cores", c),
@@ -928,6 +930,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         decode,
         card,
         inputs_per_worker,
+        ready_workers,
         spare_cpu_cores,
         input_clock_locked,
         control,

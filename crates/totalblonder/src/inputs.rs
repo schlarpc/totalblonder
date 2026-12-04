@@ -121,12 +121,24 @@ pub enum Backend {
     Synthetic(Arc<crate::time::VirtualClock>),
 }
 
+/// The decoder workers a plant keeps ready: `[tuning.decode] ready_workers`, and none where
+/// inputs share workers (a decoder joins a worker that runs: nothing is opened for it).
+pub fn ready_workers(plant: &Plant) -> usize {
+    if plant.inputs_per_worker > 1 {
+        0
+    } else {
+        usize::from(plant.ready_workers)
+    }
+}
+
 /// What real runners share.
 pub struct RealBackend {
     /// The decoder pool (made with the first runner).
     pub pool: Option<Arc<tb_decoder_client::DecoderPool>>,
     /// Its configuration.
     pub pool_config: tb_decoder_client::PoolConfig,
+    /// The workers the pool keeps ready ahead of the inputs (`crate::ready`).
+    pub ready: Arc<crate::ready::ReadyWorkers>,
     /// The decoder placement.
     pub admission: Arc<crate::decode::Admission>,
     /// The threads' crew.
@@ -392,6 +404,22 @@ impl InputSet {
     /// same and runs already goes on untouched. On an error nothing was changed.
     pub fn apply(&mut self, plant: &Plant) -> anyhow::Result<Vec<String>> {
         self.reap();
+        if let Backend::Real(rb) = &self.backend {
+            rb.ready.set_configured(ready_workers(plant));
+        }
+        // (told again when this call returns: the gate's rule counts the decoders)
+        let ready = self.ready().cloned();
+        let told = |me: &Self| {
+            if let Some(r) = &ready {
+                r.gate().set_inputs(me.runners.len());
+            }
+        };
+        let done = self.apply_inner(plant);
+        told(self);
+        done
+    }
+
+    fn apply_inner(&mut self, plant: &Plant) -> anyhow::Result<Vec<String>> {
         self.leap = Some(plant.leap);
         self.pass_plan = plant.passthrough.clone();
         // `[input] clock` (SPEC §13.4): every runner is made anew, its taps' mapper sessions
@@ -528,6 +556,14 @@ impl InputSet {
         matches!(self.backend, Backend::Synthetic(_))
     }
 
+    /// The workers the decoder pool keeps ready (none offline: no decoder there).
+    pub fn ready(&self) -> Option<&Arc<crate::ready::ReadyWorkers>> {
+        match &self.backend {
+            Backend::Real(rb) => Some(&rb.ready),
+            Backend::Synthetic(_) => None,
+        }
+    }
+
     /// Each runner's priority: its programs' highest importance.
     pub fn refresh_priorities(&self) {
         for r in self.runners.values() {
@@ -616,6 +652,7 @@ impl InputSet {
                             tb_decoder_client::DecoderPool::new(rb.pool_config.clone())
                                 .map_err(|e| anyhow::anyhow!("decoder pool: {e}"))?,
                         );
+                        rb.ready.attach(&p);
                         rb.pool = Some(p.clone());
                         p
                     }

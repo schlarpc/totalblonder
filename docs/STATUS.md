@@ -2510,7 +2510,8 @@ A plant of 64 with 28 programs fed by the six files of §1.6s (1080p, 1080i, 720
 does not run clean on this card without a reload (12 late ticks and 268 pictures given
 up in 60 s), so the proof at 64 uses 480i inputs for the sixteen.
 
-**What would end cause 2**, none of it built: no context made while the plant is on air.
+**What would end cause 2** (the workers made ahead are built since: §1.6x), none of it
+built at the time of these runs: no context made while the plant is on air.
 Workers made ahead and kept ready move the context's making to another time and do not
 end it (the plant is always on air); several inputs in one worker (`[video]
 inputs_per_worker`) make one context for all of them, and a crash then takes all of them
@@ -2642,6 +2643,191 @@ a trap that starts it again: 08:22:27 to 08:42:44, 08:54:28 to 09:11:03, 09:24:0
 09:47:22, 09:47:24 to 10:16:47, 10:16:47 to 10:24:46, 10:26:50 to 10:45:43 and 10:50:04
 to 10:58:24 UTC on 2026-12-04, about 2 h 15 min in all. Disk: 16.7 GB free at the end,
 14.9 GB at the least.
+
+### 1.6x Decoder workers made ahead (2026-12-04) **[built; the refill measured at 0 late ticks on the plant's card; a reload that adds programs and the restarts are not at 0 in every run, and what is left there is not a worker's start]**
+
+The second cause of §1.6v, built as SPEC §13.4 "Decoder workers made ahead" says: the
+decoder pool keeps `[tuning.decode] ready_workers` workers with their device open, an
+input that needs a worker takes one, and one thread refills the pool while the rule
+below holds. Everything here was run on nixark (RTX 2000 Ada, CUDA) with production
+stopped, carriers to files, or on bagel (RX 7900 XTX, VA-API) where it says so.
+
+**Which call it is** (`tb-m2venc ctxtime`: a context's start step by step beside a
+running server, and a ping of the card from a third context). Beside 28 programs fed by
+inputs, twelve starts: `cuInit` 15 ms, `cuCtxCreate` 260 to 295 ms, `cuMemAlloc` 1 ms,
+`cuvidGetDecoderCaps` 12 ms, `cuvidCreateDecoder` 26 ms (52 at the most),
+`cuvidDestroyDecoder` 11 ms, `cuCtxDestroy` 95 ms. Ticks over 9 ms: only during
+`cuCtxCreate`, in each of the twelve starts one tick whose plans waited 12 to 26 ms,
+ending 23 to 32 ms before the call returned. The pings: on an idle card none was late in
+28 starts, of either kind. Beside the loaded server the pings that set memory (the copy
+engine) were not late; the pings that run a kernel that does nothing (the compute
+engine) took 2 to 6.5 ms each for about 25 ms, from 218 to 245 ms after `cuCtxCreate`
+began to 27 to 35 ms before it returned. So the card's compute engine is shared with the
+new context in slices for those 25 ms; a tick makes several round trips to the card and
+loses a slice at each.
+
+**What a start adds to a tick**, eight context starts beside each plant, the longest
+tick (from its wake) in each start, in ms; L is a late tick:
+
+| Plant | Period | Usual tick (longest) | Decoders | Longest tick in each of eight starts |
+|---|---|---|---|---|
+| 12 fed, with 720p60 | 16.68 | 3.4 (4.0) | 12 | 3.9, 8.5, 4.1, 10.1, 3.8, 11.9, 14.1, 14.0 |
+| 12 fed and sixteen 480i fed | 16.68 | 3.7 (11.7) | 28 | 21.1 L, 22.3 L, 17.1 L, 24.5 L, 23.8 L, 25.3 L, 22.6 L, 19.8 L |
+| 28 fed | 16.68 | 5.4 (9.1) | 28 | 25.1 L, 23.3 L, 15.2 L, 27.5 L, 23.7 L, 25.9 L, 16.0 L, 24.1 L |
+| 28 fed and 36 at the slate | 16.68 | 6.7 (9.2) | 28 | 25.7 L, 28.0 L, 18.4 L, 20.1 L, 25.1 L, 22.8 L, 25.8 L, 25.2 L |
+| 12 fed, no 59.94 Hz program | 33.37 | 3.6 (4.5) | 12 | 3.8, 3.9, 4.0, 3.9, 3.9, 10.7, 4.8, 4.0 |
+| 28 fed, no 59.94 Hz program | 33.37 | 7.0 (9.7) | 28 | 20.6, 12.2, 17.0, 11.9, 29.7 L, 10.0, 18.9, 30.0 L |
+| 28 fed and 36 at the slate, none at 59.94 Hz | 33.37 | 9.6 (11.8) | 28 | 23.2, 10.7, 33.8 L, 29.6 L, 23.9, 25.2, 23.1, 21.5 |
+
+What is added follows the number of decoders on the card (about 0.9 ms each), not the
+tick's own length or its programs, up to the 25 ms. The rule built from it (SPEC §13.4,
+3): a worker opens its device only while every tick of the last four seconds would have
+met its deadline with `min(25 ms, 2 ms + 1 ms for each input)` more and 5 % of the
+period to spare. On this card that is: with a 59.94 Hz program, up to about nine inputs;
+without one, up to about twenty. Beyond that the pool is not refilled on air, and says so.
+
+Other times measured for the design: a new context's first use takes the driver about
+90 ms (done when the worker is made ready, not when it is handed out); a hand-out with
+its check takes 3.4 to 3.6 ms on CUDA and 0.3 to 0.8 ms with VA-API; sixteen workers
+handed out in the same moment as the hub's extent calls made those take 110 and 250 ms
+where they take 2 (hence the hold until the hub has taken the programs in, and 100 ms
+between two hand-outs).
+
+**The runs** (the harness of §1.6v: twelve programs fed by six files, 40 s, then 60 s
+counted; the tree is this section's on 5f9a7d06; controls in the same session).
+"Given up" and "repeated" are the pictures of the programs that were there before.
+
+| Run | Pool | Late ticks in the 60 s | Given up, repeated | The workers |
+|---|---|---|---|---|
+| Control: the 12 fed | 16 | 0 | 0, 0 | |
+| Sixteen 480i programs with inputs added to the 12 by reload (§1.6v had 4, 15 and 5, and 18 and 16 on the regions' tree) | 16 | **0** | **0, 0** | 16 took a ready worker, none was started |
+| The reload of §1.6s: sixteen programs with inputs added (20 and 43 in §1.6v on the regions' tree; 16 and 11 in §1.6w) | 16 | **1** | **0, 0** | 16 took a ready worker, none was started |
+| Three workers killed at once every 6 s, five runs (27 kills a run, 24 of them in the 60 s) | 32 | **0, 1, 0, 0, 0** | 0 in four runs; 8, 13 in the one | every restart took a ready worker (24 a run), none was started; the refill waited |
+| The same with `ready_workers = 0`, two runs in the same session | 0 | 0, 0 | 0, 0 and 1, 1 | every restart started a worker |
+| Control: 64 programs (12 fed, 36 at the slate, sixteen 480i fed) | 16 | 0 | 0, 0 | |
+| 48 of them, the sixteen with inputs added by reload (33 late and 579 given up in §1.6v; 31 and 398 on the regions' tree) | 16 | **4** | 52, 70 | 16 took a ready worker, none was started |
+| Control: 12 fed, none at 59.94 Hz | 4 | 0 | 0, 0 | |
+| **The refill:** that plant, three workers killed at once every 6 s (20 restarts in the 60 s) | 4 | **0** | **0, 0** | 20 took a ready worker, **20 were made on air**, none was started; the pool was full at the end |
+| The pool too small: the 12 fed with 720p60, three killed at once every 6 s (22 restarts) | 4 | 0 | 0, 0 | 4 took a ready worker, 18 were started; the refill waited and said so |
+
+- *The reload of §1.6s, the one late tick:* at the moment of the reload, while the memory
+  thread locked the new extent's host slab (24 ms; the tick's preparation took 9.5 ms).
+  The sixteen inputs took their workers 7.8 to 9.3 s later, 100 ms apart, with no late tick.
+- *48 to 64, the four late ticks:* four ticks in a row 43 s after the reload and 35 s
+  after the last worker was taken (the tick woke 6.7 and 16 ms late, its encode step took
+  16 ms); all the pictures given up are of that second (the overload line counts 63). No
+  line of the log says what it was: no worker, no extent, no region. No tick was late
+  while the programs were added and the sixteen workers taken. The control of 64 had 0
+  late ticks in this session, 6 in the session before and 2 in §1.6v.
+- *The kills.* With twelve decoders on the card a context's start adds up to 11 ms to a
+  tick of 4 ms, which the deadline of 14.2 ms mostly holds: so the runs without the pool
+  were clean too in this session, and these runs do not show the pool's effect; the
+  calibration above and the refill run do. §1.6w's numbers for this harness on the tree
+  before: 7 late ticks and 23 pictures given up in five runs (base: 3 and 15). The one
+  late tick here came 4.5 s after a kill, with no worker starting and no context being
+  made: the hub's scene step waited 16 ms for the card; not attributed. A killed
+  program's first pictures go through host memory after its restart ("the device region
+  has no room for one slot", 24 times a run: its old region is not free yet).
+- *The first kill run of the session* was of the tree before this section's last change,
+  and its script also killed ready workers (11 of 27 kills): 0 late ticks, 6 given up, 7
+  repeated. It showed that the keeper did not look for the exits of the waiting workers
+  while its refill waited for the rule (the gauge said 15 ready with some of them dead;
+  none was handed out: the check discarded the one that was tried). Fixed, with its test;
+  the five runs above are of the fixed tree with a script that kills workers in use only.
+- *The pool too small* had 6 late ticks and 31 pictures given up in the session before
+  (26 workers started): what a start costs at twelve decoders is near the deadline.
+- *The carriers* were captured from the server's start, and their start is not clean on
+  this tree, with the pool and without it: continuity errors and PCR findings in the
+  first five seconds, and 16 to 40 late ticks there (21, 21, 23, 40 and 0 with the pool
+  of 32; 25 and 16 without a pool; 3 in the control with 16). Beyond the start and the
+  killed programs' own switches the captures of the reload runs have one finding: a
+  continuity error on a table PID (0x1D7B) of one carrier in the reload of sixteen 480i
+  programs; not looked into. A start with a pool takes longer before it is on air: 4 s
+  for 28 workers, 7 s for 44.
+- *The session before* (the tree before the rebase onto 5f9a7d06, the pool filled on air
+  in a start's first seconds instead of before it): the refill run 0 late ticks, 0 given
+  up, 19 made on air in 22 restarts, S1 to S3 0 on the carriers; the reload of §1.6s 12
+  late ticks, all behind one extent lock of 228 ms; 48 to 64: 6 late ticks behind a lock
+  of 135 ms, 1 picture given up; the kills 1 late tick, 8 given up.
+
+**What a ready worker holds, and staleness.** On the NVIDIA card: 88 MiB as `nvidia-smi`
+lists it, 93 MiB of the card's free memory (two workers: 186 MiB), no decoder session;
+host memory 99.5 MiB resident (89.5 MiB its own share) and 5 MiB for its namespace's
+init; five threads; six descriptors in the server (92 for sixteen on bagel). With VA-API
+on bagel: nothing of the card as HIP reports it. Power of the NVIDIA card: 3.6 to 4.0 W
+with nothing on it, 12.6 and 12.7 W in the ten seconds after two and three contexts were
+made, 3.5 W half a minute later with them idle.
+
+- *An hour idle.* nixark: a ready worker that had waited 3,700 s was checked and taken
+  in 3.4 ms and decoded 60 of 60 pictures on the card, equal to the software decode
+  (`nvdec_a_worker_made_ahead_decodes_on_the_card_after_it_idled`, `TB_READY_IDLE_S=3700`);
+  after 120 s: 7.8 ms. bagel: after 3,700 s taken in 0.8 ms, 60 of 60 on the card and
+  equal (`vaapi_a_worker_made_ahead_decodes_on_the_card_after_it_idled`).
+- *Died while idle.* Seen by its pidfd within a second, also while the refill waits, and
+  never handed out (`a_ready_worker_that_died_is_never_handed_out`,
+  `a_death_is_seen_while_the_refill_waits`). On the plant: see the first kill run above.
+- *Lost device.* No way was found to make the driver lose one context without a reset of
+  the card, which the rules of the machine forbid. Tested with a fault injected in the
+  worker (`Fault::CardLost`, `a_ready_worker_whose_device_is_lost_is_discarded`); a
+  worker that does not answer: `a_ready_worker_that_does_not_answer_is_discarded` (250 ms).
+- *Settings changed.* The pool is made from the settings at start; the keys that shape a
+  worker need a restart, which makes the pool anew. `ready_workers` itself changes in
+  place (`the_ready_workers_change_in_place`, `a_reload_s_input_takes_a_worker_made_ahead`).
+- *A maximum age:* none; nothing measured asks for one.
+
+**Tests.** Added: `tb-avworker` `ready` (twelve: taken at once and refilled; the same
+pictures as a worker started for its input; a dead one; a death seen while the refill
+waits; a lost device; one that does not answer; the gate holds the starts and hand-outs
+keep their gap; the gate holds the refill and the pool follows its number; more decoders
+than workers wait for the next; a pool filled ahead; a crash loop takes ready workers no
+faster than restarts; the strict sandbox's thirteen layers on a worker made ahead), `gpu`
+`nvdec_` and `vaapi_a_worker_made_ahead_decodes_on_the_card_after_it_idled`, the server's
+`ready` (two), `reload::plan` `the_ready_workers_change_in_place`, `reload_beside`
+`a_reload_s_input_takes_a_worker_made_ahead`. On the final tree, nixark (the Nix test
+apps, CUDA): `confine` 13 of 13, the workers' fault tests 11 of 11 and 6 of 6, `ready`
+12 of 12, the NVDEC tests 7 of 7 and the made-ahead decode and the cold decode five
+times each, all equal, the reload tests 23 of 24 (the one fails by design), the server's
+pool test 1 of 1. bagel (HIP, VA-API): `tb-sandbox` 12 and 13 of 13, `tb-decoder-proto`
+53, `tb-avworker` 5 unit, faults 11 of 11, `ready` 12 of 12, decode and convert 10, the
+VA-API tests 6 of 6, `tb-encworker` 23 with faults 6 of 6, `tb-m2venc` 6 unit, the
+server's 281 unit tests, reload 23 of 24 (by design), `reload_beside` 6 of 6 (the modulator's test failed on this work until its last change: a series of the pool had a label with "device_" in it, which that test takes for the modulator's; renamed `lost_device`, the one change nixark did not run). Once,
+in a rehearsal beside a server that was starting 28 inputs, the NVDEC made-ahead test
+found one picture of sixty different from the software decode ("picture 14: luma
+differs"); not seen again in 18 runs of it.
+
+**Not done, and what is left.**
+
+- *A reload that adds programs is not at 0 late ticks.* What is left is not a worker: the
+  hub's tick waits while the memory thread locks a new extent's host slab
+  (`crates/totalblonder/src/memory.rs`, the lock at "extent made", lines 456 to 481;
+  `crates/tb-device-gpu/src/lib.rs` `HostRange::populate`, line 324: `MADV_HUGEPAGE` and
+  `MADV_POPULATE_WRITE`, then the driver's registration). It took 24 and 30 ms in the
+  final run and 68, 135, 228 and 288 ms in earlier ones, with 2.6 GB of the host's 32
+  free and 216,958 compaction stalls counted by the kernel. It is there without the pool
+  too (20 late ticks without, one lock of 68 ms among them, against 16 with, all behind
+  one lock of 288 ms, in one A/B). Not fixed here: it is the regions' and extents' code.
+- *The refill is not free on a large plant with a 59.94 Hz program,* so there the pool
+  is what the start made, less what was taken, until a restart or until the plant is
+  smaller. The server says so; the size of the pool is the operator's answer.
+- *The pool does not see the end of a worker in use sooner than its decoder does,* so
+  the window of §1.6w (a region's free that begins within a tenth of a second of a
+  kill) is not closed by it.
+- *VA-API:* what opening a device costs the ticks on bagel was not measured (bagel does
+  not carry twelve fed programs cleanly by itself, §1.6v); the pool, the check and the
+  hour's idle are tested there.
+- *The H.264 encoder workers* have no pool (§1.6v: their starts made no tick late).
+- *Not run:* the gate of an hour (`tools/scale/gate.sh`); any run on the modulator's
+  carriers; the Verus flake check (no verified crate is changed: the ready contexts are
+  counted in the hub's `ours`, no holder kind was added).
+
+**Production on nixark** was off, each time inside one script under the card's lock with
+a trap that starts it again, on 2026-12-04 UTC: 08:16:11 to 08:16:21, 08:17:10 to
+08:19:10, 08:21:25 to 08:22:26, 08:42:46 to 08:44:27, 08:45:17 to 08:47:17, 08:48:41 to
+08:49:51, 08:50:11 to 08:52:11, 09:11:05 to 09:23:59, 10:24:51 to 10:26:48, 10:45:44 to
+10:50:02, 10:58:25 to 11:22:15, 11:28:59 to 11:30:19, 11:30:21 to 11:31:40, 12:00:48 to
+12:27:05 and 12:36:22 to 12:59:11, about 1 h 45 min in all; active and ticking after
+each. The hour's idle test ran beside production (two idle contexts, 186 MiB of the
+card). Disk: 18 GB free at the end, 15 GB at the least.
 
 ### 1.7 The modulator
 

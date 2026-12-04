@@ -269,6 +269,102 @@ fn nvdec_small_region_gets_fewer_slots() {
 
 /// The clip as access units, and its software decode (planar 4:2:0, picture after picture).
 /// Made once for the process: the tests run in parallel and share the files.
+#[test]
+#[ignore = "needs the NVIDIA card and driver"]
+fn nvdec_a_worker_made_ahead_decodes_on_the_card_after_it_idled() {
+    need_nvidia();
+    a_worker_made_ahead_decodes_on_the_card_after_it_idled(&mut Card::cuda());
+}
+
+#[test]
+#[ignore = "needs an AMD card, its DRM render node, Mesa's VA driver and HIP"]
+fn vaapi_a_worker_made_ahead_decodes_on_the_card_after_it_idled() {
+    need_render_node();
+    a_worker_made_ahead_decodes_on_the_card_after_it_idled(&mut Card::hip());
+}
+
+/// A worker made ahead (SPEC §13.4, "Decoder workers made ahead") waits with its device
+/// open and nothing to do, for `TB_READY_IDLE_S` seconds (2 without it; an hour and more in
+/// the runs STATUS §1.6x names), is then asked whether its device answers and handed an
+/// input: every picture of the clip is decoded on the card and stays there, and equals the
+/// software decode. Nothing was started for the input: its worker is the one that waited.
+/// While it waits its card memory is printed (CUDA: what the driver says is in use, with
+/// the pool's two workers and without).
+fn a_worker_made_ahead_decodes_on_the_card_after_it_idled(card: &mut Card) {
+    let idle = std::env::var("TB_READY_IDLE_S")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(2);
+    let (aus, want) = clip();
+    let mut cfg = config_for(card.hw());
+    cfg.device_slots = 16;
+    // (a worker that idles is not a worker that stalls: nothing of its watchdog runs)
+    let before = card.used();
+    let pool = DecoderPool::new(cfg).unwrap();
+    pool.set_ready_workers(2);
+    let end = Instant::now() + Duration::from_secs(30);
+    while pool.ready_stats().ready < 2 {
+        assert!(Instant::now() < end, "the pool did not fill");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pids = pool.ready_pids();
+    if let (Some(b), Some(a)) = (before, card.used()) {
+        eprintln!(
+            "two ready workers hold {} MiB of the card ({} MiB each)",
+            a.saturating_sub(b) >> 20,
+            a.saturating_sub(b) >> 21
+        );
+    }
+    eprintln!("idling for {idle} s");
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(idle) {
+        std::thread::sleep(Duration::from_secs(1).min(Duration::from_secs(idle)));
+        assert_eq!(
+            pool.ready_pids(),
+            pids,
+            "a ready worker ended while it idled"
+        );
+    }
+    let region = match card {
+        Card::Cuda { region, .. } => Some(*region),
+        Card::Hip { .. } => None,
+    };
+    let t = Instant::now();
+    let mut dec = pool.spawn_on("after-idling", region).unwrap();
+    eprintln!(
+        "handed out in {:?} after {:?} of waiting",
+        t.elapsed(),
+        began.elapsed()
+    );
+    assert!(dec.is_ready(), "the worker made ahead was not taken");
+    assert_eq!(dec.worker_pid(), Some(pids[0]));
+    let s = pool.ready_stats();
+    assert_eq!(
+        (
+            s.handed_out,
+            s.discarded_died + s.discarded_no_answer + s.discarded_device_lost
+        ),
+        (1, 0),
+        "{s:?}"
+    );
+    let mut n = 0usize;
+    let mut on = |f: Decoded| {
+        let Decoded::DeviceVideo(d) = f else {
+            panic!("picture {n} came through host memory")
+        };
+        card.check(&d, n, &want);
+        n += 1;
+    };
+    send_paced(&mut dec, session(&aus, 0..aus.len(), true), &mut on);
+    drain(&mut dec, &mut on, Duration::from_secs(60));
+    assert_eq!(n, aus.len());
+    let stats = dec.stats();
+    assert_eq!(stats.device_frames, aus.len() as u64);
+    assert_eq!((stats.violations, stats.pools_denied), (0, 0));
+    assert_eq!(stats.supervisor.crash, 0);
+    dec.shutdown(Duration::from_secs(2));
+}
+
 fn clip() -> (Vec<Vec<u8>>, Vec<u8>) {
     static CLIP: std::sync::OnceLock<(Vec<Vec<u8>>, Vec<u8>)> = std::sync::OnceLock::new();
     CLIP.get_or_init(make_clip).clone()
@@ -484,6 +580,14 @@ impl Card {
         assert!(d.wait_ready(Duration::from_secs(20)), "worker not ready");
         eprintln!("confinement: {}", d.confinement().unwrap());
         d
+    }
+
+    /// The card's memory in use, bytes, as its runtime says.
+    fn used(&mut self) -> Option<u64> {
+        match self {
+            Self::Cuda { dev, .. } => dev.mem_info().map(|(free, total)| total - free),
+            Self::Hip { dev, .. } => dev.mem_info().map(|(free, total)| total - free),
+        }
     }
 
     /// Surfaces imported so far (HIP).

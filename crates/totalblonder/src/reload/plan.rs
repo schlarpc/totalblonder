@@ -167,6 +167,9 @@ pub struct Plan {
     /// `[input] clock` changes: every input is started again with mapper sessions that
     /// follow or lock to the producer's clock (`crate::inputs`).
     pub clock: bool,
+    /// `[tuning.decode] ready_workers`, when it changes: the decoder pool keeps that many
+    /// workers ready from now (`crate::ready`); no input is touched.
+    pub ready_workers: Option<u8>,
     /// The modulator supervisor's desired state, when it changes: the programs each stream
     /// carries (compared, never written), and the slots and the RF plan's `carriers_on` as the
     /// carriers added and taken off and `clear_slots` make them (written only in `apply` mode,
@@ -207,6 +210,7 @@ impl Plan {
             && self.tables.is_none()
             && !self.inputs
             && !self.gates
+            && self.ready_workers.is_none()
             && self.modulator.is_none()
             && self.program_table.is_none()
             && self.carriers_added.is_empty()
@@ -226,6 +230,12 @@ impl Plan {
             )),
             Some(None) => v.push("experiment: ended".to_owned()),
             None => {}
+        }
+        if let Some(n) = self.ready_workers {
+            v.push(format!(
+                "decoder workers kept ready ahead: {n} (more are made one at a time, when \
+                 the card has room; with fewer the newest go)"
+            ));
         }
         if let Some(ms) = self.output {
             v.push(format!(
@@ -890,6 +900,10 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         m.input_clock_locked = new.input_clock_locked;
         out.inputs = true;
         out.clock = true;
+    }
+    if old.ready_workers != new.ready_workers {
+        m.ready_workers = new.ready_workers;
+        out.ready_workers = Some(new.ready_workers);
     }
     if old.passthrough != new.passthrough {
         m.passthrough = new.passthrough.clone();
@@ -1948,6 +1962,45 @@ mod tests {
             let p = run(x, y).unwrap();
             assert!(p.inputs && p.clock && p.programs.is_empty(), "{p:?}");
         }
+    }
+
+    /// `[tuning.decode] ready_workers` changes in place: the plan carries the new number and
+    /// touches nothing else; the default is 4, and the other keys of the table still need a
+    /// restart.
+    #[test]
+    fn the_ready_workers_change_in_place() {
+        let a = crate::config::load(&base("", "")).unwrap();
+        assert_eq!(a.ready_workers, 4);
+        let with = |t: &str| format!("{}[tuning.decode]\n{t}\n", base("", ""));
+        let p = run(&base("", ""), &with("ready_workers = 9")).unwrap();
+        assert_eq!(p.ready_workers, Some(9));
+        assert!(!p.is_empty() && !p.inputs && p.programs.is_empty());
+        assert!(
+            p.describe()
+                .iter()
+                .any(|l| l.contains("decoder workers kept ready ahead: 9")),
+            "{:?}",
+            p.describe()
+        );
+        assert_eq!(
+            run(&with("ready_workers = 9"), &with("ready_workers = 0"))
+                .unwrap()
+                .ready_workers,
+            Some(0)
+        );
+        assert!(
+            run(&with("ready_workers = 9"), &with("ready_workers = 9"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(crate::config::load(&with("ready_workers = 65")).is_err());
+        assert!(
+            refused(&base("", ""), &with("inputs_per_worker = 2")).contains("inputs per worker")
+        );
+        assert_eq!(
+            crate::reload::keys::effect_of("tuning.decode.ready_workers"),
+            crate::reload::keys::Effect::InPlace
+        );
     }
 
     /// An experiment (its own file, GUIDE §13) starts, changes and ends with a reload; the

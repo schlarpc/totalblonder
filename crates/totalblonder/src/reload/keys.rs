@@ -231,6 +231,7 @@ pub const KEYS: &[KeyRule] = &[
     r("tuning.output.mux_lead_ms", TIME_BASE),
     r("tuning.output.start_preamble_ms", TIME_BASE),
     r("tuning.gpu.*", HARDWARE),
+    r("tuning.decode.ready_workers", InPlace),
     r("tuning.decode.*", DECODE),
     r("tuning.statmux.*", InPlace),
     r("tuning.overload.*", InPlace),

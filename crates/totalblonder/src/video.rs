@@ -1125,6 +1125,10 @@ pub struct HubStats {
     /// Where the statmux's series are: a carrier a reload adds gets its own, one it takes off
     /// loses them.
     pub statmux_group: Option<crate::control::SeriesGroup>,
+    /// The decoder workers made ahead (`crate::ready`): each tick's length is told to their
+    /// gate (a worker opens its device only while the ticks have room for what that costs
+    /// them), and the card's account counts what they hold and takes it back first.
+    pub ready: Option<Arc<crate::ready::ReadyWorkers>>,
 }
 
 impl HubStats {
@@ -3232,7 +3236,12 @@ pub fn run<D: SurfaceDevice>(
                 }
             }
             regions.reports(|i, kind, on_card, need, prio| l.report(i, kind, on_card, need, prio));
-            let ours = extents_bytes(&eng, &mem) + air.as_ref().map_or(regions_bytes, |a| a.held());
+            // (the workers made ahead hold a context each, and are the server's own until an
+            // input takes one: then the context is its decoder's, and measured with it)
+            let ready = timing.stats.ready.as_ref();
+            let ours = extents_bytes(&eng, &mem)
+                + air.as_ref().map_or(regions_bytes, |a| a.held())
+                + ready.map_or(0, |r| r.card_bytes());
             let not_ours = total.saturating_sub(free).saturating_sub(ours);
             // A session waits for an extent the driver has no room for: decoders leave the
             // card for it, the least important programs' first (SPEC §13.4), and nobody is
@@ -3243,7 +3252,11 @@ pub fn run<D: SurfaceDevice>(
                 Some(a) => a.hold_decoders(l, waited),
                 None => l.set_hold(waited),
             }
-            if m.starved() {
+            // The workers made ahead go first, before any input leaves the card: when a
+            // session's extent finds no room they are all given up, and the inputs are asked
+            // only if the card is still short at the next look.
+            let yielded = m.starved() && ready.is_some_and(|r| r.yield_card(wake, true));
+            if m.starved() && !yielded {
                 for i in l.evict(m.extent_bytes(), free) {
                     regions.allow(i, false);
                 }
@@ -3258,6 +3271,19 @@ pub fn run<D: SurfaceDevice>(
             }
             for i in let_on {
                 regions.allow(i, true);
+            }
+            // Nor is an input kept off the card for them: while one waits for room, they go
+            // one a second; once every input is on the card and the card has room for one
+            // more beside what is promised, they come back, one every thirty seconds.
+            if let Some(r) = ready
+                && !m.starved()
+            {
+                let (on, all) = l.counts();
+                if on < all {
+                    r.yield_card(wake, false);
+                } else {
+                    r.regain_card(wake, free, l.promised());
+                }
             }
             // The regions, after the decoders: who is not let on gives its region up, and
             // who needs one asks; what is granted is promised, and made by the memory thread.
@@ -4308,6 +4334,13 @@ pub fn run<D: SurfaceDevice>(
             let us = ended.duration_since(began).as_micros() as u64;
             timing.stats.ticks.inc();
             timing.stats.busy_us.add(us);
+            if let Some(r) = &timing.stats.ready {
+                // (from the thread's wake: the hub's own part before the encoder counts)
+                r.tick(
+                    ended.duration_since(woke).as_micros() as u64,
+                    work_period / 27,
+                );
+            }
             // What the overload governor counts as work that did not fit: the time from the
             // thread's wake to the tick's end beyond the tick's budget (a tick that ends
             // late only because the thread was woken late did not run over: no step of a

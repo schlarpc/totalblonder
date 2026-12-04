@@ -648,6 +648,25 @@ session again, the first of them the worker: killed with eight inputs decoding, 
 worker was ready again 0.27 s later, no program left its live input, and the hub was late
 for one tick. The workers' stderr is read by the group, not by a decoder.
 
+**Workers made ahead [built 2026-12-04].** A decoder pool keeps workers ready ahead of the
+inputs that will need them (`tb_decoder_client::warm`, `DecoderPool::set_ready_workers`;
+the server's `[tuning.decode] ready_workers`, `crate::ready`). A ready worker is as far
+along as a worker can be without knowing its input: the process made and confined (the same
+policy, every layer reported and checked), `Hello` read, `Configure` sent with its input
+ring, the hardware device open, the system-call filter on, `Ready` said. It is the same
+for every input and holds nothing of any. A decoder that needs a worker takes the oldest
+(`Decoder::adopt`), after its exit has been looked for and it has done a little work on
+its device (protocol 6: `CardCheck`, `CardChecked`); a worker that fails either is
+discarded and the next is tried, and with none the decoder starts a worker as before. A
+worker that has served a decoder is never given to another. One thread (the keeper) makes
+the workers, one at a time, and asks a gate before the message that makes a worker open
+its device (`RefillGate`; the server's is `ready::CardGate`, fed by the hub's ticks). The
+reason is again the card: while a process makes a CUDA context, the card's compute engine
+is shared with it for about 25 ms and the hub's tick ends later (SPEC §13.4, STATUS
+§1.6x). The process tree does not change: a ready worker is a child of the server, as a
+worker in use is, and the server reaps it. Not with shared workers (a decoder joins a
+worker that runs), and not for the H.264 encoder workers, which use no card.
+
 ## 6. Nix and breakbulk
 
 ### 6.1 Layout [decided]

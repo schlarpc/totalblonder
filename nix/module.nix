@@ -82,7 +82,11 @@ let
   ) (settings.carrier or [ ]);
   inputUsers = lib.length (lib.filter (p: p.live) programs) + lib.length (lib.filter (p: p.standby) programs);
   perWorker = settings.tuning.decode.inputs_per_worker or 1;
-  workers = (inputUsers + perWorker - 1) / perWorker;
+  # (the workers made ahead, [tuning.decode] ready_workers, wait beside those in use, and one
+  # more is being made; a reload changes the number without the unit, so there is room for
+  # sixteen at least: a reload to more than the unit has room for needs the unit restarted)
+  ready = if perWorker > 1 then 0 else lib.max 16 (settings.tuning.decode.ready_workers or 4);
+  workers = (inputUsers + perWorker - 1) / perWorker + ready + 1;
   workerTasks = if (settings.input.decode or "gpu") == "cpu" then 8 else 64;
   h264 = lib.length (lib.filter (p: p.codec == "h264") programs);
   tasksNeeded =

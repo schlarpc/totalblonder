@@ -759,6 +759,77 @@ fn decoders_at_start(plant: &Plant) -> usize {
     n
 }
 
+/// The decoder pool of a plant, made before the plant's time base is set, with its workers
+/// made ahead (SPEC §13.4, "Decoder workers made ahead").
+struct DecodersAhead {
+    pcfg: tb_decoder_client::PoolConfig,
+    ready: Arc<crate::ready::ReadyWorkers>,
+    pool: Option<Arc<tb_decoder_client::DecoderPool>>,
+}
+
+/// The decoder pool's settings for `plant`, and its workers made ahead: a worker for each
+/// of the `decoders` inputs the plant starts with and the `[tuning.decode] ready_workers`
+/// the pool keeps, made now, three at a time, while nothing is on air (a start takes a
+/// third of a second longer for every three). The plant's inputs then take a worker each
+/// when they start, no device is opened in the plant's first seconds on air, and the pool
+/// is full. Where the worker's program is not there (a plant without inputs may have
+/// none), or the pool cannot be made, the pool is made with the first input, as before.
+fn decoders_ahead(plant: &Plant, decoders: usize) -> anyhow::Result<DecodersAhead> {
+    // (the worker's path is looked up when the first input starts: a plant with none at
+    // start needs no worker until a reload gives it one)
+    let mut pcfg = tb_decoder_client::PoolConfig::new(if decoders > 0 {
+        worker_path()?
+    } else {
+        worker_path().unwrap_or_else(|_| PathBuf::from("tb-avworker"))
+    });
+    pcfg.hw = match plant.decode {
+        crate::config::DecodePlan::Host => tb_decoder_client::proto::wire::HwDecode::Off,
+        crate::config::DecodePlan::Device { hw } => hw,
+    };
+    pcfg.shared = plant.inputs_per_worker;
+    pcfg.ready_gap_ms = crate::ready::HANDOUT_GAP_MS;
+    // (two threads for a software decoder: a picture more of delay, and inputs of 1080 lines
+    // that one thread does not hold)
+    pcfg.threads = 2;
+    if plant.card.is_some() {
+        pcfg.device_slots = CARD_SLOTS;
+    }
+    tracing::info!(
+        "live video decoding: {:?}; pictures decoded on the card {}",
+        plant.decode,
+        if plant.card.is_some() {
+            "stay on it"
+        } else {
+            "come through host memory"
+        }
+    );
+    let ready = crate::ready::ReadyWorkers::new(crate::inputs::ready_workers(plant));
+    let pool = (ready.configured() > 0 && pcfg.worker.is_file())
+        .then(|| tb_decoder_client::DecoderPool::new(pcfg.clone()))
+        .and_then(|p| match p {
+            Ok(p) => Some(Arc::new(p)),
+            Err(e) => {
+                // (said again, as an error, by the first input that needs a decoder)
+                tracing::warn!("decoder pool: {e}: no worker is made ahead");
+                None
+            }
+        });
+    if let Some(p) = &pool {
+        let t = Instant::now();
+        let target = ready.configured() + decoders;
+        let made = p.fill_ready(target, tb_decoder_client::StartGate::MAX);
+        tracing::info!(
+            made,
+            of = target,
+            kept = ready.configured(),
+            ms = t.elapsed().as_millis() as u64,
+            "decoder workers made ahead, before the plant goes on air"
+        );
+        ready.attach(p);
+    }
+    Ok(DecodersAhead { pcfg, ready, pool })
+}
+
 /// The live inputs' set, real: the decoder placement and its series, the pool's settings and
 /// the card's link; its runners for `plant` started.
 #[allow(clippy::too_many_arguments, reason = "the inputs' whole context")]
@@ -771,7 +842,7 @@ fn start_live(
     (crew, stop): (&Crew, &Arc<AtomicBool>),
     reg: &mut Registry,
     ends: Vec<crate::inputs::ProgramEnds>,
-    link: &CardLink,
+    (link, ahead): (&CardLink, DecodersAhead),
 ) -> anyhow::Result<crate::inputs::InputSet> {
     let gauges = crate::decode::AdmissionGauges::default();
     for (level, g) in ["key_frames", "software", "card"]
@@ -795,44 +866,22 @@ fn start_live(
         Value::Reading(gauges.card_use.clone()),
     );
     let admission = crate::decode::Admission::new(plant.decode, gauges, plant.spare_cpu_cores);
-    // (the worker's path is looked up when the first input starts: a plant with none at
-    // start needs no worker until a reload gives it one)
-    let decoders = link.decoders;
-    let mut pcfg = tb_decoder_client::PoolConfig::new(if decoders > 0 {
-        worker_path()?
-    } else {
-        worker_path().unwrap_or_else(|_| PathBuf::from("tb-avworker"))
-    });
-    pcfg.hw = admission.hw();
-    pcfg.shared = plant.inputs_per_worker;
-    // (two threads for a software decoder: a picture more of delay, and inputs of 1080 lines
-    // that one thread does not hold)
-    pcfg.threads = 2;
-    if plant.card.is_some() {
-        pcfg.device_slots = CARD_SLOTS;
-    }
-    tracing::info!(
-        "live video decoding: {:?}; pictures decoded on the card {}",
-        plant.decode,
-        if plant.card.is_some() {
-            "stay on it"
-        } else {
-            "come through host memory"
-        }
-    );
+    let DecodersAhead { pcfg, ready, pool } = ahead;
+    ready.register(reg);
     let series = crate::control::SeriesGroup::default();
     reg.add_group(series.clone());
     let mut set = crate::inputs::InputSet::new(
         crate::inputs::Backend::Real(Box::new(crate::inputs::RealBackend {
-            pool: None,
+            pool,
             pool_config: pcfg,
+            ready,
             admission,
             crew: crew.clone(),
             epoch,
             feeds: feeds.clone(),
             card: Some((
                 link.regions.clone(),
-                (0..decoders)
+                (0..link.decoders)
                     .map(|_| crate::surface::RegionLease::default())
                     .collect(),
             )),
@@ -2804,6 +2853,8 @@ pub fn run_with(
                 (&crew, &stop),
             )?;
             let (kernels, timed) = kernel_choice(&plant, &video_start.card);
+            // (and the decoder workers, each with its device open)
+            let ahead = decoders_ahead(&plant, link.decoders)?;
             // The time base: the carriers' first datagrams go at the epoch (their tables and
             // PCR, SPEC §5.6), as soon as everything below is made (a few milliseconds).
             let epoch = Instant::now() + EPOCH_LEAD;
@@ -2878,7 +2929,7 @@ pub fn run_with(
                 (&crew, &stop),
                 &mut reg,
                 ends,
-                &link,
+                (&link, ahead),
             )?;
             let inputs = Arc::new(std::sync::Mutex::new(inputs));
             register_source_control(&plant, &live, &mut reg);
@@ -2902,6 +2953,11 @@ pub fn run_with(
             }
             let mut hub_stats = video::HubStats::default();
             hub_stats.register(&mut reg);
+            hub_stats.ready = inputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ready()
+                .cloned();
             if plant.statmux.is_some() {
                 let ids: Vec<crate::ids::CarrierId> = plant.carriers.iter().map(|c| c.id).collect();
                 hub_stats.register_statmux(&mut reg, &ids);

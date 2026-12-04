@@ -122,7 +122,8 @@ pub enum Fault {
     /// each outcome in a `Probe` message; with [`SeccompMode::Kill`], also try `socket(2)`
     /// once more after reporting (and die of it).
     Probe,
-    /// Answer every `CardCheck` as a worker whose device has been lost would: `ok` false.
+    /// Answer every `CardCheck` but the first as a worker whose device has been lost would:
+    /// `ok` false (the first is asked when the worker is made ready).
     CardLost,
 }
 

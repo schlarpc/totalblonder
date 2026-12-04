@@ -1342,3 +1342,119 @@ fn telemetry_moves_to_new_exporters() {
     );
     server.stop_and_check(&[]);
 }
+
+/// The value of series `name` (with its labels, if it has any) in the metrics at `addr`.
+fn series(addr: SocketAddr, name: &str) -> Option<u64> {
+    let (_, m) = http(addr, "GET", "/api/metrics").ok()?;
+    m.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+}
+
+/// SPEC §13.4, "Decoder workers made ahead": the server keeps `[tuning.decode]
+/// ready_workers` decoder workers ready; an input a reload starts takes one (nothing is
+/// started for it), a dry run says how many of the reload's inputs do, the number changes
+/// by a reload, and the series `decoder_ready_*` say what happened. The carriers are clean
+/// throughout.
+#[test]
+#[ignore = "a real-time server: run by hand, see the module documentation"]
+fn a_reload_s_input_takes_a_worker_made_ahead() {
+    let worker = Path::new(env!("CARGO_BIN_EXE_totalblonder")).with_file_name("tb-avworker");
+    if !worker.is_file() {
+        let why = format!("SKIPPED: no {} (build tb-avworker)", worker.display());
+        assert!(
+            std::env::var_os("TB_ALLOW_SKIP").is_some(),
+            "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+        );
+        eprintln!("SKIPPED, NOT A PASS: {why}");
+        return;
+    }
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let a = free_port();
+    // (an input with nothing to play: its decoder's worker is all this test looks at)
+    std::fs::write(dir.path().join("x.ts"), b"").unwrap();
+    let text = |ready: u8, fed: bool| {
+        let base = plant(
+            dir.path(),
+            &gpu,
+            &format!("[control]\nbind = \"{a}\"\n[tuning.decode]\nready_workers = {ready}\n"),
+        );
+        if fed {
+            format!(
+                "{}[[input.file]]\nid = \"x\"\npath = \"{}\"\n",
+                base.replacen("id = \"a\"\n", "id = \"a\"\nlive_input = \"x\"\n", 1),
+                dir.path().join("x.ts").display()
+            )
+        } else {
+            base
+        }
+    };
+    let server = Server::start(dir.path(), &gpu, &text(2, false), a);
+    assert!(
+        wait_for(Duration::from_secs(30), || series(
+            a,
+            "decoder_ready_workers"
+        ) == Some(2)),
+        "the pool did not fill:\n{}",
+        server.log_tail()
+    );
+    assert_eq!(series(a, "decoder_ready_workers_wanted"), Some(2));
+
+    // the dry run: what the pool has for this reload's input
+    std::fs::write(&server.config, text(2, true)).unwrap();
+    let r = server.ask(&["--dry-run"]);
+    assert!(
+        r.ok && r.text.contains(
+            "decoder workers ready ahead: 2 of 2 wanted; this reload starts 1 input: 1 takes \
+             a ready worker at once"
+        ),
+        "{}",
+        r.text
+    );
+    assert_eq!(series(a, "decoder_ready_handed_out_total"), Some(0));
+
+    // the reload: the input's decoder has a worker made ahead
+    let r = server.ask(&[]);
+    assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            series(a, "decoder_ready_handed_out_total") == Some(1)
+        }),
+        "no ready worker was taken:\n{}",
+        server.log_tail()
+    );
+    assert_eq!(series(a, "decoder_ready_found_none_total"), Some(0));
+    assert!(server.log().contains("worker ready (made ahead)"));
+    // the pool has two again, or says that its refill waits for the ticks to have room (on
+    // the reference kernels a tick has none)
+    assert!(
+        wait_for(Duration::from_secs(20), || {
+            series(a, "decoder_ready_workers") == Some(2)
+                || series(a, "decoder_ready_refill_waiting") == Some(1)
+        }),
+        "the pool neither refilled nor waits:\n{}",
+        server.log_tail()
+    );
+
+    // the number, by a reload: none kept
+    let r = server.reload(&text(0, true));
+    assert!(
+        r.ok && r.text.contains("decoder workers kept ready ahead: 0"),
+        "{}",
+        r.text
+    );
+    assert!(wait_for(Duration::from_secs(10), || {
+        series(a, "decoder_ready_workers") == Some(0)
+            && series(a, "decoder_ready_refill_waiting") == Some(0)
+    }));
+    assert_eq!(series(a, "decoder_ready_workers_wanted"), Some(0));
+    // and again
+    let r = server.reload(&text(1, true));
+    assert!(
+        r.ok && r.text.contains("decoder workers kept ready ahead: 1"),
+        "{}",
+        r.text
+    );
+    assert_eq!(series(a, "decoder_ready_workers_wanted"), Some(1));
+    server.stop_and_check(&[]);
+}

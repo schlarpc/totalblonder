@@ -512,8 +512,36 @@ with:
   saves about 90 MiB of card memory and 60 MiB of host memory for each input. But a worker
   that crashes or is killed then interrupts every input of its group, for the fraction of a
   second its restart takes.
+- `ready_workers` (4): how many decoder workers the server keeps ready ahead of the inputs
+  that will need them (0 to 64; 0: none). Starting a worker is the costly part: on an NVIDIA
+  card, while a worker opens its device the card serves the running programs late for
+  about 25 ms, which can make their pictures late. A ready worker has done that already. A
+  program with an input that a reload adds, and a decoder whose worker crashed, take a ready
+  worker and have it at once. Set it to the most inputs you add in one reload, and at least
+  to the workers that may fail together. Each ready worker holds about 90 MiB of an NVIDIA
+  card (none with VA-API) and about 95 MiB of host memory; if the card runs short of memory,
+  ready workers are given up before any input leaves the card. It changes by a reload. It
+  has no effect with `inputs_per_worker` above 1.
 - `spare_cpu_cores` (a quarter of the host's cores, 2 at least): the cores kept idle. An input
   moves to software decoding only while more cores than this are idle.
+
+**When the pool of ready workers is low.** The server makes ready workers one at a time, and
+only while the running programs have room for it: every tick of the last four seconds must
+have had time to spare for what a worker's start adds (2 ms and 1 ms for each input, 25 ms
+at most). A plant with a 59.94 Hz program (720p) has that room only with a few inputs; a
+plant without one has it up to about twenty inputs. A larger plant fills its pool at start
+and does not refill it while it is on air. You then see `decoder_ready_workers` below
+`decoder_ready_workers_wanted`, `decoder_ready_refill_waiting` at 1, and every 30 s the log
+line "decoder workers: the pool is low and its refill waits". Nothing is wrong on air. While
+the refill waits, an input that finds no ready worker starts one itself, as before there was
+a pool: that start can make a running program's picture late. (While the pool can refill, an
+input that finds none waits for the next ready worker instead, a third of a second for
+each.) `totalblonder --reload --dry-run` says how many
+of a reload's inputs take a ready worker now. To add more inputs than the pool holds
+without that cost, add them in several reloads, each no larger than
+`decoder_ready_workers`, or start the server again with a larger `ready_workers`: at a
+start the server makes a worker for every input and for the pool before it goes on air,
+which makes the start about a tenth of a second longer for each.
 
 ## 6. Audio
 

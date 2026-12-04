@@ -769,39 +769,47 @@ impl IpcImport {
     }
 }
 
-/// Whether the card answers in context `ctx`, by work done on it: 4 KiB of its memory are
-/// allocated, set and given back, and the set is waited for. For a context that has idled
-/// (a decoder worker made ahead, SPEC §13.4): a context the driver has lost fails one of
-/// the calls. About half a millisecond.
+/// Whether the card answers in context `ctx`, by work done on it: 4 KiB of the context's
+/// memory are set, and the set is waited for. For a context that has idled (a decoder worker
+/// made ahead, SPEC §13.4): a context the driver has lost fails one of the calls.
+///
+/// `mem` is the 4 KiB, kept by the caller for the context's life: 0 the first time, when
+/// they are allocated. That first time is the context's first use, which the driver takes
+/// long for (90 ms measured on an RTX 2000 Ada, in a call that the driver makes one at a
+/// time for the whole machine); every later time is the set alone, which asks nothing of
+/// the driver's kernel part.
 ///
 /// # Safety
-/// `ctx` is a CUDA context of this process, alive for the call.
-pub unsafe fn context_answers(ctx: *mut c_void) -> Result<(), String> {
+/// `ctx` is a CUDA context of this process, alive for the call; `mem` is 0 or what an
+/// earlier call for this context left in it.
+pub unsafe fn context_answers(ctx: *mut c_void, mem: &mut u64) -> Result<(), String> {
     let lib = Lib::load()?;
-    // SAFETY: `ctx` is a live context (the caller's contract); the out-pointers are to
-    // locals; the memory set is the allocation just made, of the size it was made with, on
-    // the context's default stream (null), which is waited for before it is freed.
+    // SAFETY: `ctx` is a live context (the caller's contract); the out-pointer is the
+    // caller's; the memory set is an allocation of this context of the size it was made
+    // with, on the context's default stream (null), which is waited for.
     unsafe {
         let s = (lib.cuCtxPushCurrent_v2)(ctx);
         if s != CUDA_SUCCESS {
             return Err(format!("cuCtxPushCurrent: {s}"));
         }
-        let mut mem: CUdeviceptr = 0;
-        let mut step = ("cuMemAlloc", (lib.cuMemAlloc_v2)(&mut mem, 4096));
+        let mut step = ("cuMemAlloc", CUDA_SUCCESS);
+        if *mem == 0 {
+            let mut m: CUdeviceptr = 0;
+            step.1 = (lib.cuMemAlloc_v2)(&mut m, 4096);
+            if step.1 == CUDA_SUCCESS {
+                *mem = m;
+            }
+        }
         if step.1 == CUDA_SUCCESS {
             step = (
                 "cuMemsetD8Async",
-                (lib.cuMemsetD8Async)(mem, 0x5a, 4096, std::ptr::null_mut()),
+                (lib.cuMemsetD8Async)(*mem, 0x5a, 4096, std::ptr::null_mut()),
             );
             if step.1 == CUDA_SUCCESS {
                 step = (
                     "cuStreamSynchronize",
                     (lib.cuStreamSynchronize)(std::ptr::null_mut()),
                 );
-            }
-            let freed = (lib.cuMemFree_v2)(mem);
-            if step.1 == CUDA_SUCCESS {
-                step = ("cuMemFree", freed);
             }
         }
         let mut popped = std::ptr::null_mut();

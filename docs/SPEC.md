@@ -4513,22 +4513,113 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   worker are as before. No tick of the server takes a page fault for a worker any more,
   and none waits for the address space.
 
-  **What a decoder worker's start still costs, on an NVIDIA card [measured 2026-12-04,
-  not fixed].** A worker that decodes on the card makes a CUDA context of its own
-  (`tb-avworker`, `av::HwDevice::open`: libav's `av_hwdevice_ctx_create`). Near the end of
-  that call, 20 to 40 ms before the worker says it is ready, the card serves the server's
-  kernels late: the hub waits 9 to 35 ms for plans that take 2 to 4 ms. It is the card,
-  not the host (no page fault, no late wake, the thread waits in the plans). Whether a
-  tick is late for it depends on the tick's slack: with twelve programs fed by inputs
-  (ticks of 3 ms) 37 workers killed and started again made no tick late; with 28, three
-  of eight did; a reload that adds sixteen programs with inputs to twelve had 4, 5 and 15
-  late ticks in three runs where the same reload with the sixteen at the slate had none
-  (33 before the copy was gone), and one that takes a plant of 48 to 64 had 33 (52).
-  The start gate's width (three workers between start and ready, or one) does not change
-  it. What would end it is no context made while the plant is on air: workers made ahead
-  and kept ready (a context costs about 90 MiB of the card), or several inputs in one
-  worker (`[video] inputs_per_worker`, at the price of what a crash takes with it).
-  Neither is built.
+  **Decoder workers made ahead [built 2026-12-04]** (`tb_decoder_client::warm`,
+  `crate::ready`; STATUS §1.6x). A worker that decodes on an NVIDIA card makes a CUDA
+  context of its own (`cuCtxCreate`, inside libav's `av_hwdevice_ctx_create`). For about
+  25 ms near the end of that call, which ends 27 to 35 ms before the call returns, the
+  card's compute engine is shared with the new context in slices of 1 to 3 ms. A tick of
+  the hub that falls in that time ends later than it would have: by up to 11 ms beside
+  twelve decoders, by 22 to 24 ms beside 28 (measured with `tb-m2venc ctxtime` beside
+  seven plants). No other step of a worker's life holds a tick: not `cuInit`, not the
+  decoder's making (`cuvidCreateDecoder`), not the region's opening, not the context's end.
+  The time cannot be placed between two ticks from outside: it begins 215 to 245 ms into
+  the call, and it is longer than a tick period at 59.94 Hz. So no context is made at the
+  moment an input needs a decoder.
+
+  1. *The pool.* The decoder pool keeps `[tuning.decode] ready_workers` workers ready (4;
+     0 to 64; 0: none). A ready worker is started, confined (the strict policy, every
+     layer reported and checked, as for any worker), configured, has its hardware device
+     open, has said `Ready` and has used its device once (the check of 2: a new context's
+     first use takes the driver 90 ms, in a part of it that serves one process at a time). It is the same for any input and holds nothing of any. An
+     input that needs a worker takes the oldest and has it at once (3.6 ms on CUDA and under 1 ms with VA-API, with the
+     check below): an input a reload adds, a decoder whose worker ended (a crash, a kill by the
+     watchdog), the circuit breaker's retry. A move between the card and software starts no
+     worker and takes none. A worker that has served an input ends with it and is never
+     given to another. A decoder takes a worker only when its supervisor says to start
+     one, so a worker that fails again and again takes ready workers no faster than it was
+     started before, and the circuit breaker ends both.
+  2. *Checked when handed out.* A ready worker may have waited for hours. Its exit is
+     looked for, and it is asked to do a little work on its device (protocol 6,
+     `CardCheck`: 4 KiB of the context's memory allocated, set and freed on CUDA, one
+     surface made and destroyed with VA-API; the 4 KiB are kept from the first check, so
+     a later one asks nothing of the driver's kernel part). A worker that has ended, does not answer in
+     250 ms or says that its device does not answer is discarded, and the next is tried;
+     with none left the input starts a worker as it did before there was a pool. The
+     pool's thread also looks for the exits of the waiting workers once a second, while
+     its refill waits for the rule of 3 as well, takes out those that ended (the gauge
+     says what is alive) and replaces them when it may.
+  3. *The refill, and its rule.* One thread makes the workers, one at a time. A worker
+     opens its device only while **every tick the hub worked at in the last four seconds
+     would have ended before its deadline (85 % of its period) had it ended later by
+     `min(25 ms, 2 ms + 1 ms for each input that has a decoder)`, with 5 % of the period
+     to spare** (`ready::CardGate`). Until then the worker is a confined process that has
+     opened nothing. The cost of the rule: with a 59.94 Hz program on the plant the period
+     is 16.7 ms and the rule holds only for a few inputs (a tick of 2 ms and nine
+     inputs); without one the period is 33.4 ms and it holds up to about twenty inputs.
+     On a larger plant the pool is filled at start and is not refilled while the plant is
+     on air. The server then says so (`decoder_ready_refill_waiting`, a WARN line every
+     30 s), and it never makes a picture late to refill. *At a start the rule has no
+     part:* the workers are made before the plant's time base is set
+     (`runtime::decoders_ahead`), one for each input the plant starts with and those the
+     pool keeps, three at a time. The plant's inputs take theirs as they start, no device
+     is opened in the plant's first seconds on air, and the pool is full. A start takes
+     about a tenth of a second longer for each worker (on an NVIDIA card).
+     *The picture regions' calm* (above, "no picture region is made or freed while a
+     decoder worker starts or ends", `memory::card_context_event`) counts the pool's
+     workers as it counts the decoders': a refill that opens its device is a worker that
+     starts, a ready worker that is discarded (it ended, was unfit or one too many) is a
+     worker that ends, and a hand-out is a worker that starts, since its decoder is made
+     then (the decoder's thread says so, as for any worker). The pool looks at the
+     workers that wait once a second; it does not see the end of a worker in use sooner
+     than that worker's decoder does.
+  4. *More inputs than ready workers.* A reload that adds more inputs than the pool holds
+     gives the ready workers to the first. The others wait for the pool's next worker
+     while the pool is making workers (the rule of 3 holds), each taking the next one as
+     it is ready, about three a second and 20 s at most; so devices are still opened one
+     at a time. While the refill waits for the rule, or cannot make workers, an input
+     that finds no ready worker starts one of its own, as before there was a pool (that
+     start can make a tick late on an NVIDIA card). None is refused, and each is on its
+     fallback chain until its decoder delivers, as any input is.
+     Two more rules keep a worker's first calls of the driver (its decoder's making, 26 ms,
+     52 at the most) away from the server's own. *The inputs of a reload that adds
+     programs take their workers when the hub has taken the programs in* (15 s at most):
+     the hub makes an extent for a program that needs one and waits for that call, which
+     took 110 and 250 ms where it takes 2 when sixteen workers were handed out in the same
+     moment. *Two ready workers are handed out 100 ms apart.*
+     `totalblonder --reload --dry-run` and every reload's report say how many ready
+     workers there are and how many of the reload's inputs take one. The key changes by a reload, in place:
+     with a higher number the pool makes more (under the rule), with a lower one the
+     newest go.
+  5. *The card's account.* A ready worker holds about 90 MiB of an NVIDIA card (its
+     context; no decoder is open: 88 MiB as `nvidia-smi` lists it, 93 MiB of the card's
+     free memory; the account counts 96) and nothing of an AMD card. The hub counts that as the server's
+     own in the account that admits decoders and regions (`ours`, beside the extents and
+     the regions), so it is not measured as the inputs' decoders. When the card is short
+     the ready workers go before any input leaves the card: all of them when a session's
+     extent finds no room, one a second while an input waits to be let onto the card. One
+     is kept again every 30 s once every input is on the card and the card has room for
+     two contexts beside what is promised. No holder kind was added to the verified
+     ledger: a ready worker is not an input.
+  6. *What it is not for.* Inputs that share workers (`inputs_per_worker` above 1: a
+     decoder joins a worker that runs, and nothing is opened for it; the number is taken
+     as 0). The H.264 encoder workers (`tb-encworker`): they use no card, and their start
+     and their end made no tick late (STATUS §1.6v: two restarts beside 28 inputs).
+  7. *Settings.* A pool's workers are made from the pool's settings. `[input] decode`, the
+     other keys of `[tuning.decode]` and the worker's path need a restart, which makes
+     the pool anew; a pool that ends takes its ready workers with it.
+  8. *A ready worker does not go stale* (measured, STATUS §1.6x). A worker that had waited
+     3,700 s was checked and taken in 3.4 ms on the NVIDIA card (0.8 ms with VA-API on an
+     RX 7900 XTX) and decoded every picture of its input on the card, equal to the
+     software decode. One that ends while it waits is seen by its pidfd, at the latest
+     when it is handed out, and replaced. One whose device does not answer is discarded
+     when it is handed out (tested with a fault injected in the worker: no way was found
+     to make the driver lose a context without resetting the card). No maximum age is
+     set. While it waits a ready worker costs about 90 MiB of an NVIDIA card, about 95
+     MiB of host memory (89 MiB its own, 5 MiB its namespace's init), six descriptors of
+     the server and no decoder session (its decoder is made with its first packet). It
+     does not keep the card from its idle power: 3.6 W with nothing on the card, 12.7 W
+     in the ten seconds after three contexts were made, 3.5 W half a minute later with
+     the three idle.
 
   *The H.264 programs' pictures [changed 2026-12-03]* (`pictures`). An H.264 program has
   one picture in host memory (the slate is drawn into it, a converted picture is
@@ -5330,6 +5421,7 @@ inherited keys are named under `defaults`.
 | `tuning.output.mux_lead_ms` | restart | it moves the output time base (every program's Δ) |
 | `tuning.output.start_preamble_ms` | restart | it moves the output time base (every program's Δ) |
 | `tuning.gpu.*` | restart | the GPU and its arenas are set up at start |
+| `tuning.decode.ready_workers` | in place |  |
 | `tuning.decode.*` | restart | the decoder pool and its placement are set up at start |
 | `tuning.statmux.*` | in place |  |
 | `tuning.overload.*` | in place |  |

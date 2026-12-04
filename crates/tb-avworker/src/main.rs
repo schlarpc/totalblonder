@@ -2264,9 +2264,12 @@ fn probe_ops(ops: &[tb_sandbox::probe::Op]) -> Vec<ProbeResult> {
 
 /// The answer to `ToWorker::CardCheck`: the hardware device, if the worker opened one,
 /// does a little work now ([`av::HwDevice::answers`]). A worker without one has nothing to
-/// lose and says yes. [`Fault::CardLost`] says no (the tests' lost device).
+/// lose and says yes. [`Fault::CardLost`] says no from the second time on (the tests' device
+/// that is lost after the worker was made ready).
 fn card_answers(hw: Option<&av::HwDevice>, fault: Fault) -> bool {
-    fault != Fault::CardLost && hw.is_none_or(av::HwDevice::answers)
+    static CHECKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let first = CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+    (first || fault != Fault::CardLost) && hw.is_none_or(av::HwDevice::answers)
 }
 
 /// libav's hardware device for `hw`: everything that needs files happens here, before the

@@ -215,6 +215,24 @@ tables takes (SPEC §13.4). A crash, hang or protocol violation becomes a typed 
 with backoff; the program falls to its slate meanwhile. Containers and network protocols are
 parsed in Rust, so the worker only ever sees elementary stream packets.
 
+The server keeps `[tuning.decode] ready_workers` decoder workers ready ahead of the inputs
+that will need them (SPEC §13.4, "Decoder workers made ahead"): started, confined as any
+worker, with their hardware device open. An input a reload starts, or a decoder whose worker
+ended, takes one and has it at once; no device is opened at that moment. The pool is refilled
+one worker at a time, and only while the running programs' ticks have room for what opening a
+device costs them. Its series:
+
+| Series | What |
+|---|---|
+| `decoder_ready_workers` | workers ready now |
+| `decoder_ready_workers_wanted` | workers the pool is to keep: `ready_workers`, less those the card's account has taken back |
+| `decoder_ready_refill_waiting` | 1 while the pool is low and a worker waits to open its device until the ticks have room (the log says so at WARN, every 30 s) |
+| `decoder_ready_refills_total` | workers made ready |
+| `decoder_ready_refill_failures_total` | workers that could not be made ready (the next is tried 1 to 32 s later) |
+| `decoder_ready_handed_out_total` | workers given to a decoder |
+| `decoder_ready_found_none_total` | decoders that needed a worker and found none ready: they started one, as without a pool |
+| `decoder_ready_discarded_total{reason}` | ready workers not given to a decoder: `died` (ended while waiting), `no_answer` (no answer to the device check in 250 ms), `lost_device` (its device did not answer), `surplus` (more than wanted) |
+
 libx264 is isolated the same way, in a second kind of worker: `tb-encworker`, one process per
 H.264 program, started by `tb-sandbox` with the same strict policy (every layer required; the
 server does not start H.264 programs on a system without them). It takes planar 4:2:0 pictures
