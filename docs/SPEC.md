@@ -4049,7 +4049,7 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   | The H.264 programs' **picture slots**: one picture of the largest format in host memory (3.0 MiB), and one on the card where pictures are converted there (an extent of 256 MiB holds 86) | the server | the programs that are H.264 now | a slot is taken when a program becomes H.264 and given back when it is not; its host memory is locked by the memory thread, and unlocked 30 s after nobody holds it **[2026-12-03]** |
   | **Extents**: blocks of `[tuning.gpu] extent_mib` (256), each a driver allocation of its own | the server | the sessions that are open; one for the picture converter's classes | mapped and unmapped at run time, by the memory thread (the converter's at start) |
   | An extent's **host slab**: page-locked host memory for its batch (24.8 MiB at 256 MiB) | the server | the largest batch of any format the server codes | locked when its extent is made and given back with it, by the memory thread **[2026-12-03]** |
-  | Picture regions: one per input decoded on the card (CUDA) | the server, written by the worker | the inputs: what their pictures needed in the last run (size, bit depth, the pictures the pipeline holds), one size for all | at start (not yet: on air, when an input's format changes) |
+  | Picture regions: one per input decoded on the card (CUDA) | the server, written by the worker | the inputs: what their pictures needed in the last run (size, bit depth, the pictures the pipeline holds), at start one size for all; on air each input's own need | at start, and on air when an input is let on, outgrows its region or has needed less than half of it for 60 s; given back when its input leaves or moves ("Picture regions on air") |
   | The decoders' own memory | the driver, inside the worker processes | not ours to size: measured, and admitted by the measurement | when a worker opens a decoder |
 
   *Extents and kinds.* A batch is still arrays over its sessions, and the kernels still run
@@ -4176,9 +4176,9 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   estimate, or when a decoder has left): the hub marks them (`surface::Regions::allow`),
   their decoder threads raise the best place they may have (`placement::Governor::set_top`),
   and the placement governor moves them onto the card as it moves any input up. An input
-  let on after the start has no picture region (a region is given to a decoder when its
-  thread starts): it is decoded on the card and its pictures come through host memory,
-  until the next start gives it one.
+  let on after the start asks for its picture region then ("Picture regions on air",
+  below): it is decoded on the card and its pictures come through host memory until the
+  region is granted and made.
 
   *Picture regions* are as large as the inputs' pictures need: a second of pictures and
   sixteen (`admit::pictures_held`) of the input's coded size and bit depth
@@ -4198,6 +4198,57 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   promise ended.) And at start a decoder is promised no more than the prior, whatever was kept.
   So what a run keeps never lets fewer inputs onto the card at the next start than a start
   with nothing kept would (`what_is_kept_never_admits_fewer`, over random states).
+
+  *Picture regions on air [rule settled 2026-12-04]* (`tb_pool::regions`). Until
+  2026-12-04 this section said only "at start (not yet: on air, when an input's format
+  changes)" and "until the next start gives it one": what an input that outgrows its
+  region, or one a reload adds, gets on a running server was not decided. It is decided by
+  the plant's standing rule, that a full card degrades an input and never refuses it:
+
+  1. **Who asks, and for what.** An input that is let onto the card (it holds a decoder's
+     promise or its decoder is there) asks for a region of its **need**: `admit::region_need`
+     of the pictures it has decoded, in whole MiB (rounded up), at most
+     `[tuning.decode] decode_pool_mib`. It asks when it holds no region, and when the one
+     it holds is smaller than its need. An input that is not let onto the card asks for
+     none, and one that has decoded no picture yet has no need.
+  2. **When an ask is granted.** Once a second, after the decoders (decoders come before
+     regions, as at start), the asks are taken in the inputs' order. An ask is granted
+     when the free memory just read holds the region beside everything promised on the
+     card's account (to decoders and to regions), what a session's extent waits for, and
+     the floor: `free >= region + promised + waited + floor`. Otherwise it is not granted,
+     nothing changes, and it is asked again a second later. An input has one ask at a
+     time. An input whose ask is not granted stays as it is: on the card with its pictures
+     through host memory (no region), or in the region it has with the pictures that find
+     no slot through host memory. It is never refused and never taken off the air.
+  3. **A grant is a promise.** The granted bytes are the input's from the grant on, in the
+     same account as the decoders' promises (an extent and a decoder are granted beside
+     them). The promise ends once: when the memory thread has made the region **and** a
+     read of the free memory taken after that is in (from then the region is the server's,
+     counted with what it holds: its arena, its extents, its regions), or when the driver
+     refuses to make it (nothing is held; the input asks again).
+  4. **The move.** A region that is made is handed to the input's decoder. The decoder's
+     worker takes its next pool of pictures from it (it asks within two seconds); pictures
+     decoded until then come as before. The region the input had is **leaving** from that
+     moment.
+  5. **When a region is given back.** A leaving region goes back to the driver (the memory
+     thread, between ticks) when no picture in it is held any more, and counts as the
+     server's until a read of the free memory taken after that is in. A region is leaving
+     when its input's decoder has moved to another (4); when its input is gone (a reload)
+     or is told to leave the card ("Who gives"); and when its input has needed less for
+     long enough: an input whose need has been at most half of its region for 60 s without
+     a break (`admit::REGION_LESS`) asks for a region of its need, and moves when that is
+     granted (so a region is made smaller only where the smaller one has room beside it
+     for the time of the move).
+  6. **The ledger.** Every region has one holder, an input, and is in one of three
+     states: promised, held, leaving. The promised regions sum to the regions' part of the
+     account's promises; the held and the leaving ones sum to what the server counts as
+     its regions. An input holds at most one promised region and at most one held one.
+     Each promise ends once, each region is given back once, and a region is given back
+     only from leaving.
+  7. **At start** the regions are granted as before (one size, the need kept by the last
+     run), and are held by their inputs from the first tick; rules 1 to 6 hold for them
+     from then. An input a reload adds is an input like any other: it is let onto the
+     card by the decoders' ledger when its promise fits, and then asks.
 
   *The fault of 2026-12-03, and the rule above.* The first build with this reported each
   input's need from the kind its thread held before any picture was decoded: what the
