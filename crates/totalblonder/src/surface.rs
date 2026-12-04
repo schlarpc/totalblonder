@@ -1076,18 +1076,31 @@ impl Regions {
             .ready
             .wait_timeout_while(guard, timeout, |p| p.is_none())
             .unwrap_or_else(PoisonError::into_inner);
-        guard.as_ref().map(|mode| match mode {
-            CardMode::Off => Grant::Host,
-            CardMode::Surfaces => Grant::Surfaces,
-            CardMode::Regions(v) => match v.get(index) {
-                Some(RegionSlot::Region(r)) => Grant::Region(*r),
-                Some(RegionSlot::Software) => Grant::Software,
-                // (a place a reload added: its input is let onto the card by the
-                // decoders' ledger, as one that did not fit at start)
-                None if self.on_air() => Grant::Software,
-                Some(RegionSlot::HostMemory) | None => Grant::Host,
+        let on_air = self.on_air();
+        let word = on_air.then(|| self.word(index)).flatten();
+        let mode = guard.as_ref()?;
+        match mode {
+            CardMode::Off => Some(Grant::Host),
+            CardMode::Surfaces => Some(Grant::Surfaces),
+            // On air the hub's last word for the place decides, whatever the start gave it
+            // (a place is taken again by the input of a later reload): on the card, with the
+            // region the hub has for it or through host memory until it has one; or in
+            // software.
+            CardMode::Regions(_) if word == Some(false) => Some(Grant::Software),
+            CardMode::Regions(v) => match (v.get(index), word) {
+                (Some(RegionSlot::Region(r)), _) => Some(Grant::Region(*r)),
+                (Some(RegionSlot::Software), None) => Some(Grant::Software),
+                // A place a reload added: the hub lists it in the decoders' ledger and says
+                // within a second whether its decoder fits the card now. Until it has, the
+                // thread asks again: an input that fits starts on the card, as before
+                // 2026-12-04 every added input did (unasked), and not in software, from
+                // where the placement governor takes minutes to move it.
+                (None, None) if on_air => None,
+                (Some(RegionSlot::HostMemory | RegionSlot::Software) | None, _) => {
+                    Some(Grant::Host)
+                }
             },
-        })
+        }
     }
 }
 
@@ -1201,6 +1214,66 @@ pub(crate) mod tests {
         r.publish(CardMode::Surfaces);
         assert_eq!(r.get(9, Duration::ZERO), Some(Grant::Surfaces));
         r.publish(CardMode::Off);
+        assert_eq!(r.get(0, Duration::ZERO), Some(Grant::Host));
+    }
+    /// A picture in host memory that is dropped leaves its buffer for the next one: whoever
+    /// drops it (the video hub's thread, in a tick) asks the system for nothing, and the
+    /// thread that makes the next picture gets the same memory. More than
+    /// [`HOST_BUFS_KEPT`] are freed by [`trim_host_bufs`] (a decoder thread's call).
+    #[test]
+    fn a_host_pictures_buffer_is_kept_for_the_next() {
+        // (a size no other test's pictures have: the kept buffers are the process's)
+        let d = nv12(1004, 600, 1004);
+        let need = 1004 * 900;
+        let mut bytes = Vec::with_capacity(need);
+        bytes.resize(need, 7u8);
+        let at = bytes.as_ptr() as usize;
+        let p = DevicePicture::from_bytes(&d, bytes).unwrap();
+        drop(p);
+        let again = host_buf(need);
+        assert_eq!(
+            (again.as_ptr() as usize, again.len()),
+            (at, 0),
+            "the dropped picture's buffer was not kept"
+        );
+        assert!(again.capacity() >= need);
+        // a buffer much larger than asked for is not taken (it is another format's)
+        let p = DevicePicture::from_bytes(&d, again).unwrap_err();
+        let _ = p;
+        let big = DevicePicture::from_bytes(&d, vec![0; need]).unwrap();
+        drop(big);
+        assert!(host_buf(need / 3).capacity() < need);
+        // and what is kept is bounded by the decoder threads' trim (other tests' pictures
+        // are kept here too: the buffers are the process's)
+        for _ in 0..HOST_BUFS_KEPT + 5 {
+            drop(DevicePicture::from_bytes(&d, vec![0; need]).unwrap());
+        }
+        trim_host_bufs();
+        let kept = HOST_BUFS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert!(kept <= HOST_BUFS_KEPT + 8, "{kept}");
+    }
+
+    /// On air, a place a reload added waits for the hub's word and starts where it says:
+    /// on the card (its pictures through host memory until its region is there) when its
+    /// decoder fits, in software when it does not. A place of the start that is taken
+    /// again starts by the hub's last word for it, not by what the start gave it.
+    #[test]
+    fn an_added_place_starts_where_the_hub_says() {
+        let r = Regions::new();
+        r.publish_on_air(CardMode::Regions(vec![RegionSlot::Software]), 1);
+        assert_eq!(r.get(0, Duration::ZERO), Some(Grant::Software));
+        // a place past the start's: no answer until the hub has one
+        assert_eq!(r.join(), 1);
+        assert_eq!(r.get(1, Duration::ZERO), None);
+        r.allow(1, true);
+        assert_eq!(r.get(1, Duration::ZERO), Some(Grant::Host));
+        r.allow(1, false);
+        assert_eq!(r.get(1, Duration::ZERO), Some(Grant::Software));
+        // the start's place, let on since
+        r.allow(0, true);
         assert_eq!(r.get(0, Duration::ZERO), Some(Grant::Host));
     }
 }
