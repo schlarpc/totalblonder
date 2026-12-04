@@ -2054,7 +2054,8 @@ on the AMD card. Run on nixark with the production server stopped for each run:
 | Check | Result |
 |---|---|
 | The card's own tests (`tb-device-gpu` `plumbing`, `cuda::`) | 14 of 14 at the commits of 2026-12-03, 15 of 15 with the test added here. `cuMemHostRegister` is called and succeeds: a range of 32 MiB locked, written and given back twenty times is exactly in the process while locked (137,760 KiB against 104,992 to 104,996 KiB after), reads as zeros after, and nothing grows; a second lock of a locked range is refused with 712 (`CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED`) |
-| The server's reload tests with `TB_RELOAD_TEST_GPU=cuda` (ignored ones only) | 23 of 23 at 528dc0d (410 s) |
+| The server's reload tests with `TB_RELOAD_TEST_GPU=cuda` (ignored ones only) | 23 of 23 at 528dc0d (410 s). With this section's commits on 2017b4c: 24 run, 23 passed (417 s); the one is `a_program_added_steps_no_version_of_an_unchanged_table`, which fails by design until its finding is fixed |
+| The worker's NVDEC tests (`tb-avworker` `gpu`, `--ignored nvdec`, `TB_GPU_CLIP`) and the film test (`TB_FILM_TEST_GPU=cuda`), same tree | 6 of 6; 1 of 1 |
 | A host range used without its lock (`cuda::copies_by_how_their_host_range_is_locked`: 4 MiB to the card and back, median of 40) | In a locked range the submit returns in 0.010 ms and the copy is done in 0.651 ms. In a range that is not locked the submit itself takes 1.087 ms (the runtime copies in the call) and the copy is done in 1.216 ms. So a slab whose lock was refused costs the tick thread about a quarter of a millisecond for each megabyte it moves, and the copy takes twice as long. A copy across the end of one lock into the next is refused (status 1), as on HIP (there: 0.003 ms and 0.322 ms locked, 0.319 ms and 0.331 ms not locked) |
 | A plant that starts with H.264 programs | **Did not start** until this commit where pictures are converted on the card: the picture slots' group asked for an extent before any was mapped ("no picture memory"). Found here by the first run that started with H.264 programs on a card with the converter; fixed (the group's extent is made before the first tick), `pictures::tests` |
 
@@ -2079,7 +2080,7 @@ After these, the same reloads:
 |---|---|---|
 | 32 programs at the slate, sixteen added | 1 of 3,600 (22 s after the last program had joined, nothing of the reload near it); before the fixes 2 at the reload, one with an extent's lock (16.2 ms) | not counted |
 | 48 programs at the slate, sixteen taken off (the extents given back 40 s later) | 0 | not counted |
-| 12 programs fed by inputs (six looping files, decoded on the card), sixteen programs without inputs added | 0 of 3,605 | 27,000 pictures coded, none given up, none repeated, none at reduced effort, none decoded late; `tb-ts-verify` nothing at any of S1 to S3 on their three carriers (one S4 on one); the same plant run without the reload: the same counts |
+| 12 programs fed by inputs (six looping files, decoded on the card), sixteen programs without inputs added | 0 of 3,605; again with the tree as committed: 0 | 27,000 pictures coded, none given up, none repeated, none at reduced effort, none decoded late; `tb-ts-verify` nothing at any of S1 to S3 on their three carriers (one S4 on one; in the run of the committed tree nothing at S4 either); the same plant run without the reload: the same counts. (A first run of this had 2 late ticks, one 5.7 s after the reload with nothing of the reload near it, and 4 pictures given up) |
 | 12 programs fed by inputs, sixteen programs **with inputs of their own** added | **45** of 3,613: **not fixed** | 195 pictures given up, 330 repeated, 75 at reduced effort; `tb-ts-verify` 11 to 25 at S1 on their carriers |
 
 **Not fixed: a reload that adds programs with inputs.** Each input's decoder worker is a
@@ -2105,25 +2106,80 @@ late ticks on this card at all (the converter and the decoders: not the reload),
 proof above is at 12.
 
 *HIP on bagel with this tree (2026-12-04):* the server's tests, all ignored ones
-included (`TB_RELOAD_TEST_GPU=hip TB_FILM_TEST_GPU=hip`): 309 run, 305 passed. The four:
-`table_patch` twice (they want `EQAM_WORK`, the firmware's files), the reload test that
-fails by design (`a_program_added_steps_no_version_of_an_unchanged_table`), and
-`reload_beside` `a_reload_in_steps_carries_what_is_beside` (real time; PCR accuracy in
-the server's own check with 300 tests beside it; passed alone). `tb-device-gpu`,
+included (`TB_RELOAD_TEST_GPU=hip TB_FILM_TEST_GPU=hip`): 309 run, 306 passed. The three:
+`table_patch` twice (they want `EQAM_WORK`, the firmware's files) and the reload test that
+fails by design (`a_program_added_steps_no_version_of_an_unchanged_table`). In a run of
+the same list before the last change `reload_beside`
+`a_reload_in_steps_carries_what_is_beside` failed as well (real time; PCR accuracy in the
+server's own check with the other tests beside it), and passed alone. `tb-device-gpu`,
 `tb-encoder-client`, `tb-encworker`, `tb-m2venc`: all `hip::` and reference tests but one
 pass. **A finding, not of this work:** `plumbing`
 `hip::timing_events_report_device_time` fails on bagel four times of four, and with this
 tree's changes to the crate taken out as well: the device time of a plan reads 260 ms
 where the host saw 2.5 ms from submit to finish. Not looked into.
 
-**Production on nixark** was stopped for each run and started after it: 24 times between
-01:51 and 02:54 UTC on 2026-12-04, 25 to 415 s each (the reload suite 415 s, the runs of
-the large reload about 110 s each). **Once it did not come back by itself**: at 02:49:27
+**Production on nixark** was stopped for each run and started after it: 35 times between
+01:51 and 03:48 UTC on 2026-12-04, 25 to 488 s each (the test lists 415 s and 488 s, the
+runs of a reload about 110 s each), about 75 minutes in all. **Once it did not come back by itself**: at 02:49:27
 its start failed five times ("/var/lib/totalblonder/state.json: No space left on device")
 because the carriers these runs captured had filled the disk (17 GB of 246 GB had been
 free), and systemd gave up. The captures were deleted and the service started at
 02:49:49, 22 s later; the runs now delete their captures and do not start under 12 GB
 free.
+
+**The stagger after a 59.94 Hz program joins (nixark, 2026-12-04): measured, not
+built.** 64 programs of 29.97 Hz (31 at 1080i, 33 at 480i, at the slate, sixteen
+carriers, two of them to files) and one 720p program, which either joins by reload at
+40 s or is there from the start; 60 s from then; three runs of each (`tb-ts-verify` on
+the two captured carriers of every run: nothing at S1 to S3).
+
+| | Joined by reload (the 64 all at the even ticks) | Started together (in turn) |
+|---|---|---|
+| A tick, mean | 6.5 ms (the even ticks 12.9 ms) | 6.2 ms |
+| Late ticks in the 60 s | 1, 6, 5 | 4, 3, 1 |
+| Pictures of the 64 given up, of 115,200 | 20, 165, 91 | 49, 31, 0 |
+| Pictures repeated | 20, 246, 119 | 49, 31, 0 |
+| Pictures at reduced effort | 96, 224, 112 | 217, 95, 0 |
+
+Before the join the 64 programs alone (one tick in two, 10.5 ms of 33.4 ms) lost
+nothing in 40 s in any run. The joined plant's late ticks came 24 s and 54 s after the
+join. So the uneven load costs something on this card at this size: a few more late
+ticks and pictures given up, in runs that differ among themselves as much. It is not
+"nothing", and SPEC §13.4 says what a move of a grid that a decoder does not see would
+take (a picture of three fields); that is not begun.
+
+**Picture regions (NVIDIA): still not done (2026-12-04).** Nothing of it was built in
+this round; what was established by reading, for whoever builds it:
+
+- The worker's protocol can carry a new region already: every device pool's grant names
+  the region's handle and length (`tb-decoder-proto/src/wire.rs`, `PoolMemory::Cuda`),
+  and the worker opens the region anew when a grant's handle differs
+  (`tb-avworker/src/main.rs`, `place_in_region`). But it holds one open region for all
+  its streams, and a pool keeps only its offset (`DeviceMem::Region { base }`): the
+  other streams' pools would write through the new region at their old offsets. They
+  have to be retired with it.
+- The client has no way to give a living decoder another region
+  (`tb-decoder-client/src/lib.rs`, `Decoder::new` sets `region` once; ranges, holds and
+  `worker_gone` all go to that one), and a frame's place (`frames.rs`,
+  `Place::Region { offset, len }`) does not say which region: the hub finds the share by
+  the decoder's index (`surface.rs`, `Shares::share_of`), so a picture of the old region
+  shown while the new one is in use needs the region in its name.
+- The export is a driver allocation on the hub's thread (`tb-device-gpu/src/lib.rs`,
+  `share_export`: `mem_alloc`, a clear, `ipc_export`; "made when the adapter is set up,
+  not in a tick"). On air it belongs on the memory thread (`ExtentMaker` has no export),
+  between ticks as an extent's allocation is now, and a region no picture is held in has
+  to be released (`Shares` never releases one).
+- The number of regions is the number of decoders at start (`runtime.rs`,
+  `decoders_at_start`; `inputs.rs`, `free_regions`): an input a reload adds past it gets
+  an index past them and its pictures through host memory.
+- The ledger grants one size for all, once (`tb-pool/src/ledger.rs`, `start`), and what
+  is let on later gets the decoder's promise and no region. A region on air is a holding
+  with a holder (CLAUDE.md, rules 5 and 13): a table of regions kept by the hub would be
+  the ledger outside the verified crate. The contract has to be written blind from
+  SPEC, and SPEC does not yet say what the plant's rule is when an input asks for a
+  larger region than the card has room for (rule 22).
+
+What is written below was the state on 2026-12-03 and still holds.
 
 **Picture regions (NVIDIA): not done.** An input decoded on an NVIDIA card has a region of
 device memory that the server exports to its decoder worker when the hub starts, one size

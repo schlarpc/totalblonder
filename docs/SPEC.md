@@ -3966,6 +3966,28 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   29.97 Hz program added later takes its turn. A program's grid could be moved at a switch
   of its own. That is not built.
 
+  *What it costs, measured [2026-12-04]* (nixark, RTX 2000 Ada; STATUS §1.6s): 64 programs
+  of 29.97 Hz (31 at 1080i, 33 at 480i, at the slate) and one 720p program, three runs of
+  each. Joined by reload, the 64 are all due at the even ticks (12.9 ms of work there,
+  6.5 ms a tick on average, where the limit is 16.7 ms); started together, they take the
+  ticks in turn (6.2 ms). In the 60 s after the join the 64 programs gave up 20, 165 and
+  91 pictures of 115,200 and the hub had 1, 6 and 5 late ticks; started together 49, 31
+  and 0 pictures and 4, 3 and 1 late ticks. The late ticks of the joined plant are 24 s
+  and 54 s after the join, not at it: what a tick of 6 ms absorbs, one of 13 ms does not.
+  So the uneven load is not free at this size on this card, and it is not much. No
+  carrier of either had a finding at S1 to S3 (`tb-ts-verify`, two carriers of each run).
+
+  *Why a grid is not simply moved.* A program's time stamps are its grid: a 29.97 Hz
+  program moved to the other tick has its next picture one and a half frame periods
+  after the last, which a decoder sees. What a decoder does not see as a fault is a
+  picture of three fields (`repeat_first_field`, as in the film cadence, `video.rs`
+  `film_unit`): the next frame then begins a field later, with the other field first
+  from there on. That asks the encoder for one such picture outside a film cadence, the
+  other field order for the rest of the program's life (its source read a field later),
+  the same in the H.264 worker (`pic_struct`), and the checker's rules for it. Not
+  begun. Where a grid is given: `runtime.rs`, the two calls of `video::grid_origin` (a
+  plant's start, a program a reload adds).
+
   *What was not chosen:* a hub that works at every tick, with the 29.97 Hz programs of
   every plant in turn over both. A plant without a 59.94 Hz program then launches every
   batch's kernels twice a frame period, each time for half of its sessions, and a tick has
@@ -4162,7 +4184,8 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   or resized on air: the region is exported when the hub starts and handed to the decoder
   when its thread starts, and an input whose pictures outgrow it gets the ones that find
   no slot through host memory, as before (it costs CPU time, never pictures). (2026-12-03:
-  still so, where the hub's tick, the extents and the H.264 pictures are no longer held to
+  still so (and on 2026-12-04: what was established since is in STATUS §1.6s, "Picture
+  regions"), where the hub's tick, the extents and the H.264 pictures are no longer held to
   the start. A region belongs to its decoder for the decoder's life
   (`tb_decoder_client::DeviceRegion`), so a larger one means a second decoder made before
   the first is broken, at a key frame, or a change of the worker's protocol; the regions
