@@ -78,6 +78,7 @@ use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use tb_decoder_proto::pool::{audio_bytes, pack_planes, plane_shapes};
@@ -264,8 +265,12 @@ struct Pool {
 
 /// The memory of a device pool.
 enum DeviceMem {
-    /// A range of the parent's region, from `base`.
-    Region { base: u64 },
+    /// A range of one of the parent's regions, from `base`. The pool keeps its region open:
+    /// a decoder's region may be another from one pool to the next.
+    Region {
+        base: u64,
+        region: Rc<av::CudaRegion>,
+    },
     /// The decoder's own surfaces, one bound to each slot in use.
     Surfaces {
         /// The frames context the surfaces are of.
@@ -364,9 +369,10 @@ struct Worker {
     deferred: VecDeque<(ToWorker, Option<OwnedFd>)>,
     frame: av::Frame,
     sw: av::Frame,
-    /// The parent's device memory, once a pool in it was granted. Declared before `hw`: it
-    /// is dropped first (it lives in the device's context).
-    region: Option<av::CudaRegion>,
+    /// The parent's device memory that a pool of this worker is in, each region opened
+    /// once (the pools hold them too, `DeviceMem::Region`). Declared before `hw`, as
+    /// `streams` is: dropped first (they live in the device's context).
+    regions: Vec<Rc<av::CudaRegion>>,
     /// A picture decoded in software, laid out as the card takes it, on its way there.
     upload: Vec<u8>,
     /// The luma of that picture is not in `upload`: it goes to the card from the decoder's
@@ -575,6 +581,22 @@ impl Worker {
     /// The parent no longer maps a retired pool's surfaces: they may go.
     fn pool_gone(&mut self, pool: u32) {
         self.kept.retain(|(id, _)| *id != pool);
+    }
+
+    /// The parent's device memory changed (`ToWorker::Repool`): every stream asks for its
+    /// device pool anew with its next picture. A pool in a region is retired then and the
+    /// new one asked for; a stream that was denied asks at once.
+    fn repool(&mut self) {
+        let now = Instant::now();
+        for s in &mut self.streams {
+            s.device_retry = None;
+            if s.dpool
+                .as_ref()
+                .is_some_and(|p| matches!(p.mem, DeviceMem::Region { .. }))
+            {
+                s.device_grow = Some((now, 0));
+            }
+        }
     }
 
     fn handle_streams(&mut self, list: Vec<StreamOpen>) {
@@ -1206,29 +1228,34 @@ impl Worker {
             if g.slot_size < need {
                 exit(EXIT_PROTOCOL);
             }
-            // the region is the decoder's, the same for every pool: opened once
-            if !self
-                .region
-                .as_ref()
-                .is_some_and(|r| r.is(&handle, region_len))
-            {
-                self.region = None;
-                let opened = self
-                    .hw
-                    .as_ref()
-                    .ok_or_else(|| "no device".to_owned())
-                    .and_then(|hw| av::CudaRegion::open(hw, &handle, region_len));
-                match opened {
-                    Ok(r) => self.region = Some(r),
-                    Err(e) => {
-                        self.send(&FromWorker::RetirePool { pool: g.pool });
-                        self.streams[i].no_device = true;
-                        let t = format!("device region: {e}: pictures go through host memory");
-                        self.error(4, &t);
-                        return None;
+            // The region the grant names: opened once, and kept open while a pool is in it
+            // (one that no pool is in any more is closed here: the parent gives a region
+            // back only when no pool and no picture of it is left).
+            self.regions.retain(|r| Rc::strong_count(r) > 1);
+            let region = match self.regions.iter().find(|r| r.is(&handle, region_len)) {
+                Some(r) => Rc::clone(r),
+                None => {
+                    let opened = self
+                        .hw
+                        .as_ref()
+                        .ok_or_else(|| "no device".to_owned())
+                        .and_then(|hw| av::CudaRegion::open(hw, &handle, region_len));
+                    match opened {
+                        Ok(r) => {
+                            let r = Rc::new(r);
+                            self.regions.push(Rc::clone(&r));
+                            r
+                        }
+                        Err(e) => {
+                            self.send(&FromWorker::RetirePool { pool: g.pool });
+                            self.streams[i].no_device = true;
+                            let t = format!("device region: {e}: pictures go through host memory");
+                            self.error(4, &t);
+                            return None;
+                        }
                     }
                 }
-            }
+            };
             // Fewer slots than the region holds when it is empty: pictures of the pool before
             // were in the way. Asked anew later, a few times at most (each new pool starts
             // beside what is left of the one before it).
@@ -1240,13 +1267,17 @@ impl Worker {
                 id: g.pool,
                 slot_size: g.slot_size,
                 free: vec![true; usize::from(g.slots)],
-                mem: DeviceMem::Region { base: offset },
+                mem: DeviceMem::Region {
+                    base: offset,
+                    region,
+                },
             });
         }
         let pool = self.streams[i].dpool.as_mut()?;
-        let DeviceMem::Region { base } = pool.mem else {
+        let DeviceMem::Region { base, region } = &pool.mem else {
             return None;
         };
+        let (base, region) = (*base, Rc::clone(region));
         // A pool with every slot taken holds the pictures the parent has yet to show: the
         // decoder is that far ahead, and waits for the parent to give one back (as for a
         // slot in host memory). Only when none comes does the host path take the picture:
@@ -1257,7 +1288,6 @@ impl Worker {
         let slot = u16::try_from(k).ok()?;
         let at = base + u64::from(slot) * pool.slot_size;
         let shapes = plane_shapes(format, w, h);
-        let region = self.region.as_ref()?;
         let written = if host {
             let luma = match (self.upload_luma_in_frame, shapes.first()) {
                 (true, Some(&(row, rows))) => self.frame.plane(0, rows as usize, row as usize),
@@ -2277,7 +2307,7 @@ fn serve(chan: Chan, cfg: Configure, ring: Mapping, ring_len: usize, hw: Option<
         deferred: VecDeque::new(),
         frame,
         sw,
-        region: None,
+        regions: Vec::new(),
         upload: Vec::new(),
         upload_luma_in_frame: false,
         kept: VecDeque::new(),
@@ -2303,6 +2333,7 @@ fn serve(chan: Chan, cfg: Configure, ring: Mapping, ring_len: usize, hw: Option<
             }
             ToWorker::Shutdown => return,
             ToWorker::PoolGone { pool } => w.pool_gone(pool),
+            ToWorker::Repool => w.repool(),
             ToWorker::Configure(_)
             | ToWorker::PoolGrant(_)
             | ToWorker::PoolDenied { .. }

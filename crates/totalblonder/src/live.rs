@@ -677,32 +677,48 @@ pub fn run_decoder(
     };
     // How pictures stay on the card is the hub's to say, once its device is up.
     let mut on_card = true;
-    let (region, keep) = match &target.card {
-        None => (None, false),
+    let keep = match &target.card {
+        None => false,
         Some((regions, index, _)) => loop {
             match regions.get(*index, Duration::from_millis(50)) {
                 Some(Grant::Software) => {
                     on_card = false;
-                    break (None, false);
+                    break false;
                 }
-                Some(Grant::Host) => break (None, false),
-                Some(Grant::Surfaces) => break (None, true),
-                Some(Grant::Region(r)) => break (Some((r, *index)), true),
+                Some(Grant::Host) => break false,
+                Some(Grant::Surfaces | Grant::Region(_)) => break true,
                 None if clock.stopping() => return,
                 None => {}
             }
         },
     };
-    let region_index = region
-        .map(|(_, i)| i)
-        .and_then(|i| target.card.as_ref().map(|(_, _, lease)| (i, lease.clone())));
-    let spawned = pool.spawn_on(
-        name,
-        region.map(|(r, _)| DeviceRegion {
-            handle: r.handle,
-            len: r.len,
-        }),
-    );
+    // Where regions are made on air (SPEC §13.4, "Picture regions on air") the decoder has
+    // the region the hub has for it now, takes another when the hub has another, and
+    // without one hands its pictures over through host memory. This thread keeps a hold on
+    // every region its decoder still has a pool or a picture in.
+    let on_air = target.card.as_ref().is_some_and(|(g, _, _)| g.on_air());
+    let keep = keep || on_air;
+    let place = target.card.as_ref().map(|(_, _, lease)| lease.clone());
+    let mut region_now: Option<u32> = None;
+    let mut region_holds: Vec<(u32, crate::surface::RegionLease)> = Vec::new();
+    let as_region = |r: crate::surface::RegionHandle| DeviceRegion {
+        id: r.id,
+        handle: r.handle,
+        len: r.len,
+    };
+    let spawned = if on_air {
+        let first = target
+            .card
+            .as_ref()
+            .and_then(|(g, index, _)| g.region_of(*index));
+        if let Some((r, hold)) = &first {
+            region_now = Some(r.id);
+            region_holds.push((r.id, hold.clone()));
+        }
+        pool.spawn_for_regions(name, first.map(|(r, _)| as_region(r)))
+    } else {
+        pool.spawn_on(name, None)
+    };
     let mut dec: Decoder = match spawned {
         Ok(d) => d,
         Err(e) => {
@@ -1334,7 +1350,16 @@ pub fn run_decoder(
                         Pic::Host(f) => (DevicePicture::from_host(&f), false),
                         // on the card, as decoded: the hub converts it where it is (for each
                         // program that shows it, from the one picture)
-                        Pic::Card(f) => (DevicePicture::from_frame(f, region_index.clone()), true),
+                        Pic::Card(f) => {
+                            let held = match f.place() {
+                                tb_decoder_client::Place::Region { region, .. } => region_holds
+                                    .iter()
+                                    .find(|h| h.0 == region)
+                                    .map(|h| h.1.clone()),
+                                tb_decoder_client::Place::Surface(_) => None,
+                            };
+                            (DevicePicture::from_frame(f, place.clone(), held), true)
+                        }
                     };
                     let pic = match made {
                         Ok(mut p) => {
@@ -1481,6 +1506,29 @@ pub fn run_decoder(
                 kind.as_ref().map_or(0, crate::admit::region_need),
                 target.priority.get(),
             );
+            // The region the hub has for this decoder now: another one, a first one, or
+            // none any more. The worker is told to ask for its pools anew; the region
+            // before stays the decoder's while a pool or a picture is in it.
+            if on_air {
+                let now_has = regions.region_of(*index);
+                if now_has.as_ref().map(|(r, _)| r.id) != region_now {
+                    let was = region_now;
+                    region_now = now_has.as_ref().map(|(r, _)| r.id);
+                    if let Some((r, hold)) = &now_has {
+                        region_holds.push((r.id, hold.clone()));
+                    }
+                    match dec.set_region(now_has.map(|(r, _)| as_region(r))) {
+                        Ok(()) => tracing::info!(
+                            input = name,
+                            region = ?region_now,
+                            before = ?was,
+                            "the decoder's picture region changed"
+                        ),
+                        Err(e) => tracing::error!(input = name, "picture region: {e}"),
+                    }
+                }
+                region_holds.retain(|(id, _)| Some(*id) == region_now || dec.has_region(*id));
+            }
             match regions.word(*index) {
                 Some(true) if !on_card => {
                     on_card = true;

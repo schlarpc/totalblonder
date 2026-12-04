@@ -396,6 +396,13 @@ impl Region {
         self.ranges.retain(|r| r.live || r.held > 0);
     }
 
+    /// Whether pool `pool` of worker `generation` has its range in this region.
+    pub fn has(&self, generation: u64, pool: u32) -> bool {
+        self.ranges
+            .iter()
+            .any(|r| r.generation == generation && r.pool == pool)
+    }
+
     /// The caller took a frame in pool `pool` of worker `generation`.
     pub fn hold(&mut self, generation: u64, pool: u32) {
         if let Some(r) = self.range(generation, pool) {

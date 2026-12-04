@@ -256,12 +256,16 @@ fn sys(what: &'static str) -> impl FnOnce(Errno) -> DecoderError {
 /// the caller allocated `len` bytes in its CUDA context and exported them
 /// (`tb_device_gpu::GpuDevice::share_export`); `handle` is what the export returned.
 ///
-/// The region belongs to the decoder it is given to for that decoder's whole life: every
-/// worker of the decoder opens the handle, and the decoder carves its device pools out of
-/// `[0, len)`. The caller keeps the memory allocated until the decoder and every
-/// [`DeviceFrame`] of it are dropped.
+/// A decoder has one region at a time, and may be given another while it lives
+/// ([`Decoder::set_region`]): its workers open the handle the pool they are granted names,
+/// and the decoder carves its device pools out of `[0, len)` of the region it has now. The
+/// caller keeps a region's memory allocated while the decoder has it
+/// ([`Decoder::has_region`]: until its last pool in it is gone and every [`DeviceFrame`] in
+/// it is dropped) or until the decoder is dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceRegion {
+    /// The caller's name for the region: what a frame's [`Place::Region`] says.
+    pub id: u32,
     /// The handle of the exported memory (`CUipcMemHandle`).
     pub handle: [u8; DEVICE_HANDLE_BYTES],
     /// Bytes of the memory.
@@ -352,6 +356,27 @@ impl DecoderPool {
         name: &str,
         region: Option<DeviceRegion>,
     ) -> Result<Decoder, DecoderError> {
+        self.spawn_with(name, region, region.is_some())
+    }
+
+    /// As [`DecoderPool::spawn_on`], for a decoder that may be given a region later
+    /// ([`Decoder::set_region`]) when it has none now: its workers ask for device pools all
+    /// the same, are denied while there is no region (their pictures come through the
+    /// host), and are told to ask again when there is one.
+    pub fn spawn_for_regions(
+        &self,
+        name: &str,
+        region: Option<DeviceRegion>,
+    ) -> Result<Decoder, DecoderError> {
+        self.spawn_with(name, region, true)
+    }
+
+    fn spawn_with(
+        &self,
+        name: &str,
+        region: Option<DeviceRegion>,
+        card: bool,
+    ) -> Result<Decoder, DecoderError> {
         if region.is_some_and(|r| r.len == 0) {
             return Err(DecoderError::Config("an empty device region".into()));
         }
@@ -374,8 +399,83 @@ impl DecoderPool {
             Arc::clone(&self.gate),
             group,
             name,
-            region,
+            DevRegions::new(region, card),
         )
+    }
+}
+
+/// A decoder's device regions: the one its pools are granted from now, and those before it
+/// that a pool or a frame of the caller is still in.
+#[derive(Debug)]
+struct DevRegions {
+    /// Workers ask for device pools (CUDA): there is a region, or one may come.
+    card: bool,
+    cur: Option<(u32, Region)>,
+    old: Vec<(u32, Region)>,
+}
+
+impl DevRegions {
+    fn new(region: Option<DeviceRegion>, card: bool) -> Self {
+        Self {
+            card,
+            cur: region.map(|r| (r.id, Region::new(r.handle, r.len))),
+            old: Vec::new(),
+        }
+    }
+
+    fn all(&mut self) -> impl Iterator<Item = &mut (u32, Region)> {
+        self.cur.iter_mut().chain(self.old.iter_mut())
+    }
+
+    /// The caller took a frame of pool `pool` of worker `generation`: the region it is in.
+    fn hold(&mut self, generation: u64, pool: u32) -> Option<u32> {
+        let (id, r) = self.all().find(|(_, r)| r.has(generation, pool))?;
+        r.hold(generation, pool);
+        Some(*id)
+    }
+
+    fn unhold(&mut self, generation: u64, pool: u32) {
+        for (_, r) in self.all() {
+            r.unhold(generation, pool);
+        }
+        self.sweep();
+    }
+
+    fn pool_gone(&mut self, generation: u64, pool: u32) {
+        for (_, r) in self.all() {
+            r.pool_gone(generation, pool);
+        }
+        self.sweep();
+    }
+
+    fn worker_gone(&mut self, generation: u64) {
+        for (_, r) in self.all() {
+            r.worker_gone(generation);
+        }
+        self.sweep();
+    }
+
+    /// A region before the current one goes when nothing is in it any more.
+    fn sweep(&mut self) {
+        self.old.retain(|(_, r)| r.used() > 0);
+    }
+
+    /// Another region (or none) from now on. False: it is the one there is.
+    fn set(&mut self, region: Option<DeviceRegion>) -> bool {
+        if self.cur.as_ref().map(|c| c.0) == region.map(|r| r.id) {
+            return false;
+        }
+        if let Some(c) = self.cur.take() {
+            self.old.push(c);
+        }
+        self.cur = region.map(|r| (r.id, Region::new(r.handle, r.len)));
+        self.card |= self.cur.is_some();
+        self.sweep();
+        true
+    }
+
+    fn has(&self, id: u32) -> bool {
+        self.cur.as_ref().is_some_and(|c| c.0 == id) || self.old.iter().any(|o| o.0 == id)
     }
 }
 
@@ -1030,7 +1130,7 @@ pub struct Decoder {
     generation: u64,
     session: Option<Vec<StreamOpen>>,
     /// The caller's device memory and which of it the workers' pools use (it outlives them).
-    region: Option<Region>,
+    region: DevRegions,
     video_spec: Option<VideoSpec>,
     audio_spec: Option<AudioSpec>,
     /// Frames validated and not yet taken: each holds a slot, so never more than the pools'
@@ -1069,7 +1169,7 @@ impl Decoder {
         gate: Arc<StartGate>,
         group: Option<Arc<Group>>,
         name: &str,
-        region: Option<DeviceRegion>,
+        region: DevRegions,
     ) -> Result<Self, DecoderError> {
         let ep = epoll::create(epoll::CreateFlags::CLOEXEC).map_err(sys("epoll_create"))?;
         let timer = rustix::time::timerfd_create(
@@ -1106,7 +1206,7 @@ impl Decoder {
             run: None,
             generation: 0,
             session: None,
-            region: region.map(|r| Region::new(r.handle, r.len)),
+            region,
             gate,
             in_gate: false,
             group,
@@ -1368,6 +1468,28 @@ impl Decoder {
         self.events.q.drain(..)
     }
 
+    /// Another region for this decoder's pictures from now on, or none (`None`). The pools
+    /// its worker has stay where they are until the worker has asked anew, which it is told
+    /// to do now; frames in the region before stay valid, and the caller keeps that region
+    /// while [`Decoder::has_region`] says so. Given the region it has already, nothing
+    /// happens.
+    pub fn set_region(&mut self, region: Option<DeviceRegion>) -> Result<(), DecoderError> {
+        if region.is_some_and(|r| r.len == 0) {
+            return Err(DecoderError::Config("an empty device region".into()));
+        }
+        if self.region.set(region) {
+            self.ctrl(&ToWorker::Repool, None);
+        }
+        Ok(())
+    }
+
+    /// Whether region `id` ([`DeviceRegion::id`]) is this decoder's: the one its pools are
+    /// granted from, or one before it that a pool of its worker or a frame the caller holds
+    /// is still in. Up to date after [`Decoder::service`].
+    pub fn has_region(&self, id: u32) -> bool {
+        self.region.has(id)
+    }
+
     /// The counters.
     pub fn stats(&self) -> Stats {
         Stats {
@@ -1456,17 +1578,15 @@ impl Decoder {
         for (g, slot) in released {
             // a frame in the region, of this worker or of one before it: its range can go
             // once the pool is gone and no frame of it is held
-            if slot.memory() == SlotMemory::Region
-                && let Some(region) = self.region.as_mut()
-            {
-                region.unhold(g, slot.pool());
+            if slot.memory() == SlotMemory::Region {
+                self.region.unhold(g, slot.pool());
             }
             let Some(run) = self.run.as_mut().filter(|r| r.generation == g) else {
                 continue;
             };
             match run.pools.release(slot) {
                 Released::ToWorker { pool, slot } => by_pool.entry(pool).or_default().push(slot),
-                Released::PoolGone(p) => forget_pool(run, self.region.as_mut(), p),
+                Released::PoolGone(p) => forget_pool(run, &mut self.region, p),
                 Released::Nothing => {}
             }
         }
@@ -1644,7 +1764,7 @@ impl Decoder {
             // only what this decoder can grant: a worker told 0 asks for no device pool
             device_slots: match cfg.hw {
                 HwDecode::Vaapi => cfg.device_slots,
-                HwDecode::Cuda if self.region.is_some() => cfg.device_slots,
+                HwDecode::Cuda if self.region.card => cfg.device_slots,
                 HwDecode::Cuda | HwDecode::Off => 0,
             },
             slot_wait_ms: cfg.slot_wait_ms,
@@ -1822,10 +1942,10 @@ impl Decoder {
                 slot_size,
                 slots,
             } => {
-                let memory = match (self.cfg.hw, self.region.as_mut()) {
+                let memory = match (self.cfg.hw, self.region.cur.as_mut()) {
                     _ if self.cfg.device_slots == 0 => DeviceMemory::None,
                     (HwDecode::Vaapi, _) => DeviceMemory::Surfaces,
-                    (HwDecode::Cuda, Some(region)) => DeviceMemory::Region {
+                    (HwDecode::Cuda, Some((_, region))) => DeviceMemory::Region {
                         region,
                         generation: run.generation,
                     },
@@ -1923,7 +2043,7 @@ impl Decoder {
             },
             FromWorker::RetirePool { pool } => {
                 if run.pools.retire(pool)? {
-                    forget_pool(run, self.region.as_mut(), pool);
+                    forget_pool(run, &mut self.region, pool);
                 }
             }
             FromWorker::Video(v) => {
@@ -1932,11 +2052,12 @@ impl Decoder {
                 let mem = match slot.memory() {
                     SlotMemory::Host => None,
                     SlotMemory::Region => {
-                        self.region
-                            .as_mut()
-                            .ok_or(unknown.clone())?
-                            .hold(run.generation, v.pool);
+                        let region = self
+                            .region
+                            .hold(run.generation, v.pool)
+                            .ok_or(unknown.clone())?;
                         Some(frames::DeviceMem::Region {
+                            region,
                             offset: slot.offset(),
                             len: slot.len(),
                         })
@@ -2103,9 +2224,7 @@ impl Decoder {
         self.run = None;
         self.leave_gate();
         // its device pools are gone; ranges with frames the caller holds stay taken
-        if let Some(region) = self.region.as_mut() {
-            region.worker_gone(generation);
-        }
+        self.region.worker_gone(generation);
         match class {
             ExitClass::Clean => tracing::info!(decoder = %self.name, generation, "worker exited"),
             c => tracing::warn!(decoder = %self.name, generation, class = ?c, "worker ended"),
@@ -2202,14 +2321,12 @@ fn flush(run: &mut Running) {
 
 /// A pool left the worker's table: its mapping, its surfaces and its range of the region go
 /// (frames the caller holds keep their own mapping or surface).
-fn forget_pool(run: &mut Running, region: Option<&mut Region>, pool: u32) {
+fn forget_pool(run: &mut Running, region: &mut DevRegions, pool: u32) {
     run.maps.remove(&pool);
     run.surfaces.remove(&pool);
     // (the surfaces' holders elsewhere keep the token; the worker hears when the last goes)
     run.tokens.remove(&pool);
-    if let Some(region) = region {
-        region.pool_gone(run.generation, pool);
-    }
+    region.pool_gone(run.generation, pool);
 }
 
 fn kill(run: &mut Running, reason: KillReason) {

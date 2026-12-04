@@ -125,10 +125,12 @@ pub struct DevicePicture {
     pub cc: Vec<u8>,
     /// Where the picture is in its input, if the input said (`live.rs`).
     pub media: Option<MediaAt>,
-    /// The exported region its decoder writes into (CUDA), by index.
-    region: Option<usize>,
-    /// Held while the picture lives: the region is not given to another decoder before.
+    /// Held while the picture lives: its decoder's place is not given to another decoder
+    /// before (`crate::inputs`).
     _lease: Option<RegionLease>,
+    /// Held while the picture lives: the region it is in (which its frame names,
+    /// `Place::Region`) is not given back to the driver before (SPEC §13.4).
+    _region: Option<RegionLease>,
     mem: Mem,
 }
 
@@ -195,8 +197,8 @@ impl DevicePicture {
             sar: d.sample_aspect.map(|r| (r.num(), r.den())),
             cc: d.cc_data.clone(),
             media: None,
-            region: None,
             _lease: None,
+            _region: None,
             mem: Mem::Bytes(Vec::new()),
         })
     }
@@ -206,17 +208,16 @@ impl DevicePicture {
     /// when the picture is refused.
     pub fn from_frame(
         frame: DeviceFrame,
-        region: Option<(usize, RegionLease)>,
+        place: Option<RegionLease>,
+        region: Option<RegionLease>,
     ) -> Result<Self, Unusable> {
         let (base, avail) = match frame.place() {
-            Place::Region { offset, len } => (offset, len),
+            Place::Region { offset, len, .. } => (offset, len),
             Place::Surface(s) => (0, s.len()),
         };
         let mut p = Self::build(&frame.desc, base, avail)?;
-        if let Some((i, lease)) = region {
-            p.region = Some(i);
-            p._lease = Some(lease);
-        }
+        p._lease = place;
+        p._region = region;
         p.mem = Mem::Frame(frame);
         Ok(p)
     }
@@ -310,6 +311,22 @@ pub trait SurfaceDevice: TickDevice {
     fn export(&mut self, _len: u64) -> Option<Result<(ShareId, [u8; IPC_HANDLE_BYTES]), String>> {
         None
     }
+    /// Whether this device exports memory for decoder workers at all: where it does,
+    /// picture regions are made, moved and given back on air (SPEC §13.4).
+    fn exports(&self) -> bool {
+        false
+    }
+    /// Takes memory the device's [`SurfaceDevice::extent_source`] made and exported (a
+    /// picture region made on air) as shared memory. No driver call. `Err`: not taken.
+    fn adopt_share(&mut self, mem: ExtentMem) -> Result<ShareId, ExtentMem> {
+        Err(mem)
+    }
+    /// Memory taken with [`SurfaceDevice::adopt_share`] and given up
+    /// ([`SurfaceDevice::release`]) that no plan in flight reads any more, if there is some:
+    /// which share it was, and the memory, for the memory thread to free.
+    fn surrendered(&mut self) -> Option<(ShareId, ExtentMem)> {
+        None
+    }
     /// Maps a surface of a decoder worker.
     fn import(&mut self, _surface: &Surface) -> Result<ShareId, String> {
         Err("this device maps no surfaces".to_owned())
@@ -389,6 +406,12 @@ impl<R: Runtime + Send> ExtentSource for CardExtents<R> {
             tracing::warn!("host memory was not unlocked: {e}");
         }
     }
+    fn export(&mut self, mem: &ExtentMem) -> Option<Result<crate::memory::RegionKey, String>> {
+        let Some(m) = mem.downcast_ref::<tb_device_gpu::Extent>() else {
+            return Some(Err("not memory of this device".to_owned()));
+        };
+        self.0.export(m).map(|r| r.map_err(|e| e.to_string()))
+    }
 }
 
 /// The extents of the reference device: parts of its own memory, there at once.
@@ -429,6 +452,19 @@ impl<R: Runtime + Send> SurfaceDevice for GpuDevice<R> {
     }
     fn host_range(&self, b: tb_device::HostBuf) -> Option<HostRange> {
         GpuDevice::host_range(self, b)
+    }
+    fn exports(&self) -> bool {
+        R::NAME == "CUDA"
+    }
+    fn adopt_share(&mut self, mem: ExtentMem) -> Result<ShareId, ExtentMem> {
+        match mem.downcast::<tb_device_gpu::Extent>() {
+            Ok(m) => self.share_adopt(*m).map_err(|m| Box::new(m) as ExtentMem),
+            Err(mem) => Err(mem),
+        }
+    }
+    fn surrendered(&mut self) -> Option<(ShareId, ExtentMem)> {
+        self.share_surrendered()
+            .map(|(id, m)| (id, Box::new(m) as ExtentMem))
     }
     fn export(&mut self, len: u64) -> Option<Result<(ShareId, [u8; IPC_HANDLE_BYTES]), String>> {
         match self.share_export(len) {
@@ -487,6 +523,15 @@ impl<D: SurfaceDevice> SurfaceDevice for Guarded<D> {
     fn export(&mut self, len: u64) -> Option<Result<(ShareId, [u8; IPC_HANDLE_BYTES]), String>> {
         self.inner_mut().export(len)
     }
+    fn exports(&self) -> bool {
+        self.inner().exports()
+    }
+    fn adopt_share(&mut self, mem: ExtentMem) -> Result<ShareId, ExtentMem> {
+        self.inner_mut().adopt_share(mem)
+    }
+    fn surrendered(&mut self) -> Option<(ShareId, ExtentMem)> {
+        self.inner_mut().surrendered()
+    }
     fn import(&mut self, surface: &Surface) -> Result<ShareId, String> {
         self.inner_mut().import(surface)
     }
@@ -524,7 +569,13 @@ const MAX_IMPORTS: usize = 1024;
 /// and the surfaces it mapped.
 #[derive(Debug, Default)]
 pub struct Shares {
-    regions: Vec<Option<ShareId>>,
+    /// The regions the device has, by their names in the table (`tb_pool::regions`): the
+    /// share, the table's own hold on it (a picture in it holds another, and the decoder
+    /// thread that has it), and whether the memory thread made it (it is then handed back
+    /// to that thread, and not freed by the device).
+    regions: Vec<(u32, ShareId, RegionLease, bool)>,
+    /// Regions given up on the device and not handed back by it yet.
+    going: Vec<(u32, ShareId)>,
     /// Mapped surfaces, by the identity of the client's `Surface`. A mapping goes when nothing
     /// else holds its surface (the worker's pool was retired and every picture of it
     /// dropped). The table's own reference is dropped only after the unmapping: the worker
@@ -544,6 +595,7 @@ impl Shares {
         dev: &mut D,
         on: &[bool],
         len: u64,
+        name: &mut dyn FnMut(usize) -> Option<u32>,
     ) -> CardMode {
         let (count, on_card) = (on.len(), on.iter().filter(|x| **x).count());
         if on_card < count {
@@ -559,14 +611,20 @@ impl Shares {
         let mut out = Vec::with_capacity(count);
         for (i, let_on) in on.iter().enumerate() {
             if !*let_on {
-                self.regions.push(None);
                 out.push(RegionSlot::Software);
                 continue;
             }
             let made = match dev.export(len) {
                 // no export on this device: it maps the workers' own surfaces
                 None => return CardMode::Surfaces,
-                Some(Ok((share, handle))) => Some((share, RegionHandle { handle, len })),
+                // (named by the table: one it cannot name is not kept)
+                Some(Ok((share, handle))) => match name(i) {
+                    Some(id) => Some((share, RegionHandle { handle, len, id })),
+                    None => {
+                        dev.release(share);
+                        None
+                    }
+                },
                 Some(Err(e)) => {
                     tracing::error!(
                         region = i,
@@ -577,10 +635,58 @@ impl Shares {
                     None
                 }
             };
-            self.regions.push(made.as_ref().map(|m| m.0));
+            if let Some((share, h)) = &made {
+                self.regions
+                    .push((h.id, *share, RegionLease::default(), false));
+            }
             out.push(made.map_or(RegionSlot::HostMemory, |m| RegionSlot::Region(m.1)));
         }
         CardMode::Regions(out)
+    }
+
+    /// A region the memory thread made on air, now the device's: its name, its share. The
+    /// hold to hand on with it.
+    pub fn add_region(&mut self, id: u32, share: ShareId) -> RegionLease {
+        let lease = RegionLease::default();
+        self.regions.push((id, share, lease.clone(), true));
+        lease
+    }
+
+    /// The hold on region `id`, to hand on with it.
+    pub fn lease(&self, id: u32) -> Option<RegionLease> {
+        self.regions.iter().find(|r| r.0 == id).map(|r| r.2.clone())
+    }
+
+    /// Whether nothing but this table holds region `id`: no picture in it, no decoder
+    /// thread that has it, nothing on its way to one. (`false` for a region not here.)
+    pub fn idle(&self, id: u32) -> bool {
+        self.regions.iter().any(|r| r.0 == id && !r.2.in_use())
+    }
+
+    /// Gives region `id` up on the device: no picture binds it from now on. One the memory
+    /// thread made comes back with [`Shares::surrendered`]; one the device made itself (at
+    /// start) is freed by the device, and `true` is returned: it is gone.
+    pub fn give_up<D: SurfaceDevice>(&mut self, dev: &mut D, id: u32) -> bool {
+        let Some(i) = self.regions.iter().position(|r| r.0 == id) else {
+            return false;
+        };
+        let (_, share, _, made) = self.regions.swap_remove(i);
+        dev.release(share);
+        if made {
+            self.going.push((id, share));
+        }
+        !made
+    }
+
+    /// The regions given up that the device has handed back: their names and their memory.
+    pub fn surrendered<D: SurfaceDevice>(&mut self, dev: &mut D) -> Vec<(u32, ExtentMem)> {
+        let mut out = Vec::new();
+        while let Some((share, mem)) = dev.surrendered() {
+            if let Some(i) = self.going.iter().position(|g| g.1 == share) {
+                out.push((self.going.swap_remove(i).0, mem));
+            }
+        }
+        out
     }
 
     fn share_of<D: SurfaceDevice>(&mut self, dev: &mut D, pic: &DevicePicture) -> Option<ShareId> {
@@ -588,7 +694,9 @@ impl Shares {
             return None;
         };
         match frame.place() {
-            Place::Region { .. } => self.regions.get(pic.region?).copied().flatten(),
+            Place::Region { region, .. } => {
+                self.regions.iter().find(|r| r.0 == region).map(|r| r.1)
+            }
             Place::Surface(s) => {
                 let key = Arc::as_ptr(s);
                 if let Some((_, share)) = self.imports.iter().find(|(w, _)| Arc::as_ptr(w) == key) {
@@ -657,6 +765,9 @@ pub struct RegionHandle {
     pub handle: [u8; IPC_HANDLE_BYTES],
     /// Bytes of the region.
     pub len: u64,
+    /// Its name in the table (`tb_pool::regions::RegionId`): what a frame in it says
+    /// (`Place::Region`).
+    pub id: u32,
 }
 
 /// How the decoders' pictures stay on the hub's card.
@@ -720,7 +831,7 @@ pub enum Grant {
 }
 
 /// One decoder thread's cell of [`Regions`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Live {
     kind: u32,
     on_card: bool,
@@ -728,6 +839,10 @@ struct Live {
     prio: i32,
     /// The hub's last word since the thread started: on the card, or off it.
     word: Option<bool>,
+    /// The region the hub has for this decoder now, with a hold on it for whoever takes it.
+    region: Option<(RegionHandle, RegionLease)>,
+    /// No decoder thread has this place now (its input is gone).
+    vacant: bool,
 }
 
 /// The hub's answer on its way from the hub's thread, which knows it when its device is up,
@@ -739,6 +854,11 @@ pub struct Regions {
     ready: Condvar,
     /// What each decoder thread reports, and what the hub has let it do since it started.
     live: Mutex<Vec<Live>>,
+    /// Regions are made, moved and given back on air (a device that exports).
+    on_air: std::sync::atomic::AtomicBool,
+    /// How many places there are: those of the start, and one for each input a reload
+    /// added past them ([`Regions::join`]).
+    places: std::sync::atomic::AtomicUsize,
 }
 
 impl Regions {
@@ -754,6 +874,72 @@ impl Regions {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(mode);
         self.ready.notify_all();
+    }
+
+    /// The hub's answer on a device that exports: regions are made on air from now on, and
+    /// there are `places` decoders' places.
+    pub fn publish_on_air(&self, mode: CardMode, places: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.places.store(places, Relaxed);
+        self.on_air.store(true, Relaxed);
+        self.publish(mode);
+    }
+
+    /// Whether regions are made on air (false until the hub has published).
+    pub fn on_air(&self) -> bool {
+        self.on_air.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// One more place, for an input a reload adds past those of the start: its index. The
+    /// hub lists it in the decoders' ledger within a second (`Ledger::join`).
+    pub fn join(&self) -> usize {
+        self.places
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many places there are.
+    pub fn places(&self) -> usize {
+        self.places.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn cell<T>(&self, index: usize, f: impl FnOnce(&mut Live) -> T) -> Option<T> {
+        let mut v = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if v.len() <= index {
+            if index > 4096 {
+                return None;
+            }
+            v.resize(index + 1, Live::default());
+        }
+        v.get_mut(index).map(f)
+    }
+
+    /// The hub has this region for decoder `index` from now on (`None`: none): its thread
+    /// takes it within a second ([`Regions::region_of`]).
+    pub fn hand(&self, index: usize, region: Option<(RegionHandle, RegionLease)>) {
+        self.cell(index, |l| l.region = region);
+    }
+
+    /// The region the hub has for decoder `index` now, and a hold on it.
+    pub fn region_of(&self, index: usize) -> Option<(RegionHandle, RegionLease)> {
+        let v = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        v.get(index).and_then(|l| l.region.clone())
+    }
+
+    /// Place `index` has no decoder thread now (`true`: its input is gone, and what it
+    /// reported is forgotten), or has one again.
+    pub fn vacate(&self, index: usize, vacant: bool) {
+        self.cell(index, |l| {
+            l.vacant = vacant;
+            if vacant {
+                (l.kind, l.on_card, l.need) = (0, false, 0);
+            }
+        });
+    }
+
+    /// Whether place `index` has no decoder thread now.
+    pub fn vacant(&self, index: usize) -> bool {
+        let v = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        v.get(index).is_some_and(|l| l.vacant)
     }
 
     /// A decoder thread's report, about once a second: its input's kind
@@ -817,6 +1003,9 @@ impl Regions {
             CardMode::Regions(v) => match v.get(index) {
                 Some(RegionSlot::Region(r)) => Grant::Region(*r),
                 Some(RegionSlot::Software) => Grant::Software,
+                // (a place a reload added: its input is let onto the card by the
+                // decoders' ledger, as one that did not fit at start)
+                None if self.on_air() => Grant::Software,
                 Some(RegionSlot::HostMemory) | None => Grant::Host,
             },
         })
@@ -920,6 +1109,7 @@ pub(crate) mod tests {
         let h = RegionHandle {
             handle: [7; IPC_HANDLE_BYTES],
             len: 1 << 20,
+            id: 3,
         };
         r.publish(CardMode::Regions(vec![
             RegionSlot::HostMemory,

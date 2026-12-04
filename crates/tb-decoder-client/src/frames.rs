@@ -291,6 +291,9 @@ pub enum Place<'a> {
     /// In the decoder's device region ([`crate::DeviceRegion`]): `len` bytes at `offset`.
     /// Plane offsets of the frame's descriptor are relative to `offset`.
     Region {
+        /// Which of the decoder's regions ([`crate::DeviceRegion::id`]): a decoder may be
+        /// given another while frames of the one before are still held.
+        region: u32,
         /// The slot's start in the region.
         offset: u64,
         /// Bytes of the slot.
@@ -304,7 +307,7 @@ pub enum Place<'a> {
 /// The memory of a device frame, owned.
 #[derive(Debug)]
 pub(crate) enum DeviceMem {
-    Region { offset: u64, len: u64 },
+    Region { region: u32, offset: u64, len: u64 },
     Surface(Arc<Surface>),
 }
 
@@ -331,7 +334,12 @@ impl DeviceFrame {
     /// Where the picture is.
     pub fn place(&self) -> Place<'_> {
         match &self.mem {
-            DeviceMem::Region { offset, len } => Place::Region {
+            DeviceMem::Region {
+                region,
+                offset,
+                len,
+            } => Place::Region {
+                region: *region,
                 offset: *offset,
                 len: *len,
             },

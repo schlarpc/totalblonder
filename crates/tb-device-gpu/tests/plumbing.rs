@@ -606,6 +606,56 @@ enum Make {
     Reset,
 }
 
+/// Shared memory that another thread makes and frees (a picture region on air, SPEC §13.4):
+/// the maker allocates and exports it, the adapter takes it as a share and reads it, gives
+/// it up, and gets the allocation back to hand to the maker, which frees it; the card's
+/// free memory is then what it was. On a runtime that does not export (HIP) the maker says
+/// so, and the rest holds all the same.
+fn a_share_is_made_and_freed_by_the_maker<R: Card + Send>() {
+    let _card = card();
+    const LEN: u64 = 48 << 20;
+    let mut dev = GpuDevice::<R>::new(0, BIG, &R::IMAGE).unwrap();
+    let mut maker = dev.extent_maker().unwrap();
+    let free0 = dev.mem_info().unwrap().0;
+    // (on its own thread, as beside a tick loop)
+    let (mem, exported, mut maker) = std::thread::spawn(move || {
+        let mem = maker.alloc(LEN).unwrap();
+        let exported = maker.export(&mem);
+        (mem, exported, maker)
+    })
+    .join()
+    .unwrap();
+    match &exported {
+        Some(Ok(handle)) => {
+            assert_eq!(R::NAME, "CUDA");
+            assert!(handle.iter().any(|b| *b != 0), "an empty handle");
+        }
+        None => assert_eq!(R::NAME, "HIP"),
+        Some(Err(e)) => panic!("export: {e}"),
+    }
+    let free1 = dev.mem_info().unwrap().0;
+    assert!(free0 - free1 >= LEN, "{free0} {free1}");
+    let share = dev.share_adopt(mem).unwrap();
+    assert!(dev.share_surrendered().is_none());
+    // cleared by the maker, and readable through the adapter
+    let mut back = vec![0xAAu8; 4096];
+    dev.share_read(share, LEN - 4096, &mut back).unwrap();
+    assert!(back.iter().all(|b| *b == 0));
+    assert!(dev.bind_shared(0, share, 0, LEN).is_ok());
+    dev.share_release(share);
+    assert!(dev.bind_shared(0, share, 0, LEN).is_err());
+    // nothing in flight: it comes back at once, once
+    let (was, mem) = dev.share_surrendered().unwrap();
+    assert_eq!((was, mem.size()), (share, LEN));
+    assert!(dev.share_surrendered().is_none());
+    std::thread::spawn(move || maker.free(mem).unwrap())
+        .join()
+        .unwrap();
+    let free2 = dev.mem_info().unwrap().0;
+    println!("free: {free0} before, {free1} with the share, {free2} after");
+    assert!(free2 >= free1 + LEN, "{free1} {free2}");
+}
+
 fn extents_come_and_go_from_a_second_thread<R: Card + Send>() {
     use std::sync::mpsc;
     use tb_device::Segment;
@@ -1081,6 +1131,12 @@ macro_rules! tests_on {
             #[ignore = $why]
             fn extents_come_and_go_from_a_second_thread() {
                 super::extents_come_and_go_from_a_second_thread::<$rt>();
+            }
+
+            #[test]
+            #[ignore = $why]
+            fn a_share_is_made_and_freed_by_the_maker() {
+                super::a_share_is_made_and_freed_by_the_maker::<$rt>();
             }
 
             #[test]

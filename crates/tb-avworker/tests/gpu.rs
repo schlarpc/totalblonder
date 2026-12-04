@@ -99,6 +99,107 @@ fn vaapi_device_frames_of_a_second_worker() {
     a_second_worker_hands_over_device_frames(&mut Card::hip());
 }
 
+/// A decoder that is given its region while it runs, and then another (SPEC §13.4, "Picture
+/// regions on air"): without a region its pictures come through host memory, none lost;
+/// given one, its pictures are on the card in it; given a second, they are in that one;
+/// the frames kept from the first still hold their pictures, and the first is the
+/// decoder's until they are dropped. One session throughout: the worker is not started
+/// again and no picture is missing.
+#[test]
+#[ignore = "needs the NVIDIA card and driver"]
+fn nvdec_a_decoder_is_given_a_region_and_then_another() {
+    need_nvidia();
+    let mut card = Card::cuda();
+    let (aus, want) = clip();
+    let mut cfg = config_for(card.hw());
+    cfg.device_slots = 8;
+    let first = match &card {
+        Card::Cuda { region, .. } => *region,
+        Card::Hip { .. } => unreachable!(),
+    };
+    let mut dec = DecoderPool::new(cfg)
+        .unwrap()
+        .spawn_for_regions("test", None)
+        .unwrap();
+    assert!(dec.wait_ready(Duration::from_secs(20)), "worker not ready");
+    // (picture, the region it came in: `None` through host memory)
+    let mut seen: Vec<(usize, Option<u32>)> = Vec::new();
+    let mut kept: Vec<(usize, DeviceFrame)> = Vec::new();
+    let mut on = |card: &mut Card, f: Decoded| match f {
+        Decoded::Video(v) => {
+            let n = picture_of(v.desc.pts);
+            seen.push((n, None));
+        }
+        Decoded::DeviceVideo(d) => {
+            let n = picture_of(d.desc.pts);
+            card.check(&d, n, &want);
+            let Place::Region { region, .. } = d.place() else {
+                panic!("not in a region")
+            };
+            seen.push((n, Some(region)));
+            if region == 1 && kept.len() < 2 {
+                kept.push((n, d));
+            }
+        }
+        _ => {}
+    };
+    let packets = |r: std::ops::Range<usize>| -> Vec<InputEvent> {
+        r.map(|i| packet(0, i as i64 * 3000, 3000, i % 30 == 0, aus[i].clone()))
+            .collect()
+    };
+    // no region: through host memory
+    send_paced(&mut dec, session(&aus, 0..12, false), &mut |f| {
+        on(&mut card, f)
+    });
+    settle(&mut dec, &mut |f| on(&mut card, f));
+    // its first region
+    dec.set_region(Some(first)).unwrap();
+    assert!(dec.has_region(1));
+    send_paced(&mut dec, packets(12..28), &mut |f| on(&mut card, f));
+    settle(&mut dec, &mut |f| on(&mut card, f));
+    // a larger one
+    let second = card.another(2, 2 * REGION);
+    dec.set_region(Some(second)).unwrap();
+    send_paced(&mut dec, packets(28..44), &mut |f| on(&mut card, f));
+    settle(&mut dec, &mut |f| on(&mut card, f));
+    eprintln!("pictures and their regions: {seen:?}");
+    let count = |r: Option<u32>| seen.iter().filter(|s| s.1 == r).count();
+    eprintln!(
+        "through host memory {}, in the first region {}, in the second {}",
+        count(None),
+        count(Some(1)),
+        count(Some(2))
+    );
+    // every picture once, in order
+    assert!(seen.len() >= 40, "{}", seen.len());
+    assert!(seen.iter().enumerate().all(|(i, s)| s.0 == i), "{seen:?}");
+    // through host memory before the first region and not after it was given
+    assert!(seen[..10].iter().all(|s| s.1.is_none()), "{seen:?}");
+    assert!(count(Some(1)) >= 12 && count(Some(2)) >= 10, "{seen:?}");
+    // from the first picture of a region on, none before it comes in the region before
+    let from1 = seen.iter().position(|s| s.1 == Some(1)).unwrap();
+    let from2 = seen.iter().position(|s| s.1 == Some(2)).unwrap();
+    assert!(from1 <= 14 && (28..=31).contains(&from2), "{from1} {from2}");
+    assert!(
+        seen[from1..from2].iter().all(|s| s.1 == Some(1)),
+        "{seen:?}"
+    );
+    assert!(seen[from2..].iter().all(|s| s.1 == Some(2)), "{seen:?}");
+    // the first region is the decoder's while frames in it are held, and they are intact
+    assert_eq!(kept.len(), 2);
+    assert!(dec.has_region(1) && dec.has_region(2));
+    for (k, d) in &kept {
+        card.check(d, *k, &want);
+    }
+    drop(kept);
+    settle(&mut dec, &mut |_| {});
+    assert!(!dec.has_region(1) && dec.has_region(2));
+    let stats = dec.stats();
+    eprintln!("stats: {stats:?}");
+    assert_eq!(stats.violations, 0);
+    dec.shutdown(Duration::from_secs(2));
+}
+
 #[test]
 #[ignore = "needs the NVIDIA card and driver"]
 fn nvdec_held_device_frames_fall_back_to_host_and_resume() {
@@ -318,6 +419,8 @@ enum Card {
         dev: Box<CudaDevice>,
         share: ShareId,
         region: DeviceRegion,
+        /// Regions exported after the first ([`Card::another`]).
+        more: Vec<(DeviceRegion, ShareId)>,
     },
     /// AMD: the worker's surfaces, imported once each and kept by the `Arc`'s identity (the
     /// clone held here keeps that identity from being reused).
@@ -338,8 +441,20 @@ impl Card {
         Self::Cuda {
             dev,
             share,
-            region: DeviceRegion { handle, len },
+            region: DeviceRegion { id: 1, handle, len },
+            more: Vec::new(),
         }
+    }
+
+    /// One more exported region of `len` bytes, named `id`.
+    fn another(&mut self, id: u32, len: u64) -> DeviceRegion {
+        let Self::Cuda { dev, more, .. } = self else {
+            panic!("only CUDA exports regions")
+        };
+        let (share, handle) = dev.share_export(len).unwrap();
+        let region = DeviceRegion { id, handle, len };
+        more.push((region, share));
+        region
     }
 
     fn hip() -> Self {
@@ -384,10 +499,27 @@ impl Card {
     fn read(&mut self, f: &DeviceFrame, off: u64, len: usize) -> Vec<u8> {
         let mut out = vec![0u8; len];
         match (self, f.place()) {
-            (Self::Cuda { dev, share, region }, Place::Region { offset, len: slot }) => {
+            (
+                Self::Cuda {
+                    dev,
+                    share,
+                    region,
+                    more,
+                },
+                Place::Region {
+                    region: id,
+                    offset,
+                    len: slot,
+                },
+            ) => {
+                let (region, share) = std::iter::once(&(*region, *share))
+                    .chain(more.iter())
+                    .find(|(r, _)| r.id == id)
+                    .copied()
+                    .expect("a frame in a region nobody exported");
                 assert!(off + len as u64 <= slot, "a read beyond the slot");
                 assert!(offset + slot <= region.len, "a slot beyond the region");
-                dev.share_read(*share, offset + off, &mut out).unwrap();
+                dev.share_read(share, offset + off, &mut out).unwrap();
             }
             (Self::Hip { dev, imports }, Place::Surface(s)) => {
                 assert!(off + len as u64 <= s.len(), "a read beyond the surface");

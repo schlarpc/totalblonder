@@ -20,7 +20,7 @@ use tb_media::{
 /// First four bytes of every message.
 pub const MAGIC: [u8; 4] = *b"TBAV";
 /// Protocol version. Both sides refuse any other.
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 /// Bytes of the header.
 pub const HEADER_LEN: usize = 12;
 /// Largest message, header included.
@@ -419,6 +419,10 @@ pub enum ToWorker {
     /// is attached; on it the worker serves the input as a worker of its own would, from
     /// `Hello` on (`Configure` there brings that input's ring and parameters).
     Attach,
+    /// The parent's device memory for this decoder's pictures has changed (another region,
+    /// or a first one, or none): the worker asks for the device pool of every stream anew
+    /// with its next picture, whatever it was granted or denied before.
+    Repool,
 }
 
 /// Why the worker does not decode a stream.
@@ -1301,6 +1305,7 @@ mod kind {
     pub const SHUTDOWN: u16 = 9;
     pub const POOL_GONE: u16 = 10;
     pub const ATTACH: u16 = 11;
+    pub const REPOOL: u16 = 12;
 
     pub const HELLO: u16 = 64;
     pub const READY: u16 = 65;
@@ -1405,6 +1410,7 @@ impl ToWorker {
                 Ok(())
             }),
             Self::Attach => frame(out, kind::ATTACH, |_| Ok(())),
+            Self::Repool => frame(out, kind::REPOOL, |_| Ok(())),
         }
     }
 
@@ -1506,6 +1512,7 @@ impl ToWorker {
             kind::SHUTDOWN => Self::Shutdown,
             kind::POOL_GONE => Self::PoolGone { pool: r.u32()? },
             kind::ATTACH => Self::Attach,
+            kind::REPOOL => Self::Repool,
             k => return Err(WireError::Kind(k)),
         };
         r.finish()?;
@@ -1902,6 +1909,7 @@ mod tests {
             ToWorker::Shutdown,
             ToWorker::PoolGone { pool: 9 },
             ToWorker::Attach,
+            ToWorker::Repool,
         ]
     }
 

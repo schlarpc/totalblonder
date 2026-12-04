@@ -2790,6 +2790,11 @@ pub fn run<D: SurfaceDevice>(
     // table the decoder threads report to, the state file.
     let mut ledger: Option<crate::admit::Decoders> = None;
     let mut regions_bytes = 0u64;
+    // The picture regions on air (SPEC §13.4): on a device that exports, with the ledger.
+    let mut air: Option<crate::admit::Air> = None;
+    // (regions of the start that the device freed itself: no longer the server's two reads
+    // of the free memory later)
+    let mut regions_freed: Vec<(u32, u64)> = Vec::new();
     let card_live = card.as_ref().map(|c| (c.regions.clone(), c.state.clone()));
     let extents_bytes = |eng: &Engine<D>, mem: &Option<crate::memory::Memory>| {
         eng.dev().arenas().device
@@ -2849,7 +2854,13 @@ pub fn run<D: SurfaceDevice>(
                             // (a device that does not say: every decoder, as before)
                             None => (vec![true; c.decoders], want),
                         };
-                        let mode = d.shares_mut().export_regions(eng.dev_mut(), &on, len);
+                        // (each region of the start is held by its input in the table from
+                        // now: "Picture regions on air", 7)
+                        let exports = eng.dev().exports();
+                        let mut a = crate::admit::Air::new(c.region_bytes);
+                        let mode =
+                            d.shares_mut()
+                                .export_regions(eng.dev_mut(), &on, len, &mut |i| a.adopt(i, len));
                         match &mode {
                             CardMode::Regions(v) => {
                                 regions_bytes = len
@@ -2858,6 +2869,15 @@ pub fn run<D: SurfaceDevice>(
                                             matches!(s, crate::surface::RegionSlot::Region(_))
                                         })
                                         .count() as u64;
+                                if exports && ledger.is_some() {
+                                    for (i, s) in v.iter().enumerate() {
+                                        if let crate::surface::RegionSlot::Region(r) = s {
+                                            let hold = d.shares_mut().lease(r.id);
+                                            c.regions.hand(i, hold.map(|h| (*r, h)));
+                                        }
+                                    }
+                                    air = Some(a);
+                                }
                             }
                             // (surfaces are the workers' own: nothing is admitted here)
                             _ => {
@@ -2907,7 +2927,11 @@ pub fn run<D: SurfaceDevice>(
             },
             "decoded pictures on the card"
         );
-        c.regions.publish(mode);
+        if air.is_some() {
+            c.regions.publish_on_air(mode, c.decoders);
+        } else {
+            c.regions.publish(mode);
+        }
     }
     // The H.264 programs' picture memory (`crate::pictures`, SPEC §13.4): a slot for each
     // program that is H.264, taken when it becomes H.264 and given back when it is not (a
@@ -3116,19 +3140,110 @@ pub fn run<D: SurfaceDevice>(
         // The decoders on the card, once a second (`admit`): what the decoder threads report
         // and the card's memory as the memory thread read it; the decoders are measured, and
         // inputs that wait for the card are let onto it as far as the budget grants.
+        // The picture regions on air (SPEC §13.4, "Picture regions on air"), every tick,
+        // between ticks: what the memory thread has made, refused or freed (each answer
+        // comes with a read of the free memory taken after the driver's call), and the
+        // leaving regions that no picture is in any more. No driver call is made here: the
+        // device takes a region the memory thread made, and hands one back to it.
+        if let (Some(a), Some(m), Some((regions, _))) =
+            (air.as_mut(), mem.as_mut(), card_live.as_ref())
+        {
+            use crate::memory::RegionRep;
+            for rep in m.take_regions() {
+                match rep {
+                    RegionRep::Made { id, mem: made, key } => match a.made(id, true) {
+                        Some((holder, len, before)) => {
+                            match (eng.dev_mut().adopt_share(made), dc.as_mut()) {
+                                (Ok(share), Some(d)) => {
+                                    let hold = d.shares_mut().add_region(id, share);
+                                    let handle = crate::surface::RegionHandle {
+                                        handle: key,
+                                        len,
+                                        id,
+                                    };
+                                    regions.hand(holder, Some((handle, hold)));
+                                    tracing::info!(
+                                        region = id,
+                                        input_index = holder,
+                                        bytes = len,
+                                        before = ?before,
+                                        "picture region held: handed to its decoder"
+                                    );
+                                }
+                                (Ok(share), None) => {
+                                    eng.dev_mut().release(share);
+                                    a.drop_held(holder, id);
+                                }
+                                (Err(made), _) => {
+                                    tracing::error!(
+                                        region = id,
+                                        "the device did not take a picture region"
+                                    );
+                                    a.drop_held(holder, id);
+                                    a.sent(id);
+                                    m.region_back(id, made);
+                                }
+                            }
+                        }
+                        // (the table has no such promise: the memory goes back)
+                        None => m.region_back(id, made),
+                    },
+                    RegionRep::Refused { id, why } => {
+                        a.made(id, false);
+                        tracing::warn!(
+                            region = id,
+                            "a picture region was not made ({why}): its input asks again"
+                        );
+                    }
+                    RegionRep::Gone { id } => {
+                        if a.gone(id) {
+                            tracing::info!(region = id, "picture region given back");
+                        }
+                    }
+                }
+            }
+            if let Some(d) = dc.as_mut() {
+                for id in a.leaving() {
+                    if d.shares_mut().idle(id) {
+                        a.sent(id);
+                        if d.shares_mut().give_up(eng.dev_mut(), id) {
+                            regions_freed.push((id, wake));
+                        }
+                    }
+                }
+                for (id, back) in d.shares_mut().surrendered(eng.dev_mut()) {
+                    m.region_back(id, back);
+                }
+            }
+            regions_freed.retain(|(id, at)| {
+                let done = wake >= at + 2 * HZ;
+                if done && a.gone(*id) {
+                    tracing::info!(region = *id, "picture region given back");
+                }
+                !done
+            });
+        }
         if wake >= next_admit
             && let (Some(l), Some(m), Some((regions, state))) =
                 (ledger.as_mut(), mem.as_ref(), card_live.as_ref())
             && let Some((free, total)) = m.card()
         {
             next_admit = wake + HZ;
+            // (the places a reload added since: listed, not let on until a sample grants)
+            if air.is_some() {
+                while l.inputs() < regions.places() {
+                    l.join();
+                }
+            }
             regions.reports(|i, kind, on_card, need, prio| l.report(i, kind, on_card, need, prio));
-            let ours = extents_bytes(&eng, &mem) + regions_bytes;
+            let ours = extents_bytes(&eng, &mem) + air.as_ref().map_or(regions_bytes, |a| a.held());
             let not_ours = total.saturating_sub(free).saturating_sub(ours);
             // A session waits for an extent the driver has no room for: decoders leave the
             // card for it, the least important programs' first (SPEC §13.4), and nobody is
-            // let on meanwhile.
-            l.set_hold(if m.starved() { m.extent_bytes() } else { 0 });
+            // let on meanwhile. Nor is a decoder let on with what is promised to a region
+            // that is being made (the card's one account).
+            let waited = if m.starved() { m.extent_bytes() } else { 0 };
+            l.set_hold(waited.saturating_add(air.as_ref().map_or(0, |a| a.promised())));
             if m.starved() {
                 for i in l.evict(m.extent_bytes(), free) {
                     regions.allow(i, false);
@@ -3137,7 +3252,37 @@ pub fn run<D: SurfaceDevice>(
             for i in l.sample(crate::admit::Ticks(wake), not_ours, free) {
                 regions.allow(i, true);
             }
-            m.set_promised(l.promised());
+            // The regions, after the decoders: who is not let on gives its region up, and
+            // who needs one asks; what is granted is promised, and made by the memory thread.
+            if let Some(a) = air.as_mut() {
+                let acts = a.second(
+                    l,
+                    |i| regions.vacant(i),
+                    waited,
+                    free,
+                    crate::admit::Ticks(wake),
+                );
+                for act in acts {
+                    match act {
+                        crate::admit::RegionAct::Make { id, len } => {
+                            tracing::info!(
+                                region = id,
+                                bytes = len,
+                                free_bytes = free,
+                                "picture region granted: promised until it is made"
+                            );
+                            m.region(id, len);
+                        }
+                        crate::admit::RegionAct::Unhand { holder } => {
+                            regions.hand(holder, None);
+                        }
+                    }
+                }
+            }
+            m.set_promised(
+                l.promised()
+                    .saturating_add(air.as_ref().map_or(0, |a| a.promised())),
+            );
             if let (Some(s), state) = (l.take_saved(), state.clone()) {
                 let (on, all) = l.counts();
                 tracing::info!(

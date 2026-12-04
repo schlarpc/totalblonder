@@ -65,6 +65,41 @@ pub trait ExtentSource: Send {
     /// its pages go back to the system. Nothing reads or writes the range from when the hub
     /// hands it over until it is locked again.
     fn unpin(&mut self, _r: &HostRange, _locked: bool) {}
+    /// A handle by which a decoder worker opens memory [`ExtentSource::make`] gave (a
+    /// picture region). `None`: this device does not export.
+    fn export(&mut self, _mem: &ExtentMem) -> Option<Result<RegionKey, String>> {
+        None
+    }
+}
+
+/// What a decoder worker opens a picture region with (a CUDA IPC handle).
+pub type RegionKey = [u8; tb_device_gpu::IPC_HANDLE_BYTES];
+
+/// The memory thread's answer about a picture region (SPEC §13.4, "Picture regions on
+/// air"). Each comes when a read of the card's free memory taken after the driver's call is
+/// in ([`Memory::card`]).
+pub enum RegionRep {
+    /// Region `id` is made, cleared and exported.
+    Made {
+        /// The region's name in the table (`tb_pool::regions::RegionId`).
+        id: u32,
+        /// Its memory, for the hub's device to take.
+        mem: ExtentMem,
+        /// What the worker opens it with.
+        key: RegionKey,
+    },
+    /// The driver did not make or export region `id`.
+    Refused {
+        /// The region's name.
+        id: u32,
+        /// Why.
+        why: String,
+    },
+    /// Region `id` is freed.
+    Gone {
+        /// The region's name.
+        id: u32,
+    },
 }
 
 /// Pages of the hub's host arena that are locked when they come into use and given back
@@ -98,6 +133,10 @@ enum Req {
     Unpin { r: HostRange, locked: bool },
     /// Something to do off the tick thread (a write of the state file).
     Job(Box<dyn FnOnce() + Send>),
+    /// A picture region of `len` bytes: made, cleared, exported.
+    Region { id: u32, len: u64 },
+    /// A picture region goes back to the driver.
+    RegionBack { id: u32, mem: ExtentMem },
 }
 
 /// The card's memory as the memory thread last read it: free and total bytes (`u64::MAX`:
@@ -172,6 +211,8 @@ enum Rep {
         r: HostRange,
         locked: bool,
     },
+    /// About a picture region.
+    Region(RegionRep),
 }
 
 /// Bytes of the card that stay free whatever is granted: the floor of the card's one
@@ -228,6 +269,8 @@ pub struct Memory {
     pins: Vec<(u64, HostRange, bool)>,
     /// An extent's answer that came while a lock's was waited for: taken by the next poll.
     held: Vec<Rep>,
+    /// The answers about picture regions nobody has taken yet, in their order.
+    regions: Vec<RegionRep>,
     stats: MemoryStats,
 }
 
@@ -266,6 +309,58 @@ fn serve(
         };
         match req {
             Req::Job(f) => f(),
+            // A picture region (the hub's table granted it: its bytes are promised, and no
+            // budget is asked here). Between two ticks, as an extent; and the free memory is
+            // read before the answer goes, so that whoever has the answer has a read that
+            // shows the region.
+            Req::Region { id, len } => {
+                let in_window = card.window(NEED_MAKE);
+                let began = std::time::Instant::now();
+                let rep = match src.make(len) {
+                    Ok(mem) => match src.export(&mem) {
+                        Some(Ok(key)) => RegionRep::Made { id, mem, key },
+                        Some(Err(why)) => {
+                            src.unmake(mem);
+                            RegionRep::Refused { id, why }
+                        }
+                        None => {
+                            src.unmake(mem);
+                            RegionRep::Refused {
+                                id,
+                                why: "this device exports no memory".to_owned(),
+                            }
+                        }
+                    },
+                    Err(why) => RegionRep::Refused { id, why },
+                };
+                tracing::info!(
+                    region = id,
+                    bytes = len,
+                    make_us = began.elapsed().as_micros() as u64,
+                    made = matches!(rep, RegionRep::Made { .. }),
+                    between_ticks = in_window,
+                    "picture region made"
+                );
+                read(&mut src);
+                if tx.send(Rep::Region(rep)).is_err() {
+                    return;
+                }
+            }
+            Req::RegionBack { id, mem } => {
+                let in_window = card.window(NEED_FREE);
+                let began = std::time::Instant::now();
+                src.unmake(mem);
+                tracing::info!(
+                    region = id,
+                    free_us = began.elapsed().as_micros() as u64,
+                    between_ticks = in_window,
+                    "picture region given back"
+                );
+                read(&mut src);
+                if tx.send(Rep::Region(RegionRep::Gone { id })).is_err() {
+                    return;
+                }
+            }
             Req::Pin { tag, r } => {
                 card.window(NEED_LOCK);
                 let began = std::time::Instant::now();
@@ -441,6 +536,7 @@ impl Memory {
             unlocked_said: false,
             pins: Vec::new(),
             held: Vec::new(),
+            regions: Vec::new(),
             stats: MemoryStats::default(),
         }))
     }
@@ -592,6 +688,7 @@ impl Memory {
                 Ok(Rep::Refused(e)) => return Err(e),
                 // (an answer to a lock asked for meanwhile: kept for who asked)
                 Ok(Rep::Pinned { tag, r, locked }) => self.pins.push((tag, r, locked)),
+                Ok(Rep::Region(r)) => self.regions.push(r),
                 Err(_) => return Err("no answer from the memory thread".to_owned()),
             }
         }
@@ -644,8 +741,27 @@ impl Memory {
     fn keep(&mut self, rep: Rep) {
         match rep {
             Rep::Pinned { tag, r, locked } => self.pins.push((tag, r, locked)),
+            Rep::Region(r) => self.regions.push(r),
             other => self.held.push(other),
         }
+    }
+
+    /// Asks the memory thread for picture region `id` of `len` bytes: made, cleared and
+    /// exported between two ticks. The answer comes with [`Memory::take_regions`].
+    pub fn region(&self, id: u32, len: u64) {
+        let _ = self.tx.send(Req::Region { id, len });
+    }
+
+    /// Hands picture region `id` back to the driver (the hub's device has given it up and
+    /// nothing reads it). The answer comes with [`Memory::take_regions`].
+    pub fn region_back(&self, id: u32, mem: ExtentMem) {
+        let _ = self.tx.send(Req::RegionBack { id, mem });
+    }
+
+    /// The memory thread's answers about picture regions since the last call, in their
+    /// order (taken in by [`Memory::poll`]).
+    pub fn take_regions(&mut self) -> Vec<RegionRep> {
+        std::mem::take(&mut self.regions)
     }
 
     /// Once a tick, between ticks: takes what the memory thread has ready, asks for an
@@ -678,6 +794,7 @@ impl Memory {
                     }
                 }
                 Rep::Pinned { tag, r, locked } => self.pins.push((tag, r, locked)),
+                Rep::Region(r) => self.regions.push(r),
             }
         }
         let Some(st) = eng.enc().extent_stats() else {

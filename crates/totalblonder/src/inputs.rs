@@ -619,13 +619,27 @@ impl InputSet {
                         p
                     }
                 };
-                let card = match &rb.card {
+                let card = match &mut rb.card {
                     None => None,
                     Some((regions, leases)) => {
-                        let index = self.free_regions.pop();
+                        // A place of a decoder that is gone, or, where regions are made on
+                        // air, one more (SPEC §13.4: an input a reload adds is an input
+                        // like any other; the hub lists it in the decoders' ledger).
+                        let index = self.free_regions.pop().or_else(|| {
+                            regions.on_air().then(|| {
+                                let i = regions.join();
+                                if leases.len() <= i {
+                                    leases.resize_with(i + 1, RegionLease::default);
+                                }
+                                i
+                            })
+                        });
                         runner.region = index;
-                        // (no region left: an index past them, whose pictures come through
-                        // host memory)
+                        if let Some(i) = index {
+                            regions.vacate(i, false);
+                        }
+                        // (no place: an index past them, whose pictures come through host
+                        // memory)
                         let lease = index
                             .and_then(|i| leases.get(i).cloned())
                             .unwrap_or_default();
@@ -768,9 +782,15 @@ impl InputSet {
     /// Joins the stopped runners' threads that have ended, and gives back the regions no
     /// picture holds any more.
     fn reap(&mut self) {
-        let leases: Vec<RegionLease> = match &self.backend {
-            Backend::Real(r) => r.card.as_ref().map_or(Vec::new(), |(_, v)| v.clone()),
-            Backend::Synthetic(_) => Vec::new(),
+        // (the leases as they are, not copies of them: a copy is one more holder, and with
+        // it no place was ever seen out of use, so that the place of a runner a reload
+        // stopped never went to the runner that came for it; found 2026-12-04)
+        let (regions, leases): (Option<&Arc<Regions>>, &[RegionLease]) = match &self.backend {
+            Backend::Real(r) => match r.card.as_ref() {
+                Some((g, v)) => (Some(g), v.as_slice()),
+                None => (None, &[]),
+            },
+            Backend::Synthetic(_) => (None, &[]),
         };
         let mut keep = Vec::new();
         for (b, region) in self.retiring.drain(..) {
@@ -787,6 +807,10 @@ impl InputSet {
             let free = ended && region.is_none_or(|i| leases.get(i).is_none_or(|l| !l.in_use()));
             if free {
                 if let Some(i) = region {
+                    // (its region, where regions are made on air, is leaving from now)
+                    if let Some(g) = regions {
+                        g.vacate(i, true);
+                    }
                     self.free_regions.push(i);
                 }
             } else {

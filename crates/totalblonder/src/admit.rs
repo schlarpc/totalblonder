@@ -294,6 +294,17 @@ impl Decoders {
         self.ledger.counts()
     }
 
+    /// A reload added an input (SPEC §13.4, "Picture regions on air", 7): listed after the
+    /// others, not let onto the card until a sample grants it. Its index.
+    pub fn join(&mut self) -> usize {
+        self.ledger.join()
+    }
+
+    /// Inputs listed.
+    pub fn inputs(&self) -> usize {
+        self.ledger.inputs.len()
+    }
+
     /// What the card's account counts as promised to decoders that have yet to take their
     /// memory, bytes: what an extent the server takes is granted beside
     /// (`memory::Memory::set_promised`).
@@ -317,6 +328,197 @@ impl Decoders {
                 self.kept_region
             },
         })
+    }
+}
+
+/// For how long an input's need must have been at most half of its region before it asks
+/// for a smaller one (SPEC §13.4, "Picture regions on air", 5): 60 s, 27 MHz ticks.
+pub const REGION_LESS: u64 = tb_pool::regions::REGION_LESS;
+
+/// What the hub does for a region the table decided on ([`Air::second`], [`Air::made`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionAct {
+    /// Region `id` of `len` bytes was granted to an input: the memory thread makes it.
+    Make {
+        /// The region's name.
+        id: u32,
+        /// Its bytes.
+        len: u64,
+    },
+    /// Input `holder` holds no region any more (it is gone, or not let onto the card):
+    /// its decoder is told so.
+    Unhand {
+        /// The input.
+        holder: usize,
+    },
+}
+
+/// The picture regions on air (SPEC §13.4, "Picture regions on air"): the table
+/// (`tb_pool::regions::Regions`, checked by Verus against the contract written from SPEC:
+/// who holds which region, promised, held or leaving, and what they sum to) and what the
+/// table is not told by itself: since when each input has needed at most half of its
+/// region, and which leaving regions are already on their way back to the driver. No
+/// arithmetic on bytes is done here.
+#[derive(Debug)]
+pub struct Air {
+    table: tb_pool::regions::Regions,
+    /// `[tuning.decode] decode_pool_mib`, bytes.
+    most: u64,
+    /// By input: since when its need has been at most half of its region, without a break.
+    less_since: Vec<Option<u64>>,
+    /// Leaving regions handed to the memory thread to free (or freed by the device).
+    going: Vec<u32>,
+}
+
+impl Air {
+    /// No region; none larger than `most` bytes is asked for.
+    pub fn new(most: u64) -> Air {
+        Air {
+            table: tb_pool::regions::Regions::new(),
+            most,
+            less_since: Vec::new(),
+            going: Vec::new(),
+        }
+    }
+
+    /// A region of `len` bytes the server made for input `holder` before the first tick
+    /// (rule 7): its name. `None`: the table does not take it (the caller frees it).
+    pub fn adopt(&mut self, holder: usize, len: u64) -> Option<u32> {
+        use tb_pool::regions::{Bytes, Holder};
+        self.table.adopt(Holder(holder), Bytes(len)).map(|id| id.0)
+    }
+
+    /// Once a second, after the decoders' sample (rules 1, 2 and 5), with `free` as just
+    /// read and `waited` what a session's extent waits for: the region of every input that
+    /// is not let onto the card (or whose place is `vacant`) is leaving; then the inputs
+    /// ask in their order, and what the table grants is to be made.
+    pub fn second(
+        &mut self,
+        l: &Decoders,
+        vacant: impl Fn(usize) -> bool,
+        waited: u64,
+        free: u64,
+        now: Ticks,
+    ) -> Vec<RegionAct> {
+        use tb_pool::regions::{Bytes, Holder, ask};
+        let mut acts = Vec::new();
+        let n = l.ledger.inputs.len();
+        self.less_since.resize(n, None);
+        for h in 0..n {
+            let x = &l.ledger.inputs[h];
+            let allowed = x.allowed && !x.leaving && !vacant(h);
+            if !allowed && self.table.leave(Holder(h)).is_some() {
+                acts.push(RegionAct::Unhand { holder: h });
+            }
+            let has = self.table.of(Holder(h)).map_or(0, |r| r.len.0);
+            // (at most half of what it holds, since when: a break starts the time anew)
+            let less = has > 0 && x.need > 0 && x.need <= has / 2;
+            self.less_since[h] = match (less, self.less_since[h]) {
+                (false, _) => None,
+                (true, None) => Some(now.0),
+                (true, since) => since,
+            };
+            let less_for = self.less_since[h].map_or(0, |t| now.0.saturating_sub(t));
+            if self.table.asking(Holder(h)) {
+                continue;
+            }
+            let want = ask(
+                allowed,
+                Bytes(x.need),
+                Bytes(self.most),
+                Bytes(has),
+                Ticks(less_for),
+            );
+            if want.0 == 0 {
+                continue;
+            }
+            if let Some(id) = self.table.grant(
+                &l.ledger.budget,
+                Bytes(waited),
+                Bytes(free),
+                Holder(h),
+                want,
+            ) {
+                acts.push(RegionAct::Make {
+                    id: id.0,
+                    len: want.0,
+                });
+            }
+        }
+        acts
+    }
+
+    /// The memory thread's answer for the promised region `id`, with a read of the free
+    /// memory taken after it in (rule 3): made (`true`), its promise ends and it is held:
+    /// its holder, its bytes, and the region that is leaving by this; or refused, and its
+    /// promise ends with nothing held. `None`: refused, or the table knows no such promise.
+    pub fn made(&mut self, id: u32, made: bool) -> Option<(usize, u64, Option<u32>)> {
+        use tb_pool::regions::{RegionId, State};
+        if !made {
+            self.table.refuse(RegionId(id));
+            return None;
+        }
+        let row = self
+            .table
+            .rows()
+            .iter()
+            .find(|r| r.id.0 == id && r.state == State::Promised)
+            .copied()?;
+        let (ok, left) = self.table.settle(RegionId(id));
+        ok.then_some((row.holder.0, row.len.0, left.map(|l| l.0)))
+    }
+
+    /// The region input `holder` holds, if it is `id`: it is leaving (a region that was
+    /// made and cannot be used: the device did not take it).
+    pub fn drop_held(&mut self, holder: usize, id: u32) {
+        use tb_pool::regions::Holder;
+        if self.table.of(Holder(holder)).is_some_and(|r| r.id.0 == id) {
+            self.table.leave(Holder(holder));
+        }
+    }
+
+    /// The leaving regions that are not on their way back yet: the hub gives each back when
+    /// no picture in it is held ([`Air::sent`]).
+    pub fn leaving(&self) -> Vec<u32> {
+        use tb_pool::regions::State;
+        self.table
+            .rows()
+            .iter()
+            .filter(|r| r.state == State::Leaving && !self.going.contains(&r.id.0))
+            .map(|r| r.id.0)
+            .collect()
+    }
+
+    /// The leaving region `id` is on its way back to the driver.
+    pub fn sent(&mut self, id: u32) {
+        if !self.going.contains(&id) {
+            self.going.push(id);
+        }
+    }
+
+    /// The leaving region `id` is freed, and a read of the free memory taken after that is
+    /// in (rule 5): it is no longer the server's.
+    pub fn gone(&mut self, id: u32) -> bool {
+        self.going.retain(|g| *g != id);
+        self.table.give_back(tb_pool::regions::RegionId(id))
+    }
+
+    /// The regions' part of the account's promises, bytes: a decoder and an extent are
+    /// granted beside it.
+    pub fn promised(&self) -> u64 {
+        self.table.promised().0
+    }
+
+    /// What the server counts as its regions, bytes: the held and the leaving ones.
+    pub fn held(&self) -> u64 {
+        self.table.held().0
+    }
+
+    /// Regions promised, held and leaving.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        use tb_pool::regions::State;
+        let n = |s: State| self.table.rows().iter().filter(|r| r.state == s).count();
+        (n(State::Promised), n(State::Held), n(State::Leaving))
     }
 }
 
@@ -1144,5 +1346,101 @@ mod tests {
         let s = Saved::from_json(&serde_json::json!({ "kinds": many, "region": 23 * MIB }));
         assert_eq!((s.kinds.len(), s.region), (Saved::KINDS, 23 * MIB));
         assert_eq!(Saved::from_json(&serde_json::json!(7)), Saved::default());
+    }
+    /// The picture regions on air, by the rule of SPEC §13.4 ("Picture regions on air"),
+    /// through the table the hub drives: an input that outgrows its region asks for one of
+    /// its need and is promised it when the free memory holds it beside every promise and
+    /// the floor, and not otherwise (it stays as it is and asks again); the promise ends
+    /// when the region is made, the region before is leaving and is given back once; an
+    /// input that has needed at most half of its region for 60 s asks for a smaller one, and
+    /// not before; an input a reload adds is listed, let on by a sample, and asks then; an
+    /// input that is gone has its region leaving. What is held and what is promised is
+    /// counted at every step.
+    #[test]
+    fn regions_are_asked_for_moved_and_given_back_on_air() {
+        let s = 27_000_000u64;
+        let hd = InputKind::new(Codec::H264, 1920, 1080, 29.97);
+        let (need_sd, need_hd) = (region_need(&sd()), region_need(&hd));
+        let hd_mib = need_hd.div_ceil(MIB) * MIB;
+        let sd_mib = need_sd.div_ceil(MIB) * MIB;
+        assert!(need_sd <= 32 * MIB && need_hd > 64 * MIB);
+        let mut d = Decoders::new(512 * MIB, 144 * MIB, &Saved::default());
+        let (on, len) = d.start(300 * MIB, 4000 * MIB, 2, 64 * MIB, Ticks(0));
+        assert_eq!((on, len), (vec![true, true], 64 * MIB));
+        let mut air = Air::new(256 * MIB);
+        assert_eq!((air.adopt(0, len), air.adopt(1, len)), (Some(0), Some(1)));
+        assert_eq!((air.held(), air.promised()), (128 * MIB, 0));
+        let nobody = |_: usize| false;
+        // nothing decoded yet: nobody asks
+        assert_eq!(air.second(&d, nobody, 0, 3000 * MIB, Ticks(s)), vec![]);
+        d.report(0, kind_key(&sd()), true, need_sd, 0);
+        d.report(1, kind_key(&hd), true, need_hd, 0);
+        // the card is full: input 1 stays in its region and asks again; with a session's
+        // extent waited for, likewise
+        let promised = d.promised();
+        let short = hd_mib + promised + 512 * MIB - 1;
+        assert_eq!(air.second(&d, nobody, 0, short, Ticks(2 * s)), vec![]);
+        assert_eq!(
+            air.second(&d, nobody, 256 * MIB, short + 256 * MIB, Ticks(2 * s)),
+            vec![]
+        );
+        assert_eq!(
+            (air.held(), air.promised(), air.counts()),
+            (128 * MIB, 0, (0, 2, 0))
+        );
+        // one byte more: granted, a promise; no second ask while it stands
+        let acts = air.second(&d, nobody, 0, short + 1, Ticks(3 * s));
+        assert_eq!(acts, vec![RegionAct::Make { id: 2, len: hd_mib }]);
+        assert_eq!((air.held(), air.promised()), (128 * MIB, hd_mib));
+        assert_eq!(air.second(&d, nobody, 0, 3000 * MIB, Ticks(4 * s)), vec![]);
+        // made: held by input 1, the region before leaving, given back once
+        assert_eq!(air.made(2, true), Some((1, hd_mib, Some(1))));
+        assert_eq!(air.made(2, true), None);
+        assert_eq!((air.held(), air.promised()), (128 * MIB + hd_mib, 0));
+        assert_eq!(air.leaving(), vec![1]);
+        air.sent(1);
+        assert_eq!(air.leaving(), Vec::<u32>::new());
+        assert!(air.gone(1) && !air.gone(1) && !air.gone(2));
+        assert_eq!((air.held(), air.counts()), (64 * MIB + hd_mib, (0, 2, 0)));
+        // input 0 needs less than half of its 64 MiB (seen first at 2 s): no ask before it
+        // has for 60 s without a break
+        for t in 5..62 {
+            assert_eq!(
+                air.second(&d, nobody, 0, 3000 * MIB, Ticks(t * s)),
+                vec![],
+                "{t}"
+            );
+        }
+        let acts = air.second(&d, nobody, 0, 3000 * MIB, Ticks(62 * s));
+        assert_eq!(acts, vec![RegionAct::Make { id: 3, len: sd_mib }]);
+        // the driver refuses: nothing held, and it asks again
+        assert_eq!(air.made(3, false), None);
+        assert_eq!((air.held(), air.promised()), (64 * MIB + hd_mib, 0));
+        let acts = air.second(&d, nobody, 0, 3000 * MIB, Ticks(65 * s));
+        assert_eq!(acts, vec![RegionAct::Make { id: 4, len: sd_mib }]);
+        assert_eq!(air.made(4, true), Some((0, sd_mib, Some(0))));
+        air.sent(0);
+        assert!(air.gone(0));
+        assert_eq!((air.held(), air.promised()), (sd_mib + hd_mib, 0));
+        // an input a reload adds: listed, not let on, asks for nothing until it is
+        assert_eq!((d.join(), d.inputs()), (2, 3));
+        d.report(2, UNKNOWN, false, 0, 0);
+        assert_eq!(air.second(&d, nobody, 0, 3000 * MIB, Ticks(66 * s)), vec![]);
+        assert_eq!(d.sample(Ticks(67 * s), 300 * MIB, 3000 * MIB), vec![2]);
+        assert_eq!(air.second(&d, nobody, 0, 3000 * MIB, Ticks(67 * s)), vec![]);
+        d.report(2, kind_key(&hd), true, need_hd, 0);
+        let acts = air.second(&d, nobody, 0, 3000 * MIB, Ticks(68 * s));
+        assert_eq!(acts, vec![RegionAct::Make { id: 5, len: hd_mib }]);
+        // input 1 is gone meanwhile: its region is leaving, and it is told so once
+        let gone = |i: usize| i == 1;
+        let acts = air.second(&d, gone, 0, 3000 * MIB, Ticks(69 * s));
+        assert_eq!(acts, vec![RegionAct::Unhand { holder: 1 }]);
+        assert_eq!(air.second(&d, gone, 0, 3000 * MIB, Ticks(70 * s)), vec![]);
+        assert_eq!(air.leaving(), vec![2]);
+        assert_eq!(air.made(5, true), Some((2, hd_mib, None)));
+        air.sent(2);
+        assert!(air.gone(2));
+        assert_eq!((air.held(), air.promised()), (sd_mib + hd_mib, 0));
+        assert_eq!(air.counts(), (0, 2, 0));
     }
 }

@@ -402,6 +402,10 @@ struct Share {
     len: u64,
     /// The runtime's object of an import; null for an allocation of this adapter.
     object: Handle,
+    /// An allocation another thread made ([`ExtentMaker::alloc`]) and this adapter took
+    /// ([`GpuDevice::share_adopt`]): it is not freed here but handed back
+    /// ([`GpuDevice::share_surrendered`]).
+    adopted: bool,
 }
 
 /// Completion and timing events of one plan in flight. Made when first needed and kept for the
@@ -480,6 +484,8 @@ pub struct GpuDevice<R: Runtime> {
     shares: Vec<Share>,
     /// Shared memory released while plans were in flight: freed when none is.
     retired: Vec<Share>,
+    /// Adopted shares that were released and are no longer read: to hand back.
+    surrendered: Vec<(ShareId, Extent)>,
     next_share: u32,
     /// The context is unusable since this status; cleared by a successful `restore`.
     lost: Option<i32>,
@@ -605,6 +611,7 @@ impl<R: Runtime> GpuDevice<R> {
             foreign_share: Vec::new(),
             shares: Vec::new(),
             retired: Vec::new(),
+            surrendered: Vec::new(),
             next_share: 0,
             lost: None,
             mode: WaitMode::default(),
@@ -860,8 +867,34 @@ impl<R: Runtime> GpuDevice<R> {
             base,
             len,
             object,
+            adopted: false,
         });
         ShareId(id)
+    }
+
+    /// Takes device memory that [`ExtentMaker::alloc`] made (on another thread, where the
+    /// driver's milliseconds disturb no tick) as shared memory of this adapter, to bind
+    /// ([`GpuDevice::bind_shared`]) and read ([`GpuDevice::share_read`]). The maker exported
+    /// it for the process that writes it ([`ExtentMaker::export`]). It is given up with
+    /// [`GpuDevice::share_release`] like any share, and is then not freed here: it comes back
+    /// from [`GpuDevice::share_surrendered`] when no plan in flight can read it any more, for
+    /// the maker to free. `Err`: the context is lost; the allocation is handed back.
+    pub fn share_adopt(&mut self, mem: Extent) -> Result<ShareId, Extent> {
+        if self.lost.is_some() {
+            return Err(mem);
+        }
+        let id = self.new_share(mem.addr, mem.len, std::ptr::null_mut());
+        if let Some(s) = self.shares.last_mut() {
+            s.adopted = true;
+        }
+        Ok(id)
+    }
+
+    /// An adopted share that was released and that nothing queued reads any more, if there is
+    /// one: which share it was, and the allocation, for [`ExtentMaker::free`].
+    pub fn share_surrendered(&mut self) -> Option<(ShareId, Extent)> {
+        self.reap();
+        self.surrendered.pop()
     }
 
     /// Allocates `len` bytes of device memory outside the arena, cleared, and exports them:
@@ -997,7 +1030,17 @@ impl<R: Runtime> GpuDevice<R> {
             return;
         }
         for sh in std::mem::take(&mut self.retired) {
-            self.free_share(&sh);
+            if sh.adopted {
+                self.surrendered.push((
+                    ShareId(sh.id),
+                    Extent {
+                        addr: sh.base,
+                        len: sh.len,
+                    },
+                ));
+            } else {
+                self.free_share(&sh);
+            }
         }
     }
 
@@ -1887,6 +1930,24 @@ impl<R: Runtime> ExtentMaker<R> {
     pub fn alloc(&mut self, len: u64) -> Result<Extent, GpuError> {
         let mem = self.alloc_uncleared(len)?;
         self.clear(mem)
+    }
+
+    /// A handle by which another process opens the allocation `mem` (CUDA IPC:
+    /// [`cuda::IpcImport`]) and writes into it. `None`: this runtime does not export (HIP).
+    pub fn export(&mut self, mem: &Extent) -> Option<Result<[u8; IPC_HANDLE_BYTES], GpuError>> {
+        if let Err(e) = self.ready() {
+            return Some(Err(e));
+        }
+        let mut handle = [0u8; IPC_HANDLE_BYTES];
+        // SAFETY: the context is current on this thread (`ready`); `mem` is a live allocation
+        // of it (held by reference); the out-pointer is to a local.
+        let s = unsafe { self.api.ipc_export(mem.addr, &mut handle) };
+        match s {
+            SUCCESS => Some(Ok(handle)),
+            // the runtime's "not supported"
+            801 => None,
+            s => Some(Err(self.error("export of device memory", s))),
+        }
     }
 
     /// Allocate `len` bytes of device memory and do not clear them: for memory whose user
