@@ -6,7 +6,7 @@
 #   abiLayout    the layout of every ABI record as C++ sees that header (a text file)
 #   deviceImage  tb_kernels.ptx (nvcc -ptx for sm_75 and later, nvflags below; the driver
 #                compiles it for the card at load) and tb_kernels.sym
-#   deviceImageHip  tb_kernels.hsaco (hipcc, the AMD targets of hipArchs, hipflags below) and
+#   deviceImageHip  tb_kernels.hsaco (nixpkgs clang 22, the AMD targets of hipArchs, hipflags below) and
 #                tb_kernels.sym
 #   refLib       lib/libtbkernels_ref.a: the same kernels compiled for the host
 #   refLibAsan   the same, with AddressSanitizer (for the tests of tb-device-ref)
@@ -47,6 +47,7 @@ let
   # ROCm 6.2 or later). The same kernel sources through shim/hip/cuda_runtime.h, the HIP
   # counterpart of the host shim (shuffles 32 lanes wide, the SIMD-in-a-word intrinsics).
   rocm = pkgs.rocmPackages;
+  llvmHip = pkgs.llvmPackages_22;
   # The RDNA targets, all wave32 (the kernels are written for 32-lane warps; the shim's shuffles
   # would keep them right on wave64 parts too): RDNA2, RDNA3 (gfx1100: RX 7900, the card of
   # bagel), RDNA3.5, RDNA4. One offload bundle; the runtime loads the code object of its card.
@@ -64,8 +65,7 @@ let
   # the source's fmaf is v_fma_f32, correctly rounded. Division and denormals are IEEE by
   # default in HIP (no -ffast-math, no -fgpu-flush-denormals-to-zero), so the image computes the
   # bits of the cubin and of refLib (docs/ARCHITECTURE.md section 7.3).
-  # -Wno-unused-command-line-argument: the hipcc wrapper adds --hip-link to every call.
-  hipflags = "-x hip -O3 -std=c++17 -ffp-contract=off -Wall -Werror -Wno-unused-function -Wno-unused-command-line-argument";
+  hipflags = "-x hip -O3 -std=c++17 -ffp-contract=off -Wall -Werror -Wno-unused-function";
 
   abiHeader =
     pkgs.runCommand "tb_kernel_abi.h"
@@ -151,28 +151,33 @@ let
     '';
   };
 
+  # The compiler is nixpkgs' plain clang (LLVM 22, the release ROCm 7.2's fork is based on), not
+  # ROCm's: nixpkgs builds ROCm's LLVM with -march=skylake, and on a CPU without AVX2 (a Celeron
+  # G4930) every one of its tools stops on an illegal instruction, even `clang --version`.
+  # hipcc did not report that: it returned success with no output. Plain clang compiles HIP
+  # itself with ROCm's headers (clr) and device libraries; it is unwrapped, because the cc
+  # wrapper adds host-only flags (-mtls-dialect) that the device compilation refuses, so the
+  # C++ library and libc headers the HIP wrapper headers include are named here.
   deviceImageHip = pkgs.stdenv.mkDerivation {
     name = "tb-kernels-hip";
     src = kernelSrc;
-    # llvm-readelf and llvm-cxxfilt come from nixpkgs' plain LLVM, not ROCm's: nixpkgs builds
-    # ROCm's LLVM with -march=skylake, and its tools stop on an illegal instruction on a CPU
-    # without AVX2 (a Celeron G4930 stopped at llvm-readelf). hipcc is ROCm's and has the same
-    # limit, but both of its runs here got through on that CPU.
     nativeBuildInputs = [
-      rocm.clr
-      pkgs.llvmPackages.llvm
+      llvmHip.clang-unwrapped
+      llvmHip.lld # the device link
+      llvmHip.llvm # llvm-objcopy for the offload bundler; llvm-readelf, llvm-cxxfilt below
     ];
     dontConfigure = true;
     dontFixup = true;
     buildPhase = ''
       runHook preBuild
-      dl=--rocm-device-lib-path=${rocm.rocm-device-libs}/amdgcn/bitcode
+      dl="--hip-path=${rocm.clr} --rocm-device-lib-path=${rocm.rocm-device-libs}/amdgcn/bitcode"
+      dl="$dl --gcc-toolchain=${pkgs.stdenv.cc.cc} -idirafter ${lib.getDev pkgs.stdenv.cc.libc}/include"
       inc="-Icrates/tb-kernel-abi/kernels/shim/hip ${includes}"
       tu=crates/tb-kernel-abi/kernels/tb_kernels.cu
-      hipcc ${hipflags} $dl $inc --genco --no-offload-compress \
+      clang++ ${hipflags} $dl $inc --cuda-device-only --no-offload-compress \
         ${lib.concatMapStringsSep " " (a: "--offload-arch=${a}") hipArchs} -o tb_kernels.hsaco $tu
       # The symbols are the same in every target's code object: read them from the first one.
-      hipcc ${hipflags} $dl $inc --offload-device-only --no-gpu-bundle-output \
+      clang++ ${hipflags} $dl $inc --cuda-device-only --no-gpu-bundle-output \
         --offload-arch=${builtins.head hipArchs} -o first.co $tu
       llvm-readelf -sW first.co \
         | awk '$4 == "FUNC" && $5 == "GLOBAL" { print $NF }' \

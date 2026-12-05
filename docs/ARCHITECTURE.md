@@ -695,9 +695,10 @@ crates/tb-golden/vectors/            the golden vectors and their generator
     cubin it replaced, `docs/notes/gpu-load-and-power.md` §8). Plus `tb_kernels.sym`, the
     mangled name of each kernel read from the image, and a check that every kernel of
     `crates/tb-kernel-abi/kernels/tb_kernel_list.h` is present.
-  - `deviceImageHip`: `hipcc -x hip -O3 -std=c++17 -ffp-contract=off --genco` for the RDNA
-    targets of `hipArchs` (ROCm 7.2 of the pinned nixpkgs, from the binary cache; about three
-    minutes), with `-Ikernels/shim/hip`: `tb_kernels.hsaco`, an offload bundle, plus
+  - `deviceImageHip`: `clang++ -x hip -O3 -std=c++17 -ffp-contract=off --cuda-device-only` for the RDNA
+    targets of `hipArchs`: nixpkgs' plain clang 22 with the headers and device libraries of
+    ROCm 7.2 of the pinned nixpkgs, all from the binary cache (ROCm's own clang is built for
+    Skylake and stops on an illegal instruction on a CPU without AVX2), with `-Ikernels/shim/hip`: `tb_kernels.hsaco`, an offload bundle, plus
     `tb_kernels.sym` read from the first target's code object, and checks that every kernel
     of the list is present and compiled for 32-lane waves.
   - `refLib`: `libtbkernels_ref.a` from `crates/tb-kernel-abi/kernels/tb_kernels_ref.cc` with
@@ -903,7 +904,8 @@ to the same quantizer index 1 by `mb_qcode`, and a NaN `m` fails `m >= 1` on bot
 SIMD-in-a-word shims (`__vsadu4`, `__vavgu4`, `__funnelshift_r`, `__dp4a`) follow the CUDA
 definitions and `k_me`, `k_xf` (half-sample prediction) match on the card test above.
 
-The AMD image keeps it too [measured, 2026-11-26, RX 7900 XTX, ROCm 7.2]: hipcc with
+The AMD image keeps it too [measured, 2026-11-26, RX 7900 XTX, ROCm 7.2; again 2026-12-04 with
+nixpkgs' clang 22]: the compiler with
 `-ffp-contract=off` contracts nothing the source does not write, `fmaf` is `v_fma_f32`
 (correctly rounded), division is IEEE and denormals are kept by default, and the conversion of
 NaN to `int` gives 0 as on the card. `float_parity` (`gpu-plumbing -- hip::`): every output

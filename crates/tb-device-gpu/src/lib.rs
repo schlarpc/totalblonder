@@ -6,7 +6,7 @@
 //! runtimes are bound by hand and loaded at run time, so one binary runs on either vendor and
 //! builds and starts without either. Each embeds its device image, built by Nix from the same
 //! kernel sources (`nix/kernels.nix`: `nvcc -ptx` for sm_75 and later, which the driver
-//! compiles for the card at load; `hipcc` for the AMD targets of `deviceImageHip`).
+//! compiles for the card at load; clang for the AMD targets of `deviceImageHip`).
 //!
 //! The device: its primary context with blocking-sync scheduling, the kernel image, three
 //! streams, two events, one block of device memory and one block of pinned host memory taken
