@@ -66,6 +66,19 @@ TB_AVWORKER=/path/to/tb-avworker totalblonder --config my.toml
 
 `TB_AVWORKER` is needed when any program has a live input. The NixOS module sets it for you.
 
+**Not on NixOS.** The server finds NVIDIA's driver libraries itself, in
+`/usr/lib/x86_64-linux-gnu` (Debian, Ubuntu), `/usr/lib64` (Fedora, RHEL), `/usr/lib` (Arch)
+or `/usr/lib/wsl/lib` (WSL). If yours are elsewhere, name the directory:
+
+```sh
+TB_DRIVER_LIB_DIR=/path/to/nvidia/libs totalblonder --config my.toml
+```
+
+Nothing else is needed: no `LD_LIBRARY_PATH`, no copies. Do not put the system's library
+directory on `LD_LIBRARY_PATH` yourself: its C library replaces the server's and the server
+does not start. `totalblonder --bench` prints where the driver came from on its first line. An
+AMD card off NixOS is not supported yet.
+
 Other modes:
 
 | Command | What it does |

@@ -263,6 +263,9 @@ fn real_main() -> anyhow::Result<ExitCode> {
 }
 
 fn main() -> ExitCode {
+    // Off NixOS: the GPU driver's libraries through links on LD_LIBRARY_PATH (a new start of
+    // this program; tb_driver_path)
+    let _ = tb_driver_path::reexec_with_links();
     // Adapters and the driver report through tracing; TB_LOG=debug (or trace) shows more.
     let level = match std::env::var("TB_LOG").as_deref() {
         Ok("trace") => tracing::Level::TRACE,

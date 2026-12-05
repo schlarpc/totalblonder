@@ -1,0 +1,14 @@
+[package]
+name = "tb-driver-path"
+description = "Where the GPU vendor's driver libraries are on this host (NixOS or not), and the process set up so that the driver finds its own libraries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustix.workspace = true
+
+[lints]
+workspace = true

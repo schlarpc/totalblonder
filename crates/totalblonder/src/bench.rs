@@ -321,7 +321,13 @@ fn offload_lines(gpu: &str, any_h264: bool) -> anyhow::Result<Vec<String>> {
         Err(e) if any_h264 => format!("{e}: the H.264 mixes will fail"),
         Err(_) => "x264 on the CPU (no worker found)".to_owned(),
     };
+    let libs = match tb_driver_path::setup() {
+        Some(Ok(s)) => s.to_string(),
+        Some(Err(e)) => format!("without links: {e}"),
+        None => "not looked for".to_owned(),
+    };
     Ok(vec![
+        format!("driver:        {libs}"),
         format!("MPEG-2 encode: {video}: {card}"),
         format!("H.264 encode:  {h264}"),
         format!("decode:        {decode} (live inputs; not measured here)"),

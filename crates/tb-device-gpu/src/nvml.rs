@@ -42,10 +42,8 @@ impl DecoderUse {
     pub fn open() -> Result<Self, String> {
         let mut errors = String::new();
         let mut lib = None;
-        for name in [
-            "libnvidia-ml.so.1",
-            "/run/opengl-driver/lib/libnvidia-ml.so.1",
-        ] {
+        for name in tb_driver_path::candidates(&["libnvidia-ml.so.1"]) {
+            let name = name.as_os_str();
             // SAFETY: loading the library runs its initializers, which have no
             // preconditions; it is the vendor's management library or absent.
             match unsafe { libloading::Library::new(name) } {
@@ -53,7 +51,11 @@ impl DecoderUse {
                     lib = Some(l);
                     break;
                 }
-                Err(e) => errors.push_str(&format!("{name}: {}; ", crate::runtime::load_error(&e))),
+                Err(e) => errors.push_str(&format!(
+                    "{}: {}; ",
+                    name.display(),
+                    crate::runtime::load_error(&e)
+                )),
             }
         }
         let lib = lib.ok_or(errors)?;

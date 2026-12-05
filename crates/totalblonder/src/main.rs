@@ -223,6 +223,9 @@ fn main() -> ExitCode {
     // even in the first milliseconds (SPEC §13.4); and the start's time line begins.
     runtime::mark_process_start();
     let _ = runtime::sighup();
+    // Off NixOS: the GPU driver's libraries through links on LD_LIBRARY_PATH (a new start of
+    // this program; tb_driver_path)
+    let _ = tb_driver_path::reexec_with_links();
     match real_main() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

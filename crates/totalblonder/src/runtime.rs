@@ -794,6 +794,13 @@ fn decoders_ahead(plant: &Plant, decoders: usize) -> anyhow::Result<DecodersAhea
     if plant.card.is_some() {
         pcfg.device_slots = CARD_SLOTS;
     }
+    match tb_driver_path::setup() {
+        Some(Ok(s)) => tracing::info!("GPU driver: {s}"),
+        Some(Err(e)) => tracing::warn!(
+            "GPU driver: without links to its libraries ({e}): the driver may not find its PTX compiler"
+        ),
+        None => {}
+    }
     tracing::info!(
         "live video decoding: {:?}; pictures decoded on the card {}",
         plant.decode,

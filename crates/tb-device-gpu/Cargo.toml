@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 tb-device.workspace = true
 tb-kernel-abi.workspace = true
+tb-driver-path.workspace = true
 libloading.workspace = true
 libc.workspace = true
 thiserror.workspace = true

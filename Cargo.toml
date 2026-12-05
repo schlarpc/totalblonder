@@ -20,6 +20,7 @@ tb-timeline = { path = "crates/tb-timeline" }
 tb-convert = { path = "crates/tb-convert" }
 tb-device-ref = { path = "crates/tb-device-ref" }
 tb-device-gpu = { path = "crates/tb-device-gpu" }
+tb-driver-path = { path = "crates/tb-driver-path" }
 tb-golden = { path = "crates/tb-golden" }
 tb-decode = { path = "crates/tb-decode" }
 tb-engine = { path = "crates/tb-engine" }

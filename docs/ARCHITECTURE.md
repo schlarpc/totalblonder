@@ -86,6 +86,7 @@ needs a measurement or the owner. Work packages (`E4`, `K3`, …) are the steps 
 | `tb-decode` | adapter | Inputs demuxed and decoded through libavcodec: NVDEC by the `cuda` hwaccel inside the CUDA adapter's context, or software with swscale; one thread per input | the C++ harness's decoder threads |
 | `tb-media` | pure | The plain-data contract of ingest: codecs, streams, packets (`InputEvent`), decoded-frame descriptors | none |
 | `tb-decoder-proto` | pure | The sandboxed decoder's wire protocol, input ring and output pool accounting, validation of everything the worker says, restart and watchdog policy, exit classification (§5.5) | none |
+| `tb-driver-path` | adapter | Where the GPU vendor's driver libraries are, on NixOS (`/run/opengl-driver/lib`) or not (`TB_DRIVER_LIB_DIR`, then the distributions' directories); off NixOS the program starts again with links to NVIDIA's libraries on `LD_LIBRARY_PATH`, and the sandboxed worker gets the same links (§5.4) | none |
 | `tb-sandbox` | adapter | Spawns a confined child (namespaces, minimal root, rlimits, Landlock, seccomp; each layer reported), supervises it by pidfd; sealed memfds; the SEQPACKET channel (§5.5) | none |
 | `tb-avworker` | binary | The decoder worker: the only program that links libav (libavcodec, libavutil, libswscale, libswresample) | none |
 | `tb-decoder-client` | adapter | The server's handle: `DecoderPool`, `Decoder` (`try_send`, `poll`, `events`), zero-copy frames (§5.5) | none |
@@ -531,6 +532,23 @@ hand, `AVCUDADeviceContext` (three pointers; `hwcontext_cuda.h` needs NVIDIA's h
 bindgen does not see), and the check `tb-decode/cuda-layout` asserts it against the real
 header. The driver's libraries (`libcuda.so.1`, `libnvcuvid.so.1`) are opened by name, then
 from `/run/opengl-driver/lib`.
+
+Off NixOS (`tb-driver-path`). The binaries run with Nix's C library, whose loader does not
+read the host's `/etc/ld.so.cache`, and a distribution's NVIDIA libraries are not patched to
+find each other: `libcuda.so.1` loads `libnvidia-ptxjitcompiler.so.1`, the compiler of the PTX
+image, by its soname. The host's library directory cannot go on `LD_LIBRARY_PATH` (its C
+library replaces Nix's and the process does not start), and copies of the libraries in `/run`
+do not load where `/run` is mounted `noexec` (Debian, Ubuntu). So `totalblonder` and
+`tb-m2venc` begin, when there is no `/etc/NIXOS` or `TB_DRIVER_LIB_DIR` is set, by finding
+`libcuda.so.1` (`TB_DRIVER_LIB_DIR`, `/run/opengl-driver/lib`, `/usr/lib/x86_64-linux-gnu`,
+`/usr/lib64`, `/usr/lib`, `/usr/lib/wsl/lib`), linking the vendor's libraries of its directory
+(`libcuda*`, `libnvcuvid*`, `libnvidia-*`) into a private directory (`$XDG_RUNTIME_DIR` or the
+temporary directory, `totalblonder-driver-<uid>/<hash of the set>`, mode 0700), and starting
+again with it first on `LD_LIBRARY_PATH`. A link is mapped by the rights of its target's
+mount, so `noexec` does not matter. A CUDA decoder worker gets the links' directory and their
+targets bound read-only and the same `LD_LIBRARY_PATH`. AMD is not covered: `libamdhip64` is
+loaded from those directories and `/opt/rocm/lib`, but its own dependencies (`libnuma`,
+`libelf`, `libdrm`) are not.
 
 ### 5.5 The sandboxed decoder [decided, built in the decoder-sandbox package]
 

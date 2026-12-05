@@ -151,14 +151,7 @@ pub fn poisons_process(s: hipError_t) -> bool {
 
 bindings! {
     status = hipError_t;
-    libraries = [
-        "libamdhip64.so",
-        "libamdhip64.so.7",
-        "libamdhip64.so.6",
-        "/run/opengl-driver/lib/libamdhip64.so",
-        "/run/opengl-driver/lib/libamdhip64.so.7",
-        "/run/opengl-driver/lib/libamdhip64.so.6",
-    ];
+    libraries = ["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"];
     fn hipInit(c_uint);
     fn hipDrvGetErrorName(hipError_t, *mut *const c_char);
     fn hipDeviceGet(*mut hipDevice_t, c_int);

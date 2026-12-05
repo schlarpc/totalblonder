@@ -33,6 +33,7 @@ serde_json.workspace = true
 tb-device.workspace = true
 tb-device-ref.workspace = true
 tb-device-gpu.workspace = true
+tb-driver-path.workspace = true
 tb-convert.workspace = true
 tb-engine.workspace = true
 tb-m2v-encoder.workspace = true

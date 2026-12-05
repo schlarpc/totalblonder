@@ -797,6 +797,18 @@ fn worker_policy(cfg: &PoolConfig, inputs: u64) -> tb_sandbox::Policy {
                 policy.ro_paths.push(p);
             }
         }
+        // off NixOS: the links to NVIDIA's libraries this process loads, and the files they
+        // point to (only those, not the host's library directory); `driver_env` puts the
+        // links on the worker's LD_LIBRARY_PATH
+        if cfg.hw == HwDecode::Cuda
+            && let Some((paths, _)) = tb_driver_path::sandbox_paths()
+        {
+            for p in paths {
+                if !policy.ro_paths.contains(&p) {
+                    policy.ro_paths.push(p);
+                }
+            }
+        }
         policy.rlimits.address_space = None;
         policy.proc = true;
         // CUDA names its threads through /proc/self/task/<tid>/comm and fails to
@@ -813,6 +825,16 @@ fn worker_policy(cfg: &PoolConfig, inputs: u64) -> tb_sandbox::Policy {
         policy.rlimits.address_space = policy.rlimits.address_space.map(|a| a * inputs);
     }
     policy
+}
+
+/// The worker's `LD_LIBRARY_PATH` off NixOS (its environment is otherwise empty): the links of
+/// `tb_driver_path`, bound into its root by [`worker_policy`].
+fn driver_env(cmd: &mut tb_sandbox::Command, cfg: &PoolConfig) {
+    if cfg.hw == HwDecode::Cuda
+        && let Some((_, path)) = tb_driver_path::sandbox_paths()
+    {
+        cmd.env("LD_LIBRARY_PATH", path);
+    }
 }
 
 fn spawn_error(e: tb_sandbox::SpawnError) -> StartError {
@@ -938,6 +960,7 @@ impl Group {
         let policy = worker_policy(cfg, u64::from(cfg.shared));
         let mut cmd = tb_sandbox::Command::new(&cfg.worker);
         cmd.arg(&self.name).arg("--shared");
+        driver_env(&mut cmd, cfg);
         let mut child = tb_sandbox::spawn(&cmd, theirs, &policy).map_err(spawn_error)?;
         let deadline = Instant::now() + Duration::from_millis(cfg.watchdog.startup_ms);
         let mut buf = vec![0u8; MAX_MESSAGE];
@@ -1882,6 +1905,7 @@ impl Decoder {
             None => {
                 let mut cmd = tb_sandbox::Command::new(&cfg.worker);
                 cmd.arg(&self.name);
+                driver_env(&mut cmd, cfg);
                 Proc::Own(tb_sandbox::spawn(&cmd, theirs, &policy).map_err(spawn_error)?)
             }
         };

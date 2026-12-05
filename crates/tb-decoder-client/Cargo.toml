@@ -12,6 +12,7 @@ rustix.workspace = true
 tb-decoder-proto.workspace = true
 tb-media.workspace = true
 tb-sandbox.workspace = true
+tb-driver-path.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

@@ -211,7 +211,7 @@ record! {
 
 bindings! {
     status = CUresult;
-    libraries = ["libcuda.so.1", "/run/opengl-driver/lib/libcuda.so.1"];
+    libraries = ["libcuda.so.1"];
     fn cuInit(c_uint);
     fn cuGetErrorName(CUresult, *mut *const c_char);
     fn cuDeviceGet(*mut CUdevice, c_int);

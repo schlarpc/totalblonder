@@ -245,16 +245,22 @@ macro_rules! bindings {
             &[ $( (stringify!($name), &[$(stringify!($t)),*]) ),* ];
 
         impl Lib {
-            /// Load the library (the soname first, through the loader's search path, then where
-            /// NixOS puts the driver's libraries) and look up every function.
+            /// Load the library (each soname through the loader's search path, then in each
+            /// directory of `tb_driver_path::search_dirs`: NixOS's, the distributions') and look
+            /// up every function.
             pub fn load() -> Result<Self, String> {
                 let mut errors = String::new();
-                for name in [$($lib),*] {
+                for name in tb_driver_path::candidates(&[$($lib),*]) {
+                    let name = name.as_os_str();
                     // SAFETY: loading the runtime runs its initializers, which have no
                     // preconditions; the library is the vendor's runtime library or absent.
                     match unsafe { libloading::Library::new(name) } {
                         Ok(lib) => return Self::bind(lib),
-                        Err(e) => errors.push_str(&format!("{name}: {}; ", $crate::runtime::load_error(&e))),
+                        Err(e) => errors.push_str(&format!(
+                            "{}: {}; ",
+                            name.display(),
+                            $crate::runtime::load_error(&e)
+                        )),
                     }
                 }
                 Err(errors)

@@ -1806,6 +1806,7 @@ version = "0.0.0"
 dependencies = [
  "rustix",
  "tb-decoder-proto",
+ "tb-driver-path",
  "tb-media",
  "tb-sandbox",
  "thiserror 2.0.21",
@@ -1839,6 +1840,7 @@ dependencies = [
  "libloading 0.9.1",
  "tb-device",
  "tb-device-ref",
+ "tb-driver-path",
  "tb-golden",
  "tb-kernel-abi",
  "thiserror 2.0.21",
@@ -1856,6 +1858,13 @@ dependencies = [
  "tb-kernel-abi",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "tb-driver-path"
+version = "0.0.0"
+dependencies = [
+ "rustix",
 ]
 
 [[package]]
@@ -2001,6 +2010,7 @@ dependencies = [
  "tb-device",
  "tb-device-gpu",
  "tb-device-ref",
+ "tb-driver-path",
  "tb-engine",
  "tb-golden",
  "tb-kernel-abi",
@@ -2371,6 +2381,7 @@ dependencies = [
  "tb-device",
  "tb-device-gpu",
  "tb-device-ref",
+ "tb-driver-path",
  "tb-encoder-client",
  "tb-engine",
  "tb-eqam",
