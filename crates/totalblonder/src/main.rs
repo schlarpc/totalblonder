@@ -20,7 +20,7 @@ const USAGE: &str = "totalblonder --config FILE [--experiment FILE] \
                      [--offline SECONDS --out DIR [--reload-at SECONDS FILE]...] \
                      [--duration SECONDS] [--reload [--dry-run]] \
                      [--calibrate [--if-missing]]\n\
-                     totalblonder --bench [--mix COUNTxFORMAT[/h264],...]... \
+                     totalblonder --bench [--mix [COUNTx]FORMAT[/h264],...]... \
                      [--gpu auto|cuda|hip|ref] [--seconds S]";
 
 /// One request to the control API at `bind`: the status code and the body.
@@ -302,7 +302,7 @@ fn real_main() -> anyhow::Result<()> {
         return totalblonder::bench::run(
             &mixes,
             bench_gpu.as_deref().unwrap_or("auto"),
-            bench_seconds.unwrap_or(20.0),
+            bench_seconds.unwrap_or(10.0),
         );
     }
     if !mixes.is_empty() || bench_gpu.is_some() || bench_seconds.is_some() {

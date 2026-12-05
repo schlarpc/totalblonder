@@ -1,5 +1,5 @@
-//! `totalblonder --bench`: what the encoders run on, and how fast the server's encode path goes
-//! with a few mixes of programs.
+//! `totalblonder --bench`: what the encoders run on, and how many programs of each mix the
+//! server's encode path keeps up with on this card.
 //!
 //! Each mix is a plant made here (no configuration file): its programs fed by synthetic inputs
 //! (`live::run_synthetic`, a moving gradient of 720×480 scaled to the program's format), run
@@ -8,14 +8,19 @@
 //! removed afterwards. Inputs are not decoded, so the decoder (NVDEC, VA-API or software) is not
 //! measured: the line that names it says what the server would use for live inputs.
 //!
-//! Each mix runs twice, a short run and a long one, each in a process of its own, and the throughput is taken from the
-//! difference, so that the start (the card's context, the kernels, the workers) is left out.
-//! `× realtime` is stream seconds made per wall second: above 1, the mix keeps up. It is not
-//! linear in the programs (a few programs leave the card idle between ticks; on bagel's card
-//! 4×1080i made 2.0 M macroblocks/s, 16×1080i 13.0 M, 32×1080i 7.9 M), so the capacity is
-//! found by running bigger mixes, and in real time by the scale gate (`tools/scale/gate.sh`).
-//! The gradient is easier to code than a real picture, so the numbers are an upper bound for
-//! the encoder's effort.
+//! A mix names a unit (`1080i`, `1x1080i,1x720p,4x480i`, `720p/h264`), and the bench adds
+//! units until the card buckles: the count is doubled while the plant keeps up with real time,
+//! then the step between the last that kept up and the first that did not is halved until it
+//! is one unit. A run that fails (the card's memory, a worker that cannot start) is a buckle
+//! too, and its reason is printed. Nothing is sized to a card: the same command finds the
+//! limit of a small card and of a large one, which is what it is for (a new GPU).
+//!
+//! Each count runs twice, a short run and a long one, each in a process of its own, and the
+//! speed is taken from the difference, so that the start (the card's context, the kernels, the
+//! workers) is left out. `× realtime` is stream seconds made per wall second: at 1 or above,
+//! the count keeps up. The gradient is easier to code than a real picture, and inputs are not
+//! decoded, so the limit is an upper bound; the real-time scale gate (`tools/scale/gate.sh`)
+//! measures one with real inputs.
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -24,15 +29,18 @@ use anyhow::{Context, bail};
 use crate::config::{self, DecodePlan, Format, VideoDevice};
 use crate::runtime;
 
-/// The mixes run when none is named, each big enough to keep a card busy: each format alone,
-/// four of bench.py's mixed units, and H.264.
+/// The units ramped when none is named: each format alone, bench.py's mixed unit, and H.264.
 pub const DEFAULT_MIXES: &[&str] = &[
-    "16x1080i",
-    "16x720p",
-    "48x480i",
-    "4x1080i,4x720p,16x480i",
-    "4x720p/h264",
+    "1080i",
+    "720p",
+    "480i",
+    "1x1080i,1x720p,4x480i",
+    "720p/h264",
 ];
+
+/// The most programs a ramp goes to, the most a server takes: 16 carriers (the modulator's
+/// input slots) of 6 programs (MPTS mode). A card that keeps up there is reported "at least".
+pub const MAX_PROGRAMS: u32 = 96;
 
 /// One term of a mix: `count` programs of `format` in `codec`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,17 +53,22 @@ pub struct Term {
     pub h264: bool,
 }
 
-/// A mix as written on the command line: `N x FORMAT[/h264]`, separated by commas
-/// (`1x1080i,4x480i,2x720p/h264`).
+/// A mix as written on the command line: `[N x]FORMAT[/h264]`, separated by commas
+/// (`1x1080i,4x480i,2x720p/h264`; `1080i` is `1x1080i`).
 pub fn parse_mix(s: &str) -> anyhow::Result<Vec<Term>> {
     let mut terms = Vec::new();
     for t in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-        let (n, rest) = t
-            .split_once('x')
-            .with_context(|| format!("{t:?}: COUNTxFORMAT[/h264], e.g. 4x1080i"))?;
-        let count: u32 = n.trim().parse().with_context(|| format!("{t:?}: count"))?;
-        if count == 0 || count > 256 {
-            bail!("{t:?}: 1 to 256 programs");
+        let (count, rest) = match t.split_once('x') {
+            Some((n, rest)) => (
+                n.trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("{t:?}: [COUNTx]FORMAT[/h264], e.g. 4x1080i"))?,
+                rest,
+            ),
+            None => (1, t),
+        };
+        if count == 0 || count > MAX_PROGRAMS {
+            bail!("{t:?}: 1 to {MAX_PROGRAMS} programs");
         }
         let (fmt, codec) = match rest.split_once('/') {
             Some((f, c)) => (f.trim(), c.trim()),
@@ -85,6 +98,21 @@ pub fn parse_mix(s: &str) -> anyhow::Result<Vec<Term>> {
     Ok(terms)
 }
 
+/// `n` units of `unit`, as a mix is written.
+pub fn times(unit: &[Term], n: u32) -> String {
+    unit.iter()
+        .map(|t| {
+            format!(
+                "{}x{}{}",
+                t.count * n,
+                t.format,
+                if t.h264 { "/h264" } else { "" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// The rates of a format's programs, kbit/s: (max, min).
 fn rates(format: &str) -> (u32, u32) {
     match format {
@@ -105,7 +133,7 @@ fn format(name: &str) -> Format {
 }
 
 /// The plant of a mix as configuration text: the statmux on, the programs packed onto
-/// carriers by their least rates (at most 20 Mbit/s of them and 6 programs a carrier, the
+/// carriers by their least rates (at most 30 Mbit/s of them and 6 programs a carrier, the
 /// most a carrier takes), each into a file in `dir`, each fed by its own synthetic input.
 pub fn plant_text(terms: &[Term], gpu: &str, dir: &Path) -> String {
     const AUDIO_KBPS: u32 = 192;
@@ -120,7 +148,7 @@ pub fn plant_text(terms: &[Term], gpu: &str, dir: &Path) -> String {
         let (max, min) = rates(t.format);
         let codec = if t.h264 { ", codec = \"h264\"" } else { "" };
         for _ in 0..t.count {
-            if on_carrier == 6 || load.saturating_add(min + AUDIO_KBPS) > 20_000 {
+            if on_carrier == 6 || load.saturating_add(min + AUDIO_KBPS) > 30_000 {
                 carrier += 1;
                 on_carrier = 0;
                 load = 0;
@@ -152,8 +180,6 @@ struct Measured {
     pictures: f64,
     /// Macroblocks per wall second, every program.
     macroblocks: f64,
-    /// The long run's wall time.
-    wall: Duration,
 }
 
 /// `totalblonder --bench-run SECONDS --mix MIX --gpu KIND`: one offline run of the mix, in a
@@ -182,7 +208,8 @@ pub fn run_one(mix: &str, gpu: &str, seconds: f64) -> anyhow::Result<()> {
     r
 }
 
-/// The wall time of [`run_one`] in a child process (its log on this one's stderr).
+/// The wall time of [`run_one`] in a child process; its log is kept from the terminal, and the
+/// error it ended with is this one's.
 fn timed(mix: &str, gpu: &str, seconds: f64) -> anyhow::Result<Duration> {
     let me = std::env::current_exe()?;
     let t0 = Instant::now();
@@ -195,12 +222,20 @@ fn timed(mix: &str, gpu: &str, seconds: f64) -> anyhow::Result<Duration> {
             "--gpu",
             gpu,
         ])
-        .stdout(std::process::Stdio::null())
-        .status()
+        .stdin(std::process::Stdio::null())
+        .output()
         .context("starting the run")?;
     let wall = t0.elapsed();
-    if !status.success() {
-        bail!("the run failed ({status}; its log is above, on stderr)");
+    if !status.status.success() {
+        let log = String::from_utf8_lossy(&status.stderr);
+        let why = log
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("totalblonder:"))
+            .or_else(|| log.lines().rev().find(|l| l.contains("ERROR")))
+            .unwrap_or("no error printed")
+            .trim_start_matches("totalblonder: ");
+        bail!("{} ({})", why, status.status);
     }
     Ok(wall)
 }
@@ -235,7 +270,6 @@ fn measure(
         speed,
         pictures: pictures * speed,
         macroblocks: macroblocks * speed,
-        wall: b,
     })
 }
 
@@ -294,20 +328,34 @@ fn offload_lines(gpu: &str, any_h264: bool) -> anyhow::Result<Vec<String>> {
     ])
 }
 
+/// One count of a ramp: its programs and what it did.
+struct Probe {
+    n: u32,
+    result: anyhow::Result<Measured>,
+}
+
+impl Probe {
+    fn kept_up(&self) -> bool {
+        self.result.as_ref().is_ok_and(|m| m.speed >= 1.0)
+    }
+}
+
 /// `totalblonder --bench`.
 #[allow(clippy::print_stdout, reason = "a command's report")]
 pub fn run(mixes: &[String], gpu: &str, seconds: f64) -> anyhow::Result<()> {
-    let parsed: Vec<(String, Vec<Term>)> = if mixes.is_empty() {
-        DEFAULT_MIXES
-            .iter()
-            .map(|m| Ok(((*m).to_owned(), parse_mix(m)?)))
-            .collect::<anyhow::Result<_>>()?
+    use std::io::Write;
+    let names: Vec<String> = if mixes.is_empty() {
+        DEFAULT_MIXES.iter().map(|m| (*m).to_owned()).collect()
     } else {
-        mixes
-            .iter()
-            .map(|m| Ok((m.clone(), parse_mix(m)?)))
-            .collect::<anyhow::Result<_>>()?
+        mixes.to_vec()
     };
+    let parsed: Vec<(String, Vec<Term>)> = names
+        .into_iter()
+        .map(|m| {
+            let t = parse_mix(&m)?;
+            Ok((m, t))
+        })
+        .collect::<anyhow::Result<_>>()?;
     if !(2.0..=3600.0).contains(&seconds) {
         bail!("--seconds: 2 to 3600");
     }
@@ -316,40 +364,95 @@ pub fn run(mixes: &[String], gpu: &str, seconds: f64) -> anyhow::Result<()> {
     for l in offload_lines(gpu, any_h264)? {
         println!("{l}");
     }
-    // (the runs' log goes to stderr; the results to stdout)
     println!(
-        "\n{seconds} s of stream per mix (start left out); synthetic pictures, so an upper bound\n"
+        "\nunits are added until the plant no longer keeps up with real time; {seconds} s of \
+         stream a count\n"
     );
+    let mut summary = Vec::new();
+    for (name, unit) in &parsed {
+        let per: u32 = unit.iter().map(|t| t.count).sum();
+        let cap = (MAX_PROGRAMS / per).max(1);
+        let probe = |n: u32| {
+            let mix = times(unit, n);
+            print!("  {name}: {n:>3} × ({mix}) ");
+            let _ = std::io::stdout().flush();
+            let result = measure(&mix, &times_terms(unit, n), gpu, seconds, short);
+            match &result {
+                Ok(m) => println!("{:.2}× realtime", m.speed),
+                Err(e) => println!("failed: {e:#}"),
+            }
+            Probe { n, result }
+        };
+        // doubling until it buckles, then halving the step between
+        let mut good: Option<Probe> = None;
+        let mut bad: Option<Probe> = None;
+        let mut n = 1;
+        loop {
+            let p = probe(n);
+            if p.kept_up() {
+                good = Some(p);
+                if n == cap {
+                    break;
+                }
+                n = (n * 2).min(cap);
+            } else {
+                bad = Some(p);
+                break;
+            }
+        }
+        while let (Some(g), Some(b)) = (&good, &bad)
+            && b.n - g.n > 1
+        {
+            let p = probe(g.n + (b.n - g.n) / 2);
+            if p.kept_up() {
+                good = Some(p);
+            } else {
+                bad = Some(p);
+            }
+        }
+        summary.push((name.clone(), per, good, bad));
+    }
     println!(
-        "{:<26} {:>8} {:>10} {:>11} {:>12} {:>8}",
-        "mix", "programs", "× realtime", "pictures/s", "Mmacroblk/s", "wall s"
+        "\n{:<24} {:>6} {:>9} {:>10} {:>11} {:>12}  next unit",
+        "unit", "units", "programs", "× realtime", "pictures/s", "Mmacroblk/s"
     );
-    let mut failed = 0;
-    for (name, terms) in &parsed {
-        let programs: u32 = terms.iter().map(|t| t.count).sum();
-        match measure(name, terms, gpu, seconds, short) {
-            Ok(m) => println!(
-                "{name:<26} {programs:>8} {:>10.2} {:>11.0} {:>12.2} {:>8.1}",
+    for (name, per, good, bad) in &summary {
+        let next = match bad {
+            Some(Probe { result: Ok(m), .. }) => format!("{:.2}× realtime", m.speed),
+            Some(Probe { result: Err(e), .. }) => format!("failed: {e:#}"),
+            None => format!("not tried: {MAX_PROGRAMS} programs is the most a server takes"),
+        };
+        match good {
+            Some(Probe { n, result: Ok(m) }) => println!(
+                "{name:<24} {:>6} {:>9} {:>10.2} {:>11.0} {:>12.2}  {next}",
+                if bad.is_none() {
+                    format!("≥{n}")
+                } else {
+                    n.to_string()
+                },
+                n * per,
                 m.speed,
                 m.pictures,
                 m.macroblocks / 1e6,
-                m.wall.as_secs_f64()
             ),
-            Err(e) => {
-                failed += 1;
-                println!("{name:<26} {programs:>8}  failed: {e:#}");
-            }
+            _ => println!("{name:<24} {:>6} {:>9} {:>10}  {next}", 0, 0, "-"),
         }
     }
     println!(
-        "\n× realtime: stream seconds made per second; above 1 the mix keeps up. Not linear in \
-         the programs:\nrun a bigger mix to find the limit (and tools/scale/gate.sh for it in \
-         real time)."
+        "\nunits: the most that kept up (× realtime ≥ 1), on synthetic pictures without decoding: \
+         an upper bound."
     );
-    if failed > 0 {
-        bail!("{failed} of {} mixes failed", parsed.len());
-    }
     Ok(())
+}
+
+/// The terms of `n` units of `unit`.
+fn times_terms(unit: &[Term], n: u32) -> Vec<Term> {
+    unit.iter()
+        .map(|t| Term {
+            count: t.count * n,
+            ..t.clone()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -378,7 +481,23 @@ mod tests {
                 },
             ]
         );
-        for bad in ["", "4", "0x480i", "4x576i", "4x480i/hevc", "x480i"] {
+        assert_eq!(
+            parse_mix("720p/h264").unwrap(),
+            parse_mix("1x720p/h264").unwrap()
+        );
+        assert_eq!(
+            times(&parse_mix("1x1080i,4x480i/h264").unwrap(), 3),
+            "3x1080i,12x480i/h264"
+        );
+        for bad in [
+            "",
+            "4",
+            "0x480i",
+            "4x576i",
+            "4x480i/hevc",
+            "x480i",
+            "301x480i",
+        ] {
             assert!(parse_mix(bad).is_err(), "{bad:?}");
         }
     }
@@ -386,13 +505,19 @@ mod tests {
     #[test]
     fn every_default_mix_is_a_valid_plant() {
         let dir = std::env::temp_dir();
-        for m in DEFAULT_MIXES {
-            let text = plant_text(&parse_mix(m).unwrap(), "ref", &dir);
-            let plant = config::load(&text).unwrap_or_else(|e| panic!("{m}: {e}\n{text}"));
-            let programs: usize = plant.carriers.iter().map(|c| c.programs.len()).sum();
-            let want: u32 = parse_mix(m).unwrap().iter().map(|t| t.count).sum();
-            assert_eq!(programs, want as usize, "{m}");
-            assert!(plant.carriers.iter().all(|c| c.programs.len() <= 6), "{m}");
+        for unit in DEFAULT_MIXES {
+            let u = parse_mix(unit).unwrap();
+            let per: u32 = u.iter().map(|t| t.count).sum();
+            // the largest count a ramp makes, too
+            for m in [times(&u, 1), times(&u, MAX_PROGRAMS / per)] {
+                let m = &m;
+                let text = plant_text(&parse_mix(m).unwrap(), "ref", &dir);
+                let plant = config::load(&text).unwrap_or_else(|e| panic!("{m}: {e}\n{text}"));
+                let programs: usize = plant.carriers.iter().map(|c| c.programs.len()).sum();
+                let want: u32 = parse_mix(m).unwrap().iter().map(|t| t.count).sum();
+                assert_eq!(programs, want as usize, "{m}");
+                assert!(plant.carriers.iter().all(|c| c.programs.len() <= 6), "{m}");
+            }
         }
     }
 }
