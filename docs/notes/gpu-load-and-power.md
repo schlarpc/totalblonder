@@ -459,6 +459,16 @@ The other way to stop the promotion, `-mllvm -disable-promote-alloca-to-lds` wit
 sources as they were, moves the copies to scratch memory instead, which is far slower:
 `k_mvsmooth` 33 → 126 µs, `k_xf64` 42 → 51 µs (the rows "no promotion"). Not taken.
 
+The search had one such copy left, the previous picture's record of the macroblock for the
+temporal predictor (`MbInfo pm`, indexed by its direction). ROCm's clang kept it out of shared
+memory; nixpkgs' clang 22, which compiles the image since 2026-12-04 (ROCm's is built for
+Skylake and cannot run on a CPU without AVX2), gave `k_me` and `k_me_acc` 24 KB of it each.
+On hd64 (`kernel_ab.py`, five rounds): `k_me` 2399 → 3975 µs a tick, the median tick 8.95 →
+10.47 ms. Read as words (`mbinfo_flags`, `mbinfo_mv`) it is gone: `k_me` 2392 µs, the tick
+8.96 ms, the golden cases the same on the reference adapter and on the card. A kernel's
+shared memory is in the code object's notes (`llvm-readelf --notes`,
+`.group_segment_fixed_size`): any kernel there that declares none has such a copy.
+
 **On HIP the rows of the search stages must stay loops.** The four row loops of the search
 (18 rows of six words at full resolution, twice; 10 rows at half resolution and in the field
 seed) were unrolled with `#pragma unroll`. hipcc then issues the loads of a stage's rows ahead

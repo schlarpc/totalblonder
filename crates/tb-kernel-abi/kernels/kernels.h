@@ -634,13 +634,19 @@ __device__ __forceinline__ void me_body(Geo g, Bufs B, const SessPar *par, const
   // samples per frame of display time (a field vector's vertical component counts double).
   float vx = 0, vy = 0;
   int tp = 0;
+  // The record is read as words where it lies (mbinfo_flags, mbinfo_mv): a copy indexed by
+  // `dir` is moved into shared memory by clang for AMD, 24 bytes for each of 1024 threads.
   if (g.tpred) {
-    MbInfo pm = prev[(size_t)s * g.nmb + mb];
-    int d = (pm.mode & MODE_FWD) ? sp.pdist_f : sp.pdist_b, dir = (pm.mode & MODE_FWD) ? 0 : 1;
-    if (pm.mode != MODE_INTRA && d != 0) {
+    const MbInfo *pm = &prev[(size_t)s * g.nmb + mb];
+    uint32_t pf = mbinfo_flags(pm);
+    int pmode = (int)(pf & 255u);
+    bool pfield = ((pf >> 16) & 255u) != 0;
+    int d = (pmode & MODE_FWD) ? sp.pdist_f : sp.pdist_b, dir = (pmode & MODE_FWD) ? 0 : 1;
+    if (pmode != MODE_INTRA && d != 0) {
       tp = 1;
-      vx = (float)pm.mv[0][dir][0] / (float)d;
-      vy = (float)(pm.field_pred ? 2 * pm.mv[0][dir][1] : pm.mv[0][dir][1]) / (float)d;
+      uint32_t pw = mbinfo_mv(pm, 0, dir);
+      vx = (float)mvw_x(pw) / (float)d;
+      vy = (float)(pfield ? 2 * mvw_y(pw) : mvw_y(pw)) / (float)d;
     }
   }
   for (int r = 0; r < nref; r++) {
