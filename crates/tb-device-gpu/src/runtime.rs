@@ -35,6 +35,16 @@ pub struct Call {
     pub status: Status,
 }
 
+/// A failed `dlopen` as text with the loader's own reason (`dlerror`: no such file, a missing
+/// dependency, a wrong ELF class), which libloading keeps as the error's source and leaves out
+/// of its `Display` ("dlopen failed").
+pub(crate) fn load_error(e: &libloading::Error) -> String {
+    match std::error::Error::source(e) {
+        Some(why) => format!("{e}: {why}"),
+        None => e.to_string(),
+    }
+}
+
 /// Checks a status of a call made while setting up: success or the call that failed.
 pub(crate) fn call(call: &'static str, status: Status) -> Result<(), Call> {
     if status == 0 {
@@ -244,7 +254,7 @@ macro_rules! bindings {
                     // preconditions; the library is the vendor's runtime library or absent.
                     match unsafe { libloading::Library::new(name) } {
                         Ok(lib) => return Self::bind(lib),
-                        Err(e) => errors.push_str(&format!("{name}: {e}; ")),
+                        Err(e) => errors.push_str(&format!("{name}: {}; ", $crate::runtime::load_error(&e))),
                     }
                 }
                 Err(errors)

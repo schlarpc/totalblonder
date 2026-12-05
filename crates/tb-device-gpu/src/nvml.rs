@@ -53,7 +53,7 @@ impl DecoderUse {
                     lib = Some(l);
                     break;
                 }
-                Err(e) => errors.push_str(&format!("{name}: {e}; ")),
+                Err(e) => errors.push_str(&format!("{name}: {}; ", crate::runtime::load_error(&e))),
             }
         }
         let lib = lib.ok_or(errors)?;
