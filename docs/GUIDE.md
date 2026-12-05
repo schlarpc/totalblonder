@@ -66,18 +66,31 @@ TB_AVWORKER=/path/to/tb-avworker totalblonder --config my.toml
 
 `TB_AVWORKER` is needed when any program has a live input. The NixOS module sets it for you.
 
-**Not on NixOS.** The server finds NVIDIA's driver libraries itself, in
-`/usr/lib/x86_64-linux-gnu` (Debian, Ubuntu), `/usr/lib64` (Fedora, RHEL), `/usr/lib` (Arch)
-or `/usr/lib/wsl/lib` (WSL). If yours are elsewhere, name the directory:
+**Not on NixOS.** The same build runs on other Linux distributions with nothing to set up.
+The server finds the GPU's libraries itself:
+
+- NVIDIA: the driver's libraries in `/usr/lib/x86_64-linux-gnu` (Debian, Ubuntu), `/usr/lib64`
+  (Fedora, RHEL), `/usr/lib` (Arch) or `/usr/lib/wsl/lib` (WSL).
+- AMD: ROCm 6.2 or later for encoding, in `/opt/rocm/lib` (AMD's packages) or one of the
+  directories above, with the libraries ROCm needs from the distribution (`libnuma`, `libelf`,
+  `libdrm`). Decoding on the card uses the Mesa VA-API driver that comes with the build, not
+  the system's.
+
+If the libraries are elsewhere, name the directory:
 
 ```sh
-TB_DRIVER_LIB_DIR=/path/to/nvidia/libs totalblonder --config my.toml
+TB_DRIVER_LIB_DIR=/path/to/libs totalblonder --config my.toml
 ```
 
-Nothing else is needed: no `LD_LIBRARY_PATH`, no copies. Do not put the system's library
-directory on `LD_LIBRARY_PATH` yourself: its C library replaces the server's and the server
-does not start. `totalblonder --bench` prints where the driver came from on its first line. An
-AMD card off NixOS is not supported yet.
+Do not put the system's library directory on `LD_LIBRARY_PATH` yourself: its C library
+replaces the server's and the server does not start. `totalblonder --bench` prints where the
+libraries came from on its first line.
+
+In a container (Docker, Podman), give it the GPU's device nodes (`/dev/nvidia*`, or
+`/dev/kfd` and `/dev/dri`). Decoding on the card also needs the container's `/proc` without
+hidden paths, because the decoder's sandbox mounts a `/proc` of its own: Podman
+`--security-opt unmask=ALL`, Docker `--security-opt systempaths=unconfined`. Without it, live
+inputs are decoded on the CPU.
 
 Other modes:
 

@@ -827,13 +827,40 @@ fn worker_policy(cfg: &PoolConfig, inputs: u64) -> tb_sandbox::Policy {
     policy
 }
 
-/// The worker's `LD_LIBRARY_PATH` off NixOS (its environment is otherwise empty): the links of
-/// `tb_driver_path`, bound into its root by [`worker_policy`].
+/// The Mesa VA-API drivers built with this program (nixpkgs' `mesa`, set by Nix at build
+/// time), for a host whose own are not usable in the worker: off NixOS they are built against
+/// the host's libraries, which Nix's loader does not find, and the sandbox does not show them.
+const VA_DRIVERS: Option<&str> = option_env!("TB_VA_DRIVERS");
+
+/// The command of a worker: its program and the driver environment ([`driver_env`]). Every
+/// worker is made by this, so none lacks the environment its sandbox was bound for.
+pub(crate) fn worker_command(cfg: &PoolConfig) -> tb_sandbox::Command {
+    let mut cmd = tb_sandbox::Command::new(&cfg.worker);
+    driver_env(&mut cmd, cfg);
+    cmd
+}
+
+/// The worker's driver environment (it is otherwise empty).
+///
+/// NVDEC off NixOS: `LD_LIBRARY_PATH` to the links of `tb_driver_path`, bound into its root by
+/// [`worker_policy`]. VA-API: `LIBVA_DRIVERS_PATH`, NixOS's drivers first (as libva's own
+/// default has them), then [`VA_DRIVERS`] in the store, never the host's `/usr/lib/.../dri`.
 fn driver_env(cmd: &mut tb_sandbox::Command, cfg: &PoolConfig) {
-    if cfg.hw == HwDecode::Cuda
-        && let Some((_, path)) = tb_driver_path::sandbox_paths()
-    {
-        cmd.env("LD_LIBRARY_PATH", path);
+    match cfg.hw {
+        HwDecode::Cuda => {
+            if let Some((_, path)) = tb_driver_path::sandbox_paths() {
+                cmd.env("LD_LIBRARY_PATH", path);
+            }
+        }
+        HwDecode::Vaapi => {
+            if let Some(d) = VA_DRIVERS {
+                cmd.env(
+                    "LIBVA_DRIVERS_PATH",
+                    format!("{}/dri:{d}", tb_driver_path::NIXOS_DIR),
+                );
+            }
+        }
+        HwDecode::Off => {}
     }
 }
 
@@ -958,9 +985,8 @@ impl Group {
         let cfg = &*self.cfg;
         let (ctl, theirs) = tb_sandbox::ipc::pair().map_err(StartError::Sys)?;
         let policy = worker_policy(cfg, u64::from(cfg.shared));
-        let mut cmd = tb_sandbox::Command::new(&cfg.worker);
+        let mut cmd = worker_command(cfg);
         cmd.arg(&self.name).arg("--shared");
-        driver_env(&mut cmd, cfg);
         let mut child = tb_sandbox::spawn(&cmd, theirs, &policy).map_err(spawn_error)?;
         let deadline = Instant::now() + Duration::from_millis(cfg.watchdog.startup_ms);
         let mut buf = vec![0u8; MAX_MESSAGE];
@@ -1903,9 +1929,8 @@ impl Decoder {
             // a session in the group's worker (which this may start)
             Some(g) => Proc::Shared(g.attach(theirs)?),
             None => {
-                let mut cmd = tb_sandbox::Command::new(&cfg.worker);
+                let mut cmd = worker_command(cfg);
                 cmd.arg(&self.name);
-                driver_env(&mut cmd, cfg);
                 Proc::Own(tb_sandbox::spawn(&cmd, theirs, &policy).map_err(spawn_error)?)
             }
         };

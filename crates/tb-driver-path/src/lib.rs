@@ -94,13 +94,133 @@ pub fn nvidia_dir() -> Option<PathBuf> {
     search_dirs().into_iter().find(|d| d.join(CUDA).exists())
 }
 
-/// Whether a file of the driver's directory is one of the vendor's libraries, to link: the
+/// The sonames of the HIP runtime, newest first (the adapter needs ROCm 6.2 or later).
+pub const HIP: [&str; 3] = ["libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so"];
+/// What the HIP runtime opens by name besides what it needs (`dlopen`): the code object
+/// manager, which reads the kernel image.
+const HIP_OPENS: [&str; 2] = ["libamd_comgr.so.3", "libamd_comgr.so.2"];
+
+/// The directory of the HIP runtime: [`ENV_DIR`], [`NIXOS_DIR`], ROCm's own (`/opt/rocm/lib`),
+/// then the distributions' (whose packages of ROCm may be older than the adapter needs).
+pub fn amd_dir() -> Option<PathBuf> {
+    let mut dirs = search_dirs();
+    if let Some(i) = dirs.iter().position(|d| d == Path::new(ROCM_DIR)) {
+        let rocm = dirs.remove(i);
+        let at = dirs
+            .iter()
+            .position(|d| d == Path::new(NIXOS_DIR))
+            .map_or(0, |i| i + 1);
+        dirs.insert(at, rocm);
+    }
+    dirs.into_iter()
+        .find(|d| HIP.iter().any(|s| d.join(s).exists()))
+}
+
+/// ROCm's library directory.
+const ROCM_DIR: &str = "/opt/rocm/lib";
+
+/// Whether a file of the driver's directory is one of NVIDIA's libraries, to link: the
 /// driver API, the video decoder, and NVIDIA's own libraries (`libnvidia-*`: the PTX
-/// compiler, the management library and what they load in turn).
+/// compiler, the management library and what they load in turn). NVIDIA's libraries need
+/// nothing but the C library.
 fn is_vendor(name: &OsStr) -> bool {
     let n = name.to_string_lossy();
     n.contains(".so")
         && (n.starts_with("libcuda") || n.starts_with("libnvcuvid") || n.starts_with("libnvidia-"))
+}
+
+/// The C library's own objects: never linked, the process has Nix's (one C library per
+/// process; the host's would replace it).
+const LIBC: [&str; 12] = [
+    "libc.so.6",
+    "libm.so.6",
+    "libdl.so.2",
+    "libpthread.so.0",
+    "librt.so.1",
+    "libutil.so.1",
+    "libresolv.so.2",
+    "libanl.so.1",
+    "libmvec.so.1",
+    "libnsl.so.1",
+    "ld-linux-x86-64.so.2",
+    "libBrokenLocale.so.1",
+];
+
+/// What a set of links holds: a name on `LD_LIBRARY_PATH` and the file it is.
+type Libs = Vec<(OsString, PathBuf)>;
+
+/// NVIDIA's libraries of `dir`, by their names there.
+fn nvidia_libs(dir: &Path) -> Result<Libs, String> {
+    let mut libs = Libs::new();
+    for e in fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))? {
+        let e = e.map_err(|e| format!("reading {}: {e}", dir.display()))?;
+        let name = e.file_name();
+        if !is_vendor(&name) {
+            continue;
+        }
+        // the link points at the file itself, so a later change of the host's own links
+        // (a driver update) is a new set
+        if let Ok(t) = fs::canonicalize(dir.join(&name))
+            && t.is_file()
+        {
+            libs.push((name, t));
+        }
+    }
+    Ok(libs)
+}
+
+/// The HIP runtime of `dir` and every library it needs, as the host's loader would find them
+/// (the needing object's run path, its own directory, `dir`, then the distributions'), but for
+/// the C library's ([`LIBC`]). Unlike NVIDIA's, ROCm's libraries need the host's: `libnuma`,
+/// `libelf`, `libdrm`, `libdrm_amdgpu`, `libz`, `libzstd`, `libstdc++` (a library the process
+/// already has, such as Nix's `libgcc_s`, is the one used: the loader matches the soname).
+fn amd_libs(dir: &Path) -> Result<Libs, String> {
+    let mut libs = Libs::new();
+    let mut todo: Vec<(OsString, PathBuf)> = Vec::new();
+    for s in HIP.iter().chain(&HIP_OPENS) {
+        if let Ok(t) = fs::canonicalize(dir.join(s)) {
+            todo.push((s.into(), t));
+        }
+    }
+    let host: Vec<PathBuf> = SEARCH[1..5].iter().map(PathBuf::from).collect();
+    while let Some((name, target)) = todo.pop() {
+        if libs.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
+        let d = elf::dynamic(&target).map_err(|e| format!("reading {}: {e}", target.display()))?;
+        let origin = target.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut look: Vec<PathBuf> = d
+            .runpath
+            .iter()
+            .map(|r| {
+                PathBuf::from(
+                    r.replace("$ORIGIN", &origin.to_string_lossy())
+                        .replace("${ORIGIN}", &origin.to_string_lossy()),
+                )
+            })
+            .collect();
+        look.push(origin);
+        look.push(dir.to_path_buf());
+        look.extend(host.iter().cloned());
+        libs.push((name, target));
+        for n in d.needed {
+            if LIBC.contains(&n.as_str()) || libs.iter().any(|(x, _)| x == n.as_str()) {
+                continue;
+            }
+            match look
+                .iter()
+                .find_map(|l| fs::canonicalize(l.join(&n)).ok().filter(|t| t.is_file()))
+            {
+                Some(t) => todo.push((n.into(), t)),
+                None => {
+                    return Err(format!(
+                        "{n}, which the HIP runtime needs, is in none of {look:?}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(libs)
 }
 
 /// What happened at the start.
@@ -108,12 +228,12 @@ fn is_vendor(name: &OsStr) -> bool {
 pub enum Setup {
     /// NixOS (no [`ENV_DIR`]): the driver's libraries are patched and found in [`NIXOS_DIR`].
     NixOs,
-    /// No NVIDIA driver library in any of [`search_dirs`].
+    /// No NVIDIA driver (`libcuda.so.1`) or HIP runtime in any of [`search_dirs`].
     NoDriver,
-    /// The process runs with the links: `links` to the libraries of `dir`.
+    /// The process runs with the links: `links` to libraries of `dirs`.
     Links {
-        /// The driver's directory.
-        dir: PathBuf,
+        /// The directories the linked libraries are in.
+        dirs: Vec<PathBuf>,
         /// The directory of the links (first on `LD_LIBRARY_PATH`).
         links: PathBuf,
     },
@@ -121,21 +241,24 @@ pub enum Setup {
 
 impl std::fmt::Display for Setup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |v: &[PathBuf]| {
+            v.iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         match self {
             Setup::NixOs => write!(f, "NixOS: the driver's libraries from {NIXOS_DIR}"),
             Setup::NoDriver => write!(
                 f,
-                "no NVIDIA driver library ({CUDA}) in {}",
-                search_dirs()
-                    .iter()
-                    .map(|d| d.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "no NVIDIA driver ({CUDA}) or HIP runtime ({}) in {}",
+                HIP[2],
+                list(&search_dirs())
             ),
-            Setup::Links { dir, links } => write!(
+            Setup::Links { dirs, links } => write!(
                 f,
                 "the driver's libraries from {} (linked from {} on LD_LIBRARY_PATH)",
-                dir.display(),
+                list(dirs),
                 links.display()
             ),
         }
@@ -150,10 +273,11 @@ pub fn setup() -> Option<&'static Result<Setup, String>> {
 }
 
 /// Run first in `main`: on a host that is not NixOS, or with [`ENV_DIR`] set, and with an
-/// NVIDIA driver found, makes the links and starts the program again with them (this call
-/// does not return then). Returns what the process runs with, or why the new start could not
-/// be made (the process then goes on without the links: the driver's API loads, the PTX image
-/// may not). The result is kept for [`setup`].
+/// NVIDIA driver or a HIP runtime found, makes the links and starts the program again with
+/// them (this call does not return then). Returns what the process runs with, or why the new
+/// start could not be made (the process then goes on without the links: NVIDIA's driver API
+/// loads but may not find its PTX compiler, the HIP runtime does not load). The result is kept
+/// for [`setup`].
 pub fn reexec_with_links() -> &'static Result<Setup, String> {
     SETUP.get_or_init(reexec)
 }
@@ -162,19 +286,37 @@ fn reexec() -> Result<Setup, String> {
     if let Some(links) = std::env::var_os(ENV_LINKS) {
         // the new start
         let links = PathBuf::from(links);
-        let dir = fs::read_link(links.join(CUDA))
-            .ok()
-            .and_then(|t| t.parent().map(Path::to_path_buf))
-            .unwrap_or_default();
-        return Ok(Setup::Links { dir, links });
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for e in fs::read_dir(&links).into_iter().flatten().flatten() {
+            if let Some(d) = fs::read_link(e.path())
+                .ok()
+                .and_then(|t| t.parent().map(Path::to_path_buf))
+                && !dirs.contains(&d)
+            {
+                dirs.push(d);
+            }
+        }
+        dirs.sort();
+        return Ok(Setup::Links { dirs, links });
     }
     if std::env::var_os(ENV_DIR).is_none() && Path::new("/etc/NIXOS").exists() {
         return Ok(Setup::NixOs);
     }
-    let Some(dir) = nvidia_dir() else {
+    let mut libs = Libs::new();
+    if let Some(d) = nvidia_dir() {
+        libs.extend(nvidia_libs(&d)?);
+    }
+    if let Some(d) = amd_dir() {
+        for l in amd_libs(&d)? {
+            if !libs.iter().any(|(n, _)| *n == l.0) {
+                libs.push(l);
+            }
+        }
+    }
+    if libs.is_empty() {
         return Ok(Setup::NoDriver);
-    };
-    let links = make_links(&dir, &links_base())?;
+    }
+    let links = make_links(libs, &links_base())?;
     let mut path = OsString::from(links.as_os_str());
     if let Some(old) = std::env::var_os("LD_LIBRARY_PATH").filter(|p| !p.is_empty()) {
         path.push(":");
@@ -188,10 +330,7 @@ fn reexec() -> Result<Setup, String> {
         .env("LD_LIBRARY_PATH", path)
         .env(ENV_LINKS, &links)
         .exec();
-    Err(format!(
-        "starting again with the driver's libraries of {}: {e}",
-        dir.display()
-    ))
+    Err(format!("starting again with the driver's libraries: {e}"))
 }
 
 /// The private directory the links go in: `$XDG_RUNTIME_DIR` (the user's own) or the
@@ -206,12 +345,13 @@ fn links_base() -> PathBuf {
     ))
 }
 
-/// Makes (or finds) the directory of links to the vendor's libraries of `dir`, under `base`.
-/// `base` is made with mode 0700 and must be a directory of this user that no one else can
-/// write: a directory another user could fill would choose the code this process loads. The
-/// links' directory is named by what it holds (each library's name, target, size and time), so
-/// that servers started together share it and a driver update makes a new one.
-fn make_links(dir: &Path, base: &Path) -> Result<PathBuf, String> {
+/// Makes (or finds) the directory of links `libs` under `base`. `base` is made with mode 0700
+/// and must be a directory of this user that no one else can write: a directory another user
+/// could fill would choose the code this process loads. The links' directory is named by what
+/// it holds (each name, its file, the file's size and time), so that servers started together
+/// share it and a driver update makes a new one; it is made whole under another name and
+/// renamed, so a directory of that name is complete.
+fn make_links(mut libs: Libs, base: &Path) -> Result<PathBuf, String> {
     let err = |what: &str, p: &Path, e: std::io::Error| format!("{what} {}: {e}", p.display());
     match fs::DirBuilder::new().mode(0o700).create(base) {
         Ok(()) => {}
@@ -228,38 +368,19 @@ fn make_links(dir: &Path, base: &Path) -> Result<PathBuf, String> {
             base.display()
         ));
     }
-    let mut libs: Vec<(OsString, PathBuf, u64, i64, i64)> = Vec::new();
-    for e in fs::read_dir(dir).map_err(|e| err("reading", dir, e))? {
-        let e = e.map_err(|e| err("reading", dir, e))?;
-        let name = e.file_name();
-        if !is_vendor(&name) {
-            continue;
-        }
-        let p = dir.join(&name);
-        // the link points at the file itself, so a later change of the host's own links
-        // (a driver update) is a new set
-        let Ok(target) = fs::canonicalize(&p) else {
-            continue;
-        };
-        let Ok(tm) = fs::metadata(&target) else {
-            continue;
-        };
-        if tm.is_file() {
-            libs.push((name, target, tm.len(), tm.mtime(), tm.mtime_nsec()));
-        }
-    }
     libs.sort();
     let mut h = Fnv::new();
-    h.write(dir.as_os_str().as_encoded_bytes());
-    for (n, t, len, s, ns) in &libs {
+    for (n, t) in &libs {
         h.write(n.as_encoded_bytes());
         h.write(t.as_os_str().as_encoded_bytes());
-        h.write(&len.to_le_bytes());
-        h.write(&s.to_le_bytes());
-        h.write(&ns.to_le_bytes());
+        if let Ok(m) = fs::metadata(t) {
+            h.write(&m.len().to_le_bytes());
+            h.write(&m.mtime().to_le_bytes());
+            h.write(&m.mtime_nsec().to_le_bytes());
+        }
     }
     let links = base.join(format!("{:016x}", h.0));
-    if links.join(CUDA).exists() {
+    if links.is_dir() {
         return Ok(links);
     }
     let tmp = base.join(format!("tmp-{}-{:016x}", std::process::id(), h.0));
@@ -268,13 +389,13 @@ fn make_links(dir: &Path, base: &Path) -> Result<PathBuf, String> {
         .mode(0o700)
         .create(&tmp)
         .map_err(|e| err("making", &tmp, e))?;
-    for (n, t, ..) in &libs {
+    for (n, t) in &libs {
         std::os::unix::fs::symlink(t, tmp.join(n)).map_err(|e| err("linking", &tmp.join(n), e))?;
     }
     match fs::rename(&tmp, &links) {
         Ok(()) => Ok(links),
         // another start made it first: the same set by its name
-        Err(_) if links.join(CUDA).exists() => {
+        Err(_) if links.is_dir() => {
             let _ = fs::remove_dir_all(&tmp);
             Ok(links)
         }
@@ -317,6 +438,127 @@ impl Fnv {
         // a separator, so that ("ab", "c") and ("a", "bc") differ
         self.0 ^= 0xff;
         self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+/// The dynamic section of an ELF file: what a shared library needs and where it looks.
+mod elf {
+    use std::fs::File;
+    use std::io::{Error, ErrorKind, Result};
+    use std::os::unix::fs::FileExt;
+    use std::path::Path;
+
+    /// `DT_NEEDED` and `DT_RUNPATH` (or `DT_RPATH`), split at ':'.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub struct Dynamic {
+        pub needed: Vec<String>,
+        pub runpath: Vec<String>,
+    }
+
+    fn bad(what: &str) -> Error {
+        Error::new(ErrorKind::InvalidData, what.to_owned())
+    }
+
+    fn u16_at(b: &[u8], o: usize) -> Result<u16> {
+        b.get(o..o + 2)
+            .and_then(|s| s.try_into().ok())
+            .map(u16::from_le_bytes)
+            .ok_or_else(|| bad("short"))
+    }
+
+    fn u64_at(b: &[u8], o: usize) -> Result<u64> {
+        b.get(o..o + 8)
+            .and_then(|s| s.try_into().ok())
+            .map(u64::from_le_bytes)
+            .ok_or_else(|| bad("short"))
+    }
+
+    fn read(f: &File, off: u64, len: u64, cap: u64) -> Result<Vec<u8>> {
+        if len > cap {
+            return Err(bad("a table larger than any library's"));
+        }
+        let mut b = vec![0u8; usize::try_from(len).map_err(|_| bad("size"))?];
+        f.read_exact_at(&mut b, off)?;
+        Ok(b)
+    }
+
+    /// Reads the dynamic section of a 64-bit little-endian ELF file through its program
+    /// headers (`PT_DYNAMIC`; the string table's address mapped to the file by `PT_LOAD`).
+    pub fn dynamic(path: &Path) -> Result<Dynamic> {
+        let f = File::open(path)?;
+        let h = read(&f, 0, 64, 64)?;
+        if h.get(..4) != Some(b"\x7fELF") || h.get(4) != Some(&2) || h.get(5) != Some(&1) {
+            return Err(bad("not a 64-bit little-endian ELF file"));
+        }
+        let phoff = u64_at(&h, 0x20)?;
+        let phentsize = u64::from(u16_at(&h, 0x36)?);
+        let phnum = u64::from(u16_at(&h, 0x38)?);
+        if phentsize < 56 {
+            return Err(bad("program header size"));
+        }
+        let ph = read(&f, phoff, phentsize * phnum, 1 << 20)?;
+        let mut loads: Vec<(u64, u64, u64)> = Vec::new();
+        let mut dynamic = None;
+        for i in 0..usize::try_from(phnum).map_err(|_| bad("count"))? {
+            let o = i * usize::try_from(phentsize).map_err(|_| bad("size"))?;
+            let ty = u16_at(&ph, o)?; // p_type's low half: PT_LOAD 1, PT_DYNAMIC 2
+            let hi = u16_at(&ph, o + 2)?;
+            let (off, vaddr, filesz) = (
+                u64_at(&ph, o + 8)?,
+                u64_at(&ph, o + 16)?,
+                u64_at(&ph, o + 32)?,
+            );
+            match (hi, ty) {
+                (0, 1) => loads.push((vaddr, off, filesz)),
+                (0, 2) => dynamic = Some((off, filesz)),
+                _ => {}
+            }
+        }
+        let Some((doff, dsz)) = dynamic else {
+            return Ok(Dynamic::default());
+        };
+        let d = read(&f, doff, dsz, 1 << 20)?;
+        let (mut strtab, mut strsz) = (None, 0u64);
+        let (mut needed, mut runpath, mut rpath) = (Vec::new(), None, None);
+        for e in d.as_chunks::<16>().0 {
+            let (tag, val) = (u64_at(e, 0)?, u64_at(e, 8)?);
+            match tag {
+                0 => break,
+                1 => needed.push(val),
+                5 => strtab = Some(val),
+                10 => strsz = val,
+                15 => rpath = Some(val),
+                29 => runpath = Some(val),
+                _ => {}
+            }
+        }
+        let addr = strtab.ok_or_else(|| bad("no string table"))?;
+        let (va, off, _) = loads
+            .iter()
+            .copied()
+            .find(|&(va, _, sz)| addr >= va && addr < va + sz)
+            .ok_or_else(|| bad("string table outside the file"))?;
+        let strs = read(&f, addr - va + off, strsz, 64 << 20)?;
+        let at = |o: u64| -> Result<String> {
+            let o = usize::try_from(o).map_err(|_| bad("offset"))?;
+            let tail = strs.get(o..).ok_or_else(|| bad("string offset"))?;
+            let end = tail
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or_else(|| bad("unterminated string"))?;
+            Ok(String::from_utf8_lossy(&tail[..end]).into_owned())
+        };
+        Ok(Dynamic {
+            needed: needed.into_iter().map(at).collect::<Result<_>>()?,
+            runpath: match runpath.or(rpath) {
+                Some(o) => at(o)?
+                    .split(':')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                None => Vec::new(),
+            },
+        })
     }
 }
 
@@ -385,9 +627,10 @@ mod tests {
         }
         std::os::unix::fs::symlink("libcuda.so.595", drv.join("libcuda.so.1"))
             .unwrap_or_else(|e| panic!("{e}"));
+        let libs = || nvidia_libs(&drv).unwrap_or_else(|e| panic!("{e}"));
         let base = d.join("base");
-        let l1 = make_links(&drv, &base).unwrap_or_else(|e| panic!("{e}"));
-        let l2 = make_links(&drv, &base).unwrap_or_else(|e| panic!("{e}"));
+        let l1 = make_links(libs(), &base).unwrap_or_else(|e| panic!("{e}"));
+        let l2 = make_links(libs(), &base).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(l1, l2);
         let real = fs::canonicalize(drv.join("libcuda.so.595")).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(fs::read_link(l1.join("libcuda.so.1")).ok(), Some(real));
@@ -405,8 +648,55 @@ mod tests {
         // a changed library is a new set
         fs::write(drv.join("libcuda.so.595"), b"the library of a newer driver")
             .unwrap_or_else(|e| panic!("{e}"));
-        let l3 = make_links(&drv, &base).unwrap_or_else(|e| panic!("{e}"));
+        let l3 = make_links(libs(), &base).unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(l1, l3);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_dynamic_section_of_a_real_library() {
+        // this test's own executable: it needs the C library, and Nix gives it a run path
+        let exe = fs::canonicalize("/proc/self/exe").unwrap_or_else(|e| panic!("{e}"));
+        let d = elf::dynamic(&exe).unwrap_or_else(|e| panic!("{e}"));
+        assert!(d.needed.iter().any(|n| n == "libc.so.6"), "{d:?}");
+        // a file that is not ELF is refused
+        let t = scratch("elf");
+        fs::write(
+            t.join("x.so"),
+            b"not an ELF file at all, but long enough to have a header....",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(elf::dynamic(&t.join("x.so")).is_err());
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn the_hip_runtime_is_linked_with_what_it_needs_but_the_c_library() {
+        // a HIP runtime that is a copy of this test's executable: what it needs is what the
+        // executable needs; the C library's objects are left out, the others found in the
+        // directory are linked
+        let exe = fs::canonicalize("/proc/self/exe").unwrap_or_else(|e| panic!("{e}"));
+        let need = elf::dynamic(&exe).unwrap_or_else(|e| panic!("{e}")).needed;
+        let d = scratch("amd");
+        fs::copy(&exe, d.join("libamdhip64.so.7")).unwrap_or_else(|e| panic!("{e}"));
+        for n in &need {
+            if !LIBC.contains(&n.as_str()) {
+                fs::copy(&exe, d.join(n)).unwrap_or_else(|e| panic!("{e}"));
+            }
+        }
+        let libs = amd_libs(&d).unwrap_or_else(|e| panic!("{e}"));
+        let names: Vec<String> = libs
+            .iter()
+            .map(|(n, _)| n.to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"libamdhip64.so.7".to_owned()), "{names:?}");
+        for n in &need {
+            assert_eq!(
+                names.contains(n),
+                !LIBC.contains(&n.as_str()),
+                "{n} in {names:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -419,7 +709,7 @@ mod tests {
         fs::create_dir_all(&base).unwrap_or_else(|e| panic!("{e}"));
         fs::set_permissions(&base, fs::Permissions::from_mode(0o777))
             .unwrap_or_else(|e| panic!("{e}"));
-        assert!(make_links(&drv, &base).is_err());
+        assert!(make_links(Libs::new(), &base).is_err());
         let _ = fs::remove_dir_all(&d);
     }
 }

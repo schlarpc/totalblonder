@@ -107,6 +107,9 @@ in
     # benches/protocol.rs has no libtest harness, which nextest cannot list.
     bench.runner = breakbulk.testRunners.direct;
   };
+  # The VA-API drivers of the decoder worker off NixOS (tb-decoder-client: after NixOS's own in
+  # LIBVA_DRIVERS_PATH; the host's are built against libraries Nix's loader does not find).
+  packages.tb-decoder-client.env.TB_VA_DRIVERS = "${pkgs.mesa}/lib/dri";
   # The HLS input's HTTP client is built with the system's root certificates, and its tests
   # build it (against listeners on 127.0.0.1). The sandbox has no /etc/ssl.
   packages.totalblonder.test.env.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";

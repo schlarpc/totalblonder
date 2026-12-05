@@ -546,9 +546,23 @@ do not load where `/run` is mounted `noexec` (Debian, Ubuntu). So `totalblonder`
 temporary directory, `totalblonder-driver-<uid>/<hash of the set>`, mode 0700), and starting
 again with it first on `LD_LIBRARY_PATH`. A link is mapped by the rights of its target's
 mount, so `noexec` does not matter. A CUDA decoder worker gets the links' directory and their
-targets bound read-only and the same `LD_LIBRARY_PATH`. AMD is not covered: `libamdhip64` is
-loaded from those directories and `/opt/rocm/lib`, but its own dependencies (`libnuma`,
-`libelf`, `libdrm`) are not.
+targets bound read-only and the same `LD_LIBRARY_PATH` (every worker is made by
+`worker_command`, so none lacks it).
+
+AMD the same way, with one difference: ROCm's libraries need the host's (`libnuma`, `libelf`,
+`libdrm`, `libdrm_amdgpu`, `libstdc++`), not only the C library. So the set is
+`libamdhip64` (`TB_DRIVER_LIB_DIR`, `/run/opengl-driver/lib`, `/opt/rocm/lib`, then the
+distributions' directories) and `libamd_comgr` (which it opens by name), and everything they
+need, read from their ELF dynamic sections (`DT_NEEDED`, `DT_RUNPATH`) and found as the host's
+loader would, but for the C library's own objects. A library the process already has (Nix's
+`libgcc_s`) is the one used, by its soname. VA-API decoding does not use the host's Mesa (built
+against the host's libraries, and not in the sandbox): the worker's `LIBVA_DRIVERS_PATH` is
+`/run/opengl-driver/lib/dri` (NixOS's) then nixpkgs' Mesa, a run-time dependency of the server
+(`TB_VA_DRIVERS`, about 1 GiB with its LLVM). Mesa 26 compares its DRM descriptors with
+`kcmp(KCMP_FILE)`, which the GPU profile of the filter allows (§5.5). Measured in Ubuntu 24.04
+containers on bagel: ROCm 7.2.4 from AMD's image, the RX 7900 XTX passed in, the golden cases
+equal on the card and H.264 decoded by VA-API in the sandboxed worker; NVIDIA's driver 595
+libraries without a card, up to `cuInit`.
 
 ### 5.5 The sandboxed decoder [decided, built in the decoder-sandbox package]
 

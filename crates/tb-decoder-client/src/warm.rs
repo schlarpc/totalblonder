@@ -630,7 +630,7 @@ fn make_ready(shared: &Shared, name: &str, gate: &dyn RefillGate) -> Result<Opti
     let ring_map = Mapping::map(&ring_fd, len, true).map_err(sys("mapping the input ring"))?;
     tb_sandbox::shm::seal(ring_fd.as_fd(), true).map_err(sys("sealing the input ring"))?;
     let policy = worker_policy(cfg, 1);
-    let mut cmd = tb_sandbox::Command::new(&cfg.worker);
+    let mut cmd = crate::worker_command(cfg);
     cmd.arg(name);
     let mut child = tb_sandbox::spawn(&cmd, theirs, &policy).map_err(|e| e.to_string())?;
     let startup = Duration::from_millis(cfg.watchdog.startup_ms);
