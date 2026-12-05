@@ -34,6 +34,7 @@
 pub mod admit;
 pub mod audio;
 pub mod audio_routes;
+pub mod bench;
 pub mod beside;
 pub mod calibration;
 pub mod carrier;

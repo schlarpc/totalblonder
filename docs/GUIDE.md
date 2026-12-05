@@ -72,6 +72,7 @@ Other modes:
 |---|---|
 | `totalblonder --config my.toml --duration 60` | Runs in real time for 60 s and stops |
 | `totalblonder --config my.toml --offline 10 --out DIR` | Makes 10 s of output as fast as it can into files in `DIR`, on a virtual clock (no live inputs) |
+| `totalblonder --bench [--mix 16x1080i,4x720p/h264]... [--gpu auto\|cuda\|hip\|ref] [--seconds 20]` | No configuration: says what the encoders and the decoder run on (card, driver; x264; NVDEC, VA-API or software), then runs each mix of programs (`COUNTxFORMAT[/h264]`, comma-separated; five mixes when none is named) offline on synthetic pictures and prints how many times real time it goes, pictures/s and macroblocks/s. Decoding is not measured. The log goes to stderr |
 
 The server stops cleanly on SIGTERM.
 

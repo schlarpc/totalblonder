@@ -1,0 +1,398 @@
+//! `totalblonder --bench`: what the encoders run on, and how fast the server's encode path goes
+//! with a few mixes of programs.
+//!
+//! Each mix is a plant made here (no configuration file): its programs fed by synthetic inputs
+//! (`live::run_synthetic`, a moving gradient of 720×480 scaled to the program's format), run
+//! offline as fast as it goes (`runtime::Mode::Offline`): conversion, the encoders, audio, the
+//! statmux, the muxes and the tables, into carrier files in a temporary directory that is
+//! removed afterwards. Inputs are not decoded, so the decoder (NVDEC, VA-API or software) is not
+//! measured: the line that names it says what the server would use for live inputs.
+//!
+//! Each mix runs twice, a short run and a long one, each in a process of its own, and the throughput is taken from the
+//! difference, so that the start (the card's context, the kernels, the workers) is left out.
+//! `× realtime` is stream seconds made per wall second: above 1, the mix keeps up. It is not
+//! linear in the programs (a few programs leave the card idle between ticks; on bagel's card
+//! 4×1080i made 2.0 M macroblocks/s, 16×1080i 13.0 M, 32×1080i 7.9 M), so the capacity is
+//! found by running bigger mixes, and in real time by the scale gate (`tools/scale/gate.sh`).
+//! The gradient is easier to code than a real picture, so the numbers are an upper bound for
+//! the encoder's effort.
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+
+use crate::config::{self, DecodePlan, Format, VideoDevice};
+use crate::runtime;
+
+/// The mixes run when none is named, each big enough to keep a card busy: each format alone,
+/// four of bench.py's mixed units, and H.264.
+pub const DEFAULT_MIXES: &[&str] = &[
+    "16x1080i",
+    "16x720p",
+    "48x480i",
+    "4x1080i,4x720p,16x480i",
+    "4x720p/h264",
+];
+
+/// One term of a mix: `count` programs of `format` in `codec`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Term {
+    /// Programs.
+    pub count: u32,
+    /// The format's name as the configuration writes it.
+    pub format: &'static str,
+    /// MPEG-2 (`false`) or H.264.
+    pub h264: bool,
+}
+
+/// A mix as written on the command line: `N x FORMAT[/h264]`, separated by commas
+/// (`1x1080i,4x480i,2x720p/h264`).
+pub fn parse_mix(s: &str) -> anyhow::Result<Vec<Term>> {
+    let mut terms = Vec::new();
+    for t in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let (n, rest) = t
+            .split_once('x')
+            .with_context(|| format!("{t:?}: COUNTxFORMAT[/h264], e.g. 4x1080i"))?;
+        let count: u32 = n.trim().parse().with_context(|| format!("{t:?}: count"))?;
+        if count == 0 || count > 256 {
+            bail!("{t:?}: 1 to 256 programs");
+        }
+        let (fmt, codec) = match rest.split_once('/') {
+            Some((f, c)) => (f.trim(), c.trim()),
+            None => (rest.trim(), "mpeg2"),
+        };
+        let format = match fmt {
+            "1080i" => "1080i",
+            "1080p" => "1080p",
+            "720p" => "720p",
+            "480i" => "480i",
+            _ => bail!("{t:?}: format one of 1080i, 1080p, 720p, 480i"),
+        };
+        let h264 = match codec {
+            "mpeg2" => false,
+            "h264" => true,
+            _ => bail!("{t:?}: codec mpeg2 (the default) or h264"),
+        };
+        terms.push(Term {
+            count,
+            format,
+            h264,
+        });
+    }
+    if terms.is_empty() {
+        bail!("{s:?}: an empty mix");
+    }
+    Ok(terms)
+}
+
+/// The rates of a format's programs, kbit/s: (max, min).
+fn rates(format: &str) -> (u32, u32) {
+    match format {
+        "1080i" | "1080p" => (12_000, 4_000),
+        "720p" => (8_000, 3_000),
+        _ => (4_000, 1_500),
+    }
+}
+
+/// The format of the configuration's name.
+fn format(name: &str) -> Format {
+    match name {
+        "1080i" => Format::F1080i,
+        "1080p" => Format::F1080p,
+        "720p" => Format::F720p,
+        _ => Format::F480i,
+    }
+}
+
+/// The plant of a mix as configuration text: the statmux on, the programs packed onto
+/// carriers by their least rates (at most 20 Mbit/s of them and 6 programs a carrier, the
+/// most a carrier takes), each into a file in `dir`, each fed by its own synthetic input.
+pub fn plant_text(terms: &[Term], gpu: &str, dir: &Path) -> String {
+    const AUDIO_KBPS: u32 = 192;
+    let mut s = format!(
+        "[defaults]\naudio = [{{ language = \"eng\", layout = \"stereo\", rate_kbps = \
+         {AUDIO_KBPS} }}]\n[statmux]\nenabled = true\n[control]\nenabled = false\n\
+         [tuning.gpu]\nkind = \"{gpu}\"\n"
+    );
+    let mut inputs = String::new();
+    let (mut carrier, mut on_carrier, mut load, mut n) = (0u32, 0u32, u32::MAX, 0u32);
+    for t in terms {
+        let (max, min) = rates(t.format);
+        let codec = if t.h264 { ", codec = \"h264\"" } else { "" };
+        for _ in 0..t.count {
+            if on_carrier == 6 || load.saturating_add(min + AUDIO_KBPS) > 20_000 {
+                carrier += 1;
+                on_carrier = 0;
+                load = 0;
+                s += &format!(
+                    "[[carrier]]\nid = {carrier}\ndestination = \"file:{}/c{carrier}.ts\"\n",
+                    dir.display()
+                );
+            }
+            on_carrier += 1;
+            load += min + AUDIO_KBPS;
+            n += 1;
+            s += &format!(
+                "[[carrier.program]]\nnumber = {on_carrier}\nid = \"p{n}\"\nshort_name = \"P{n}\"\n\
+                 virtual_channel = \"{carrier}.{on_carrier}\"\nsource_id = {n}\nlive_input = \"in{n}\"\n\
+                 video = {{ format = \"{}\", max_kbps = {max}, min_kbps = {min}{codec} }}\n",
+                t.format
+            );
+            inputs += &format!("[[input.file]]\nid = \"in{n}\"\npath = \"/dev/null\"\n");
+        }
+    }
+    s + &inputs
+}
+
+/// What one mix did.
+struct Measured {
+    /// Stream seconds per wall second.
+    speed: f64,
+    /// Coded pictures per wall second, every program.
+    pictures: f64,
+    /// Macroblocks per wall second, every program.
+    macroblocks: f64,
+    /// The long run's wall time.
+    wall: Duration,
+}
+
+/// `totalblonder --bench-run SECONDS --mix MIX --gpu KIND`: one offline run of the mix, in a
+/// process of its own. Each run is one: a server does not give back all its memory when a run
+/// ends (one run is all a server makes), and runs in one process grew to 12 GB by the sixth.
+pub fn run_one(mix: &str, gpu: &str, seconds: f64) -> anyhow::Result<()> {
+    let terms = parse_mix(mix)?;
+    let dir = scratch()?;
+    let text = plant_text(&terms, gpu, &dir);
+    let r = config::load_with(&text, &config::Host::from_env())
+        .map_err(anyhow::Error::from)
+        .and_then(|plant| {
+            let tel = tb_telemetry::init(&tb_telemetry::Config::default())?;
+            runtime::run(
+                plant,
+                runtime::Mode::Offline {
+                    duration: Duration::from_secs_f64(seconds),
+                    dir: dir.clone(),
+                    unix0: None,
+                    synthetic_inputs: true,
+                },
+                &tel,
+            )
+        });
+    let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
+/// The wall time of [`run_one`] in a child process (its log on this one's stderr).
+fn timed(mix: &str, gpu: &str, seconds: f64) -> anyhow::Result<Duration> {
+    let me = std::env::current_exe()?;
+    let t0 = Instant::now();
+    let status = std::process::Command::new(me)
+        .args([
+            "--bench-run",
+            &seconds.to_string(),
+            "--mix",
+            mix,
+            "--gpu",
+            gpu,
+        ])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .context("starting the run")?;
+    let wall = t0.elapsed();
+    if !status.success() {
+        bail!("the run failed ({status}; its log is above, on stderr)");
+    }
+    Ok(wall)
+}
+
+/// The mix run for `short` and `seconds` of stream.
+fn measure(
+    mix: &str,
+    terms: &[Term],
+    gpu: &str,
+    seconds: f64,
+    short: f64,
+) -> anyhow::Result<Measured> {
+    let a = timed(mix, gpu, short)?;
+    let b = timed(mix, gpu, seconds)?;
+    // (a long run no slower than the short one: the start dominated; the long run alone)
+    let span = (b.saturating_sub(a)).as_secs_f64();
+    let speed = if span > 0.0 {
+        (seconds - short) / span
+    } else {
+        seconds / b.as_secs_f64()
+    };
+    let (mut pictures, mut macroblocks) = (0.0, 0.0);
+    for t in terms {
+        let f = format(t.format);
+        let (w, h) = f.size();
+        let (n, d) = f.fps();
+        let fps = f64::from(n) / f64::from(d);
+        pictures += f64::from(t.count) * fps;
+        macroblocks += f64::from(t.count) * fps * f64::from(w.div_ceil(16) * h.div_ceil(16));
+    }
+    Ok(Measured {
+        speed,
+        pictures: pictures * speed,
+        macroblocks: macroblocks * speed,
+        wall: b,
+    })
+}
+
+/// A new empty directory for a run's carriers.
+fn scratch() -> anyhow::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let d = std::env::temp_dir().join(format!(
+        "totalblonder-bench-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&d).with_context(|| d.display().to_string())?;
+    Ok(d)
+}
+
+/// The lines that say what the encoders and the decoder run on, for a plant of `gpu`.
+fn offload_lines(gpu: &str, any_h264: bool) -> anyhow::Result<Vec<String>> {
+    let dir = std::env::temp_dir();
+    let text = plant_text(
+        &[Term {
+            count: 1,
+            format: "480i",
+            h264: false,
+        }],
+        gpu,
+        &dir,
+    );
+    let plant = config::load_with(&text, &config::Host::from_env())?;
+    let cfgs = crate::calibration::formats(&plant);
+    let card = match crate::calibration::key_of(plant.video, &cfgs) {
+        Ok(k) => format!("{} (driver {}, {})", k.card, k.driver, k.pci_bus_id),
+        Err(e) if plant.video == VideoDevice::Ref => e,
+        Err(e) => format!("not usable: {e}"),
+    };
+    let video = match plant.video {
+        VideoDevice::Cuda(i) => format!("CUDA, card {i}"),
+        VideoDevice::Hip(i) => format!("HIP, card {i}"),
+        VideoDevice::Ref => "reference kernels on the CPU (slow)".to_owned(),
+    };
+    let decode = match plant.decode {
+        DecodePlan::Host => "software (libavcodec, in the sandboxed worker)".to_owned(),
+        DecodePlan::Device { hw } => {
+            format!("{hw:?} on the card, software for what it has no room for")
+        }
+    };
+    let h264 = match runtime::encworker_path() {
+        Ok(p) => format!("x264 on the CPU, in the sandboxed worker ({})", p.display()),
+        Err(e) if any_h264 => format!("{e}: the H.264 mixes will fail"),
+        Err(_) => "x264 on the CPU (no worker found)".to_owned(),
+    };
+    Ok(vec![
+        format!("MPEG-2 encode: {video}: {card}"),
+        format!("H.264 encode:  {h264}"),
+        format!("decode:        {decode} (live inputs; not measured here)"),
+    ])
+}
+
+/// `totalblonder --bench`.
+#[allow(clippy::print_stdout, reason = "a command's report")]
+pub fn run(mixes: &[String], gpu: &str, seconds: f64) -> anyhow::Result<()> {
+    let parsed: Vec<(String, Vec<Term>)> = if mixes.is_empty() {
+        DEFAULT_MIXES
+            .iter()
+            .map(|m| Ok(((*m).to_owned(), parse_mix(m)?)))
+            .collect::<anyhow::Result<_>>()?
+    } else {
+        mixes
+            .iter()
+            .map(|m| Ok((m.clone(), parse_mix(m)?)))
+            .collect::<anyhow::Result<_>>()?
+    };
+    if !(2.0..=3600.0).contains(&seconds) {
+        bail!("--seconds: 2 to 3600");
+    }
+    let short = (seconds / 4.0).clamp(1.0, 5.0);
+    let any_h264 = parsed.iter().any(|(_, t)| t.iter().any(|t| t.h264));
+    for l in offload_lines(gpu, any_h264)? {
+        println!("{l}");
+    }
+    // (the runs' log goes to stderr; the results to stdout)
+    println!(
+        "\n{seconds} s of stream per mix (start left out); synthetic pictures, so an upper bound\n"
+    );
+    println!(
+        "{:<26} {:>8} {:>10} {:>11} {:>12} {:>8}",
+        "mix", "programs", "× realtime", "pictures/s", "Mmacroblk/s", "wall s"
+    );
+    let mut failed = 0;
+    for (name, terms) in &parsed {
+        let programs: u32 = terms.iter().map(|t| t.count).sum();
+        match measure(name, terms, gpu, seconds, short) {
+            Ok(m) => println!(
+                "{name:<26} {programs:>8} {:>10.2} {:>11.0} {:>12.2} {:>8.1}",
+                m.speed,
+                m.pictures,
+                m.macroblocks / 1e6,
+                m.wall.as_secs_f64()
+            ),
+            Err(e) => {
+                failed += 1;
+                println!("{name:<26} {programs:>8}  failed: {e:#}");
+            }
+        }
+    }
+    println!(
+        "\n× realtime: stream seconds made per second; above 1 the mix keeps up. Not linear in \
+         the programs:\nrun a bigger mix to find the limit (and tools/scale/gate.sh for it in \
+         real time)."
+    );
+    if failed > 0 {
+        bail!("{failed} of {} mixes failed", parsed.len());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixes_parse_both_ways() {
+        assert_eq!(
+            parse_mix("1x1080i, 4x480i,2x720p/h264").unwrap(),
+            vec![
+                Term {
+                    count: 1,
+                    format: "1080i",
+                    h264: false
+                },
+                Term {
+                    count: 4,
+                    format: "480i",
+                    h264: false
+                },
+                Term {
+                    count: 2,
+                    format: "720p",
+                    h264: true
+                },
+            ]
+        );
+        for bad in ["", "4", "0x480i", "4x576i", "4x480i/hevc", "x480i"] {
+            assert!(parse_mix(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn every_default_mix_is_a_valid_plant() {
+        let dir = std::env::temp_dir();
+        for m in DEFAULT_MIXES {
+            let text = plant_text(&parse_mix(m).unwrap(), "ref", &dir);
+            let plant = config::load(&text).unwrap_or_else(|e| panic!("{m}: {e}\n{text}"));
+            let programs: usize = plant.carriers.iter().map(|c| c.programs.len()).sum();
+            let want: u32 = parse_mix(m).unwrap().iter().map(|t| t.count).sum();
+            assert_eq!(programs, want as usize, "{m}");
+            assert!(plant.carriers.iter().all(|c| c.programs.len() <= 6), "{m}");
+        }
+    }
+}

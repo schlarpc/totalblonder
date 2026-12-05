@@ -1,6 +1,7 @@
 //! `totalblonder --config FILE [--experiment FILE] [--offline SECONDS --out DIR [--reload-at
 //! SECONDS FILE]…] [--duration SECONDS] [--check [--env] [--device] [--explain]] [--reload]
-//! [--calibrate [--if-missing]]`
+//! [--calibrate [--if-missing]]`, or `totalblonder --bench [--mix MIX]... [--gpu KIND]
+//! [--seconds S]`
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -18,7 +19,9 @@ const USAGE: &str = "totalblonder --config FILE [--experiment FILE] \
                      [--check [--env] [--device] [--explain]] \
                      [--offline SECONDS --out DIR [--reload-at SECONDS FILE]...] \
                      [--duration SECONDS] [--reload [--dry-run]] \
-                     [--calibrate [--if-missing]]";
+                     [--calibrate [--if-missing]]\n\
+                     totalblonder --bench [--mix COUNTxFORMAT[/h264],...]... \
+                     [--gpu auto|cuda|hip|ref] [--seconds S]";
 
 /// One request to the control API at `bind`: the status code and the body.
 fn control_request(bind: &str, request: &str) -> anyhow::Result<(String, String)> {
@@ -245,6 +248,11 @@ fn real_main() -> anyhow::Result<()> {
     let mut if_missing = false;
     let mut reload_at: Vec<(Duration, PathBuf)> = Vec::new();
     let mut experiment: Option<PathBuf> = None;
+    let mut bench = false;
+    let mut mixes: Vec<String> = Vec::new();
+    let mut bench_gpu: Option<String> = None;
+    let mut bench_seconds: Option<f64> = None;
+    let mut bench_run: Option<f64> = None;
     while let Some(a) = args.next() {
         let mut val = || args.next().with_context(|| format!("{a} needs a value"));
         match a.as_str() {
@@ -254,6 +262,12 @@ fn real_main() -> anyhow::Result<()> {
             "--experiment" => experiment = Some(PathBuf::from(val()?)),
             "--duration" => duration = Some(val()?.parse().context("--duration SECONDS")?),
             "--check" => check = true,
+            "--bench" => bench = true,
+            "--mix" => mixes.push(val()?),
+            // (one run of `--bench`, in its child process)
+            "--bench-run" => bench_run = Some(val()?.parse().context("--bench-run SECONDS")?),
+            "--gpu" => bench_gpu = Some(val()?),
+            "--seconds" => bench_seconds = Some(val()?.parse().context("--seconds S")?),
             "--device" => device = true,
             "--env" => env = true,
             "--explain" => explain = true,
@@ -276,6 +290,23 @@ fn real_main() -> anyhow::Result<()> {
             }
             x => bail!("unknown option {x}\n{USAGE}"),
         }
+    }
+    if let Some(s) = bench_run {
+        let [mix] = mixes.as_slice() else {
+            bail!("--bench-run takes one --mix");
+        };
+        return totalblonder::bench::run_one(mix, bench_gpu.as_deref().unwrap_or("auto"), s);
+    }
+    if bench {
+        // (no configuration: each mix is a plant of its own, `bench::plant_text`)
+        return totalblonder::bench::run(
+            &mixes,
+            bench_gpu.as_deref().unwrap_or("auto"),
+            bench_seconds.unwrap_or(20.0),
+        );
+    }
+    if !mixes.is_empty() || bench_gpu.is_some() || bench_seconds.is_some() {
+        bail!("--mix, --gpu and --seconds go with --bench\n{USAGE}");
     }
     let path = cfg.with_context(|| format!("no configuration\n{USAGE}"))?;
     let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
