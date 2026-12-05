@@ -53,7 +53,8 @@
 //! (the driver's interface), and opening files (`open*`, `access`, `stat`, `readlink`):
 //! the driver re-probes `/sys/module/nvidia`, `/proc/driver/nvidia` and opens device nodes
 //! when a decoder is created, after the filter is in place. Landlock is what limits those
-//! opens (device nodes, the read-only paths, the worker's own `/proc/self/task`). Still
+//! opens (device nodes, the read-only paths, the worker's own `/proc/self/task`). Mesa 26
+//! also compares its DRM descriptors with `kcmp(KCMP_FILE)`, the one kind allowed. Still
 //! refused: `execve`, `ptrace`, processes, `kill`, `connect` (kill); `socket`, `chmod`,
 //! `chown`, `mknod` families, `setpriority` and `sched_set{scheduler,param,attr}` (EPERM: the
 //! driver tries them and copes; NVIDIA's sets its threads' scheduling when NVDEC decodes).
@@ -64,6 +65,9 @@ use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule, TargetArch,
 };
+
+/// `KCMP_FILE` of `kcmp(2)`: whether two descriptors are one open file.
+const KCMP_FILE: u64 = 0;
 
 /// `PR_GET_AUXV` (Linux 6.4): the process's own auxiliary vector, read-only.
 const PR_GET_AUXV: u64 = 0x4155_5856;
@@ -319,6 +323,13 @@ pub fn build(profile: Profile, action: Action) -> Result<Vec<BpfProgram>, Seccom
         ] {
             allow.insert(n, vec![]);
         }
+        // Mesa (26 and later) asks whether two of its DRM descriptors are one open file, to
+        // share a device between its drivers' screens: kcmp(pid, pid, KCMP_FILE, fd, fd). Only
+        // that kind; the other kinds compare memory, files and more of two processes
+        allow.insert(
+            libc::SYS_kcmp,
+            vec![rule(vec![cond(2, SeccompCmpOp::Eq, KCMP_FILE)?])?],
+        );
     }
     let mut opens = BTreeMap::new();
     // (with the GPU, opening is allowed: the driver opens its files when a decoder is made)
