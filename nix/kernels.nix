@@ -154,9 +154,13 @@ let
   deviceImageHip = pkgs.stdenv.mkDerivation {
     name = "tb-kernels-hip";
     src = kernelSrc;
+    # llvm-readelf and llvm-cxxfilt come from nixpkgs' plain LLVM, not ROCm's: nixpkgs builds
+    # ROCm's LLVM with -march=skylake, and its tools stop on an illegal instruction on a CPU
+    # without AVX2 (a Celeron G4930 stopped at llvm-readelf). hipcc is ROCm's and has the same
+    # limit, but both of its runs here got through on that CPU.
     nativeBuildInputs = [
       rocm.clr
-      rocm.llvm.bintools
+      pkgs.llvmPackages.llvm
     ];
     dontConfigure = true;
     dontFixup = true;
