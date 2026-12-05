@@ -250,7 +250,7 @@
       };
 
       packages.${system} = repo.flake.packages // {
-        default = ws.packages.tb-m2venc;
+        default = ws.packages.totalblonder;
         # pokeword.bflt, the program of the modulator's program-table patch (nix/eqam.nix)
         pokeword = eqam.pokeword;
         kernels-device = kernels.deviceImage;
