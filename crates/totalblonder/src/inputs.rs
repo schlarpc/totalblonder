@@ -490,7 +490,12 @@ impl InputSet {
                         }
                     }
                 }
-                actions.push(format!("input {:?}: stopped", r.name));
+                let fed = r.taps.snapshot().1;
+                actions.push(if fed.is_empty() {
+                    format!("input {:?}: stopped", r.name)
+                } else {
+                    format!("input {:?}: stopped (it fed {})", r.name, services(&fed))
+                });
                 r.own.store(true, Ordering::Relaxed);
                 self.retire(r, &barrier);
             }

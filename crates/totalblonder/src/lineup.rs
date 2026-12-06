@@ -2814,7 +2814,6 @@ mod tests {
     /// URL's form, the class, the program, whether it is added or removed, what viewers see),
     /// beside the lines for a person, which name removals as such.
     #[test]
-    #[ignore = "findings 10, 11 (2026-12-06): the report is strings in three path syntaxes"]
     fn the_report_is_items_and_plain_lines() {
         let s = server(true);
         let w = s.json(

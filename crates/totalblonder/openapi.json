@@ -2304,7 +2304,10 @@
      "steps",
      "notes",
      "refused",
-     "error"
+     "error",
+     "changes",
+     "errors",
+     "refusals"
     ],
     "properties": {
      "id": {
@@ -2338,7 +2341,7 @@
       "items": {
        "type": "string"
       },
-      "description": "The keys that changed, each `key (class)`."
+      "description": "The keys that changed, each `key (class)`. Each `where (class)`; an element added or taken off is said first: `removed: carrier[1].program[news] (member)`. An element by its place counts from 1."
      },
      "actions": {
       "type": "array",
@@ -2396,6 +2399,27 @@
        "null"
       ],
       "description": "Why it is invalid or failed."
+     },
+     "changes": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Change"
+      },
+      "description": "The keys the reload changes, as items (the same as `keys`)."
+     },
+     "errors": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "description": "Why it is invalid, as items (the same as `error`; the loader stops at its first error)."
+     },
+     "refusals": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Refusal"
+      },
+      "description": "Why it is refused, as items (the same as `refused`)."
      }
     }
    },
@@ -3242,6 +3266,160 @@
      },
      "report": {
       "$ref": "#/components/schemas/Report"
+     }
+    }
+   },
+   "Change": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path",
+     "url",
+     "key",
+     "class",
+     "change",
+     "program",
+     "impact"
+    ],
+    "description": "One key the reload changes.",
+    "properties": {
+     "path": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "The path's segments as the control API names them: keys, an element by its id or its place from 1."
+     },
+     "url": {
+      "type": "string",
+      "description": "The same, as the URL under /api/lineup/ names it (an id's slash encoded)."
+     },
+     "key": {
+      "type": "string",
+      "description": "The key as the schema names it (`carrier[].program[].short_name`)."
+     },
+     "class": {
+      "type": "string",
+      "enum": [
+       "tables",
+       "in place",
+       "switch",
+       "track",
+       "input",
+       "gates",
+       "member",
+       "carrier",
+       "modulator",
+       "beside",
+       "restart"
+      ],
+      "description": "What the reload does with it (SPEC \u00a713.4)."
+     },
+     "change": {
+      "type": "string",
+      "enum": [
+       "added",
+       "changed",
+       "removed"
+      ]
+     },
+     "program": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "The program it is of (its id), if any."
+     },
+     "impact": {
+      "type": "string",
+      "description": "What viewers see, in a few words (GUIDE \u00a715's table has the whole of it)."
+     }
+    }
+   },
+   "Problem": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path",
+     "url",
+     "message",
+     "file",
+     "line",
+     "column"
+    ],
+    "description": "Why a reload is invalid: where (the API's path, the file and its line) and why. The line is of the file the reload read; for a write of the API, of the lineup the request would have made.",
+    "properties": {
+     "path": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "The path's segments as the control API names them: keys, an element by its id or its place from 1."
+     },
+     "url": {
+      "type": "string",
+      "description": "The same, as the URL under /api/lineup/ names it (an id's slash encoded)."
+     },
+     "message": {
+      "type": "string"
+     },
+     "file": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "The lineup file, when the line is in it."
+     },
+     "line": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "column": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     }
+    }
+   },
+   "Refusal": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "step",
+     "path",
+     "url",
+     "subject",
+     "message"
+    ],
+    "description": "Why a reload is refused (needs a restart, or this server cannot make it).",
+    "properties": {
+     "step": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "The step of a reload in several, from 1."
+     },
+     "path": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "The path's segments as the control API names them: keys, an element by its id or its place from 1."
+     },
+     "url": {
+      "type": "string",
+      "description": "The same, as the URL under /api/lineup/ names it (an id's slash encoded)."
+     },
+     "subject": {
+      "type": "string",
+      "description": "What is refused: a key (`carrier[1].tsid`) or a part of the plan (`spare CPU cores`)."
+     },
+     "message": {
+      "type": "string"
      }
     }
    }

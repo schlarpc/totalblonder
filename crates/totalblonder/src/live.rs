@@ -228,7 +228,7 @@ impl Taps {
         self.lock().0
     }
 
-    fn snapshot(&self) -> (u64, Vec<TapTarget>) {
+    pub(crate) fn snapshot(&self) -> (u64, Vec<TapTarget>) {
         let g = self.lock();
         (g.0, g.1.clone())
     }

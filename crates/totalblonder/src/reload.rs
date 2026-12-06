@@ -25,7 +25,7 @@ pub mod keys;
 pub mod plan;
 pub mod stage;
 
-pub use keys::{Effect, KEYS, KeyChange, changed_keys};
+pub use keys::{Change, Effect, KEYS, KeyChange, changed_keys};
 pub use plan::{Limits, Member, Plan, ProgramChange, Refusal, TablesChange};
 
 use std::collections::HashMap;
@@ -110,6 +110,31 @@ pub struct Report {
     pub refused: Vec<String>,
     /// Why it is invalid or failed: the located configuration error, the failed host checks.
     pub error: Option<String>,
+    /// The keys the file changed, as items ([`Report::json`]'s `changes`).
+    pub changes: Vec<KeyChange>,
+    /// The loader's error, where it has a place (`errors`).
+    pub problem: Option<Box<crate::config::ConfigError>>,
+}
+
+/// A key path of the loader's (`carrier.2.program.1.audio[2]`, the program by its number,
+/// `service` its id) as the control API's path: segments, the program by its id.
+fn api_path(key: &str, service: Option<&str>) -> Vec<String> {
+    let mut p = keys::segments(key);
+    if let (Some(s), [c, _, prog, n, ..]) = (service, p.as_mut_slice())
+        && c == "carrier"
+        && prog == "program"
+    {
+        *n = s.to_owned();
+    }
+    p
+}
+
+/// A path's URL form under `/api/lineup/` (an id's slash encoded).
+fn url(path: &[String]) -> String {
+    path.iter()
+        .map(|s| s.replace('%', "%25").replace('/', "%2F"))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The modulator writes a reload implies (SPEC §10.2, §13.4), one line each, for every report
@@ -226,12 +251,93 @@ impl Report {
             notes: Vec::new(),
             refused: Vec::new(),
             error: Some("the server was not started from a configuration file".into()),
+            changes: Vec::new(),
+            problem: None,
         }
+    }
+
+    /// The changes as items: the path (segments and the URL's form), the schema's key, the
+    /// class, added, changed or removed, the program, what viewers see.
+    fn change_items(&self) -> Vec<serde_json::Value> {
+        self.changes
+            .iter()
+            .map(|c| {
+                let path = c.path();
+                let program = match path.as_slice() {
+                    [a, _, b, p, ..] if a == "carrier" && b == "program" => Some(p.clone()),
+                    _ => None,
+                };
+                serde_json::json!({
+                    "path": path,
+                    "url": url(&path),
+                    "key": c.key,
+                    "class": c.effect.name(),
+                    "change": c.change.name(),
+                    "program": program,
+                    "impact": c.impact(),
+                })
+            })
+            .collect()
+    }
+
+    /// The error as items: where (the path, the file, its line and column) and why.
+    fn error_items(&self) -> Vec<serde_json::Value> {
+        let Some(e) = &self.error else {
+            return Vec::new();
+        };
+        let Some(p) = &self.problem else {
+            return vec![serde_json::json!({
+                "path": [], "url": "", "message": e, "file": null, "line": null, "column": null,
+            })];
+        };
+        let path = api_path(&p.key, p.service.as_deref());
+        vec![serde_json::json!({
+            "path": path,
+            "url": url(&path),
+            "message": p.message,
+            "file": p.file.as_deref(),
+            "line": p.at.map(|a| a.0),
+            "column": p.at.map(|a| a.1),
+        })]
+    }
+
+    /// The refusals as items: the step (of a reload in several), the path when the refusal
+    /// names a key, the message.
+    fn refusal_items(&self) -> Vec<serde_json::Value> {
+        self.refused
+            .iter()
+            .map(|r| {
+                let (step, rest) = match r.strip_prefix("step ").and_then(|x| x.split_once(' ')) {
+                    Some((k, after)) if k.parse::<usize>().is_ok() => (
+                        k.parse::<usize>().ok(),
+                        after.split_once(": ").map_or(r.as_str(), |x| x.1),
+                    ),
+                    _ => (None, r.as_str()),
+                };
+                let (subject, message) = rest.split_once(": ").unwrap_or(("", rest));
+                // (a key's refusal names it: `carrier[1].tsid`)
+                let path = if subject.contains(['[', '.']) && !subject.contains(' ') {
+                    keys::segments(subject)
+                } else {
+                    Vec::new()
+                };
+                serde_json::json!({
+                    "step": step,
+                    "path": path,
+                    "url": url(&path),
+                    "subject": subject,
+                    "message": message,
+                })
+            })
+            .collect()
     }
 
     /// The report as JSON (`/api/config`'s `reload.last`, `POST /api/reload`'s answer).
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
+            "changes": self.change_items(),
+            "errors": self.error_items(),
+            "refusals": self.refusal_items(),
             "id": self.id,
             "result": self.result.name(),
             "generation": self.generation,
@@ -654,6 +760,8 @@ struct Flight {
     waiting: Vec<String>,
     /// The keys the file changed.
     keys: Vec<String>,
+    /// The same, as items.
+    changes: Vec<KeyChange>,
     /// What was applied so far.
     applied: Vec<String>,
     /// The modulator writes the whole reload implies.
@@ -720,7 +828,27 @@ impl Flight {
             notes: self.notes.clone(),
             refused: Vec::new(),
             error: None,
+            changes: self.changes.clone(),
+            problem: None,
         }
+    }
+}
+
+/// Why a file cannot be studied: in words, and the loader's located error when it is one.
+struct Fail {
+    text: String,
+    config: Option<Box<crate::config::ConfigError>>,
+}
+
+impl From<String> for Fail {
+    fn from(text: String) -> Self {
+        Fail { text, config: None }
+    }
+}
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
     }
 }
 
@@ -730,6 +858,8 @@ struct Studied {
     new: Plant,
     /// The keys it changes, each `where (class)`.
     keys: Vec<String>,
+    /// The same, as items.
+    changes: Vec<KeyChange>,
     /// What applying it takes (`None`: refused).
     plan: Option<Plan>,
     /// Why it is refused.
@@ -1103,9 +1233,12 @@ impl Reloader {
         (running_text, running): (&str, &Plant),
         text: &str,
         ids: &mut crate::ids::IdAlloc,
-    ) -> Result<Studied, String> {
+    ) -> Result<Studied, Fail> {
         let host = self.host_now();
-        let mut new = crate::config::load_with(text, &host).map_err(|e| e.to_string())?;
+        let mut new = crate::config::load_with(text, &host).map_err(|e| Fail {
+            text: e.to_string(),
+            config: Some(Box::new(e)),
+        })?;
         {
             // (offline, synthetic inputs need no decoder worker)
             let synthetic = self
@@ -1119,7 +1252,7 @@ impl Reloader {
                 .map(|f| f.what)
                 .collect();
             if !failed.is_empty() {
-                return Err(format!("host checks failed: {}", failed.join("; ")));
+                return Err(format!("host checks failed: {}", failed.join("; ")).into());
             }
         }
         // the experiment's file, read again (never part of the configuration)
@@ -1136,24 +1269,33 @@ impl Reloader {
             toml::from_str::<toml::Table>(running_text),
             toml::from_str::<toml::Table>(text),
         ) else {
-            return Err("the file is not TOML".into());
+            return Err(String::from("the file is not TOML").into());
         };
         let changed = changed_keys(&old_t, &new_t);
-        let keys = changed
-            .iter()
-            .map(|c| format!("{} ({})", c.at, c.effect.name()))
-            .collect();
+        let keys = changed.iter().map(KeyChange::line).collect();
         let mut refused = Vec::new();
         for c in &changed {
             if let Effect::Restart(why) = c.effect {
                 refused.push(format!("{}: {why}", c.at));
             }
         }
+        // (the plan's refusal of what a key's own refusal says already is said once:
+        // `[input] decode` is `input.decode`)
+        let said: Vec<String> = changed
+            .iter()
+            .filter(|c| matches!(c.effect, Effect::Restart(_)))
+            .map(|c| c.at.clone())
+            .collect();
         let plan = match plan::plan(running, &new, &self.limits) {
             Err(more) => {
                 for m in more {
                     let s = m.to_string();
-                    if !refused.contains(&s) {
+                    let subject = s.split_once(':').map_or("", |x| x.0);
+                    let as_key = subject
+                        .replace("] ", ".")
+                        .replace(['[', ']'], "")
+                        .replace(' ', ".");
+                    if !refused.contains(&s) && !said.contains(&as_key) {
                         refused.push(s);
                     }
                 }
@@ -1164,6 +1306,7 @@ impl Reloader {
         Ok(Studied {
             new,
             keys,
+            changes: changed,
             plan: plan.filter(|_| refused.is_empty()),
             refused,
         })
@@ -1273,6 +1416,8 @@ impl Reloader {
             notes: Vec::new(),
             refused: Vec::new(),
             error: None,
+            changes: Vec::new(),
+            problem: None,
         };
         if let Some(f) = &self.flight {
             r.notes.push(format!(
@@ -1303,10 +1448,12 @@ impl Reloader {
             Ok(s) => s,
             Err(e) => {
                 r.error = Some(format!("{label}: {e}"));
+                r.problem = e.config;
                 return r;
             }
         };
         r.keys.clone_from(&direct.keys);
+        r.changes.clone_from(&direct.changes);
         let host = self.host_now();
         let load = |t: &str| crate::config::load_with(t, &host).map_err(|e| e.to_string());
         let between = match (
@@ -1430,6 +1577,7 @@ impl Reloader {
             since: now,
             waiting: first_waits,
             keys: r.keys.clone(),
+            changes: r.changes.clone(),
             applied: Vec::new(),
             modulator: if replace {
                 // (what the new supervisor may write, as at a start)
@@ -1452,12 +1600,20 @@ impl Reloader {
         }
         // 4. applied: the first step now if nothing holds it, and each next one so
         if let Some(old) = self.flight.take() {
-            flight.notes.push(format!(
-                "this reload replaced one in flight, whose steps 1 to {} of {} stay applied \
-                 (this one was planned from the plan they left)",
-                old.done(),
-                old.total
-            ));
+            flight.notes.push(match old.done() {
+                0 => format!(
+                    "this reload replaced one in flight (reload {}), none of whose {} steps \
+                     was applied",
+                    old.id.unwrap_or(0),
+                    old.total
+                ),
+                n => format!(
+                    "this reload replaced one in flight (reload {}), whose steps 1 to {n} of \
+                     {} stay applied (this one was planned from the plan they left)",
+                    old.id.unwrap_or(0),
+                    old.total
+                ),
+            });
         }
         self.flight = Some(flight);
         match self.advance(now) {

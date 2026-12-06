@@ -2107,7 +2107,9 @@ curl -X PUT -d true $API/api/lineup/statmux/enabled
 ```
 
 The answer is the reload's report with two more members: `etag`, the lineup's new ETag, and
-`written`, whether the file was written. The status is the reload's: 200 applied (or
+`written`, whether the file was written. Besides its lines for a person, the report has the
+same as items for a program: `changes` (each key changed, with its path, class, program,
+whether it is added or removed, and what viewers see), `errors` and `refusals`. The status is the reload's: 200 applied (or
 unchanged, or planned for a dry run), 202 started (the server makes it in steps: its
 `Location`, `/api/reloads/{id}`, gives it as it stands until it ends; `GET /api/reloads`
 lists the last 32 reloads, each report has its `id`), 409 refused (the report says which key needs a restart), 422 invalid (the

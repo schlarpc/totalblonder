@@ -5338,6 +5338,22 @@ source on the virtual clock (`live::run_synthetic`, `runtime::Mode::Offline`
 routes, the hub, the mux) byte for byte, without the socket and the decoder, which a
 real-time storm covers (STATUS).
 
+**The report as items** (`Report::json`). Beside the lines for a person (`keys`,
+`actions`, `refused`, `error`), the report says the same as items a program reads, in the
+control API's own paths (segments, and the URL's form under `/api/lineup/`): `changes`, one
+per key the reload changes (`{path, url, key, class, change, program, impact}`: `change` is
+`added`, `changed` or `removed`, `program` the program's id, `impact` what viewers see in a
+few words, from GUIDE §15's table); `errors`, why it is invalid (`{path, url, message, file,
+line, column}`: the loader's key path, which names a program by its number, is given by the
+program's id); `refusals`, why it is refused (`{step, path, url, subject, message}`). In
+`keys` an element added or taken off is said first: `removed: carrier[1].program[news]
+(member)`. A refusal that a key's own refusal already says is said once (`[input] decode` is
+`input.decode`); an input stopped names the programs it fed. The loader stops at its first
+error, so `errors` has one item: collecting every error would take each of its rules going
+on past a failure, which is not done. (The review of 2026-12-06, its tenth and eleventh
+findings: the report was lines in three path syntaxes, the program's number among them, with
+nothing that said a removal.)
+
 **Each reload has an id** (`Report::id`: 1, 2, … from the start; a dry run is no reload and
 has none), in its report, its event and its answer. The server keeps the last 32
 (`reload::Status::kept`, `reload::KEPT`), each as it stands: `GET /api/reloads` lists them,

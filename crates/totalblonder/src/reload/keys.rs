@@ -84,6 +84,54 @@ pub enum Effect {
 }
 
 impl Effect {
+    /// What viewers see of a key of this class set, changed or taken out, in a few words
+    /// (GUIDE §15's table "What each change does to viewers" has the whole of it).
+    pub fn impact(self, change: Change) -> &'static str {
+        match (self, change) {
+            (Effect::Tables, _) => "nothing on air: the tables change at the next second",
+            (Effect::InPlace, _) => "nothing on air: taken in place",
+            (Effect::Switch, _) => {
+                "that program's picture freezes or goes black for about 1 s (a new stream)"
+            }
+            (Effect::Track, _) => {
+                "that track: a short gap at one audio frame; the picture is not touched"
+            }
+            (Effect::Input, _) => {
+                "the programs of that input: a freeze of about 1 s, their standby or the slate, \
+                 then the input once it has run cleanly for 3 s"
+            }
+            (Effect::Gates, _) => {
+                "that program: a freeze of about 1 s, a few seconds of standby or slate, then \
+                 its input transcoded until the gates pass it"
+            }
+            (Effect::Member, Change::Added) => {
+                "a channel added: on the air with its first picture; most TVs list it after a scan"
+            }
+            (Effect::Member, Change::Removed) => {
+                "a channel goes off the air: its last picture holds, then it leaves the tables"
+            }
+            (Effect::Member, Change::Changed) => {
+                "that program is taken off and added again (a TV on it loses it; a scan may be \
+                 needed)"
+            }
+            (Effect::Carrier, Change::Added) => {
+                "a carrier added: its channels on the air; TVs list them after a scan"
+            }
+            (Effect::Carrier, Change::Removed) => {
+                "every channel of that carrier goes off the air, then its stream stops"
+            }
+            (Effect::Carrier, Change::Changed) => {
+                "that carrier's channels are off the air for about 5 s, then come back"
+            }
+            (Effect::Modulator, _) => {
+                "nothing on air from the server; the modulator's supervisor starts again (read \
+                 the dry run in apply mode)"
+            }
+            (Effect::Beside, _) => "nothing on air",
+            (Effect::Restart(_), _) => "needs a restart: the reload is refused",
+        }
+    }
+
     /// The name of the class, as the docs' table and the reload's report say it.
     pub fn name(self) -> &'static str {
         match self {
@@ -330,6 +378,83 @@ pub struct KeyChange {
     pub key: String,
     /// What a reload does with it.
     pub effect: Effect,
+    /// Whether it is set anew, changed, or taken out.
+    pub change: Change,
+}
+
+/// How a key differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Set in the new file only (an element added: a carrier, a program, an input).
+    Added,
+    /// Set in both, to other values.
+    Changed,
+    /// Set in the old file only (an element taken off).
+    Removed,
+}
+
+impl Change {
+    /// Its name (the report's `change`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Change::Added => "added",
+            Change::Changed => "changed",
+            Change::Removed => "removed",
+        }
+    }
+}
+
+impl KeyChange {
+    /// Its place as the control API's path names it: segments (`carrier`, `1`, `program`,
+    /// `news`, `short_name`).
+    pub fn path(&self) -> Vec<String> {
+        segments(&self.at)
+    }
+
+    /// The line a person reads: where and its class, a removal or an addition of an element
+    /// said first (`removed: carrier[1].program[news] (member)`).
+    pub fn line(&self) -> String {
+        let element = self.at.ends_with(']');
+        match (self.change, element) {
+            (Change::Removed, true) => format!("removed: {} ({})", self.at, self.effect.name()),
+            (Change::Added, true) => format!("added: {} ({})", self.at, self.effect.name()),
+            _ => format!("{} ({})", self.at, self.effect.name()),
+        }
+    }
+
+    /// What viewers see, in a few words (GUIDE §15's table).
+    pub fn impact(&self) -> &'static str {
+        self.effect.impact(self.change)
+    }
+}
+
+/// The segments of a key path (`carrier[1].program[news].video.weight`, or the loader's
+/// `carrier.1.program.2.audio[2].rate_kbps`): its keys, and each `[x]` one more segment.
+pub fn segments(at: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = at.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '.' => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            '[' => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                let inner: String = chars.by_ref().take_while(|c| *c != ']').collect();
+                out.push(inner);
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// The keys `old` and `new` differ in: every value set, changed or taken out, and every list
@@ -350,9 +475,22 @@ fn join(base: &str, k: &str) -> String {
     }
 }
 
-fn push(out: &mut Vec<KeyChange>, at: String, key: String) {
+fn push(out: &mut Vec<KeyChange>, at: String, key: String, change: Change) {
     let effect = effect_of(&key);
-    out.push(KeyChange { at, key, effect });
+    out.push(KeyChange {
+        at,
+        key,
+        effect,
+        change,
+    });
+}
+
+fn change_of<T>(a: Option<T>, b: Option<T>) -> Change {
+    match (a.is_some(), b.is_some()) {
+        (false, _) => Change::Added,
+        (_, false) => Change::Removed,
+        _ => Change::Changed,
+    }
 }
 
 fn table(
@@ -398,13 +536,17 @@ fn value(
         (None, Some(toml::Value::Table(y))) => table(out, at, key, None, Some(y)),
         _ => {
             let (ta, tb) = (a.and_then(tables), b.and_then(tables));
-            let is_list = |t: &Option<Vec<&toml::Table>>, v: Option<&toml::Value>| {
-                t.as_ref().is_some_and(|t| !t.is_empty()) || v.is_none()
-            };
-            if (ta.is_some() || tb.is_some()) && is_list(&ta, a) && is_list(&tb, b) {
+            // (a list of tables, an empty list among them: `program = []` after its last
+            // program was taken off; but a list that is empty on both sides, or absent on one,
+            // is a value: `ladder = []`)
+            let is_list =
+                |t: &Option<Vec<&toml::Table>>, v: Option<&toml::Value>| t.is_some() || v.is_none();
+            let some = ta.as_ref().is_some_and(|t| !t.is_empty())
+                || tb.as_ref().is_some_and(|t| !t.is_empty());
+            if some && is_list(&ta, a) && is_list(&tb, b) {
                 list(out, at, key, ta.unwrap_or_default(), tb.unwrap_or_default());
             } else {
-                push(out, at.to_owned(), key.to_owned());
+                push(out, at.to_owned(), key.to_owned(), change_of(a, b));
             }
         }
     }
@@ -428,7 +570,7 @@ fn list(out: &mut Vec<KeyChange>, at: &str, key: &str, a: Vec<&toml::Table>, b: 
             let eat = format!("{at}[{i}]");
             match (x, y) {
                 (Some(x), Some(y)) => table(out, &eat, &ekey, Some(x), Some(y)),
-                _ => push(out, eat, ekey.clone()),
+                _ => push(out, eat, ekey.clone(), change_of(x, y)),
             }
         }
     } else {
@@ -437,7 +579,7 @@ fn list(out: &mut Vec<KeyChange>, at: &str, key: &str, a: Vec<&toml::Table>, b: 
             let eat = format!("{at}[{}]", k + 1);
             match (a.get(k), b.get(k)) {
                 (Some(x), Some(y)) => table(out, &eat, &ekey, Some(x), Some(y)),
-                _ => push(out, eat, ekey.clone()),
+                (x, y) => push(out, eat, ekey.clone(), change_of(x, y)),
             }
         }
     }
