@@ -331,7 +331,13 @@ fn the_control_api_moves() {
     let (code, body) = http(a, "POST", "/api/reload?dry_run=1").unwrap();
     assert!(code == 200 && body.contains("\"planned\""), "{code} {body}");
     assert!(body.contains(&format!("a listener on {b}")), "{body}");
-    assert!(healthy(a) && http(b, "GET", "/healthz").is_err());
+    // (the file on disk is not what runs until it is reloaded: /healthz says so)
+    let (_, health) = http(a, "GET", "/healthz").unwrap();
+    assert!(
+        health.starts_with("degraded") && health.contains("is not the configuration that runs"),
+        "{health}"
+    );
+    assert!(http(b, "GET", "/healthz").is_err());
     let (code, body) = http(a, "POST", "/api/reload").unwrap();
     assert!(
         code == 200 && body.contains("\"result\":\"applied\""),
