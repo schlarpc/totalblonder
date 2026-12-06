@@ -4035,4 +4035,204 @@ mod tests {
             .and_then(|s| s.value.get());
         assert!(sent.is_some_and(|v| v > 10), "{sent:?}");
     }
+    /// A stand-in for the box that serves the saved pages and takes every form post without
+    /// changing anything, so no write reads back. Its address, the request lines (a post
+    /// with its form's name), and the flag that ends it.
+    fn static_box() -> (String, Arc<std::sync::Mutex<Vec<String>>>, Arc<AtomicBool>) {
+        use std::io::{Read, Write};
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tb-eqam/tests/fixtures");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let (seen, over) = (lines.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((mut s, _)) = l.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(Duration::from_millis(300)))
+                    .unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = s.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let t = String::from_utf8_lossy(&buf);
+                    if t.starts_with("GET") && t.contains("\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                let line = text.lines().next().unwrap_or("").to_owned();
+                let target = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let page = target
+                    .trim_start_matches("/cgi-bin/")
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let name = match (line.starts_with("POST"), page.as_str()) {
+                    _ if target.contains("logout=1") => String::new(),
+                    (true, "login.cgi") => "login_post.html".into(),
+                    (false, "qamconfig.cgi") | (true, "qamconfig.cgi") => {
+                        let m = (1..=4)
+                            .find(|m| text.contains(&format!("slotNumber={m}")))
+                            .unwrap_or(1);
+                        format!("qamconfig.cgi_slot{m}.html")
+                    }
+                    (_, p) => format!("{p}.html"),
+                };
+                seen.lock().unwrap().push(line);
+                let body = std::fs::read(dir.join(&name)).unwrap_or_else(|_| {
+                    b"<html><head><title>Logged Out</title></head><body></body></html>".to_vec()
+                });
+                let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+                let _ = s.write_all(&body);
+            }
+        });
+        (base, lines, done)
+    }
+
+    /// SPEC §10.2 guard 5: a write that does not read back halts the supervisor's writes.
+    /// Through the control API the operator sees why (`/api/state`'s `modulator_writes`:
+    /// the form, the error, each value expected and read back; `/healthz` degraded) and
+    /// resumes them with `POST /api/modulator/writes/resume`, which is not the pause's
+    /// resume: the pause's `POST /api/modulator/resume` leaves the halt standing. Resumed,
+    /// the supervisor writes again at once, within its write limits, and halts again when
+    /// that write does not read back either.
+    #[test]
+    #[ignore = "finding: halted writes can be neither seen nor resumed through the API, only \
+                by a restart (SPEC §10.2 guard 5); the fix removes this"]
+    fn halted_writes_are_shown_and_resumed_through_the_api() {
+        use crate::control::{HttpRequest, handle};
+        let (base, lines, done) = static_box();
+        let mut text = crate::config::tests::example_with_modulator();
+        for ch in [2, 10, 6, 140] {
+            text = text.replace(
+                &format!("[[modulator_plan.rf_module]]\nfirst_rf_channel = {ch}\n"),
+                &format!("[[modulator_plan.rf_module]]\nfirst_rf_channel = {ch}\ncarriers_on = [true, true, true, true]\n"),
+            );
+        }
+        let mut d = crate::config::load(&text).unwrap().device.unwrap();
+        d.table_patch.enabled = false;
+        let supervisor = tb_eqam::supervisor::SupervisorConfig {
+            status_interval: Duration::from_secs(1),
+            slow_interval: Duration::from_secs(600),
+            min_reconcile_gap: Duration::from_secs(5),
+            ..d.supervisor.clone()
+        };
+        let job = (
+            crate::device::Supervised {
+                base,
+                credentials: tb_eqam::types::Credentials::new("Admin", "pw").unwrap(),
+                admin: None,
+                supervisor,
+                unit: None,
+            },
+            crate::device::DeviceDesired::new(
+                d.desired.clone(),
+                crate::device::TableSettings::of(&d),
+            ),
+        );
+        let supervision = crate::device::Supervision::new(Some(job));
+        let pause = crate::device::DevicePause::default();
+        let mut reg = Registry::default();
+        register_device_pause(&mut reg, &pause, &supervision);
+        let stop = Arc::new(AtomicBool::new(false));
+        let clock = RealClock::new(Instant::now(), stop.clone());
+        let (sup, p) = (supervision.clone(), pause.clone());
+        let runner = std::thread::spawn(move || {
+            crate::device::supervise(&sup, &crate::device::DeviceGauges::default(), &p, &clock)
+        });
+        let ask = |method: &str, path: &str| {
+            let a = handle(
+                &reg,
+                &HttpRequest {
+                    method: method.into(),
+                    path: path.into(),
+                    query: String::new(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            );
+            (a.status, a.content_type, a.body)
+        };
+        let posts = || {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.starts_with("POST /cgi-bin/statusedit.cgi"))
+                .count()
+        };
+        let halted = || -> Option<serde_json::Value> {
+            let (_, _, body) = ask("GET", "/api/state");
+            let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+            v["modulator_writes"]["halted"]
+                .is_object()
+                .then(|| v["modulator_writes"]["halted"].clone())
+        };
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(90);
+            while !f() {
+                assert!(
+                    Instant::now() < until,
+                    "{what}: {:?}",
+                    lines.lock().unwrap()
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        // the first write, which does not read back: halted, and said why
+        wait("the first write halts", &|| {
+            posts() == 1 && halted().is_some()
+        });
+        let h = halted().unwrap();
+        assert_eq!(h["form"], "statusedit", "{h}");
+        assert_eq!(h["reason"], "write_failed", "{h}");
+        assert!(h["error"].as_str().unwrap().contains("read-back"), "{h}");
+        let mm = h["mismatches"].as_array().unwrap();
+        assert!(
+            mm.iter().any(|m| m["what"] == "slot 1 url"
+                && m["expected"] == "UDP://239.10.0.1:5000"
+                && m["observed"] == ""),
+            "{h}"
+        );
+        let (status, ct, body) = ask("GET", "/api/state");
+        crate::openapi_check::check_answer("GET", "/api/state", status, ct, &body);
+        let (_, _, health) = ask("GET", "/healthz");
+        assert!(health.contains("writes are halted"), "{health}");
+        // the pause's resume leaves the halt
+        let (status, ..) = ask("POST", "/api/modulator/resume");
+        assert_eq!(status, "200 OK");
+        std::thread::sleep(Duration::from_secs(8));
+        assert_eq!(posts(), 1, "the pause's resume resumed the writes");
+        assert!(halted().is_some());
+        // resumed: written again at once, and halted again
+        let (status, ct, body) = ask("POST", "/api/modulator/writes/resume");
+        crate::openapi_check::check_answer(
+            "POST",
+            "/api/modulator/writes/resume",
+            status,
+            ct,
+            &body,
+        );
+        assert_eq!(status, "200 OK", "{body}");
+        wait("the halt clears", &|| halted().is_none() || posts() == 2);
+        wait("the second write halts again", &|| {
+            posts() == 2 && halted().is_some()
+        });
+        std::thread::sleep(Duration::from_secs(8));
+        assert_eq!(posts(), 2, "written again while halted");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        runner.join().unwrap();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
