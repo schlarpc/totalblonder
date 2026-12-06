@@ -50,7 +50,7 @@ class Player {
       node.connect(ctx.destination);
       node.port.onmessage = (e) => {
         if (e.data.type === "clock") {
-          this.played = { played: e.data.played, ctxTime: e.data.time, queued: e.data.queued, underruns: e.data.underruns };
+          this.played = { played: e.data.played, ctxTime: e.data.time, queued: e.data.queued, underruns: e.data.underruns, playing: e.data.playing };
         }
       };
       this.audio = { ctx, node };
@@ -146,7 +146,7 @@ class Player {
     if (audioAlive && p.played > a.sample) {
       const ctx = this.audio.ctx;
       const latency = (ctx.outputLatency || 0) + (ctx.baseLatency || 0);
-      const since = Math.max(0, ctx.currentTime - p.ctxTime);
+      const since = p.playing ? Math.max(0, ctx.currentTime - p.ctxTime) : 0;
       const heard = p.played - a.sample + (since - latency) * a.rate;
       this.videoClock = null;
       return a.pts + (heard * TICKS) / a.rate;
