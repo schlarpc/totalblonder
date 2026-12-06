@@ -2108,8 +2108,9 @@ curl -X PUT -d true $API/api/lineup/statmux/enabled
 
 The answer is the reload's report with two more members: `etag`, the lineup's new ETag, and
 `written`, whether the file was written. The status is the reload's: 200 applied (or
-unchanged, or planned for a dry run), 202 started (the server makes it in steps: follow
-`GET /api/config`), 409 refused (the report says which key needs a restart), 422 invalid (the
+unchanged, or planned for a dry run), 202 started (the server makes it in steps: its
+`Location`, `/api/reloads/{id}`, gives it as it stands until it ends; `GET /api/reloads`
+lists the last 32 reloads, each report has its `id`), 409 refused (the report says which key needs a restart), 422 invalid (the
 report has the error, with its line in the lineup). A request that is wrong in itself is
 answered `{"error": {"code": …, "message": …}}`: 404 `not_found`, 409 `exists` (a POST of an
 id that is taken), 422 `id_mismatch` (the body's id is not the path's).

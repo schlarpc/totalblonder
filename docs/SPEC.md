@@ -5338,6 +5338,15 @@ source on the virtual clock (`live::run_synthetic`, `runtime::Mode::Offline`
 routes, the hub, the mux) byte for byte, without the socket and the decoder, which a
 real-time storm covers (STATUS).
 
+**Each reload has an id** (`Report::id`: 1, 2, … from the start; a dry run is no reload and
+has none), in its report, its event and its answer. The server keeps the last 32
+(`reload::Status::kept`, `reload::KEPT`), each as it stands: `GET /api/reloads` lists them,
+the newest first, and `GET /api/reloads/{id}` gives one, `{id, in_flight, report}`, its
+report changing while it is in flight. A reload that starts (202, by `POST /api/reload` or a
+write of the lineup) answers with `Location: /api/reloads/{id}`. (Added for the review of
+2026-12-06, its fourteenth finding: a 202 said to follow `GET /api/config`, whose last
+report the next reload replaces.)
+
 **Reported** as one wide event, `config.reload` (`result`, `generation`, the steps done and
 in all, each `key.N`, `action.N`, `pending.N`, `waiting.N`, `note.N`, `refused.N`, the
 error), in `/healthz` (degraded while the files on disk are not what runs, read at each
@@ -5964,6 +5973,7 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | Method | Path | What | Answers |
 |---|---|---|---|
 | GET | `/healthz` | `ok`, or `degraded: ` and why | 200 text |
+| GET | `/api/reloads`, `/api/reloads/{id}` | the last 32 reloads, one by its id, as they stand | 200 JSON, 404 |
 | GET | `/api/metrics` | Prometheus text | 200 |
 | GET | `/api/state` | every series as values, and the parts' documents | 200 JSON |
 | GET | `/api/config` | the plan that runs, explained (the host's keys read-only), with `reload` | 200 JSON |

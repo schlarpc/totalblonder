@@ -158,6 +158,8 @@ pub struct Registry {
     pages_only: bool,
     /// The lineup the server runs (SPEC §13.5), as its TOML file.
     lineup: Option<crate::reload::SharedLineup>,
+    /// The reloads' status: the last ones kept by id (`GET /api/reloads`).
+    status: Option<crate::reload::SharedStatus>,
 }
 
 /// Series added and retired while the server runs (an audio track a reload adds or takes
@@ -292,6 +294,8 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/api/config"),
     route("GET", "/api/openapi.json"),
     route_q("POST", "/api/reload", WRITE),
+    route("GET", "/api/reloads"),
+    route("GET", "/api/reloads/{id}"),
     route_q(
         "POST",
         "/api/program/{id}/source",
@@ -642,6 +646,11 @@ impl Registry {
     /// Sets what `POST /api/reload` does.
     pub fn set_reload(&mut self, r: Reload) {
         self.reload = Some(r);
+    }
+
+    /// Sets the reloads' status, which `GET /api/reloads` reads.
+    pub fn set_status(&mut self, s: crate::reload::SharedStatus) {
+        self.status = Some(s);
     }
 
     /// The answer of `/healthz`.
@@ -997,7 +1006,36 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
         ("GET", "/api/openapi.json") => answer("200 OK", "application/json", OPENAPI.to_owned()),
         ("POST", "/api/reload") => {
             let (status, body) = reg.reload(q.dry_run());
-            answer(status, "application/json", body)
+            let mut a = answer(status, "application/json", body);
+            // (a reload that started: where it is followed)
+            if status == "202 Accepted"
+                && let Some(id) = serde_json::from_str::<serde_json::Value>(&a.body)
+                    .ok()
+                    .and_then(|j| j["id"].as_u64())
+            {
+                a.headers.push(("Location", format!("/api/reloads/{id}")));
+            }
+            a
+        }
+        ("GET", "/api/reloads" | "/api/reloads/{id}") => {
+            let Some(st) = &reg.status else {
+                return not_found();
+            };
+            let st = st.lock().unwrap_or_else(|e| e.into_inner());
+            match segs.first() {
+                None => answer("200 OK", "application/json", st.reloads_json().to_string()),
+                Some(id) => match id.parse::<u64>().ok().and_then(|i| st.reload_json(i)) {
+                    Some(j) => answer("200 OK", "application/json", j.to_string()),
+                    None => json_error(
+                        "404 Not Found",
+                        "not_found",
+                        &format!(
+                            "no reload {id} is kept (the last {} are: GET /api/reloads)",
+                            crate::reload::KEPT
+                        ),
+                    ),
+                },
+            }
         }
         (m, "/api/lineup" | "/api/lineup/{path}") => reg.lineup(req, m, segs, &q),
         ("GET", p) => match reg.pages.iter().find(|(a, _, _)| *a == p) {
@@ -1861,12 +1899,12 @@ mod tests {
     /// Finding 14 of the review of 2026-12-06: a reload that starts (202) names where it is
     /// followed: `Location: /api/reloads/{id}`.
     #[test]
-    #[ignore = "finding 14 (2026-12-06): a 202 has no Location"]
     fn a_started_reload_says_where_it_is_followed() {
         let mut r = Registry::default();
         r.set_reload(Arc::new(|_| {
             let mut rep = crate::reload::Report::no_file(0);
             rep.result = crate::reload::Outcome::Started;
+            rep.id = Some(7);
             Ok(rep)
         }));
         let a = handle(
@@ -1881,7 +1919,7 @@ mod tests {
         assert!(
             a.headers
                 .iter()
-                .any(|(n, v)| *n == "Location" && v.starts_with("/api/reloads/")),
+                .any(|(n, v)| *n == "Location" && v == "/api/reloads/7"),
             "{:?}",
             a.headers
         );

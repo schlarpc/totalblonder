@@ -83,6 +83,9 @@ impl Outcome {
 /// One reload's outcome, as reported.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
+    /// The reload's id (1, 2, … from the start; `GET /api/reloads/{id}`); `None` for a dry
+    /// run, which is no reload.
+    pub id: Option<u64>,
     /// How it ended.
     pub result: Outcome,
     /// The configuration generation after it (1 at start, one more per applied reload).
@@ -211,6 +214,7 @@ impl Report {
     /// The report of a reload asked of a server that was not started from a file.
     pub fn no_file(now: i64) -> Self {
         Report {
+            id: None,
             result: Outcome::Failed,
             generation: 1,
             at_unix: now,
@@ -228,6 +232,7 @@ impl Report {
     /// The report as JSON (`/api/config`'s `reload.last`, `POST /api/reload`'s answer).
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
+            "id": self.id,
             "result": self.result.name(),
             "generation": self.generation,
             "at_unix": self.at_unix,
@@ -292,7 +297,12 @@ pub struct Status {
     /// The last reload of the files (`SIGHUP`, `POST /api/reload`, the end of a reload in
     /// flight): not a write of the control API, which changes nothing it does not apply.
     pub last_file: Option<Report>,
+    /// The last [`KEPT`] reloads, the newest first, each as it stands (`GET /api/reloads`).
+    pub kept: std::collections::VecDeque<Report>,
 }
+
+/// How many reloads `GET /api/reloads` keeps.
+pub const KEPT: usize = 32;
 
 impl Status {
     /// `/api/config`'s `reload` member.
@@ -303,6 +313,39 @@ impl Status {
             "in_flight": self.in_flight,
             "last": self.last.as_ref().map(Report::json),
         })
+    }
+
+    /// Keeps `r` (its id's report replaced by it, as a reload in flight goes on).
+    pub fn keep(&mut self, r: &Report) {
+        let Some(id) = r.id else {
+            return;
+        };
+        match self.kept.iter_mut().find(|k| k.id == Some(id)) {
+            Some(k) => *k = r.clone(),
+            None => {
+                self.kept.push_front(r.clone());
+                self.kept.truncate(KEPT);
+            }
+        }
+    }
+
+    /// `GET /api/reloads/{id}`: the reload `id` as it stands, and whether it is in flight.
+    pub fn reload_json(&self, id: u64) -> Option<serde_json::Value> {
+        let r = self.kept.iter().find(|k| k.id == Some(id))?;
+        let in_flight = self.in_flight
+            && self.last.as_ref().and_then(|l| l.id) == Some(id)
+            && r.result == Outcome::Started;
+        Some(serde_json::json!({ "id": id, "in_flight": in_flight, "report": r.json() }))
+    }
+
+    /// `GET /api/reloads`: the reloads kept, the newest first.
+    pub fn reloads_json(&self) -> serde_json::Value {
+        let all: Vec<serde_json::Value> = self
+            .kept
+            .iter()
+            .filter_map(|r| r.id.and_then(|id| self.reload_json(id)))
+            .collect();
+        serde_json::json!({ "kept": KEPT, "reloads": all })
     }
 
     /// Why the files' last reload was not applied, if it was not: `/healthz` says it while
@@ -597,6 +640,8 @@ struct Step {
 /// file could have given, and a second reload plans from it.
 #[derive(Debug)]
 struct Flight {
+    /// The reload's id.
+    id: Option<u64>,
     /// The steps to make; the first is the next.
     steps: std::collections::VecDeque<Step>,
     /// The steps in all.
@@ -663,6 +708,7 @@ impl Flight {
     /// The report of the reload as it stands.
     fn report(&self, result: Outcome) -> Report {
         Report {
+            id: self.id,
             result,
             generation: 0,
             at_unix: self.asked,
@@ -753,6 +799,10 @@ pub struct Reloader {
     flight: Option<Flight>,
     /// The lineup that runs (SPEC §13.5), for the control API.
     lineup: SharedLineup,
+    /// The last reload's id ([`Report::id`]).
+    next_id: u64,
+    /// The id of the transaction being made (`None`: a dry run).
+    current_id: Option<u64>,
     /// The text of the transaction being made: the lineup that runs once it is accepted.
     target_text: String,
     /// The messages sent to the video hub, and what it says of them.
@@ -819,6 +869,8 @@ impl Reloader {
             device_running: plant.device.clone(),
             replacing: false,
             lineup: Arc::new(Mutex::new(LineupNow::of(&text))),
+            next_id: 0,
+            current_id: None,
             target_text: String::new(),
             text,
             plant,
@@ -948,6 +1000,7 @@ impl Reloader {
                 r.pending.extend(f.modulator.clone());
                 r.generation = self.status_generation();
                 let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                st.keep(&r);
                 st.last = Some(r);
                 None
             }
@@ -960,6 +1013,9 @@ impl Reloader {
         let ev = tb_telemetry::wide!("config.reload", config = config);
         let generation = self.status_generation();
         report.generation = generation;
+        if let Some(id) = report.id {
+            ev.set("id", id);
+        }
         ev.set("result", report.result.name())
             .set("generation", generation)
             .set("steps.done", report.steps.0 as u64)
@@ -995,6 +1051,7 @@ impl Reloader {
         }
         let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
         st.in_flight = self.flight.is_some();
+        st.keep(&report);
         // (a reload refused or invalid while another is in flight: that one goes on, and
         // its report stays the status)
         if !(st.in_flight && matches!(report.result, Outcome::Refused | Outcome::Invalid)) {
@@ -1177,6 +1234,11 @@ impl Reloader {
         now: i64,
         dry: bool,
     ) -> Report {
+        // (a reload's id; a dry run is no reload and has none)
+        self.current_id = (!dry).then(|| {
+            self.next_id += 1;
+            self.next_id
+        });
         let r = self.transaction_inner(text, label, now, dry);
         // (an accepted reload: its lineup is the one the server runs, or is on its way to)
         if !dry
@@ -1199,6 +1261,7 @@ impl Reloader {
         dry: bool,
     ) -> Report {
         let mut r = Report {
+            id: self.current_id,
             result: Outcome::Invalid,
             generation: 0,
             at_unix: now,
@@ -1360,6 +1423,7 @@ impl Reloader {
             .filter(|d| Some(d) != self.device_given.as_ref());
         let ready_note = self.ready_note(plans.last().map(|(_, n)| n), dry);
         let mut flight = Flight {
+            id: self.current_id,
             steps: steps.into(),
             total,
             asked: now,

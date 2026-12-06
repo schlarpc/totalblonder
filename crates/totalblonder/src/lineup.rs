@@ -1430,8 +1430,12 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
     {
         n.push(Json::String(h));
     }
-    // (a POST that made an element: 201, and where it is)
+    // (a POST that made an element: 201, and where it is; a reload that started: where it
+    // is followed)
     let mut location = None;
+    if status == "202 Accepted" {
+        location = report.id.map(|id| format!("/api/reloads/{id}"));
+    }
     if req.method == Method::Post && written && status == "200 OK" {
         status = "201 Created";
         location = created(req, &new_text);
@@ -1829,6 +1833,7 @@ mod tests {
         }
         let mut reg = Registry::default();
         reg.set_lineup(r.lineup());
+        reg.set_status(status.clone());
         {
             let p = plant.clone();
             reg.set_config(Arc::new(move || crate::config::explain::json(&p)));
@@ -1923,7 +1928,9 @@ mod tests {
                     .find_map(|l| l.strip_prefix(&format!("{n}: ")).map(str::to_owned))
             };
             let path = target.split('?').next().unwrap();
-            let template = if path == "/api/lineup" || !path.starts_with("/api/lineup/") {
+            let template = if path.starts_with("/api/reloads/") {
+                "/api/reloads/{id}"
+            } else if path == "/api/lineup" || !path.starts_with("/api/lineup/") {
                 path
             } else {
                 "/api/lineup/{path}"
@@ -2761,7 +2768,6 @@ mod tests {
     /// its state and report, `GET /api/reloads` the last ones; an id the server no longer
     /// keeps is 404. (A started reload's 202 names it in `Location`: `control`'s test.)
     #[test]
-    #[ignore = "finding 14 (2026-12-06): a reload has no id and cannot be followed"]
     fn a_reload_is_kept_by_its_id() {
         let s = server(true);
         let w = s.json(

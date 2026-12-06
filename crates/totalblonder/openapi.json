@@ -242,11 +242,19 @@
       }
      },
      "202": {
-      "description": "Started: in steps.",
+      "description": "Started: in steps: Location is /api/reloads/{id}, where it is followed.",
       "content": {
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Report"
+        }
+       }
+      },
+      "headers": {
+       "Location": {
+        "description": "Where the reload is followed: /api/reloads/{id}.",
+        "schema": {
+         "type": "string"
         }
        }
       }
@@ -307,6 +315,103 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Unavailable"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/reloads": {
+   "get": {
+    "operationId": "reloads",
+    "summary": "The last reloads",
+    "description": "The last reloads the server keeps (SPEC \u00a713.4), the newest first, each as it stands: those of SIGHUP, POST /api/reload, the socket, and every write of the lineup. Dry runs are not reloads and are not kept.",
+    "responses": {
+     "200": {
+      "description": "The reloads kept.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "kept",
+          "reloads"
+         ],
+         "properties": {
+          "kept": {
+           "type": "integer",
+           "description": "How many the server keeps."
+          },
+          "reloads": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/ReloadState"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/reloads/{id}": {
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "description": "The reload's id (its report's `id`; a 202's Location)."
+    }
+   ],
+   "get": {
+    "operationId": "reload_by_id",
+    "summary": "One reload, as it stands",
+    "description": "A reload by its id: while it is in flight (202, in steps) its report as it stands, then how it ended. 404 once the server no longer keeps it.",
+    "responses": {
+     "200": {
+      "description": "The reload.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ReloadState"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found`: no reload of this id is kept.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
         }
        }
       }
@@ -721,7 +826,7 @@
       }
      },
      "202": {
-      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on.",
+      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on: Location is /api/reloads/{id}, where it is followed.",
       "content": {
        "application/json": {
         "schema": {
@@ -732,6 +837,12 @@
       "headers": {
        "ETag": {
         "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       },
+       "Location": {
+        "description": "Where the reload is followed: /api/reloads/{id}.",
         "schema": {
          "type": "string"
         }
@@ -949,7 +1060,7 @@
       }
      },
      "202": {
-      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on.",
+      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on: Location is /api/reloads/{id}, where it is followed.",
       "content": {
        "application/json": {
         "schema": {
@@ -960,6 +1071,12 @@
       "headers": {
        "ETag": {
         "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       },
+       "Location": {
+        "description": "Where the reload is followed: /api/reloads/{id}.",
         "schema": {
          "type": "string"
         }
@@ -1273,7 +1390,7 @@
       }
      },
      "202": {
-      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on.",
+      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on: Location is /api/reloads/{id}, where it is followed.",
       "content": {
        "application/json": {
         "schema": {
@@ -1284,6 +1401,12 @@
       "headers": {
        "ETag": {
         "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       },
+       "Location": {
+        "description": "Where the reload is followed: /api/reloads/{id}.",
         "schema": {
          "type": "string"
         }
@@ -1496,7 +1619,7 @@
       }
      },
      "202": {
-      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on.",
+      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on: Location is /api/reloads/{id}, where it is followed.",
       "content": {
        "application/json": {
         "schema": {
@@ -1507,6 +1630,12 @@
       "headers": {
        "ETag": {
         "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       },
+       "Location": {
+        "description": "Where the reload is followed: /api/reloads/{id}.",
         "schema": {
          "type": "string"
         }
@@ -1737,7 +1866,7 @@
       }
      },
      "202": {
-      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on.",
+      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on: Location is /api/reloads/{id}, where it is followed.",
       "content": {
        "application/json": {
         "schema": {
@@ -1748,6 +1877,12 @@
       "headers": {
        "ETag": {
         "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       },
+       "Location": {
+        "description": "Where the reload is followed: /api/reloads/{id}.",
         "schema": {
          "type": "string"
         }
@@ -1945,7 +2080,7 @@
       }
      },
      "202": {
-      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on.",
+      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on: Location is /api/reloads/{id}, where it is followed.",
       "content": {
        "application/json": {
         "schema": {
@@ -1956,6 +2091,12 @@
       "headers": {
        "ETag": {
         "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       },
+       "Location": {
+        "description": "Where the reload is followed: /api/reloads/{id}.",
         "schema": {
          "type": "string"
         }
@@ -2152,6 +2293,7 @@
     "additionalProperties": false,
     "description": "A reload's report (SPEC \u00a713.4).",
     "required": [
+     "id",
      "result",
      "generation",
      "at_unix",
@@ -2165,6 +2307,13 @@
      "error"
     ],
     "properties": {
+     "id": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "The reload's id (1, 2, \u2026 from the start of the server; GET /api/reloads/{id}). Null for a dry run, which is no reload."
+     },
      "result": {
       "type": "string",
       "enum": [
@@ -3071,6 +3220,28 @@
         "type": "object"
        }
       ]
+     }
+    }
+   },
+   "ReloadState": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "id",
+     "in_flight",
+     "report"
+    ],
+    "description": "A reload kept by its id.",
+    "properties": {
+     "id": {
+      "type": "integer"
+     },
+     "in_flight": {
+      "type": "boolean",
+      "description": "Its steps are not all made yet (result `started`): the report is as it stands, and changes until it ends."
+     },
+     "report": {
+      "$ref": "#/components/schemas/Report"
      }
     }
    }

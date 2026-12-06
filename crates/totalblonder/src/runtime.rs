@@ -3235,6 +3235,7 @@ pub fn run_with(
             reloader.host = reloads.host.clone();
             reloader.experiment = reloads.experiment.clone();
             reg.set_lineup(reloader.lineup());
+            reg.set_status(status.clone());
             let (reload_tx, reload_rx) = std::sync::mpsc::sync_channel::<ReloadRequest>(4);
             reg.set_reload(Arc::new(move |dry| {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
