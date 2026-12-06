@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bits;
+pub mod headers;
 pub mod slice;
 pub mod tables;
 pub mod vlc;

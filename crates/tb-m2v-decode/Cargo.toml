@@ -1,0 +1,20 @@
+[package]
+name = "tb-m2v-decode"
+description = "MPEG-2 video decoder (H.262 MP@ML and MP@HL) in safe Rust on the shared syntax parser: inverse quantization, an IEEE 1180 integer IDCT, every prediction mode, frame stores and display order, concealment; a command that decodes an elementary or transport stream to y4m"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tb-m2v-parse.workspace = true
+# the command's transport stream input
+tb-tsin.workspace = true
+tb-media.workspace = true
+
+[dev-dependencies]
+tb-golden.workspace = true
+
+[lints]
+workspace = true
