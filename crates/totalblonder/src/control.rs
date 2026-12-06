@@ -165,6 +165,8 @@ pub struct Registry {
     operator: Option<crate::alarms::Operator>,
     /// The live document as the watcher last made it (`GET /api/live`).
     live: Option<crate::watch::Live>,
+    /// The modulator's supervisor as it last saw the box (`GET /api/modulator`).
+    modulator: Option<crate::device::view::ModulatorView>,
 }
 
 /// Series added and retired while the server runs (an audio track a reload adds or takes
@@ -329,6 +331,7 @@ pub const ROUTES: &[Route] = &[
     // the operator's view (SPEC §13.7)
     route("GET", "/api/live"),
     route("GET", "/api/alarms"),
+    route("GET", "/api/modulator"),
     route_q(
         "POST",
         "/api/alarms/ack",
@@ -736,6 +739,11 @@ impl Registry {
         self.operator = Some(op);
     }
 
+    /// Sets the modulator's view (`GET /api/modulator`).
+    pub fn set_modulator(&mut self, view: crate::device::view::ModulatorView) {
+        self.modulator = Some(view);
+    }
+
     /// Sets the live document's slot (`GET /api/live`).
     pub fn set_live(&mut self, live: crate::watch::Live) {
         self.live = Some(live);
@@ -1049,7 +1057,8 @@ pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
             || req.path == "/api/state"
             || req.path == "/api/config"
             || req.path == "/api/live"
-            || req.path == "/api/alarms")
+            || req.path == "/api/alarms"
+            || req.path == "/api/modulator")
     {
         let tag = match a.headers.iter().find(|(n, _)| *n == "ETag") {
             Some((_, t)) => t.clone(),
@@ -1176,6 +1185,15 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
                 "the watcher has not looked at the plant yet (it does twice a second)",
             ),
             None => not_found(),
+        },
+        ("GET", "/api/modulator") => match reg.modulator.as_ref().and_then(|m| m.doc()) {
+            Some(doc) => answer("200 OK", "application/json", format!("{doc}\n")),
+            None => json_error(
+                "404 Not Found",
+                "not_found",
+                "the modulator's supervisor is off ([modulator] enabled = false), or has not \
+                 started yet",
+            ),
         },
         (
             "GET" | "POST",

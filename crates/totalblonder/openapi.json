@@ -5126,6 +5126,81 @@
      "operator"
     ]
    }
+  },
+  "/api/modulator": {
+   "get": {
+    "operationId": "modulator",
+    "summary": "The modulator: desired against observed",
+    "description": "SPEC \u00a713.7.1: each of the box's 16 slots as the plan wants it and as its status page showed it, the drift, the mode, a pause and its time left, why a write is held back, whether the box answers. Made by the supervisor's thread after each step.",
+    "parameters": [
+     {
+      "name": "If-None-Match",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "An ETag this client has: 304 with no body when it is still the current one (weak comparison: `W/\"x\"`, `\"x\"` and `x` alike; `*` matches)."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The modulator.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Modulator"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "304": {
+      "description": "Not modified. No body.",
+      "headers": {
+       "ETag": {
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found`: the modulator's supervisor is off, or not started yet.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "modulator"
+    ]
+   }
   }
  },
  "components": {
@@ -8080,6 +8155,340 @@
      }
     },
     "description": "The plant now (SPEC \u00a713.7), made by the watcher twice a second."
+   },
+   "ModulatorSlot": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "slot",
+     "rf_channel",
+     "desired",
+     "observed",
+     "state",
+     "drift"
+    ],
+    "properties": {
+     "slot": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 16
+     },
+     "rf_channel": {
+      "type": "integer",
+      "description": "Its carrier's RF channel by the plan."
+     },
+     "desired": {
+      "oneOf": [
+       {
+        "type": "null"
+       },
+       {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "name",
+         "url",
+         "on"
+        ],
+        "properties": {
+         "name": {
+          "type": "string"
+         },
+         "url": {
+          "type": "string",
+          "description": "Empty: the slot is to be empty."
+         },
+         "on": {
+          "type": "boolean"
+         }
+        }
+       }
+      ],
+      "description": "What the plan wants of the slot."
+     },
+     "observed": {
+      "oneOf": [
+       {
+        "type": "null"
+       },
+       {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "name",
+         "url",
+         "on",
+         "rf_channel",
+         "input",
+         "bitrate_bps"
+        ],
+        "properties": {
+         "name": {
+          "type": "string"
+         },
+         "url": {
+          "type": "string"
+         },
+         "on": {
+          "type": "boolean"
+         },
+         "rf_channel": {
+          "type": [
+           "integer",
+           "null"
+          ]
+         },
+         "input": {
+          "type": "string",
+          "enum": [
+           "present",
+           "absent",
+           "not_assigned",
+           "unknown"
+          ]
+         },
+         "bitrate_bps": {
+          "type": [
+           "integer",
+           "null"
+          ]
+         }
+        }
+       }
+      ],
+      "description": "What the box's status page showed; null before it was read."
+     },
+     "state": {
+      "type": "string",
+      "enum": [
+       "in_sync",
+       "drift",
+       "held",
+       "not_read"
+      ],
+      "description": "drift: it differs and is being corrected (apply mode); held: it differs and the write is held back (paused, report mode, writes stopped, or the supervisor's reason in held_back); not_read: the status page was not read yet."
+     },
+     "drift": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "what",
+        "expected",
+        "observed"
+       ],
+       "properties": {
+        "what": {
+         "type": "string"
+        },
+        "expected": {
+         "type": "string",
+         "description": "What the plan says."
+        },
+        "observed": {
+         "type": "string",
+         "description": "What the box shows."
+        }
+       }
+      }
+     }
+    },
+    "description": "One of the box's 16 input slots: desired against observed."
+   },
+   "Modulator": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "base_url",
+     "mode",
+     "reachable",
+     "read_age_s",
+     "paused",
+     "paused_left_s",
+     "halted",
+     "held_back",
+     "writes",
+     "drift",
+     "alarms",
+     "level_dbmv",
+     "temperature_tenths_f",
+     "uptime_s",
+     "rf_modules",
+     "slots"
+    ],
+    "properties": {
+     "base_url": {
+      "type": "string"
+     },
+     "mode": {
+      "type": "string",
+      "enum": [
+       "report",
+       "apply"
+      ]
+     },
+     "reachable": {
+      "type": "boolean",
+      "description": "Its status page was read and reads do not keep failing."
+     },
+     "read_age_s": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "Seconds since the status page was last read."
+     },
+     "paused": {
+      "type": "boolean"
+     },
+     "paused_left_s": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "halted": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "Why writes are stopped, if they are."
+     },
+     "held_back": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "stream_table",
+       "rf_plan"
+      ],
+      "properties": {
+       "stream_table": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "rf_plan": {
+        "type": [
+         "string",
+         "null"
+        ]
+       }
+      },
+      "description": "Why a drift of each form is not written now, if it is not."
+     },
+     "writes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "stream_table",
+       "rf_plan"
+      ],
+      "properties": {
+       "stream_table": {
+        "type": "integer"
+       },
+       "rf_plan": {
+        "type": "integer"
+       }
+      },
+      "description": "Writes since the supervisor started."
+     },
+     "drift": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "form",
+        "what",
+        "expected",
+        "observed"
+       ],
+       "properties": {
+        "form": {
+         "type": "string",
+         "enum": [
+          "stream_table",
+          "rf_plan"
+         ]
+        },
+        "what": {
+         "type": "string"
+        },
+        "expected": {
+         "type": "string"
+        },
+        "observed": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "alarms": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "The supervisor's own alarms that stand."
+     },
+     "level_dbmv": {
+      "type": "integer"
+     },
+     "temperature_tenths_f": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "uptime_s": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "rf_modules": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "module",
+        "first_rf_channel",
+        "carriers_on",
+        "locked"
+       ],
+       "properties": {
+        "module": {
+         "type": "integer"
+        },
+        "first_rf_channel": {
+         "type": "integer"
+        },
+        "carriers_on": {
+         "type": "array",
+         "items": {
+          "type": "boolean"
+         }
+        },
+        "locked": {
+         "type": [
+          "boolean",
+          "null"
+         ]
+        }
+       }
+      }
+     },
+     "slots": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/ModulatorSlot"
+      }
+     }
+    },
+    "description": "The modulator's supervisor's view of the box (SPEC \u00a713.7.1)."
    }
   },
   "responses": {

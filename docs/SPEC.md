@@ -6042,7 +6042,7 @@ which are checked as sent.
   acknowledge endpoint; the server's own conditions, a program on standby or the slate, the
   GPU at its limit, a step-down, are not alarms today); and the recent event log over the API
   (logs go over OTLP only). **Built since, in §13.7** (`/api/live`, `/api/alarms`, `/api/events`), but the
-  modulator's desired and observed state, which is §13.7.1.
+  modulator's desired and observed state, in §13.7.1 (`/api/modulator`).
 
 #### 13.5.8 Endpoint reference
 
@@ -6064,6 +6064,7 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | GET | `/guide.xml` | the guide as XMLTV | 200, 503 |
 | GET | `/api/live` | the plant now (§13.7): carriers, programs, inputs, the GPU, health, alarms | 200 + `ETag`, 304, 503 |
 | GET | `/api/alarms` | the alarms (§13.7) | 200 + `ETag` |
+| GET | `/api/modulator` | the box's 16 slots, desired against observed, drift, mode, pause, held-back reasons (§13.7.1) | 200 + `ETag`, 404 |
 | POST | `/api/alarms/ack[?through=N]`, `/api/alarms/{key}/ack[?seq=N]` | acknowledge all, or one | 200, 404, 409 `changed` |
 | GET | `/api/events[?since=N]` | the event log after an id | 200 |
 | GET | `/api/lineup` | the whole lineup, JSON | 200 + `ETag` |
@@ -6345,6 +6346,31 @@ refused, invalid; API writes and files alike); the alarms log their raises, clea
 acknowledgements; the modulator's supervisor its writes (§13.7.1). The answer says `lost` when
 events after `since` are no longer kept. The server's log still goes to OpenTelemetry as
 before; an alarm's change is also a log line.
+
+#### 13.7.1 The modulator: desired against observed
+
+`GET /api/modulator` (`device/view.rs`, the `Modulator` schema; 404 while no supervisor runs).
+The supervisor's thread makes it after each step from the supervisor's public state
+(`tb_eqam::supervisor::Supervisor::last_status`, `drift`, `held_back`, `halted`,
+`alarms_active`, `config`, `metrics`) and the plan's desired state, and keeps it in a slot the
+control API and the watcher read (`device::view::ModulatorView`); neither reaches into the
+supervisor, and it never waits for them. For each of the 16 slots: its RF channel by the plan,
+what the plan wants (name, URL, carrier on), what the status page showed (name, URL, carrier
+on, RF channel, input, average bit rate), its drift items, and a state: `in_sync`, `drift`
+(it differs and apply mode corrects it after `confirm_polls` polls), `held` (it differs and
+the write is held back: paused, report mode, writes stopped, or the supervisor's reason) or
+`not_read`. For the box: the mode, whether it answers and how old the last read is, a pause
+and its time left, why each form's write is held back, the writes since the supervisor
+started, the drift, the supervisor's own alarms, level, temperature, uptime, the RF modules
+and their lock.
+
+Its conditions (§13.7): `modulator:paused` (minor) while paused; `modulator:drift` (minor)
+while any drift stands, its detail what happens to it next; `modulator:unreachable`,
+`modulator:rf{n}` (a module not locked), `modulator:input{slot}` (no input seen on a slot the
+plan feeds) and `modulator:halted` (writes stopped), all major; any other alarm the supervisor
+keeps, minor under its own name. Each write to the box (`Action::WriteLogged`) and each pause
+or resume is an event (`modulator write statusedit.cgi (stream table): written and read back
+(slot 3 url = …)`).
 
 **Not proven, open.** A condition shorter than the watcher's period (500 ms) may be missed;
 the event log is not a record of every switch (the metrics' counters are). Rates over 2 s lag

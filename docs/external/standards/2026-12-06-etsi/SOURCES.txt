@@ -1,0 +1,2 @@
+en_300468v011701p.pdf  ETSI EN 300 468 V1.17.1 (2022-10), DVB Specification for Service Information; clause 7 (partial transport streams)
+  https://www.etsi.org/deliver/etsi_en/300400_300499/300468/01.17.01_60/en_300468v011701p.pdf (fetched 2026-12-06)

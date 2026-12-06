@@ -1209,6 +1209,7 @@ read-only, with no authentication):
 | `/api/config` | JSON: the plan the server runs, as `--check --explain` prints it (§3) |
 | `/api/live` | JSON: the plant now, made twice a second: per carrier its rates, statmux pool and null share; per program its rates, source (`live`, `standby`, `slate`), force and format; per input whether it delivers; the GPU's ticks; `/healthz`'s reasons; the alarms (SPEC §13.7) |
 | `/api/alarms`, `/api/events?since=N` | JSON: the alarms, and the last 512 events (below) |
+| `/api/modulator` | JSON: the modulator's 16 slots as the plan wants them and as the box showed them, the drift, the mode, a pause and its time left, why a write is held back (§9.3) |
 
 **Alarms.** The server raises an alarm when a program airs its standby input (minor) or its
 slate (major) though it has a better input configured, when a program is stepped down, when

@@ -3083,8 +3083,6 @@ pub fn run_with(
                 .ready()
                 .cloned();
             let decoder_ready = hub_stats.ready.clone();
-            // (more conditions for the watcher: the modulator's supervisor's)
-            let watched_more: Vec<crate::watch::Conditions> = Vec::new();
             if plant.statmux.is_some() {
                 let ids: Vec<crate::ids::CarrierId> = plant.carriers.iter().map(|c| c.id).collect();
                 hub_stats.register_statmux(&mut reg, &ids);
@@ -3378,6 +3376,8 @@ pub fn run_with(
                 let pause = crate::device::DevicePause::default();
                 register_device_pause(&mut reg, &pause, &supervision);
                 let series = crate::device::DeviceSeries::new(reg.handle(), &pause);
+                // (`GET /api/modulator`, and the watcher's conditions and events, SPEC §13.7.1)
+                reg.set_modulator(series.gauges().view);
                 series.show(supervision.is_on());
                 let (sup, g) = (supervision.clone(), series.gauges());
                 // The modulator's pages are read here: what one of them does to this thread
@@ -3391,6 +3391,7 @@ pub fn run_with(
                     series,
                 }
             };
+            let modulator_view = supervisor.series.gauges().view;
             crate::telemetry::register_process(&mut reg);
             // The kernels with a choice (transform blocks, motion sums): 1 when those that run
             // were timed on this card, 0 when none were and the usual ones run (with a
@@ -3416,7 +3417,7 @@ pub fn run_with(
                         status.clone(),
                         reloads.path.clone(),
                     )),
-                    more: watched_more,
+                    modulator: Some(modulator_view),
                 };
                 operator.event(
                     crate::alarms::Kind::Server,

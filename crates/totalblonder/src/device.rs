@@ -32,6 +32,7 @@ use crate::metrics::{Gauge, Reading};
 use crate::time::Clock;
 
 mod unit_link;
+pub mod view;
 pub use unit_link::UnitLink;
 
 /// The most bytes of a response that are read: the largest body the page reader accepts
@@ -204,6 +205,8 @@ pub struct DeviceGauges {
     series: HashMap<SeriesKey, (Reading, Option<Slot>)>,
     /// `device_alarms_total`: alarms raised since start.
     alarms: Gauge,
+    /// The supervisor as the control API and the watcher see it (SPEC §13.7.1).
+    pub view: view::ModulatorView,
 }
 
 impl DeviceGauges {
@@ -247,6 +250,7 @@ impl DeviceGauges {
         DeviceGauges {
             series,
             alarms: reg.gauge("device_alarms_total", vec![]),
+            view: view::ModulatorView::default(),
         }
     }
 
@@ -257,6 +261,7 @@ impl DeviceGauges {
             g.clear();
         }
         self.alarms.set(0);
+        self.view.set(None);
     }
 
     /// Copies the samples into the registered series: a carrier's only for the slots
@@ -698,6 +703,7 @@ fn run_until(
     let mut link = Link { http, ctl, t0 };
     let Link { http, ctl, .. } = &mut link;
     let mut alarms = 0u64;
+    let notes = gauges.view.clone();
     let mut log = |actions: Vec<Action>| {
         for a in actions {
             match &a {
@@ -719,6 +725,8 @@ fn run_until(
                     tb_telemetry::wide!("device.alarm_cleared", alarm = format!("{k:?}")).emit();
                 }
                 Action::WriteLogged(w) => {
+                    let (level, line) = view::write_line(w);
+                    notes.note(level, line);
                     tracing::warn!("device write: {w:?}");
                     let ev = tb_telemetry::wide!("device.write", detail = format!("{w:?}"));
                     ev.level(tracing::Level::WARN);
@@ -807,6 +815,16 @@ fn run_until(
                     "supervisor resumed"
                 }
             );
+            gauges.view.note(
+                crate::alarms::Level::Info,
+                match want {
+                    Some(u) => format!(
+                        "modulator supervisor paused for {} s (no reads, no writes)",
+                        u.saturating_duration_since(Instant::now()).as_secs()
+                    ),
+                    None => "modulator supervisor resumed".to_owned(),
+                },
+            );
             paused = want;
         }
         let step = ctl.next(now);
@@ -858,6 +876,13 @@ fn run_until(
             ctl.supervisor().metrics().samples(ctl.client().refused()),
             &assigned,
         );
+        gauges.view.set(Some(view::snapshot(
+            ctl.supervisor(),
+            &want_desired.get().1,
+            &base,
+            pause.until(),
+            t0.elapsed(),
+        )));
         if let Some(d) = wait {
             std::thread::sleep(d.min(Duration::from_millis(500)));
         }

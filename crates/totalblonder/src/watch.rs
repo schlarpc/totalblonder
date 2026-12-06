@@ -120,12 +120,9 @@ pub struct Sources {
     pub ready: Option<Arc<crate::ready::ReadyWorkers>>,
     /// The files on disk against what runs (`crate::lineup::health`).
     pub files: Option<Health>,
-    /// More conditions, asked at each look (the modulator's supervisor's).
-    pub more: Vec<Conditions>,
+    /// The modulator's supervisor as it last saw the box: its conditions and its writes.
+    pub modulator: Option<crate::device::view::ModulatorView>,
 }
-
-/// Conditions that stand now, asked at each look.
-pub type Conditions = Arc<dyn Fn() -> Vec<Condition> + Send + Sync>;
 
 /// The live document as the watcher last made it: its body and its tag.
 #[derive(Debug, Clone, Default)]
@@ -282,8 +279,11 @@ impl Watch {
                 detail: why,
             });
         }
-        for more in &src.more {
-            standing.extend(more());
+        if let Some(m) = &src.modulator {
+            standing.extend(m.conditions());
+            for (level, text) in m.take_notes() {
+                op.event(Kind::Modulator, level, text, None);
+            }
         }
         op.sync(&standing);
         let status = src
@@ -845,7 +845,7 @@ video = { format = "720p", max_kbps = 12000 }
                 status: None,
                 ready: None,
                 files: None,
-                more: Vec::new(),
+                modulator: None,
             },
             source,
             forced,

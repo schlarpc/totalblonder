@@ -506,6 +506,8 @@ pub struct Supervisor {
     /// The pages read at least once.
     read: BTreeSet<ReadPage>,
     metrics: DeviceMetrics,
+    /// The status page as last read, and when (`None`: not read yet).
+    status: Option<(StatusPage, Duration)>,
 }
 
 /// The pages polled with `config`: [`all_pages`], and the admin page when the session may
@@ -563,6 +565,7 @@ impl Supervisor {
             names: None,
             read: BTreeSet::new(),
             metrics: DeviceMetrics::default(),
+            status: None,
         }
     }
 
@@ -610,6 +613,22 @@ impl Supervisor {
                 })
             }
         }
+    }
+
+    /// The status page as last read, and when (the time given to the read): what the box
+    /// showed for each slot (the control API's view, desired against observed).
+    pub fn last_status(&self) -> Option<&(StatusPage, Duration)> {
+        self.status.as_ref()
+    }
+
+    /// The settings it runs with.
+    pub fn config(&self) -> &SupervisorConfig {
+        &self.config
+    }
+
+    /// The persistent alarms that stand.
+    pub fn alarms_active(&self) -> impl Iterator<Item = &AlarmKey> {
+        self.active.iter()
     }
 
     /// Metrics as of the last observation.
@@ -1056,6 +1075,7 @@ impl Supervisor {
     }
 
     fn on_status(&mut self, now: Duration, p: &StatusPage, out: &mut Vec<Action>) {
+        self.status = Some((p.clone(), now));
         self.status_failures = 0;
         self.metrics.reachable = true;
         out.extend(self.clear(AlarmKey::Unreachable));
