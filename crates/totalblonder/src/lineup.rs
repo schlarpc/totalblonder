@@ -854,23 +854,63 @@ mod tests {
         dir: tempfile::TempDir,
         host: PathBuf,
         file: PathBuf,
+        seed: PathBuf,
     }
 
+    /// How a test's server is made.
+    struct Opts {
+        /// The host file names a lineup file (else the single-file mode).
+        lineup_file: bool,
+        /// The lineup file's text.
+        lineup: &'static str,
+        /// The seed's text (`[lineup] seed`), if any.
+        seed: Option<&'static str>,
+        /// The host is read from this machine at each reload (as the server does), not
+        /// given.
+        host_env: bool,
+        /// The CPUs the control API's thread may run on (`None`: as the test's).
+        api_cpus: Option<usize>,
+    }
+
+    const OPTS: Opts = Opts {
+        lineup_file: true,
+        lineup: LINEUP,
+        seed: None,
+        host_env: false,
+        api_cpus: None,
+    };
+
     fn server(lineup_file: bool) -> Server {
+        server_with(Opts {
+            lineup_file,
+            ..OPTS
+        })
+    }
+
+    fn server_with(o: Opts) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let host = dir.path().join("config.toml");
         let file = dir.path().join("lineup.toml");
+        let seed = dir.path().join("seed.toml");
         let mut host_text =
             "[tuning.gpu]\nkind = \"ref\"\n[input_secrets]\nstudio = \"sekrit-key\"\n".to_owned();
-        if lineup_file {
+        if o.lineup_file {
             host_text += &format!("[lineup]\nfile = \"{}\"\n", file.display());
-            std::fs::write(&file, LINEUP).unwrap();
+            if let Some(s) = o.seed {
+                host_text += &format!("seed = \"{}\"\n", seed.display());
+                std::fs::write(&seed, s).unwrap();
+            }
+            std::fs::write(&file, o.lineup).unwrap();
         } else {
-            host_text += LINEUP;
+            host_text += o.lineup;
         }
         std::fs::write(&host, &host_text).unwrap();
         let read = source::read(&host, false).unwrap();
-        let plant = crate::config::load(&read.text).unwrap();
+        let plant = if o.host_env {
+            crate::config::load_with(&read.text, &crate::config::Host::from_env()).unwrap()
+        } else {
+            crate::config::load(&read.text).unwrap()
+        };
         // (the hub's and the audio thread's mailboxes, read by nobody: what they would apply
         // is not this test's)
         let (hub, hub_rx) = std::sync::mpsc::sync_channel(64);
@@ -878,6 +918,7 @@ mod tests {
         let (car, car_rx) = std::sync::mpsc::sync_channel(64);
         std::mem::forget((hub_rx, audio_rx, car_rx));
         let c = &plant.carriers[0];
+        let status = crate::reload::SharedStatus::default();
         let mut r = Reloader::new(
             read.text,
             plant.clone(),
@@ -912,12 +953,25 @@ mod tests {
                 ended: Vec::new(),
             },
             crate::reload::ReloadStats::default(),
-            crate::reload::SharedStatus::default(),
+            status.clone(),
             1_800_000_000,
         );
-        r.host = Some(crate::config::Host::default());
+        if !o.host_env {
+            r.host = Some(crate::config::Host::default());
+        }
         let mut reg = Registry::default();
         reg.set_lineup(r.lineup());
+        {
+            // (`/healthz` as the server has it)
+            let st = status.clone();
+            reg.add_health(Arc::new(move || {
+                st.lock().unwrap_or_else(|e| e.into_inner()).degraded()
+            }));
+            let l = r.lineup();
+            reg.add_health(Arc::new(move || {
+                l.lock().unwrap_or_else(|e| e.into_inner()).unsaved.clone()
+            }));
+        }
         let r = Arc::new(Mutex::new(r));
         let (r1, r2, path) = (r.clone(), r, host.clone());
         reg.set_lineup_write(Arc::new(move |req| {
@@ -934,13 +988,27 @@ mod tests {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = free.local_addr().unwrap();
         drop(free);
-        let serving = crate::control::serve(addr, Arc::new(reg)).unwrap();
+        let reg = Arc::new(reg);
+        // (the control API's thread takes the CPUs of the thread that starts it)
+        let cpus = o.api_cpus;
+        let serving = std::thread::spawn(move || {
+            if let Some(n) = cpus {
+                let all =
+                    u32::try_from(std::thread::available_parallelism().unwrap().get()).unwrap();
+                let off: Vec<u32> = (u32::try_from(n).unwrap()..all).collect();
+                tb_sandbox::sched::keep_off(&off).unwrap();
+            }
+            crate::control::serve(addr, reg).unwrap()
+        })
+        .join()
+        .unwrap();
         std::mem::forget(serving);
         Server {
             addr,
             dir,
             host,
             file,
+            seed,
         }
     }
 
@@ -1281,5 +1349,361 @@ mod tests {
             &[],
         );
         assert_eq!(g.code, 200, "{}", g.body);
+    }
+
+    fn code_of(g: &Got) -> (u16, Option<String>) {
+        let c = serde_json::from_str::<Json>(&g.body)
+            .ok()
+            .and_then(|j| j["error"]["code"].as_str().map(str::to_owned));
+        (g.code, c)
+    }
+
+    fn result_of(g: &Got) -> (u16, String, bool) {
+        let j = g.json();
+        (
+            g.code,
+            j["report"]["result"].as_str().unwrap_or("").to_owned(),
+            j["written"].as_bool().unwrap_or(false),
+        )
+    }
+
+    /// Finding 1 of the review of 2026-12-06 (SPEC §13.5.3 "Dry run"): a dry run is asked
+    /// for exactly one way, and a query the route does not know is refused, never ignored:
+    /// `?dry_run=true`, a bare `?dry_run`, `?dry_run=yes`, `?dryrun=1` and `?DRY_RUN=1` all
+    /// applied the change for real. `1`/`true` is a dry run, `0`/`false` is not, anything
+    /// else is 400 and changes nothing; so is a key the route does not take, and `format`
+    /// with a value it does not have or on a route that has no other format.
+    #[test]
+    #[ignore = "finding 1 (2026-12-06): a dry run not spelled dry_run=1 applies the change"]
+    fn a_dry_run_is_asked_one_way_and_a_query_is_never_ignored() {
+        let s = server(true);
+        let p = serde_json::json!({ "short_name": "X" });
+        let target = |q: &str| format!("/api/lineup/carrier/1/program/a?{q}");
+        for q in ["dry_run=1", "dry_run=true"] {
+            let g = s.json("PATCH", &target(q), &p, &[]);
+            assert_eq!(result_of(&g), (200, "planned".into(), false), "{q}");
+            assert_eq!(s.file(), LINEUP, "{q}");
+        }
+        for q in [
+            "dry_run",
+            "dry_run=yes",
+            "dryrun=1",
+            "DRY_RUN=1",
+            "dry_run=1&dry_run=0",
+            "x=1",
+        ] {
+            let g = s.json("PATCH", &target(q), &p, &[]);
+            assert_eq!(
+                code_of(&g),
+                (400, Some("bad_query".into())),
+                "{q}: {}",
+                g.body
+            );
+            assert!(
+                g.json()["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("dry_run"),
+                "{q}: the message names what the route takes: {}",
+                g.body
+            );
+            assert_eq!(s.file(), LINEUP, "{q}: nothing applied");
+        }
+        for q in ["format=xml", "format=TOML"] {
+            let g = s.ask("GET", &format!("/api/lineup?{q}"), &[], "");
+            assert_eq!(code_of(&g), (400, Some("bad_query".into())), "{q}");
+        }
+        assert_eq!(s.ask("GET", "/api/lineup?format=json", &[], "").code, 200);
+        let g = s.ask("GET", "/api/lineup/carrier/1?format=toml", &[], "");
+        assert_eq!(code_of(&g), (400, Some("bad_query".into())), "{}", g.body);
+        let g = s.ask("POST", "/api/reload?dry_run=yes", &[], "");
+        assert_eq!(code_of(&g), (400, Some("bad_query".into())), "{}", g.body);
+        let g = s.ask("POST", "/api/reload?dry_run=true", &[], "");
+        assert_eq!(g.json()["result"], "planned", "{}", g.body);
+        let g = s.ask("GET", "/api/state?verbose=1", &[], "");
+        assert_eq!(code_of(&g), (400, Some("bad_query".into())), "{}", g.body);
+        // `0`/`false`: not a dry run
+        let g = s.json("PATCH", &target("dry_run=false"), &p, &[]);
+        assert_eq!(result_of(&g), (200, "applied".into(), true), "{}", g.body);
+    }
+
+    /// Finding 2 (SPEC §13.5.3, §13.4): a write the reload refuses or finds invalid changes
+    /// neither the server nor the file, so `/healthz` stays `ok` (it said "the
+    /// configuration file's last reload was invalid"). And the other way: `/healthz` is
+    /// degraded while the lineup file on disk is not the lineup that runs, edited or gone
+    /// (both said `ok`).
+    #[test]
+    #[ignore = "finding 2 (2026-12-06): a rejected API write degrades /healthz; a lineup file \
+                edited or gone does not"]
+    fn health_says_whether_the_files_are_what_runs() {
+        let s = server(true);
+        let health = || s.ask("GET", "/healthz", &[], "").body;
+        let g = s.json(
+            "PUT",
+            "/api/lineup/carrier/1/program/a/video/max_kbps",
+            &1.into(),
+            &[],
+        );
+        assert_eq!(g.code, 422, "{}", g.body);
+        assert_eq!(health(), "ok\n", "an invalid write changed nothing");
+        let c = serde_json::json!({ "id": 2, "destination": "udp://239.1.1.2:5000" });
+        assert_eq!(s.json("POST", "/api/lineup/carrier", &c, &[]).code, 409);
+        assert_eq!(health(), "ok\n", "a refused write changed nothing");
+        // edited and not reloaded
+        std::fs::write(&s.file, LINEUP.replace("\"A\"", "\"HAND\"")).unwrap();
+        let h = health();
+        assert!(
+            h.starts_with("degraded: ") && h.contains("lineup.toml") && h.contains("edited"),
+            "{h}"
+        );
+        std::fs::write(&s.file, LINEUP).unwrap();
+        assert_eq!(health(), "ok\n");
+        // gone
+        std::fs::remove_file(&s.file).unwrap();
+        let h = health();
+        assert!(
+            h.starts_with("degraded: ") && h.contains("lineup.toml") && h.contains("missing"),
+            "{h}"
+        );
+    }
+
+    /// Finding 3 (SPEC §13.5.5): a write whose lineup is the one that runs writes nothing:
+    /// the whole lineup PUT back as GET gave it, a part PUT back, an empty merge patch. The
+    /// file keeps its bytes (and its comments), the ETag stays, `written` is false.
+    #[test]
+    #[ignore = "finding 3 (2026-12-06): a write that changes nothing rewrites the file"]
+    fn a_write_that_changes_nothing_writes_nothing() {
+        let s = server(true);
+        let g = s.ask("GET", "/api/lineup", &[], "");
+        let etag = g.etag.clone().unwrap();
+        let w = s.ask(
+            "PUT",
+            "/api/lineup",
+            &[("Content-Type", "application/json")],
+            &g.body,
+        );
+        assert_eq!(
+            result_of(&w),
+            (200, "unchanged".into(), false),
+            "{}",
+            w.body
+        );
+        assert_eq!(w.etag.as_deref(), Some(etag.as_str()));
+        assert_eq!(w.json()["etag"].as_str(), Some(etag.as_str()));
+        assert_eq!(s.file(), LINEUP);
+        let part = "/api/lineup/carrier/1/program/a";
+        let g = s.ask("GET", part, &[], "");
+        let w = s.ask(
+            "PUT",
+            part,
+            &[("Content-Type", "application/json")],
+            &g.body,
+        );
+        assert_eq!(
+            result_of(&w),
+            (200, "unchanged".into(), false),
+            "{}",
+            w.body
+        );
+        assert_eq!(s.file(), LINEUP);
+        let w = s.json("PATCH", "/api/lineup", &serde_json::json!({}), &[]);
+        assert_eq!(
+            result_of(&w),
+            (200, "unchanged".into(), false),
+            "{}",
+            w.body
+        );
+        assert_eq!(s.file(), LINEUP);
+    }
+
+    /// A lineup file as a person lays it out: comments, an indented program, an inline
+    /// table, keys in their own order.
+    const LAYOUT: &str = "# the plant's lineup\n\n\
+         [[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"   # the modulator's port 1\n\n\
+         \x20 # the news, at six\n\
+         \x20 [[carrier.program]]\n\
+         \x20 id = \"a\"\n\
+         \x20 number = 1\n\
+         \x20 short_name = \"A\"   # the name on the TV\n\
+         \x20 virtual_channel = \"20.1\"\n\
+         \x20 source_id = 1\n\
+         \x20 video = { format = \"480i\", max_kbps = 4000 }\n\n\
+         # where the studio pushes\n\
+         [[input.rtmp]]\nid = \"studio\"\nbind = \"127.0.0.1:1935\"\n";
+
+    /// Finding 4 (SPEC §13.5.5 "Comments and layout survive"): a JSON write is made on the
+    /// parsed file as the least change that gives the new lineup. A whole-lineup PUT or a
+    /// merge patch of the root that changes one value changes that value only (its comment
+    /// stays); a new key goes in its place by the schema's order, indented as its
+    /// neighbors; an inline table stays inline.
+    #[test]
+    #[ignore = "finding 4 (2026-12-06): a JSON PUT of the lineup rewrites the whole file"]
+    fn a_json_write_keeps_the_file_s_layout() {
+        let s = server_with(Opts {
+            lineup: LAYOUT,
+            ..OPTS
+        });
+        let mut doc = s.ask("GET", "/api/lineup", &[], "").json();
+        doc["carrier"][0]["program"][0]["short_name"] = "B".into();
+        let w = s.json("PUT", "/api/lineup", &doc, &[]);
+        assert_eq!(result_of(&w), (200, "applied".into(), true), "{}", w.body);
+        assert_eq!(s.file(), LAYOUT.replace("\"A\"", "\"B\""));
+        // a merge patch of the root: lists are replaced whole, and still only C changes
+        doc["carrier"][0]["program"][0]["short_name"] = "C".into();
+        let p = serde_json::json!({ "carrier": doc["carrier"] });
+        let w = s.json("PATCH", "/api/lineup", &p, &[]);
+        assert_eq!(result_of(&w), (200, "applied".into(), true), "{}", w.body);
+        assert_eq!(s.file(), LAYOUT.replace("\"A\"", "\"C\""));
+        // a new key: after short_name (the schema's order), indented as the program is
+        let w = s.json(
+            "PATCH",
+            "/api/lineup/carrier/1/program/a",
+            &serde_json::json!({ "long_name": "The News" }),
+            &[],
+        );
+        assert_eq!(result_of(&w), (200, "applied".into(), true), "{}", w.body);
+        assert_eq!(
+            s.file(),
+            LAYOUT.replace(
+                "short_name = \"A\"   # the name on the TV\n",
+                "short_name = \"C\"   # the name on the TV\n  long_name = \"The News\"\n"
+            )
+        );
+        // an inline table stays inline
+        let w = s.json(
+            "PATCH",
+            "/api/lineup/carrier/1/program/a/video",
+            &serde_json::json!({ "max_kbps": 5000 }),
+            &[],
+        );
+        assert_eq!(result_of(&w), (200, "applied".into(), true), "{}", w.body);
+        assert!(
+            s.file()
+                .contains("  video = { format = \"480i\", max_kbps = 5000 }\n"),
+            "{}",
+            s.file()
+        );
+    }
+
+    /// Finding 5 (SPEC §13.5.1 `seed`, §13.4): a reload that is refused applies nothing, and
+    /// so makes no lineup file from the seed either; an accepted one does.
+    #[test]
+    #[ignore = "finding 5 (2026-12-06): a refused reload makes the lineup file from the seed"]
+    fn a_refused_reload_makes_no_lineup_file() {
+        // (a seed with a carrier more: a carrier added is refused by this server)
+        const MORE: &str = "[[carrier]]\nid = 2\ndestination = \"udp://239.1.1.2:5000\"\n";
+        let seed: &'static str = Box::leak(format!("{LINEUP}{MORE}").into_boxed_str());
+        let s = server_with(Opts {
+            seed: Some(seed),
+            ..OPTS
+        });
+        std::fs::remove_file(&s.file).unwrap();
+        let r = s.ask("POST", "/api/reload", &[], "");
+        assert_eq!(r.json()["result"], "refused", "{}", r.body);
+        assert!(!s.file.exists(), "a refused reload wrote the lineup file");
+        // the seed the server can take: made at the reload that takes it
+        std::fs::write(&s.seed, LINEUP).unwrap();
+        let r = s.ask("POST", "/api/reload", &[], "");
+        assert_eq!(r.json()["result"], "unchanged", "{}", r.body);
+        assert_eq!(s.file(), LINEUP);
+    }
+
+    /// Finding 6 (SPEC §13.5.3 step 1, and the error's own words): after a hand edit that is
+    /// not reloaded, the whole lineup may be PUT with `If-Match` the ETag of the lineup that
+    /// runs, and replaces both; without `If-Match`, or for a part, the write is 409
+    /// `lineup_edited` and the message says how.
+    #[test]
+    #[ignore = "finding 6 (2026-12-06): a whole PUT after a hand edit is refused"]
+    fn a_whole_put_may_replace_a_hand_edit() {
+        let s = server(true);
+        let running = s.ask("GET", "/api/lineup", &[], "").etag.unwrap();
+        std::fs::write(&s.file, LINEUP.replace("\"A\"", "\"HAND\"")).unwrap();
+        let whole = LINEUP.replace("\"A\"", "\"WHOLE\"");
+        let toml = [("Content-Type", "application/toml")];
+        let g = s.ask("PUT", "/api/lineup", &toml, &whole);
+        assert_eq!(
+            code_of(&g),
+            (409, Some("lineup_edited".into())),
+            "{}",
+            g.body
+        );
+        assert!(g.body.contains("If-Match"), "{}", g.body);
+        let p = serde_json::json!({ "long_name": "x" });
+        let g = s.json(
+            "PATCH",
+            "/api/lineup/carrier/1/program/a",
+            &p,
+            &[("If-Match", &running)],
+        );
+        assert_eq!(
+            code_of(&g),
+            (409, Some("lineup_edited".into())),
+            "{}",
+            g.body
+        );
+        let g = s.ask(
+            "PUT",
+            "/api/lineup",
+            &[toml[0], ("If-Match", &running)],
+            &whole,
+        );
+        assert_eq!(result_of(&g), (200, "applied".into(), true), "{}", g.body);
+        assert_eq!(s.file(), whole);
+    }
+
+    /// Finding 7 (RFC 6570 simple expansion, which generated OpenAPI clients use for
+    /// `{path}`): a key path sent as one segment with its slashes encoded (`%2F`) is the
+    /// same path; an id with a slash in it is still one segment of a path whose slashes are
+    /// not encoded.
+    #[test]
+    #[ignore = "finding 7 (2026-12-06): %2F in {path} is 404"]
+    fn a_key_path_may_be_sent_encoded() {
+        let s = server(true);
+        let g = s.ask(
+            "GET",
+            "/api/lineup/carrier%2F1%2Fprogram%2Fa%2Fshort_name",
+            &[],
+            "",
+        );
+        assert_eq!((g.code, g.body.as_str()), (200, "\"A\"\n"), "{}", g.body);
+        let g = s.json(
+            "PATCH",
+            "/api/lineup/carrier%2F1%2Fprogram%2Fa",
+            &serde_json::json!({ "short_name": "ENC" }),
+            &[],
+        );
+        assert_eq!(result_of(&g), (200, "applied".into(), true), "{}", g.body);
+        // an id with a slash, in a path with plain slashes: one id
+        let g = s.ask("GET", "/api/lineup/carrier/1/program/a%2Fb", &[], "");
+        assert_eq!(g.code, 404);
+        assert!(g.body.contains("a/b"), "{}", g.body);
+    }
+
+    /// Finding 8: a reload, or a write, that changes nothing of the host is refused because
+    /// the host's CPU count read at that moment is not the start's ("spare CPU cores: the
+    /// decoder placement is set up at start"). The count a process sees changes under it
+    /// (bagel's `lowprio.slice` has its `AllowedCPUs` set and cleared by systemd at run time:
+    /// the refusals of the review at 11:38:26Z are the second its drop-in was written). The
+    /// default of `spare_cpu_cores` is derived from the start's count, which no reload can
+    /// change. Here the control API's thread, which makes the writes, runs on one CPU while
+    /// the server was started on all of them. (On a machine of fewer than 12 CPUs the default
+    /// is 2 cores either way, and this passes without the fix.)
+    #[test]
+    #[ignore = "finding 8 (2026-12-06): a CPU count that changed refuses every reload"]
+    fn a_reload_does_not_read_the_host_s_cpus_again() {
+        let s = server_with(Opts {
+            host_env: true,
+            api_cpus: Some(1),
+            ..OPTS
+        });
+        let g = s.json(
+            "PATCH",
+            "/api/lineup/carrier/1/program/a",
+            &serde_json::json!({ "short_name": "CPU" }),
+            &[],
+        );
+        assert_eq!(result_of(&g), (200, "applied".into(), true), "{}", g.body);
+        let r = s.ask("POST", "/api/reload", &[], "");
+        assert_eq!(r.json()["result"], "unchanged", "{}", r.body);
     }
 }
