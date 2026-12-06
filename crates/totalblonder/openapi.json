@@ -1127,7 +1127,7 @@
     "summary": "A part of the lineup",
     "responses": {
      "200": {
-      "description": "The part: an object (a table, an element), an array, or a value; its schema is the Lineup schema's at that path.",
+      "description": "The part: an object (a table, an element), an array, or a value; its schema is the Lineup schema's at that path. With ?resolved=1, a Resolved.",
       "headers": {
        "ETag": {
         "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
@@ -1138,7 +1138,9 @@
       },
       "content": {
        "application/json": {
-        "schema": {}
+        "schema": {
+         "description": "Any JSON: the part's own schema is the Lineup schema's at the path; with ?resolved=1, a Resolved."
+        }
        }
       }
      },
@@ -1164,7 +1166,7 @@
       }
      },
      "404": {
-      "description": "Nothing there (`not_found`).",
+      "description": "Nothing there (`not_found`). A key a program inherits that is not set at this level says so, and that ?resolved=1 gives the value in force.",
       "content": {
        "application/json": {
         "schema": {
@@ -1186,6 +1188,21 @@
        ]
       },
       "description": "A part is JSON only; `toml` is the whole lineup's (`GET /api/lineup?format=toml`), and is 400 here."
+     },
+     {
+      "name": "resolved",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "1",
+        "true",
+        "0",
+        "false"
+       ]
+      },
+      "description": "`1` or `true`: the value in force at the path and where it is set, `{value, from}`. For a key a program inherits (`video.*`, `audio`, `standby_input`, `captions.*`, `passthrough`, `importance`) under a program or a carrier, `from` is `program`, `carrier`, `defaults`, or `default` (no level sets it: the loader's default applies, `value` null; GET /api/config has the plan's value); a table is resolved key by key, `from` then an object of the same keys. Any other key: its value, `from` the level of the path."
      },
      {
       "name": "If-None-Match",
@@ -3029,6 +3046,31 @@
       "value": {
        "description": "For add, replace, test: the value (any JSON)."
       }
+     }
+    }
+   },
+   "Resolved": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "value",
+     "from"
+    ],
+    "description": "A value in force and where it is set (`?resolved=1`).",
+    "properties": {
+     "value": {
+      "description": "The value in force (null: the loader's default)."
+     },
+     "from": {
+      "description": "`program`, `carrier`, `defaults`, `default`; for a table, an object of its keys, each so.",
+      "oneOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "object"
+       }
+      ]
      }
     }
    }

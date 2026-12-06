@@ -2073,7 +2073,10 @@ The full reference is the OpenAPI document, `GET /api/openapi.json`, and SPEC §
 **Addresses are key paths.** A part of the lineup is addressed by its keys, as in the file,
 `/`-separated. After a list of tables, the next segment picks one element: a carrier by its
 `id`, a program by its `id`, an input by its `id`, a rating system by its `name`, anything
-else by its place, from 1. The JSON is the file's TOML, key for key. A client may also send
+else by its place, from 1. The JSON is the file's TOML, key for key, so a key a program
+inherits from its carrier or `[defaults]` is not under the program unless it sets it: add
+`?resolved=1` to read the value in force and where it is set (`{"value": …, "from":
+"carrier"}`). A client may also send
 the whole key path as one segment with its slashes encoded (`carrier%2F1%2Fprogram%2Fnews`),
 as clients generated from the OpenAPI document do.
 
@@ -2082,7 +2085,8 @@ API=http://127.0.0.1:8090
 curl $API/api/lineup                                   # the whole lineup, JSON
 curl $API/api/lineup?format=toml                       # the lineup file itself
 curl $API/api/lineup/carrier/1/program/news            # one program
-curl $API/api/lineup/carrier/1/program/news/audio/1    # its first audio track
+curl $API/api/lineup/carrier/1/program/news/audio/1    # its first audio track, if it has its own
+curl "$API/api/lineup/carrier/1/program/news/audio/1?resolved=1"  # the one in force, and from where
 
 # change a name (a merge patch: keys you give are set, null removes one)
 curl -X PATCH -d '{"short_name": "NEWS2"}' $API/api/lineup/carrier/1/program/news

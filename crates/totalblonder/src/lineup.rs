@@ -1099,8 +1099,140 @@ pub fn json_of(text: &str) -> Result<Json, String> {
     Ok(json_of_table(doc.as_table()))
 }
 
-/// `GET` under `/api/lineup` of the lineup that runs (`toml`: the whole file as TOML).
-pub fn read(now: &LineupNow, path: &[String], toml: bool) -> Answer {
+/// The keys a program inherits from its carrier and from `[defaults]` (SPEC §13.5.2): the
+/// list `audio` as a whole, the tables `video` and `captions` key by key, the others as
+/// values.
+const INHERITED: [&str; 6] = [
+    "video",
+    "audio",
+    "standby_input",
+    "captions",
+    "passthrough",
+    "importance",
+];
+
+/// The levels a key path is in force from, nearest first (each a name and the path of its
+/// table), and the path under them; `None`: the key is not one a program inherits.
+type Levels = (Vec<(&'static str, Vec<String>)>, Vec<String>);
+
+fn levels(path: &[&str]) -> Option<Levels> {
+    let own = |p: &[&str]| p.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let (lv, rest): (Vec<(&'static str, Vec<String>)>, &[&str]) = match path {
+        ["carrier", c, "program", p, rest @ ..] => (
+            vec![
+                ("program", own(&["carrier", c, "program", p])),
+                ("carrier", own(&["carrier", c])),
+                ("defaults", own(&["defaults"])),
+            ],
+            rest,
+        ),
+        ["carrier", c, rest @ ..] => (
+            vec![
+                ("carrier", own(&["carrier", c])),
+                ("defaults", own(&["defaults"])),
+            ],
+            rest,
+        ),
+        ["defaults", rest @ ..] => (vec![("defaults", own(&["defaults"]))], rest),
+        _ => return None,
+    };
+    (rest.first().is_some_and(|k| INHERITED.contains(k))).then(|| (lv, own(rest)))
+}
+
+/// `?resolved=1`: the value in force at `path` and where it is set (`from`: `program`,
+/// `carrier`, `defaults`, or `default` when no level sets it and the loader's default
+/// applies; a table resolved key by key has `from` per key).
+fn resolve(doc: &Json, path: &[&str]) -> Result<Json, Refusal> {
+    let Some((lv, rest)) = levels(path) else {
+        let from = match path {
+            ["carrier", _, "program", _, ..] => "program",
+            ["carrier", ..] => "carrier",
+            [top, ..] => top,
+            [] => "lineup",
+        };
+        return Ok(serde_json::json!({ "value": get(doc, path)?, "from": from }));
+    };
+    let at = |prefix: &[String], tail: &[String]| -> Vec<String> {
+        prefix.iter().chain(tail).cloned().collect()
+    };
+    let found = |p: &[String]| -> Option<Json> {
+        let p: Vec<&str> = p.iter().map(String::as_str).collect();
+        get(doc, &p).ok()
+    };
+    if rest.first().map(String::as_str) == Some("audio") {
+        // (the list as a whole: the nearest level that has one)
+        for (name, prefix) in &lv {
+            if found(&at(prefix, &rest[..1])).is_some() {
+                let p = at(prefix, &rest);
+                let v = found(&p)
+                    .ok_or_else(|| not_found(&p.iter().map(String::as_str).collect::<Vec<_>>()))?;
+                return Ok(serde_json::json!({ "value": v, "from": name }));
+            }
+        }
+        return Ok(serde_json::json!({ "value": null, "from": "default" }));
+    }
+    // key by key, the farthest level first, each nearer one over it
+    let mut value = Json::Null;
+    let mut from = Json::Null;
+    for (name, prefix) in lv.iter().rev() {
+        if let Some(v) = found(&at(prefix, &rest)) {
+            overlay(&mut value, &mut from, &v, name);
+        }
+    }
+    if value.is_null() {
+        from = "default".into();
+    }
+    Ok(serde_json::json!({ "value": value, "from": from }))
+}
+
+/// `v` (set at the level `name`) over `value`, `from` saying for each key where it is set.
+fn overlay(value: &mut Json, from: &mut Json, v: &Json, name: &str) {
+    match (value.is_object(), v) {
+        (true, Json::Object(o)) => {
+            if !from.is_object() {
+                *from = Json::Object(Map::new());
+            }
+            for (k, x) in o {
+                let (Json::Object(vt), Json::Object(ft)) = (&mut *value, &mut *from) else {
+                    return;
+                };
+                let slot = vt.entry(k.clone()).or_insert(Json::Null);
+                let fslot = ft.entry(k.clone()).or_insert(Json::Null);
+                overlay(slot, fslot, x, name);
+            }
+        }
+        (_, Json::Object(o)) => {
+            *value = Json::Object(Map::new());
+            *from = Json::Object(Map::new());
+            for (k, x) in o {
+                if let (Json::Object(vt), Json::Object(ft)) = (&mut *value, &mut *from) {
+                    vt.insert(k.clone(), x.clone());
+                    ft.insert(k.clone(), leaf_from(x, name));
+                }
+            }
+        }
+        (_, x) => {
+            *value = x.clone();
+            *from = name.into();
+        }
+    }
+}
+
+/// Where each key of `x`, set at `name`, is set.
+fn leaf_from(x: &Json, name: &str) -> Json {
+    match x {
+        Json::Object(o) => Json::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), leaf_from(v, name)))
+                .collect(),
+        ),
+        _ => name.into(),
+    }
+}
+
+/// `GET` under `/api/lineup` of the lineup that runs (`toml`: the whole file as TOML;
+/// `resolved`: the value in force and where it is set, [`resolve`]).
+pub fn read(now: &LineupNow, path: &[String], toml: bool, resolved: bool) -> Answer {
     let etag = Some(source::etag(&now.text));
     if toml && path.is_empty() {
         return Answer {
@@ -1116,7 +1248,29 @@ pub fn read(now: &LineupNow, path: &[String], toml: bool) -> Answer {
         Err(e) => return error("500 Internal Server Error", "lineup_unreadable", e),
     };
     let p: Vec<&str> = path.iter().map(String::as_str).collect();
-    match get(&doc, &p) {
+    let got = if resolved {
+        resolve(&doc, &p)
+    } else {
+        get(&doc, &p).map_err(|r| match levels(&p) {
+            // (a key a program inherits, not set at this level)
+            Some((lv, rest)) if lv.len() > 1 => Refusal {
+                message: format!(
+                    "/api/lineup/{}: not set here; {} is inherited (from {}): GET it with \
+                     ?resolved=1 for the value in force and where it is set",
+                    url_of(&p),
+                    rest[0],
+                    lv[1..]
+                        .iter()
+                        .map(|(n, _)| if *n == "defaults" { "[defaults]" } else { *n })
+                        .collect::<Vec<_>>()
+                        .join(" or ")
+                ),
+                ..r
+            },
+            _ => r,
+        })
+    };
+    match got {
         Ok(j) => Answer {
             status: "200 OK",
             content_type: "application/json",
@@ -2552,7 +2706,6 @@ mod tests {
     /// where it is set (the program, its carrier, `[defaults]`, or the loader's default); a
     /// 404 of a key a program inherits says so and points to it.
     #[test]
-    #[ignore = "finding 12 (2026-12-06): inherited values cannot be read"]
     fn inherited_values_read_resolved() {
         const INHERIT: &str = "[defaults]\nvideo = { max_kbps = 6000, weight = 2.0 }\n\
              audio = [ { language = \"eng\" } ]\n\

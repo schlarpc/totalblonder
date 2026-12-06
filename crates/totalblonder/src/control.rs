@@ -324,10 +324,16 @@ pub const ROUTES: &[Route] = &[
     route_q(
         "GET",
         "/api/lineup/{path}",
-        &[Param {
-            name: "format",
-            values: &["json"],
-        }],
+        &[
+            Param {
+                name: "format",
+                values: &["json"],
+            },
+            Param {
+                name: "resolved",
+                values: &["1", "true", "0", "false"],
+            },
+        ],
     ),
     route_q("PUT", "/api/lineup/{path}", WRITE),
     route_q("PATCH", "/api/lineup/{path}", WRITE),
@@ -1058,6 +1064,7 @@ impl Registry {
                 &now,
                 &path,
                 q.get("format") == Some("toml"),
+                matches!(q.get("resolved"), Some("1" | "true")),
             ));
         }
         let Some(w) = &self.lineup_write else {

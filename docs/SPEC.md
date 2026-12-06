@@ -5618,7 +5618,7 @@ finding.) An error names a path in the first form, an id's slash encoded.
 
 | Method | On | Does |
 |---|---|---|
-| `GET` | any path | the part as JSON; `GET /api/lineup?format=toml` the whole file as TOML |
+| `GET` | any path | the part as JSON; `GET /api/lineup?format=toml` the whole file as TOML; `?resolved=1` the value in force and where it is set |
 | `PUT` | a table, a value, an element | replaces it; an element that does not exist is added (its id is taken from the path, or must agree with it) |
 | `PATCH` | a table, an element | a JSON merge patch (RFC 7396): keys set, `null` removes a key (back to its default or inherited value); arrays are replaced whole |
 | `POST` | an array of tables | appends the element in the body; 409 `exists` when its id is taken |
@@ -5634,6 +5634,16 @@ its located error). A program is moved to another carrier by one JSON Patch, `[{
 /api/lineup` (the reload makes it a move, §13.4 *member*); a `DELETE` and a `POST` would take
 it off the air in between, and a `PUT` of the program under the other carrier is invalid
 ("this program id is used twice"), its report then giving that JSON Patch.
+
+**Inherited values** (`lineup::resolve`). The keys a program inherits from its carrier and
+from `[defaults]` (`video.*`, `audio` as a whole list, `standby_input`, `captions.*`,
+`passthrough`, `importance`) are in the file only where they are set, so a `GET` of one at a
+program that does not set it is 404, whose message says it is inherited and to ask with
+`?resolved=1`. `GET …?resolved=1` answers `{value, from}`: the value in force and the level
+that sets it, `program`, `carrier`, `defaults`, or `default` when none does (the loader's
+default applies; `value` is null, and `GET /api/config` has the plan's value). A table is
+resolved key by key, its `from` an object of the same keys. (Added for the review of
+2026-12-06, its twelfth finding: GUIDE §15.1's own example `…/audio/1` was such a 404.)
 
 **A JSON Patch** (`PATCH /api/lineup`, `application/json-patch+json`; `lineup::patch_op`) is
 the way to make several changes of parts in one transaction without sending the whole
