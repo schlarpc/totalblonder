@@ -77,6 +77,7 @@
         tb-m2venc = ws.packages.tb-m2venc;
         tb-pipe = ws.packages.tb-pipe;
         tb-m2v-verify = ws.packages.tb-m2v-verify;
+        tb-m2v-decode = ws.packages.tb-m2v-decode;
       };
       verify = import ./nix/verify.nix {
         inherit pkgs lib;

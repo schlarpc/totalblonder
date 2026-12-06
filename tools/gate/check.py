@@ -42,6 +42,7 @@ TOL_PSNR = 0.10      # dB below baseline, any plane
 TOL_SSIM = 0.002
 MIN_DRIFT_AVG, MIN_DRIFT_MIN = 48.0, 40.0   # dB, encoder reconstruction against ffmpeg's decode
 MIN_DEC2_AVG = 48.0                          # dB, mpeg2dec against ffmpeg
+MIN_OURS_AVG = 55.0                          # dB, tb-m2v-decode against ffmpeg (two IEEE 1180 IDCTs)
 RATE_HI = 1.02       # mean rate may not exceed target by more than 2 %
 
 
@@ -175,6 +176,34 @@ def decode_ffmpeg(m2v, out):
     benign = ("Estimating duration from bitrate", "too many threads/slices")
     msgs = [l for l in p.stderr.splitlines() if l.strip() and not any(b in l for b in benign)]
     return p.returncode, msgs
+
+
+def decode_ours(m2v, out):
+    """tb-m2v-decode (M2V_DECODE: the binary), the project's own decoder, written from H.262 and
+    sharing nothing with the encoder: its y4m without the headers, as raw 4:2:0. Returns the
+    frame count (-1 when it failed), or None when M2V_DECODE is not set."""
+    exe = os.environ.get("M2V_DECODE")
+    if not exe:
+        return None
+    p = subprocess.run([exe, "--quiet", m2v, "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    data = p.stdout
+    n = 0
+    pos = data.find(b"\n") + 1
+    hdr = data[:pos].split()
+    size = None
+    if hdr:
+        w = int([t for t in hdr if t.startswith(b"W")][0][1:])
+        h = int([t for t in hdr if t.startswith(b"H")][0][1:])
+        size = w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2)
+    with open(out, "wb") as o:
+        while size and pos < len(data):
+            e = data.find(b"\n", pos)
+            if e < 0:
+                break
+            o.write(data[e + 1:e + 1 + size])
+            pos = e + 1 + size
+            n += 1
+    return n if p.returncode == 0 else -1
 
 
 def decode_mpeg2dec(fmt, m2v, out):

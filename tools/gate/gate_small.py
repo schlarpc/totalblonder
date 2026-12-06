@@ -6,7 +6,9 @@ checked on their own merits with the gate's machinery (check.py):
   struct   frame count, picture types in display order, ffprobe stream fields
   dec2     libmpeg2 (mpeg2dec) decodes the stream to nearly the same pictures
   vbv      Annex C simulation, normative and with the rate schedule of --stats (vbv_check.py)
-  drift    the encoder's reconstruction of every picture against ffmpeg's decode
+  drift    the encoder's reconstruction of every picture against the decode of tb-m2v-decode
+           (M2V_DECODE; the project's decoder, itself held to ffmpeg's decode at 55 dB), or
+           against ffmpeg's when M2V_DECODE is not set
   cc       captions come back in display order
   conform  the conformance verifier on every stream (H.262 alone: the pictures are test sizes,
            no broadcast format; S1/S2 fail, S3 fails unless gate-allow.txt allows it)
@@ -25,7 +27,8 @@ and each extent are one allocation each, so it sees a load that leaves the encod
 not a load that runs from one plane into the next: the reference adapter's isolation check
 sees those, crates/tb-m2venc/tests/isolation.rs); `--tool initcheck` reports reads of device
 memory nothing wrote, `--tool racecheck` races on shared memory.
-Needs ffmpeg, ffprobe, mpeg2dec on PATH and the verifier (M2V_VERIFY). No GPU is needed with
+Needs ffmpeg, ffprobe, mpeg2dec on PATH, the verifier (M2V_VERIFY) and tb-m2v-decode
+(M2V_DECODE, for the drift). No GPU is needed with
 --device ref: this is the gate that runs in `nix flake check` (check gate/ref-small).
 Exit status 0 only if every case passes.
 """
@@ -162,7 +165,20 @@ def run_case(c, a, work):
             if c.get("repeats"):
                 pass
             elif os.path.exists(recon) and os.path.getsize(recon) == frames * F.frame_bytes(fmt):
-                d = C.compare(fmt, recon, dec)
+                # the drift is measured against our own decoder (tb-m2v-decode) when the gate has
+                # it, and that decoder against ffmpeg's; otherwise against ffmpeg's decode
+                ours = m2v + ".ours.yuv"
+                n3 = C.decode_ours(m2v, ours)
+                ref = dec
+                if n3 is not None:
+                    if n3 != frames:
+                        fails.append(f"tb-m2v-decode decoded {n3} frames, expected {frames}")
+                    else:
+                        d3 = C.compare(fmt, ours, dec)
+                        if d3["psnr_avg"] < C.MIN_OURS_AVG:
+                            fails.append(f"tb-m2v-decode differs from ffmpeg: {d3['psnr_avg']:.1f} dB")
+                        ref = ours
+                d = C.compare(fmt, recon, ref)
                 if d["psnr_avg"] < C.MIN_DRIFT_AVG or d["psnr_min"] < C.MIN_DRIFT_MIN:
                     fails.append(f"drift: reconstruction vs decode avg {d['psnr_avg']:.1f} dB, worst {d['psnr_min']:.1f} dB")
             else:

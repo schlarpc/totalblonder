@@ -15,6 +15,7 @@
   tb-m2venc,
   tb-pipe,
   tb-m2v-verify,
+  tb-m2v-decode,
 }:
 let
   fs = lib.fileset;
@@ -32,6 +33,8 @@ let
   pipe = "${tb-pipe}/bin/tb-pipe";
   # Every stream of every case goes through the conformance verifier (conform.py).
   verify = "${tb-m2v-verify}/bin/tb-m2v-verify";
+  # The drift of the encoder's reconstruction is measured against the project's own decoder.
+  decode = "${tb-m2v-decode}/bin/tb-m2v-decode";
   src = fs.toSource {
     inherit root;
     fileset = fs.unions [
@@ -97,7 +100,7 @@ let
       if [ -d media ]; then M2V_MEDIA=$PWD/media; else M2V_MEDIA=$HOME/totalblonder-spike/media; fi
     fi
     export M2V_MEDIA
-    export M2V_VERIFY=${verify}
+    export M2V_VERIFY=${verify} M2V_DECODE=${decode}
     export M2VENC=${enc} M2VPIPE=${pipe} GPUCOMP=${lib.getExe gpucomp}
     export M2V_GFXPROBE=''${M2V_GFXPROBE-${lib.getExe gfxprobe}}
     export LD_LIBRARY_PATH=/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
@@ -212,7 +215,7 @@ in
     "gate/ref-small" = pkgs.runCommand "gate-ref-small" { nativeBuildInputs = tools; } ''
       set -o pipefail
       export HOME=$TMPDIR
-      M2V_VERIFY=${verify} python3 -I ${src}/tools/gate/gate_small.py --enc ${enc} --device ref --golden --work $TMPDIR/work | tee log.txt
+      M2V_VERIFY=${verify} M2V_DECODE=${decode} python3 -I ${src}/tools/gate/gate_small.py --enc ${enc} --device ref --golden --work $TMPDIR/work | tee log.txt
       mkdir -p $out
       cp log.txt $out/
     '';
