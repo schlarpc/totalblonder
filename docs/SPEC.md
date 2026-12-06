@@ -6161,11 +6161,11 @@ other way, from the carrier's plan, would have to be kept in step with each PMT 
 access unit where the mux makes it, and would trust the plan where the wire is what the
 viewer must decode.
 
-Kept: the PAT (rewritten, below), the PMT PID, the PCR PID, the elementary streams and the
-PSIP base PID 0x1FFB (the MGT, the CVCT, the STT and the RRT, A/65 §6.1, which cost nothing to
-keep and give the player the channel's names and the time). Left out: the other programs'
-PMTs and streams, the null packets, and the EIT and ETT PIDs (finding them needs the MGT; the
-player has `/api/channels`). Each kept PID's packets begin at a packet that starts a section
+Kept: the PAT (rewritten, below), the PMT PID, the PCR PID, the elementary streams, and PSIP
+made from the carrier's (below): the MGT, the VCT, the STT and the RRT on 0x1FFB, and EIT-0
+to EIT-3 of the viewed channel, which give a player the channel's name, the time and 12 hours
+of its guide. Left out: the other programs' PMTs and streams, the null packets, the other
+channels' EITs, EIT-4 and later, and the ETTs. Each kept PID's packets begin at a packet that starts a section
 or a PES packet (`payload_unit_start_indicator`), and nothing of a PID goes before that
 packet: a packet with no payload (a PCR alone) waits for its PID's first unit. Such a packet
 carries the continuity counter of the last payload packet of its PID (the counter does not move
@@ -6214,8 +6214,59 @@ packets taken out (25 TSTD-TB-OVERFLOW on the audio PID, MB, EB and B findings),
 it with them replaced by null packets, every kept byte at its place; the server's own viewer
 stream of the same program at the same time fails the same rules in the same numbers, and is
 99.96 % the carrier's packets in order. Run on viewer streams, `--partial` finds no fault of
-timing and two of content, both the tap's: the continuity error at the start (fixed, above)
-and one open below.
+timing and two of content, both the tap's and both fixed (above): the continuity error at
+the start, and PSIP that described the carrier.
+
+**The PSIP is made for the viewer** (2026-12-06; before, 0x1FFB went byte for byte, and
+its VCT named the carrier's other programs as channels of the viewer's stream, and its MGT the
+carrier's EIT PIDs, none of whose packets the viewer got). A/65 asks of a transport stream's
+PSIP that it describe that stream: the VCT "at a minimum" the programs embedded in it
+(§1.1.1, §1.1.2), a channel "not currently present in the Transport Stream" with
+program_number 0 (§6.3.1), the MGT the PSIP tables included in it (§1.1.2, §6.2). The tap
+(`tb_output::tap::Psip`):
+
+- **VCT** (current; TVCT or CVCT): cut to the viewed program's channel (its program_number
+  and the stream's channel_TSID), one section, with ETM_location 00 since no ETT goes to the
+  viewer (A/65 Table 6.6). Dropping the other channels, rather than keeping them with
+  program_number 0, is what §1.1.2's minimum asks; channels marked inactive would still be
+  offered by a receiver as channels that do not play. Next VCTs are not sent.
+- **EIT-0 to EIT-3**: the viewed channel's instances (its source_id) alone, on their PIDs,
+  each event's ETM_location 00 (Table 6.12). The first four EITs are A/65's minimum for a
+  terrestrial stream (§5.1, Requirement 4); on cable none is required (§1.1.2), but an MGT on
+  cable lists 2 tables or more (§6.2), and a VCT alone is 1. EIT-4 and later, and every ETT,
+  are left out: the guide's 12 hours are what a player shows first, and the ETTs would need
+  their ETMs found per event.
+- **MGT**: the carrier's entries on 0x1FFB (the current VCT, RRTs) and EIT-0 to EIT-3, each
+  with number_bytes of what the viewer gets; the rest left out. It goes only once the viewer
+  has the VCT and every section of each EIT it lists, at the versions it lists; until then the
+  carrier's MGT is held, not sent (at a join, up to an EIT-3 cycle). An EIT goes only on a PID
+  that an MGT the viewer was sent names, so nothing in the viewer's stream is unreferenced.
+- **STT, RRT**, and any other section on 0x1FFB: as they are.
+- **Versions**: each made table takes its source's version_number, so it takes a new one when
+  its source does and not otherwise (A/65 §6.2, §6.3.1, §6.5: content changes with a new
+  version). A change to another channel gives the viewer the same VCT under a new version:
+  legal, a needless reload. The MGT's sizes change only with the versions of the tables they
+  measure, which the carrier's MGT lists anew under a new version of its own, and the held MGT
+  keeps one version to one content. The CRCs are made anew.
+- **Packets**: each section from the start of a packet of the tap's own (pointer_field 0, so
+  the MGT starts a packet as A/65 §6.2 asks), stuffed with 0xFF, with the tap's continuity
+  counters on 0x1FFB and on each EIT PID.
+- **Cost on the mux thread**: buffers made with the viewer (on its thread); per packet of
+  0x1FFB and EIT-0 to EIT-3 (a few dozen a second), a copy into a section; per VCT, MGT or EIT
+  section of the viewed channel, one table made (one CRC over at most 4 KiB). Measured on
+  bagel (`tests/tap_cost.rs`, 22 s of a two-program carrier, release build): 28.3 ns per
+  carrier packet with one viewer and 36.7 with two, against 28.0 and 37.6 before: no change
+  that a measurement shows. No allocation (`tests/tap_alloc.rs`, now with an MGT, a CVCT and
+  EITs in its carrier).
+- **Measured** on bagel, 2026-12-06, the live server with two programs (1080i and 480i from
+  one file input): eight viewers joined at random moments, 20 s each, alternating programs,
+  all pass `tb-ts-verify --partial --fail-on S4 --psip-pid-timeout 10` with no finding; each
+  stream's MGT lists its CVCT and EIT-0 to EIT-3 (number_bytes 65 and 50 each), its CVCT the
+  one channel. In headless Chromium the player played both programs, 20 s each, four times,
+  with no continuity error, transport error, concealed macroblock or syntax error; its first
+  frame came 1.27 to 2.00 s after the start (mean 1.62 s), against 1.36 to 1.81 s (1.54 s)
+  with the tap before this change, a difference within the spread of where in the GOP a
+  join lands.
 
 **The listener.** HTTP/1.1 on `[tuner] bind`, a thread of its own (not the control API's),
 and a thread per connection. No authentication: the bind address is the access control, as
@@ -6311,15 +6362,8 @@ takes off a program; a stream of a program not yet on the wire waits (10 s at mo
 PAT entry. The server counts the tuner's threads (`max_viewers` + 33) in the tasks a plan
 needs (`check::tasks_needed`, §13.5.4), which it compares with the unit's `TasksMax`.
 
-A finding against the tap, open (2026-12-06, from `tb-ts-verify --partial` on viewer
-streams; pinned by an ignored test in `tap::tests`, which the fix turns on):
-
-- **The PSIP describes the carrier.** 0x1FFB goes out byte for byte, so the viewer's VCT
-  names the carrier's other programs as channels of this transport stream, while its PAT
-  lists one program; A/65 §6.3.1 asks program_number 0 for a channel not present in the
-  transport stream (VCT-PROGRAM on both programs of a two-program plant). Its MGT likewise
-  lists the carrier's EIT and ETT PIDs, which the viewer's stream does not carry (A/65
-  §6.2); no rule of `--partial` sees that yet. `the_vct_names_only_the_programs_the_stream_carries`.
+A program whose PCR PID carries PCRs alone and no unit (the 1.5 s start preamble, §5.6)
+gives a viewer no PCR until its first unit (above).
 
 ### 13.7 The operator's view: the plant live, alarms, events **[built 2026-12-06]**
 

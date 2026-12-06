@@ -1,6 +1,6 @@
 //! The virtual tuner's tap on the mux thread (SPEC §13.6) allocates nothing per packet: once
-//! its viewers have joined, `Port::feed` over a carrier's packets (PAT, PMTs, streams, PSIP,
-//! nulls; rings full and not) makes no allocation, and neither does `Port::poll` while nobody
+//! its viewers have joined, `Port::feed` over a carrier's packets (PAT, PMTs, streams, PSIP
+//! that it rewrites: MGT, CVCT, EIT; nulls; rings full and not) makes no allocation, and neither does `Port::poll` while nobody
 //! joins. A counting global allocator counts the allocations made on this thread.
 #![allow(
     unsafe_code,
@@ -87,6 +87,16 @@ fn psi(pid: u16, table_id: u8, ext: u16, body: &[u8]) -> [u8; 188] {
     p
 }
 
+/// A CVCT channel (A/65 Table 6.8) of `program`, source_id `program`, no descriptor.
+fn channel(program: u8) -> Vec<u8> {
+    let mut c = vec![0, b'T', 0, b'V', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    c.extend_from_slice(&[
+        0xF0, 0x50, program, 0x05, 0, 0, 0, 0, 0x00, 0x01, 0, program,
+    ]);
+    c.extend_from_slice(&[0x0D, 0xC2, 0, program, 0xFC, 0x00]);
+    c
+}
+
 fn es(pid: u16, pusi: bool) -> [u8; 188] {
     let mut p = [0xAA; 188];
     p[..4].copy_from_slice(&[
@@ -115,6 +125,25 @@ fn the_tap_allocates_nothing_per_packet() {
         2,
         &[0xE0, 0x41, 0xF0, 0, 0x02, 0xE0, 0x41, 0xF0, 0],
     );
+    let mut vct = vec![0, 2];
+    vct.extend(channel(1));
+    vct.extend(channel(2));
+    vct.extend_from_slice(&[0xFC, 0x00]);
+    let vct = psi(0x1FFB, 0xC9, 0x0001, &vct);
+    let eit = [0, 0]; // protocol_version, no event
+    let eit1 = psi(0x1D00, 0xCB, 1, &eit);
+    let eit2 = psi(0x1D00, 0xCB, 2, &eit);
+    let mgt = psi(
+        0x1FFB,
+        0xC7,
+        0,
+        &[
+            0, 0, 2, // tables_defined
+            0x00, 0x02, 0xFF, 0xFB, 0xE0, 0, 0, 0, 60, 0xF0, 0, // the CVCT
+            0x01, 0x00, 0xFD, 0x00, 0xE0, 0, 0, 0, 30, 0xF0, 0, // EIT-0
+            0xF0, 0,
+        ],
+    );
     let carrier = [
         pat,
         pmt1,
@@ -123,7 +152,10 @@ fn the_tap_allocates_nothing_per_packet() {
         es(0x31, false),
         es(0x34, true),
         es(0x41, true),
-        es(0x1FFB, true),
+        mgt,
+        vct,
+        eit1,
+        eit2,
         es(0x1FFF, false),
     ];
     let (j, mut port) = port(4);
@@ -145,5 +177,15 @@ fn the_tap_allocates_nothing_per_packet() {
     assert_eq!(n, 0, "allocations on the mux thread");
     // viewer 1 read some; viewer 2 never did and dropped
     assert!(c1.pop(&mut out, 1024) > 0);
+    // (and the PSIP was made: an MGT and EIT-0 of viewer 1's channel among what it read)
+    let pids: Vec<u16> = out
+        .chunks(188)
+        .map(|q| u16::from_be_bytes([q[1] & 0x1F, q[2]]))
+        .collect();
+    assert!(pids.contains(&0x1D00), "{pids:?}");
+    assert!(
+        out.chunks(188)
+            .any(|q| u16::from_be_bytes([q[1] & 0x1F, q[2]]) == 0x1FFB && q[5] == 0xC7)
+    );
     assert!(c2.dropped() > 0);
 }

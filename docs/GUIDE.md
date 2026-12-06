@@ -1361,8 +1361,9 @@ channel: there is no password.
 | `/api/channels` | JSON: each program on the air with its carrier, `program` number, `channel` (`20-1`), `name` and `url` |
 | `/stream/<carrier>/<program>` | The program as an MPEG transport stream. VLC and ffplay play it too: `vlc http://<server>:8092/stream/1/1` |
 
-The stream is the program's packets exactly as they go out on the cable (its PMT, video,
-audio and PSIP), with a PAT that lists this program alone. A viewer whose network is too
+The stream is the program's packets exactly as they go out on the cable (its PMT, video and
+audio), with a PAT that lists this program alone and PSIP that describes this channel alone
+(its name, the time, and 12 hours of its guide). A viewer whose network is too
 slow loses packets (a glitch in the picture), and never slows the cable or the other
 viewers. `ring_packets` (8192, about half a second) is how far a viewer may fall behind
 before it loses packets. A change of `[tuner]` needs a restart. The metrics are

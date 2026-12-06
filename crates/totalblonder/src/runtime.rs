@@ -3935,11 +3935,12 @@ mod tests {
             p.number.get()
         )
         .unwrap();
-        // read for a second and a half of the carrier, then stop it
+        // read for four seconds of the carrier (its start preamble of tables and PCR is 1.5 s,
+        // SPEC §5.6; the streams come after it), then stop it
         let mut raw = Vec::new();
         let t = Instant::now();
         let mut b = [0u8; 65536];
-        while t.elapsed() < Duration::from_millis(1500) {
+        while t.elapsed() < Duration::from_millis(4000) {
             match s.read(&mut b) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => raw.extend_from_slice(&b[..n]),
@@ -3990,8 +3991,34 @@ mod tests {
             p.video.pid.pid().get(),
         ];
         own.extend(p.audio.iter().map(|a| a.pid.pid().get()));
-        let others: Vec<u16> = pids.iter().copied().filter(|q| !own.contains(q)).collect();
+        // (and the EIT PIDs, 0x1D00 + the window: the viewed channel's EIT-0 to EIT-3)
+        let others: Vec<u16> = pids
+            .iter()
+            .copied()
+            .filter(|q| !own.contains(q) && !(0x1D00..0x1D80).contains(q))
+            .collect();
         assert!(others.is_empty(), "not its PIDs: {others:?}");
+        // As a partial transport stream (tb-ts-verify --partial): nothing at S1 to S3. Its
+        // PSIP describes it alone (A/65 §6.3.1, §6.2), its counters hold from the first packet
+        // (H.222.0 §2.4.3.3), its PAT lists the program present.
+        let report = tb_ts_verify::check(
+            &body,
+            &tb_ts_verify::Options {
+                partial: true,
+                ..tb_ts_verify::Options::default()
+            },
+        );
+        // (this carrier has no input: its program's PIDs carry PCRs alone and no unit, which
+        // the tap holds until a unit, H.222.0 §2.4.3.3; so the program has nothing in the
+        // viewer's stream but its PMT, which the partial check says)
+        let serious: Vec<&str> = report
+            .counts
+            .keys()
+            .filter(|r| r.info().severity <= tb_ts_verify::Severity::S3)
+            .map(|r| r.info().id)
+            .filter(|id| !matches!(*id, "PARTIAL-PAT-PROGRAM" | "PCR-MISSING"))
+            .collect();
+        assert!(serious.is_empty(), "{serious:?}\n{}", report.details());
         let labels = [
             ("carrier", plan.id.get().to_string()),
             ("program", n.to_string()),
