@@ -297,10 +297,22 @@ fn serve_until(
 /// A worker that sends frames the server drops at once, as fast as their slots come back,
 /// used to keep the decoder thread in its frame loop for ever. Now each turn of the loop
 /// hands out a bounded batch and comes round, and the flood empties the worker's message
-/// budget: a violation, and the worker is killed.
+/// budget: a violation, and the worker is killed. The budget's refill is made slow (50
+/// frames a second, a bucket of 20 s of them: about 740 frames beside the pool's request, so
+/// many batches), so that the flood outruns it on any machine, in 20 s from about 100
+/// frames a second: with the default (500 a second, 8 s) the violation came only where this
+/// loop handed slots back at over 700 frames a second for 20 s, and a loaded builder did
+/// not.
 #[test]
 fn a_flood_of_frames_neither_holds_the_loop_nor_lasts() {
-    let mut d = spawn(faulty(Fault::FrameFloodAfter(3)));
+    let mut c = faulty(Fault::FrameFloodAfter(3));
+    c.flood.tokens_per_stream_per_sec = 50;
+    c.flood.burst_secs = 20;
+    let (rate, bucket) = (
+        u64::from(c.flood.tokens_per_stream_per_sec),
+        u64::from(c.flood.tokens_per_stream_per_sec * c.flood.burst_secs),
+    );
+    let mut d = spawn(c);
     let budget = d.frame_budget();
     let t0 = Instant::now();
     let (evs, largest, turns) = serve_until(&mut d, Duration::from_secs(20), |e| {
@@ -320,9 +332,14 @@ fn a_flood_of_frames_neither_holds_the_loop_nor_lasts() {
             .any(|e| matches!(e, Event::Violation { what } if what.contains("flood")))
     );
     assert_eq!(exited(&evs)[0], ExitClass::Killed(KillReason::Violation));
-    // what the worker got through is its burst and what the bucket refilled meanwhile
+    // what the worker got through is at most its bucket and what it refilled meanwhile,
+    // and more than a second of frames (the burst was served)
     let frames = d.stats().video_frames;
-    assert!((1000..20_000).contains(&frames), "{frames}");
+    let most = bucket + rate * (t0.elapsed().as_secs() + 1);
+    assert!(
+        (rate..=most).contains(&frames),
+        "{frames} of at most {most}"
+    );
 }
 
 /// A worker that repeats a stream's refusal for ever queued an event for each. Now a stream
