@@ -1234,8 +1234,8 @@ Watch these:
 | `device_table_patch_runs_total{result}` | Checks, by result: `in_place`, `written`, `refused` (a guard did not hold), `failed` |
 | `device_table_patch_trouble{reason}` | 1 for the reason that stands now: `firmware`, `binary`, `address_map`, `context`, `site_word`, `login`, `link`, `process`, `not_effective` and others |
 | `device_seconds_since_table_reset` | How long the table can have gone without being cleared: since the box's boot, or since the last good check. With the patch in place it stays under the check interval |
-| Alarm `TablePatchTrouble` | The patch is not known to be in place and working, with the reason. A guard that does not hold raises it at once; a box that does not answer, from the second failed check |
-| Alarm `ProgramTableUncleared` | `device_seconds_since_table_reset` is past `alarm_after_h`. With `TablePatchTrouble` it means: the table is growing and the server cannot stop it. Find the reason. A reboot of the box starts the table anew, and takes every carrier off the air while the box boots |
+| Alarm `TablePatchTrouble` (in the web UI: "Modulator program-table patch not working") | The patch is not known to be in place and working, with the reason. A guard that does not hold raises it at once; a box that does not answer, from the second failed check |
+| Alarm `ProgramTableUncleared` (in the web UI: "Modulator program table not cleared") | `device_seconds_since_table_reset` is past `alarm_after_h`. With `TablePatchTrouble` it means: the table is growing and the server cannot stop it. Find the reason. A reboot of the box starts the table anew, and takes every carrier off the air while the box boots |
 
 `totalblonder --check --device` says whether the patch is in place and whether the server
 would write it. It only looks.

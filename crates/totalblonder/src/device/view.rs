@@ -160,6 +160,115 @@ pub fn halt_text(h: &Json) -> String {
     t
 }
 
+/// A value as the operator reads it: an empty one is "nothing".
+fn or_nothing(v: &str) -> &str {
+    if v.is_empty() { "nothing" } else { v }
+}
+
+/// A supervisor's alarm as the operator sees it: its key in `/api/alarms`, its severity, and
+/// a title and detail in words (no name of the code: SPEC §13.7). Every [`AlarmKey`] is
+/// named here, so a new one does not build until it has words. `halted`: the halt as
+/// `/api/state` shows it, for [`AlarmKey::WritesHalted`].
+fn alarm_words(
+    k: AlarmKey,
+    base: &str,
+    halted: Option<&Json>,
+) -> (String, Severity, String, String) {
+    let slot = |s: Slot| s.get();
+    match k {
+        AlarmKey::Drift => (
+            "modulator:drift".into(),
+            Severity::Minor,
+            "Modulator drift".into(),
+            "the box differs from the plan".into(),
+        ),
+        AlarmKey::Unreachable => (
+            "modulator:unreachable".into(),
+            Severity::Major,
+            "Modulator unreachable".into(),
+            format!("its status page at {base} cannot be read"),
+        ),
+        AlarmKey::ModuleNotLocked(md) => (
+            format!("modulator:rf{}", md.index() + 1),
+            Severity::Major,
+            format!("RF module {} not locked", md.index() + 1),
+            "the box's status page does not say Locked".into(),
+        ),
+        AlarmKey::InputAbsent(s) => (
+            format!("modulator:input{}", slot(s)),
+            Severity::Major,
+            format!("Modulator sees no input on slot {}", slot(s)),
+            "the status page shows the slot's input absent".into(),
+        ),
+        AlarmKey::WritesHalted => (
+            "modulator:halted".into(),
+            Severity::Major,
+            "Modulator writes halted".into(),
+            format!(
+                "{}; nothing is written to the box until someone resumes the writes",
+                halted.map_or_else(|| "a write did not go through".to_owned(), halt_text)
+            ),
+        ),
+        AlarmKey::NotMpts => (
+            "modulator:not_mpts".into(),
+            Severity::Minor,
+            "Modulator not in MPTS mode".into(),
+            "the box's pages do not say MPTS; nothing is written to it until they do".into(),
+        ),
+        AlarmKey::ProgramTableUncleared => (
+            "modulator:program_table".into(),
+            Severity::Minor,
+            "Modulator program table not cleared".into(),
+            "the box's program table has not been known to be cleared for longer than the \
+             limit; it grows until it runs out of memory, and a reboot of the box clears it"
+                .into(),
+        ),
+        AlarmKey::TablePatchTrouble => (
+            "modulator:table_patch".into(),
+            Severity::Minor,
+            "Modulator program-table patch not working".into(),
+            "the patch that keeps the box's program table cleared is not known to be in \
+             place and working; the server's log says why"
+                .into(),
+        ),
+        AlarmKey::ProgramsMismatch(s) => (
+            format!("modulator:programs{}", slot(s)),
+            Severity::Minor,
+            format!("Modulator slot {}: programs differ", slot(s)),
+            format!(
+                "the box's Stream Info shows programs or streams in slot {} that this server \
+                 does not send there",
+                slot(s)
+            ),
+        ),
+        AlarmKey::Oversubscribed(s) => (
+            format!("modulator:oversubscribed{}", slot(s)),
+            Severity::Minor,
+            format!("Modulator slot {}: input oversubscribed", slot(s)),
+            format!(
+                "the box's Diagnostics page reports the input of slot {} as oversubscribed",
+                slot(s)
+            ),
+        ),
+        AlarmKey::NotManualMode => (
+            "modulator:not_manual".into(),
+            Severity::Minor,
+            "Modulator not in Manual mode".into(),
+            "the box's admin page does not show Manual configuration mode; nothing is \
+             written to it until it does"
+                .into(),
+        ),
+        AlarmKey::NoLoginLeft => (
+            "modulator:no_login".into(),
+            Severity::Minor,
+            "No login left on the modulator".into(),
+            "the box admits no more sessions for this account; nothing is read until one is \
+             free"
+                .into(),
+        ),
+    }
+}
+
 /// The slot's drift items' prefix in `Mismatch::what` (`slot 3 url`).
 fn slot_prefix(s: Slot) -> String {
     format!("slot {} ", s.get())
@@ -277,7 +386,10 @@ pub fn snapshot(
             "form": match k { WriteKind::StreamTable => "stream_table", WriteKind::RfPlan => "rf_plan" },
             "what": d.what, "expected": d.expected, "observed": d.observed,
         })).collect::<Vec<_>>(),
-        "alarms": active.iter().map(|k| format!("{k:?}")).collect::<Vec<_>>(),
+        "alarms": active
+            .iter()
+            .map(|k| alarm_words(*k, base, writes.halted.as_ref()).0)
+            .collect::<Vec<_>>(),
         "level_dbmv": desired.rf.level().get(),
         "temperature_tenths_f": m.temperature_tenths_f,
         "uptime_s": m.uptime_seconds,
@@ -314,54 +426,20 @@ pub fn snapshot(
             Severity::Minor,
             "Modulator drift".into(),
             format!(
-                "{} item{}: {}: box has {:?}, the plan says {:?}; {next}",
+                "{} item{}: {}: the box has {}, the plan says {}; {next}",
                 drift.len(),
                 if drift.len() == 1 { "" } else { "s" },
                 drift[0].1.what,
-                drift[0].1.observed,
-                drift[0].1.expected
+                or_nothing(&drift[0].1.observed),
+                or_nothing(&drift[0].1.expected)
             ),
         );
     }
     for k in &active {
-        match k {
-            AlarmKey::Drift => {}
-            AlarmKey::Unreachable => c(
-                "modulator:unreachable".into(),
-                Severity::Major,
-                "Modulator unreachable".into(),
-                format!("its status page at {base} cannot be read"),
-            ),
-            AlarmKey::ModuleNotLocked(md) => c(
-                format!("modulator:rf{}", md.index() + 1),
-                Severity::Major,
-                format!("RF module {} not locked", md.index() + 1),
-                "the box's status page does not say Locked".into(),
-            ),
-            AlarmKey::InputAbsent(s) => c(
-                format!("modulator:input{}", s.get()),
-                Severity::Major,
-                format!("Modulator sees no input on slot {}", s.get()),
-                "the status page shows the slot's input absent".into(),
-            ),
-            AlarmKey::WritesHalted => c(
-                "modulator:halted".into(),
-                Severity::Major,
-                "Modulator writes halted".into(),
-                format!(
-                    "{}; nothing is written to the box until someone resumes the writes",
-                    writes
-                        .halted
-                        .as_ref()
-                        .map_or_else(|| "a write did not go through".to_owned(), halt_text)
-                ),
-            ),
-            other => c(
-                format!("modulator:{other:?}").to_lowercase(),
-                Severity::Minor,
-                format!("Modulator: {other:?}"),
-                "raised by the modulator's supervisor".into(),
-            ),
+        // (the drift's condition is made above, from the drift itself)
+        if *k != AlarmKey::Drift {
+            let (key, severity, title, detail) = alarm_words(*k, base, writes.halted.as_ref());
+            c(key, severity, title, detail);
         }
     }
     Snapshot { doc, conditions }
@@ -515,6 +593,41 @@ mod tests {
         );
         assert!(snap.doc["halted"].is_null());
         assert!(!snap.conditions.iter().any(|c| c.key == "modulator:halted"));
+    }
+
+    /// Every alarm of the supervisor has a title and detail in words: no enum's name (the
+    /// UI's rule, SPEC §13.7), and a key of lower case, distinct for each alarm.
+    #[test]
+    fn every_alarm_is_in_words() {
+        let s = Slot::new(3).unwrap();
+        let keys = [
+            AlarmKey::Unreachable,
+            AlarmKey::NotMpts,
+            AlarmKey::Drift,
+            AlarmKey::WritesHalted,
+            AlarmKey::ModuleNotLocked(RfModule::all()[1]),
+            AlarmKey::ProgramTableUncleared,
+            AlarmKey::TablePatchTrouble,
+            AlarmKey::ProgramsMismatch(s),
+            AlarmKey::Oversubscribed(s),
+            AlarmKey::InputAbsent(s),
+            AlarmKey::NotManualMode,
+            AlarmKey::NoLoginLeft,
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for k in keys {
+            let (key, _, title, detail) = alarm_words(k, "http://box", None);
+            let debug = format!("{k:?}");
+            let name = debug.split('(').next().unwrap();
+            for text in [&title, &detail] {
+                assert!(!text.contains(name), "{k:?}: {text}");
+                assert!(!text.contains("::") && !text.contains('{'), "{k:?}: {text}");
+            }
+            assert!(key.starts_with("modulator:"), "{key}");
+            assert_eq!(key, key.to_lowercase());
+            assert!(!key.contains(['(', ' ']), "{key}");
+            assert!(seen.insert(key.clone()), "{key} twice");
+        }
     }
 
     /// A write's line says what was written and how it went.

@@ -6609,9 +6609,13 @@ Its conditions (§13.7): `modulator:paused` (minor) while paused; `modulator:dri
 while any drift stands, its detail what happens to it next; `modulator:unreachable`,
 `modulator:rf{n}` (a module not locked), `modulator:input{slot}` (no input seen on a slot the
 plan feeds) and `modulator:halted` (writes halted, its detail the halt in words,
-`device::view::halt_text`, as `/healthz` says it), all major; any other alarm the supervisor
-keeps, minor, with a title and detail in words (§13.7's rule: no name of the code in
-operator copy). Each write to the box (`Action::WriteLogged`) and each pause
+`device::view::halt_text`, as `/healthz` says it), all major; the supervisor's other alarms
+minor: `modulator:not_mpts`, `modulator:not_manual`, `modulator:program_table` (the program
+table not known cleared, §9.4), `modulator:table_patch`, `modulator:programs{slot}` (Stream
+Info differs), `modulator:oversubscribed{slot}`, `modulator:no_login`. Each has a title and
+detail in words (`device::view::alarm_words`, which names every `AlarmKey`, so a new one does
+not build without words; before 2026-12-06 these were titled by the enum's name, "Modulator:
+ProgramTableUncleared"); `/api/modulator`'s `alarms` lists the same keys. Each write to the box (`Action::WriteLogged`) and each pause
 or resume, and a resume of halted writes, is an event (`modulator write statusedit.cgi
 (stream table): written and read back (slot 3 url = …)`).
 
