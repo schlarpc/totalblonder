@@ -1563,7 +1563,12 @@ mod tests {
         host: PathBuf,
         file: PathBuf,
         seed: PathBuf,
+        /// (one test server at a time: the reload's host checks bind the lineup's input
+        /// port, 127.0.0.1:1935, which two of them would take from each other)
+        _one: std::sync::MutexGuard<'static, ()>,
     }
+
+    static ONE: Mutex<()> = Mutex::new(());
 
     /// How a test's server is made.
     struct Opts {
@@ -1596,6 +1601,7 @@ mod tests {
     }
 
     fn server_with(o: Opts) -> Server {
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let host = dir.path().join("config.toml");
         let file = dir.path().join("lineup.toml");
@@ -1712,6 +1718,7 @@ mod tests {
             host,
             file,
             seed,
+            _one: one,
         }
     }
 
