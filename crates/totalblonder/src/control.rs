@@ -921,15 +921,17 @@ fn read_request(s: &mut impl Read) -> Result<HttpRequest, HttpAnswer> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     let head_end = loop {
-        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i + 4;
-        }
-        if buf.len() > HEAD_LIMIT {
+        // (a head over the limit is refused also when it came whole in the reads so far)
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
+        if end.unwrap_or(buf.len()) > HEAD_LIMIT {
             return Err(json_error(
                 "431 Request Header Fields Too Large",
                 "too_large",
                 "the request's head is over 8 KiB",
             ));
+        }
+        if let Some(e) = end {
+            break e;
         }
         match s.read(&mut chunk) {
             Ok(0) | Err(_) => break buf.len(),
@@ -1278,6 +1280,21 @@ fn respond(mut s: TcpStream, reg: &Registry) {
     let _ = s.write_all(head.as_bytes());
     if !head_only {
         let _ = s.write_all(a.body.as_bytes());
+    }
+    // (a request refused before its body was read, 413 or 431: what the client still sends
+    // is read and dropped, a little and for a moment, so that closing does not reset the
+    // connection before the client has read the answer)
+    if a.status.starts_with("413") || a.status.starts_with("431") {
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut sink = [0u8; 16 * 1024];
+        let mut left = 4 * BODY_LIMIT;
+        while left > 0 {
+            match s.read(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => left = left.saturating_sub(k),
+            }
+        }
     }
 }
 
@@ -1650,6 +1667,36 @@ mod tests {
                 crate::openapi_check::check_answer("GET", route, st, ctype, body);
             }
         }
+    }
+
+    /// A head over 8 KiB is 431 however it arrives, and a body over 1 MiB is 413 that the
+    /// client reads (the server drops the rest of the body rather than reset the connection).
+    /// The UI reviewer's validator, 2026-12-06: a 9 KB head that came whole was answered 200,
+    /// and the 413 was a connection reset.
+    #[test]
+    fn a_request_too_large_is_answered() {
+        let reg = Arc::new(Registry::default());
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten().take(2) {
+                respond(s, &reg);
+            }
+        });
+        let mut s = TcpStream::connect(addr).unwrap();
+        let head = format!("GET /healthz HTTP/1.1\r\nX: {}\r\n\r\n", "y".repeat(9000));
+        s.write_all(head.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 431"), "{out}");
+        let mut s = TcpStream::connect(addr).unwrap();
+        let n = BODY_LIMIT + 10;
+        s.write_all(format!("PUT /api/lineup HTTP/1.1\r\nContent-Length: {n}\r\n\r\n").as_bytes())
+            .unwrap();
+        let _ = s.write_all(&vec![b'x'; n]);
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 413"), "{out}");
     }
 
     /// A page with nothing to serve yet is 503.
