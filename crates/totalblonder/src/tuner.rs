@@ -15,6 +15,12 @@
 //!     the directory only (no listing, no `..`, no percent-encoding, no symbolic link out),
 //!     with their content types.
 //!
+//!   The routes are this listener's, not the control API's (not in `control::ROUTES` nor in
+//!   its OpenAPI document), but answer as it does where that applies: an error is the API's
+//!   JSON form `{"error": {"code", "message"}}` with its codes; HEAD is a GET's head; a
+//!   query on `/api/channels` or a stream is refused (400 `bad_query`), never ignored (a
+//!   player file takes any: the page reads its own); a head over 8 KiB is 431.
+//!
 //!   Every response has `Cross-Origin-Opener-Policy: same-origin`,
 //!   `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy:
 //!   same-origin` (the player's WASM decoder needs a cross-origin isolated page for its shared
@@ -285,7 +291,7 @@ pub fn serve(
                     t.conns.fetch_sub(1, Ordering::AcqRel);
                     // (never waits: what the socket does not take is lost)
                     let _ = s.set_nonblocking(true);
-                    answer(&mut s, text("503 Service Unavailable", "busy"));
+                    answer(&mut s, busy("too many connections"), false);
                     continue;
                 }
                 let c = Conn(t.clone());
@@ -313,12 +319,19 @@ impl Drop for Conn {
 /// A response's status, content type and body.
 type Answer = (&'static str, &'static str, Vec<u8>);
 
-fn text(status: &'static str, body: &str) -> Answer {
-    (
-        status,
-        "text/plain; charset=utf-8",
-        format!("{body}\n").into_bytes(),
-    )
+/// An error in the control API's JSON form, `{"error": {"code", "message"}}`, with its codes
+/// (SPEC §13.5.6).
+fn error(status: &'static str, code: &str, message: &str) -> Answer {
+    let body = serde_json::json!({ "error": { "code": code, "message": message } });
+    (status, "application/json", body.to_string().into_bytes())
+}
+
+fn busy(why: &str) -> Answer {
+    error("503 Service Unavailable", "busy", why)
+}
+
+fn not_found(why: &str) -> Answer {
+    error("404 Not Found", "not_found", why)
 }
 
 /// The headers every response has.
@@ -326,57 +339,119 @@ const ISOLATION: &str = "Cross-Origin-Opener-Policy: same-origin\r\n\
                          Cross-Origin-Embedder-Policy: require-corp\r\n\
                          Cross-Origin-Resource-Policy: same-origin\r\n";
 
-fn answer(s: &mut TcpStream, (status, ctype, body): Answer) {
+/// Sends `answer`; its body only when `head_only` is false (a HEAD: the head a GET has).
+fn answer(s: &mut TcpStream, (status, ctype, body): Answer, head_only: bool) {
+    // (405 says what the path takes, RFC 9110 §15.5.6)
+    let allow = if status.starts_with("405") {
+        "Allow: GET, HEAD\r\n"
+    } else {
+        ""
+    };
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{ISOLATION}\
-         Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{allow}\
+         {ISOLATION}Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let _ = s
-        .write_all(head.as_bytes())
-        .and_then(|()| s.write_all(&body));
+    let _ = s.write_all(head.as_bytes()).and_then(|()| {
+        if head_only {
+            Ok(())
+        } else {
+            s.write_all(&body)
+        }
+    });
+}
+
+/// Why a request's head was not read.
+enum BadHead {
+    /// No end of the head in its first 8 KiB (431).
+    TooLarge,
+    /// Not an HTTP/1 request line (400).
+    Malformed,
 }
 
 /// Reads a request's head (at most 8 KiB): its method and target.
-fn request(s: &mut TcpStream) -> Option<(String, String)> {
+fn request(s: &mut TcpStream) -> Result<(String, String), BadHead> {
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = [0u8; 8192];
     let mut n = 0;
+    let mut whole = false;
     while n < buf.len() {
         match s.read(&mut buf[n..]) {
             Ok(0) | Err(_) => break,
             Ok(k) => {
                 n += k;
                 if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    whole = true;
                     break;
                 }
             }
         }
     }
-    let head = std::str::from_utf8(&buf[..n]).ok()?;
-    let mut parts = head.lines().next()?.split_whitespace();
-    let (method, target) = (parts.next()?, parts.next()?);
-    parts
-        .next()
-        .is_some_and(|v| v.starts_with("HTTP/1."))
-        .then(|| (method.to_owned(), target.to_owned()))
+    if !whole && n == buf.len() {
+        return Err(BadHead::TooLarge);
+    }
+    let line = std::str::from_utf8(&buf[..n])
+        .ok()
+        .and_then(|h| h.lines().next())
+        .ok_or(BadHead::Malformed)?;
+    let mut parts = line.split_whitespace();
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(method), Some(target), Some(v)) if v.starts_with("HTTP/1.") => {
+            Ok((method.to_owned(), target.to_owned()))
+        }
+        _ => Err(BadHead::Malformed),
+    }
 }
 
 impl Tuner {
     fn connection(&self, mut s: TcpStream) {
         let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
-        let Some((method, target)) = request(&mut s) else {
-            return answer(&mut s, text("400 Bad Request", "bad request"));
+        let (method, target) = match request(&mut s) {
+            Ok(r) => r,
+            Err(BadHead::TooLarge) => {
+                let a = error(
+                    "431 Request Header Fields Too Large",
+                    "too_large",
+                    "the request's head is over 8 KiB",
+                );
+                answer(&mut s, a, false);
+                // (the rest the client sends is read and dropped, a little and briefly, so that
+                // it reads the answer and not a reset, as the control API does)
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = std::io::copy(&mut (&s).take(64 << 10), &mut std::io::sink());
+                return;
+            }
+            Err(BadHead::Malformed) => {
+                let a = error("400 Bad Request", "bad_request", "not an HTTP/1.1 request");
+                return answer(&mut s, a, false);
+            }
         };
-        let path = target.split_once('?').map_or(target.as_str(), |(p, _)| p);
-        if method != "GET" {
-            return answer(&mut s, text("405 Method Not Allowed", "GET only"));
+        let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+        // (HEAD is a GET's head: the same checks and headers, no body)
+        let head_only = method == "HEAD";
+        if method != "GET" && !head_only {
+            let a = error(
+                "405 Method Not Allowed",
+                "method",
+                &format!("{method} {path}: this listener takes GET, HEAD"),
+            );
+            return answer(&mut s, a, false);
+        }
+        let api = path == "/api/channels" || path.starts_with("/stream/");
+        if api && !query.is_empty() {
+            let a = error(
+                "400 Bad Request",
+                "bad_query",
+                &format!("{method} {path} takes no query parameter"),
+            );
+            return answer(&mut s, a, head_only);
         }
         if let Some(rest) = path.strip_prefix("/stream/") {
-            return self.stream(s, rest);
+            return self.stream(s, rest, head_only);
         }
         let Some(_held) = Held::take(&self.others, OTHER_CONNECTIONS) else {
-            return answer(&mut s, text("503 Service Unavailable", "busy"));
+            return answer(&mut s, busy("too many requests at once"), head_only);
         };
         let a = if path == "/api/channels" {
             let body = serde_json::to_vec(&(self.channels)()).unwrap_or_default();
@@ -384,42 +459,47 @@ impl Tuner {
         } else {
             match &self.plan.player_dir {
                 Some(dir) => player_file(dir, path),
-                None => text(
-                    "404 Not Found",
-                    "the player is not installed (set [tuner] player_dir)",
-                ),
+                None => not_found("the player is not installed (set [tuner] player_dir)"),
             }
         };
-        answer(&mut s, a);
+        answer(&mut s, a, head_only);
     }
 
-    /// `GET /stream/<carrier>/<program>`.
-    fn stream(&self, mut s: TcpStream, rest: &str) {
+    /// `GET /stream/<carrier>/<program>` (`head_only`: its HEAD, which takes no viewer).
+    fn stream(&self, mut s: TcpStream, rest: &str, head_only: bool) {
         let parsed = rest
             .split_once('/')
             .and_then(|(c, p)| Some((c.parse::<u8>().ok()?, p.parse::<u16>().ok()?)));
         let Some((carrier, program)) = parsed else {
-            return answer(&mut s, text("404 Not Found", "no such stream"));
+            let a = not_found("no such stream: /stream/<carrier>/<program_number>");
+            return answer(&mut s, a, head_only);
         };
         if !(self.channels)()
             .iter()
             .any(|c| (c.carrier, c.program) == (carrier, program))
         {
-            return answer(&mut s, text("404 Not Found", "no such program on the air"));
+            let a = not_found("no such program on the air (GET /api/channels lists them)");
+            return answer(&mut s, a, head_only);
+        }
+        if head_only {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nTransfer-Encoding: chunked\r\n\
+                 {ISOLATION}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(head.as_bytes());
+            return;
         }
         let Some(held) = Held::take(&self.viewers, usize::from(self.plan.max_viewers)) else {
             self.metrics.refused.inc();
             return answer(
                 &mut s,
-                text(
-                    "503 Service Unavailable",
-                    "too many viewers ([tuner] max_viewers)",
-                ),
+                busy("too many viewers ([tuner] max_viewers)"),
+                false,
             );
         };
         let (v, ring) = Viewer::new(program, self.plan.ring_packets as usize);
         if let Err(why) = self.taps.join(CarrierId::new(carrier), v) {
-            return answer(&mut s, text("503 Service Unavailable", why));
+            return answer(&mut s, busy(why), false);
         }
         self.metrics
             .viewers
@@ -527,16 +607,23 @@ fn content_type(p: &Path) -> &'static str {
 /// file whose real path is under the directory's real path; a path with `..`, `.`, an empty
 /// segment, a backslash, a NUL or a `%` (no percent-decoding) is refused.
 fn player_file(dir: &Path, path: &str) -> Answer {
-    let not_found = || text("404 Not Found", "not found");
+    let not_found = || not_found(&format!("{path}: not found"));
+    let bad = || {
+        error(
+            "400 Bad Request",
+            "bad_request",
+            &format!("{path}: no empty, `.` or `..` segment, `\\`, NUL or `%` in a path"),
+        )
+    };
     let Some(rel) = path.strip_prefix('/') else {
-        return text("400 Bad Request", "bad path");
+        return bad();
     };
     let rel = if rel.is_empty() { "index.html" } else { rel };
     if rel
         .split('/')
         .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains(['\\', '\0', '%']))
     {
-        return text("400 Bad Request", "bad path");
+        return bad();
     }
     let (Ok(root), Ok(file)) = (
         std::fs::canonicalize(dir),
@@ -928,5 +1015,68 @@ mod tests {
         assert_eq!(status, "HTTP/1.1 404 Not Found");
         isolated(&h);
         assert!(String::from_utf8(body(&h, s)).unwrap().contains("player"));
+    }
+
+    /// The listener answers as the control API does where that applies: errors in its JSON
+    /// form with its codes, HEAD as a GET's head, a query refused where nothing takes one,
+    /// 405 with `Allow`, a head over 8 KiB 431.
+    #[test]
+    fn answers_as_the_api_does() {
+        let b = bench(1, None);
+        let raw = |req: &str| {
+            let mut s = TcpStream::connect(b.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let code = |out: &str| -> String {
+            let body = out.split_once("\r\n\r\n").unwrap().1;
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert!(v["error"]["message"].is_string(), "{body}");
+            v["error"]["code"].as_str().unwrap().to_owned()
+        };
+        // errors: the API's shape and codes
+        let out = raw("GET /stream/1/9 HTTP/1.1\r\n\r\n");
+        assert!(out.starts_with("HTTP/1.1 404"), "{out}");
+        assert_eq!(code(&out), "not_found");
+        let out = raw("GET /api/channels?x=1 HTTP/1.1\r\n\r\n");
+        assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+        assert_eq!(code(&out), "bad_query");
+        let out = raw("GET /stream/1/1?from=0 HTTP/1.1\r\n\r\n");
+        assert_eq!(code(&out), "bad_query");
+        let out = raw("DELETE /api/channels HTTP/1.1\r\n\r\n");
+        assert!(out.starts_with("HTTP/1.1 405"), "{out}");
+        assert!(out.contains("\r\nAllow: GET, HEAD\r\n"), "{out}");
+        assert_eq!(code(&out), "method");
+        let out = raw(&format!(
+            "GET / HTTP/1.1\r\nX: {}\r\n\r\n",
+            "a".repeat(9000)
+        ));
+        assert!(out.starts_with("HTTP/1.1 431"), "{out}");
+        assert_eq!(code(&out), "too_large");
+        let out = raw("nonsense\r\n\r\n");
+        assert_eq!(code(&out), "bad_request");
+        // HEAD: GET's head, no body; a stream's takes no viewer
+        let got = raw("GET /api/channels HTTP/1.1\r\n\r\n");
+        let head = raw("HEAD /api/channels HTTP/1.1\r\n\r\n");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(
+            head.as_str(),
+            got.split_once("\r\n\r\n").unwrap().0.to_owned() + "\r\n\r\n"
+        );
+        let head = raw("HEAD /stream/1/1 HTTP/1.1\r\n\r\n");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Type: video/mp2t"), "{head}");
+        assert!(head.ends_with("\r\n\r\n"), "{head}");
+        assert_eq!(series(&b.group, "tuner_refused_total", &[]), Some(0));
+        let (status, _, _) = get(b.addr, "/stream/1/1");
+        assert_eq!(status, "HTTP/1.1 200 OK", "the HEAD held no viewer");
+        let head = raw("HEAD /stream/1/9 HTTP/1.1\r\n\r\n");
+        assert!(
+            head.starts_with("HTTP/1.1 404") && head.ends_with("\r\n\r\n"),
+            "{head}"
+        );
     }
 }

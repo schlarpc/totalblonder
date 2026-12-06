@@ -6144,7 +6144,15 @@ the OpenAPI document (§13.5.6), which describes the control listener alone. It 
 |---|---|
 | `GET /stream/<carrier>/<program_number>` | The program as a chunked `video/mp2t` response, from its PAT on; every chunk is whole 188-byte packets. 404 for a program not on the air; 503 over `max_viewers` (counted in `tuner_refused_total`) or when the carrier's mux thread is not running |
 | `GET /api/channels` | JSON, one element per program of the plan that runs: `{"carrier": <id>, "program": <program_number>, "channel": "<major>-<minor>" or null, "name": <short name or null>, "url": "/stream/<carrier>/<program_number>"}`. The player is written against this shape: fields may be added, none changed |
-| `GET /…` | The player's files from `player_dir`: `/` is `index.html`; `text/html`, `text/javascript` (`.js`, `.mjs`), `application/wasm`, `text/css`, `application/json` and a few image types by extension. Only a regular file whose real path is under the directory's real path: no listing, no `..` or `.` segment, no percent-encoding (refused, 400), no symbolic link out (404). Without a directory, 404 with a line that says the player is not installed |
+| `GET /…` | The player's files from `player_dir`: `/` is `index.html`; `text/html`, `text/javascript` (`.js`, `.mjs`), `application/wasm`, `text/css`, `application/json` and a few image types by extension. Only a regular file whose real path is under the directory's real path: no listing, no `..` or `.` segment, no percent-encoding (refused, 400), no symbolic link out (404). Without a directory, 404 with a message that says the player is not installed |
+
+It answers as the control API does where that applies (§13.5.6): an error is the API's JSON
+form, `{"error": {"code", "message"}}`, with its codes (`not_found`, `bad_query`,
+`bad_request` for a path the player's files refuse, `method`, `too_large`, `busy` for every
+503); `HEAD` is a `GET`'s head (a stream's `HEAD` checks the program and takes no viewer); a
+query on `/api/channels` or a stream is refused (400 `bad_query`), never ignored, while a
+player file takes any (the page reads its own, `bench.html?file=…`); another method is 405
+with `Allow: GET, HEAD`; a request head over 8 KiB is 431.
 
 Every response has `Cross-Origin-Opener-Policy: same-origin`,
 `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy: same-origin`
