@@ -463,7 +463,9 @@ const REASON_CHARS: usize = 160;
 fn failing_reason(f: &StartsFailing) -> String {
     let at = tb_telemetry::layer::rfc3339(f.since);
     // (to the second)
-    let at = at.split_once('.').map_or(at.clone(), |(s, _)| format!("{s}Z"));
+    let at = at
+        .split_once('.')
+        .map_or(at.clone(), |(s, _)| format!("{s}Z"));
     let mut last: String = f
         .last_error
         .chars()
@@ -694,7 +696,10 @@ mod tests {
         let mut d = pool.spawn("in").unwrap();
         let end = Instant::now() + Duration::from_secs(20);
         let h = loop {
-            assert!(!d.wait_ready(Duration::from_millis(50)), "a worker that ends was ready");
+            assert!(
+                !d.wait_ready(Duration::from_millis(50)),
+                "a worker that ends was ready"
+            );
             let h = healthz(addr);
             if h != "ok\n" || Instant::now() >= end {
                 break h;
