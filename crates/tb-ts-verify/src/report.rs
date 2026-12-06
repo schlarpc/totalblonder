@@ -96,6 +96,9 @@ pub struct PcrStats {
     pub max_accuracy_nominal_ns: Option<f64>,
     /// The rate the PCRs of this PID give, bit/s.
     pub rate: Option<f64>,
+    /// Largest step between successive PCR values, ms (discontinuities apart): the program
+    /// time between them, which no byte position enters (the PCR interval on a partial TS).
+    pub max_step_ms: f64,
 }
 
 /// Repetition statistics of one table (or one section of it).
@@ -135,8 +138,11 @@ pub struct Stats {
     pub packets: u64,
     /// Bytes skipped while out of sync.
     pub bytes_out_of_sync: u64,
-    /// Stream duration at the time base's rate, s.
+    /// Stream duration at the time base's rate, s (for a partial stream, on its program
+    /// clock).
     pub duration_s: Option<f64>,
+    /// Checked as a partial transport stream (`Options::partial`).
+    pub partial: bool,
     /// TS rate estimated from the PCRs of the reference PCR PID, bit/s.
     pub rate_estimated: Option<f64>,
     /// The nominal rate given with --rate, bit/s.
@@ -246,6 +252,14 @@ impl Report {
                 st.null_share * 100.0
             );
         }
+        if st.partial {
+            let _ = writeln!(
+                s,
+                "partial transport stream: {} rules that measure arrival times not evaluated; nulls {:.2} %",
+                crate::rules::PARTIAL_OFF.len(),
+                st.null_share * 100.0
+            );
+        }
         if let Some(t) = st.tsid {
             let progs: Vec<String> = st
                 .programs
@@ -258,6 +272,14 @@ impl Report {
             let _ = writeln!(s, "channels: {}", st.channels.join("; "));
         }
         for (pid, p) in &st.pcr {
+            if st.partial {
+                let _ = writeln!(
+                    s,
+                    "PCR 0x{pid:04X}: {} PCRs, max step between values {:.2} ms",
+                    p.count, p.max_step_ms
+                );
+                continue;
+            }
             let _ = writeln!(
                 s,
                 "PCR 0x{pid:04X}: {} PCRs, max interval {:.2} ms ({} over 40 ms, {} over target), max |accuracy| {:.0} ns{}",
@@ -305,6 +327,14 @@ impl Report {
     /// The table statistics as text.
     pub fn tables_text(&self) -> String {
         let mut s = String::new();
+        if self.stats.partial {
+            // (no arrival times: counts only, and no buffer model)
+            let _ = writeln!(s, "{:<28} {:>6} {:>8}", "table", "PID", "count");
+            for t in &self.stats.tables {
+                let _ = writeln!(s, "{:<28} 0x{:04X} {:>8}", t.name, t.pid, t.count);
+            }
+            return s;
+        }
         let _ = writeln!(
             s,
             "{:<28} {:>6} {:>8} {:>10} {:>9}",
@@ -385,6 +415,7 @@ impl Report {
                     "over_40ms": p.over_40ms, "over_target": p.over_target,
                     "max_accuracy_ns": p.max_accuracy_ns,
                     "max_accuracy_nominal_ns": p.max_accuracy_nominal_ns, "rate": p.rate,
+                    "max_step_ms": p.max_step_ms,
                 })
             })
             .collect();
@@ -404,6 +435,7 @@ impl Report {
             "packets": st.packets,
             "bytes_out_of_sync": st.bytes_out_of_sync,
             "duration_s": st.duration_s,
+            "partial": st.partial,
             "rate": {
                 "estimated": st.rate_estimated,
                 "nominal": st.rate_nominal,
@@ -448,6 +480,9 @@ pub(crate) struct Sink {
     pub(crate) pos: Position,
     /// The stream time of the current packet, when known.
     pub(crate) time: Option<f64>,
+    /// A partial transport stream: the rules of [`crate::rules::PARTIAL_OFF`] are not
+    /// recorded (a guard; the checker does not evaluate them either).
+    pub(crate) partial: bool,
 }
 
 impl Sink {
@@ -463,6 +498,7 @@ impl Sink {
             events_dropped: 0,
             pos: Position::default(),
             time: None,
+            partial: false,
         }
     }
 
@@ -481,6 +517,9 @@ impl Sink {
         position: Position,
         message: impl FnOnce() -> String,
     ) {
+        if self.partial && crate::rules::partial_off(rule).is_some() {
+            return;
+        }
         *self.counts.entry(rule).or_insert(0) += 1;
         let k = self.kept.entry(rule).or_insert(0);
         let keep = *k < self.max_examples;

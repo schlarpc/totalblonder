@@ -120,7 +120,52 @@ fn extra_audio(desc: Vec<u8>) -> Extra {
     }
 }
 
+/// As [`with`], checked as a partial transport stream (`Options::partial`).
+fn partial(spec: Spec, f: impl FnOnce(&Spec, &mut Stream)) -> (Stream, Options) {
+    let (s, mut o) = with(spec, f);
+    o.partial = true;
+    o.rate = None;
+    (s, o)
+}
+
+/// Packets of an unreferenced PID 0x0050 (payload, continuous counter) in place of every
+/// 50th null packet.
+fn stray_pid(s: &mut Stream) {
+    let mut cc = 0u8;
+    for i in (0..s.packets.len())
+        .filter(|&i| s.pid(i) == 0x1FFF)
+        .step_by(50)
+        .collect::<Vec<_>>()
+    {
+        s.packets[i][1] = 0x00;
+        s.packets[i][2] = 0x50;
+        s.packets[i][3] = 0x10 | cc;
+        cc = (cc + 1) & 0x0F;
+    }
+}
+
 static CASES: &[Case] = &[
+    // ------------------------------------------------------------------ partial streams
+    Case {
+        name: "partial: the PAT lists program 2, whose PMT and streams were taken out",
+        rules: &["PARTIAL-PAT-PROGRAM"],
+        make: || {
+            let mut spec = Spec::default();
+            spec.programs.push(Prog::new(2));
+            partial(spec, |_, s| {
+                for pid in [0x40, 0x41, 0x44] {
+                    for i in s.of_pid(pid) {
+                        s.null(i);
+                    }
+                }
+            })
+        },
+    },
+    Case {
+        name: "partial: packets on a PID no table references",
+        rules: &["PARTIAL-PID-UNREFERENCED"],
+        make: || partial(Spec::default(), |_, s| stray_pid(s)),
+    },
     // ------------------------------------------------------------------ packet layer
     Case {
         name: "sync byte corrupted once",
@@ -2517,6 +2562,56 @@ fn cases() {
                 "{}: want {want:?}, got {got:?}\n{}",
                 c.name,
                 r.details()
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failing cases:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Every case again, checked as a partial transport stream (`--partial`): each rule of
+/// `PARTIAL_OFF` (those that measure arrival times) is silent, and each other rule the case
+/// makes fire still fires. So the mode turns off those rules and no other, in both
+/// directions: a rule left on still refuses what it refuses on a complete stream.
+#[test]
+fn cases_as_partial() {
+    let mut failures = Vec::new();
+    for c in CASES {
+        let (s, mut o) = (c.make)();
+        o.partial = true;
+        let r = check(&s.bytes(), &o);
+        if std::env::var("TB_CASE").is_ok_and(|n| c.name.contains(&n)) {
+            eprintln!("{} (partial)\n{}\n{}", c.name, r.summary(), r.details());
+        }
+        let got: Vec<&str> = r.counts.keys().map(|r| r.info().id).collect();
+        let off: Vec<&str> = got
+            .iter()
+            .copied()
+            .filter(|id| {
+                tb_ts_verify::rules::rule_by_id(id)
+                    .and_then(tb_ts_verify::rules::partial_off)
+                    .is_some()
+            })
+            .collect();
+        let lost: Vec<&str> = c
+            .rules
+            .iter()
+            .copied()
+            .filter(|id| {
+                tb_ts_verify::rules::rule_by_id(id)
+                    .and_then(tb_ts_verify::rules::partial_off)
+                    .is_none()
+                    && !got.contains(id)
+            })
+            .collect();
+        if !off.is_empty() || !lost.is_empty() {
+            failures.push(format!(
+                "{}: arrival rules reported {off:?}, rules lost {lost:?} (got {got:?})",
+                c.name
             ));
         }
     }

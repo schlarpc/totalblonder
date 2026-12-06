@@ -26,6 +26,13 @@ options:
   --stream-start-s S  how long a PID the PMT names may take to its first packet, and a
                       video or audio PID to its first PTS, s (3: a start preamble)
   --no-buffer-model   do not run the T-STD and PSIP smoothing-buffer model
+  --partial           the stream is a partial transport stream (EN 300 468 §7.0): packets
+                      filtered out of another, such as one program of a carrier (the
+                      virtual tuner's /stream/C/P). Its byte positions are not its delivery
+                      schedule, so the rules that measure arrival times (the T-STD, table and
+                      PCR intervals, PCR accuracy, rates) are not evaluated; the PAT must list
+                      exactly the programs present and every PID be one the tables reference.
+                      Not with --rate
   --max-examples N    findings kept per rule with position and message (8)
   --details           print every kept finding
   --tables            print table repetition and buffer statistics
@@ -120,6 +127,7 @@ fn parse_args(args: &[String]) -> Result<Cli, CliError> {
                 cli.options.stream_start_s = float(&v, a)?;
             }
             "--no-buffer-model" => cli.options.buffer_model = false,
+            "--partial" => cli.options.partial = true,
             "--max-examples" => {
                 let v = value(&mut it, a)?;
                 cli.options.max_examples = v
@@ -152,6 +160,11 @@ fn parse_args(args: &[String]) -> Result<Cli, CliError> {
     }
     if cli.paths.is_empty() {
         return Err(CliError::Usage("no stream given".to_string()));
+    }
+    if cli.options.partial && cli.options.rate.is_some() {
+        return Err(CliError::Usage(
+            "--rate with --partial: a partial transport stream's byte positions are not its schedule, so it has no rate to judge".to_string(),
+        ));
     }
     Ok(cli)
 }

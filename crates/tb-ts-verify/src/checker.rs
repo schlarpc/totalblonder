@@ -41,6 +41,13 @@ pub struct Options {
     pub buffer_model: bool,
     /// Keep up to this many recent findings for [`Checker::drain_events`] (0: none).
     pub events_capacity: usize,
+    /// The stream is a partial transport stream (EN 300 468 §7.0): a subset of the packets
+    /// of another, such as one program filtered from a carrier, so its byte positions are not
+    /// the schedule it was delivered on (H.222.0 §2.4.2.2). The rules of
+    /// [`crate::rules::PARTIAL_OFF`], which measure that schedule, are not evaluated (nor the
+    /// buffer model, and `rate` is ignored); those of [`crate::rules::PARTIAL_ONLY`] are
+    /// added. Time is the program clock: the latest PCR of the first PCR PID.
+    pub partial: bool,
 }
 
 impl Default for Options {
@@ -55,6 +62,7 @@ impl Default for Options {
             stream_start_s: 3.0,
             buffer_model: true,
             events_capacity: 0,
+            partial: false,
         }
     }
 }
@@ -126,6 +134,8 @@ struct PidState {
     sb: Option<Leaky>,
     rate: Option<RateSlices>,
     unref_reported: bool,
+    /// PARTIAL-PID-UNREFERENCED reported since the PID was last referenced.
+    partial_reported: bool,
     missing_latched: bool,
     cat_reported: bool,
     psi_af_reported: bool,
@@ -153,6 +163,7 @@ impl PidState {
             sb: None,
             rate: None,
             unref_reported: false,
+            partial_reported: false,
             missing_latched: false,
             cat_reported: false,
             psi_af_reported: false,
@@ -230,6 +241,9 @@ struct EitInst {
 #[derive(Debug, Clone, Copy)]
 struct SttState {
     pos: u64,
+    /// The program clock at it, for a partial stream (0 before the first PCR, where the
+    /// clock starts).
+    at: f64,
     system_time: u32,
     offset: u8,
 }
@@ -301,9 +315,19 @@ pub struct Checker {
     pmt_valid: BTreeMap<u16, f64>,
     pcr: BTreeMap<u16, PcrTrack>,
     refs: BTreeMap<u16, RefInfo>,
-    xcheck_due: Option<u64>,
+    /// When the cross-checks are due, s.
+    xcheck_due: Option<f64>,
     reported: HashSet<u64>,
-    mgt_mismatch: BTreeMap<u16, u64>,
+    /// Since when (s) the MGT and a table disagree on its version, per table_type.
+    mgt_mismatch: BTreeMap<u16, f64>,
+    /// A partial stream: PIDs no table referenced when their packets came, before the PAT
+    /// and its PMTs were all in (judged when they are).
+    partial_early: BTreeSet<u16>,
+    /// A partial stream: the PAT and every PMT it names have been received.
+    partial_ready: bool,
+    /// A partial stream: (program clock, position) once a second, for forgetting old
+    /// tables without a byte rate.
+    clock_marks: std::collections::VecDeque<(f64, u64)>,
     next_tick: u64,
     next_slow: f64,
     psip_required_reported: u8,
@@ -315,9 +339,16 @@ const TICK_PACKETS: u64 = 1024;
 
 impl Checker {
     /// A checker with these options.
-    pub fn new(opts: Options) -> Self {
-        let sink = Sink::new(opts.max_examples, opts.events_capacity);
-        let tb = TimeBase::new(opts.rate);
+    pub fn new(mut opts: Options) -> Self {
+        let mut sink = Sink::new(opts.max_examples, opts.events_capacity);
+        let tb = if opts.partial {
+            opts.rate = None;
+            opts.buffer_model = false;
+            sink.partial = true;
+            TimeBase::partial()
+        } else {
+            TimeBase::new(opts.rate)
+        };
         let mut c = Self {
             opts,
             sink,
@@ -362,6 +393,9 @@ impl Checker {
             xcheck_due: None,
             reported: HashSet::new(),
             mgt_mismatch: BTreeMap::new(),
+            partial_early: BTreeSet::new(),
+            partial_ready: false,
+            clock_marks: std::collections::VecDeque::new(),
             next_tick: TICK_PACKETS,
             next_slow: 1.0,
             psip_required_reported: 0,
@@ -417,7 +451,7 @@ impl Checker {
                         packet: pos / 188,
                         pid: None,
                     };
-                    self.sink.time = self.tb.dur(pos);
+                    self.sink.time = self.now_s(pos);
                     let b = input[i];
                     self.sink.emit(Rule::TsSyncByte, None, || {
                         format!("byte 0x{b:02X} where the sync byte was due")
@@ -531,7 +565,7 @@ impl Checker {
             packet: pos / 188,
             pid: Some(pid),
         };
-        self.sink.time = self.tb.dur(pos);
+        self.sink.time = self.now_s(pos);
         let idx = self.slot(pid, pos);
         {
             let st = &mut self.pids[idx];
@@ -541,6 +575,9 @@ impl Checker {
             }
             st.last_pos = Some(pos);
             st.missing_latched = false;
+        }
+        if self.opts.partial {
+            self.partial_pid(idx, pid);
         }
         if self.packets >= self.next_tick {
             self.next_tick = self.packets + TICK_PACKETS;
@@ -1303,6 +1340,7 @@ impl Checker {
             self.pat.programs = map;
             self.pat.complete = true;
             self.refresh_roles();
+            self.partial_tables();
             self.schedule_crosscheck();
         }
     }
@@ -1314,6 +1352,7 @@ impl Checker {
             let body = &sec.data[8..sec.data.len() - 4];
             self.ca_pids.extend(psi::ca_pids(body));
             self.refresh_roles();
+            self.partial_tables();
         }
     }
 
@@ -1377,6 +1416,7 @@ impl Checker {
         }
         self.pmts.insert(prog, PmtInfo { pmt, desc });
         self.refresh_roles();
+        self.partial_tables();
         self.schedule_crosscheck();
     }
 
@@ -1401,6 +1441,7 @@ impl Checker {
             self.mgt = Some((h.version, entries));
             self.mgt_mismatch.clear();
             self.refresh_roles();
+            self.partial_tables();
             self.schedule_crosscheck();
         }
     }
@@ -1535,7 +1576,7 @@ impl Checker {
             return;
         };
         if let Some(prev) = self.stt
-            && let Some(dt) = self.tb.dur(sec.end_pos - prev.pos)
+            && let Some(dt) = self.elapsed_since(prev, sec.end_pos)
         {
             let expected = f64::from(prev.system_time) + dt;
             let err = f64::from(st.system_time) - expected;
@@ -1548,6 +1589,7 @@ impl Checker {
                 });
                 self.stt = Some(SttState {
                     pos: sec.end_pos,
+                    at: self.tb.clock().unwrap_or(0.0),
                     system_time: st.system_time,
                     offset: st.gps_utc_offset,
                 });
@@ -1560,6 +1602,7 @@ impl Checker {
         } else {
             self.stt = Some(SttState {
                 pos: sec.end_pos,
+                at: self.tb.clock().unwrap_or(0.0),
                 system_time: st.system_time,
                 offset: st.gps_utc_offset,
             });
@@ -1638,9 +1681,129 @@ impl Checker {
         }
     }
 
+    /// PARTIAL-PID-UNREFERENCED for a packet of `pid` (EN 300 468 §7.1.0: a partial TS's
+    /// PSI describes the streams within it; H.222.0 §2.4.4.3, §2.4.4.8: the PAT and PMTs
+    /// name the PIDs of each program). Judged by the tables received before the packet, once
+    /// the PAT and every PMT it names are in; before that, when they are.
+    fn partial_pid(&mut self, idx: usize, pid: u16) {
+        // PSI (H.222.0 Table 2-3), DIT and SIT (EN 300 468 §5.1.3 Table 1, the tables of a
+        // partial TS), the PSIP base PID (A/65 §6.1) and null packets.
+        if matches!(pid, 0..=3 | 0x1E | 0x1F | 0x1FFB | 0x1FFF)
+            || self.pids[idx].role != Role::Unknown
+        {
+            return;
+        }
+        if !self.partial_ready {
+            self.partial_early.insert(pid);
+            return;
+        }
+        let st = &mut self.pids[idx];
+        if !st.partial_reported {
+            st.partial_reported = true;
+            self.sink.emit(Rule::PartialPidUnreferenced, Some(pid), || {
+                "a packet on a PID that neither the PAT, a PMT of its programs, the CAT nor the MGT references".into()
+            });
+        }
+    }
+
+    /// A partial stream: once the PAT and every PMT it names have arrived, the PIDs that came
+    /// before are judged by them.
+    fn partial_tables(&mut self) {
+        if !self.opts.partial || self.partial_ready || !self.pat_seen {
+            return;
+        }
+        if self.pat.programs.keys().all(|p| self.pmts.contains_key(p)) {
+            self.partial_ready = true;
+            self.partial_judge_early();
+        }
+    }
+
+    fn partial_judge_early(&mut self) {
+        let now = self.last_pos;
+        for pid in std::mem::take(&mut self.partial_early) {
+            let idx = self.slot(pid, now);
+            let st = &mut self.pids[idx];
+            if st.role == Role::Unknown && !st.partial_reported {
+                st.partial_reported = true;
+                self.sink.emit(Rule::PartialPidUnreferenced, Some(pid), || {
+                    "packets came on this PID before the PAT and its PMTs, and once they are in no table references it".into()
+                });
+            }
+        }
+    }
+
+    /// The end of a partial stream: PARTIAL-PAT-PROGRAM, PIDs not yet judged, and
+    /// PCR-MISSING, which on a partial stream is a PCR_PID with no PCR in it at all.
+    fn partial_end(&mut self) {
+        self.partial_judge_early();
+        let mut out = Vec::new();
+        for (&prog, &pmt_pid) in &self.pat.programs {
+            let Some(info) = self.pmts.get(&prog) else {
+                out.push((
+                    Rule::PartialPatProgram,
+                    Some(pmt_pid),
+                    format!(
+                        "program {prog}: the PAT lists it on PMT PID 0x{pmt_pid:04X}, but no TS_program_map_section of it arrived"
+                    ),
+                ));
+                continue;
+            };
+            let pcr_pid = info.pmt.pcr_pid;
+            let carried = |pid: u16| {
+                let i = self.pid_slot[usize::from(pid)];
+                i != u16::MAX && self.pids[usize::from(i)].packets > 0
+            };
+            if !(pcr_pid != 0x1FFF && carried(pcr_pid))
+                && !info.pmt.streams.iter().any(|es| carried(es.pid))
+            {
+                out.push((
+                    Rule::PartialPatProgram,
+                    Some(pmt_pid),
+                    format!(
+                        "program {prog}: its PMT arrived, but neither its PCR_PID nor any of its elementary PIDs carried a packet"
+                    ),
+                ));
+            }
+            if pcr_pid != 0x1FFF && self.pcr.get(&pcr_pid).is_none_or(|t| t.stats.count == 0) {
+                out.push((
+                    Rule::PcrMissing,
+                    Some(pcr_pid),
+                    format!("program {prog}: its PCR_PID carried no PCR in the whole stream"),
+                ));
+            }
+        }
+        for (rule, pid, msg) in out {
+            self.sink.emit(rule, pid, || msg);
+        }
+    }
+
+    /// The stream time at byte `pos`, which is the current packet's: at the time base's
+    /// rate, or for a partial stream the program clock (the position does not enter it).
+    fn now_s(&self, pos: u64) -> Option<f64> {
+        if self.opts.partial {
+            self.tb.clock()
+        } else {
+            self.tb.dur(pos)
+        }
+    }
+
+    /// Seconds from an STT to byte `to` (the current packet's).
+    fn elapsed_since(&self, stt: SttState, to: u64) -> Option<f64> {
+        if self.opts.partial {
+            self.tb.clock().map(|now| now - stt.at)
+        } else {
+            self.tb.dur(to.saturating_sub(stt.pos))
+        }
+    }
+
     fn schedule_crosscheck(&mut self) {
-        let delay = self.tb.bytes_for(1.0).unwrap_or(0);
-        let due = self.last_pos + delay;
+        // 1 s after the change. A complete stream before its rate is known: at once (as soon as
+        // it is). A partial stream before its first PCR: 1 s after it (its clock starts there).
+        let due = match self.now_s(self.last_pos) {
+            Some(t) => t + 1.0,
+            None if self.opts.partial => 1.0,
+            None => 0.0,
+        };
         if self.xcheck_due.is_none_or(|d| d > due) {
             self.xcheck_due = Some(due);
         }
@@ -1768,6 +1931,9 @@ impl Checker {
                 st.role = role;
                 st.unref_from = None;
             }
+            if role != Role::Unknown {
+                st.partial_reported = false;
+            }
             if !role.sections() {
                 st.asm = None;
             }
@@ -1847,9 +2013,10 @@ impl Checker {
     // ------------------------------------------------------------------ periodic checks
 
     fn tick(&mut self, now: u64, final_: bool) {
-        if self.tb.rate().is_none() {
+        // (a partial stream without PCRs has no time: its cross-checks run at the end)
+        let Some(now_t) = self.now_s(now).or_else(|| self.opts.partial.then_some(0.0)) else {
             return;
-        }
+        };
         for r in self.repeats.values_mut() {
             r.tick(now, &self.tb, &mut self.sink);
         }
@@ -1921,17 +2088,19 @@ impl Checker {
             }
         }
         if let Some(due) = self.xcheck_due
-            && (due <= now || final_)
+            && (due <= now_t || final_)
         {
             self.xcheck_due = None;
             self.crosscheck(final_);
         }
-        let t = self.tb.dur(now).unwrap_or(0.0);
+        let t = now_t;
         if t >= self.next_slow || final_ {
             self.next_slow = t + 1.0;
-            self.mgt_checks(now, final_);
-            self.evict(now);
-            self.psip_required(t, final_);
+            self.mgt_checks(t, final_);
+            self.evict(now, t);
+            if !self.opts.partial {
+                self.psip_required(t, final_);
+            }
         }
     }
 
@@ -1959,7 +2128,7 @@ impl Checker {
     }
 
     /// The MGT against the tables on air: versions and sizes.
-    fn mgt_checks(&mut self, now: u64, final_: bool) {
+    fn mgt_checks(&mut self, now: f64, final_: bool) {
         let Some((_, entries)) = self.mgt.clone() else {
             return;
         };
@@ -1995,7 +2164,7 @@ impl Checker {
             let versions: BTreeSet<u8> = matching.iter().map(|s| s.version).collect();
             if versions.iter().any(|&v| v != e.version) {
                 let since = *self.mgt_mismatch.entry(e.table_type).or_insert(now);
-                if self.tb.dur(now - since).is_some_and(|d| d >= 2.0) || final_ {
+                if now - since >= 2.0 || final_ {
                     let msg = format!(
                         "{name} on PID 0x{pid:04X}: MGT says version {}, the table has {:?}",
                         e.version, versions
@@ -2055,9 +2224,25 @@ impl Checker {
 
     /// Forgets table instances not seen for ten minutes, so that memory stays bounded on a
     /// stream that runs for months.
-    fn evict(&mut self, now: u64) {
-        if let Some(ten) = self.tb.bytes_for(600.0) {
-            let cut = now.saturating_sub(ten);
+    fn evict(&mut self, now: u64, now_t: f64) {
+        let cut = if self.opts.partial {
+            // No byte rate: the position the program clock had ten minutes ago.
+            self.clock_marks.push_back((now_t, now));
+            while self
+                .clock_marks
+                .get(1)
+                .is_some_and(|&(t, _)| t <= now_t - 600.0)
+            {
+                self.clock_marks.pop_front();
+            }
+            self.clock_marks
+                .front()
+                .filter(|&&(t, _)| t <= now_t - 600.0)
+                .map(|&(_, p)| p)
+        } else {
+            self.tb.bytes_for(600.0).map(|ten| now.saturating_sub(ten))
+        };
+        if let Some(cut) = cut {
             self.tables.retain(|_, s| s.last_pos >= cut);
             self.eit.retain(|_, i| i.last_pos >= cut);
             for ids in self.ett.values_mut() {
@@ -2509,7 +2694,7 @@ impl Checker {
     /// enough (30 s) from a window boundary to check against it.
     fn window_now(&self) -> Option<(i64, bool)> {
         let s = self.stt?;
-        let dt = self.tb.dur(self.last_pos.saturating_sub(s.pos))?;
+        let dt = self.elapsed_since(s, self.last_pos)?;
         let gps = f64::from(s.system_time) + dt;
         let utc = gps - f64::from(s.offset);
         let w0 = (utc / 10_800.0).floor() * 10_800.0;
@@ -2525,7 +2710,8 @@ impl Checker {
             bytes: self.base + self.carry.len() as u64,
             packets: self.packets,
             bytes_out_of_sync: self.out_of_sync,
-            duration_s: self.tb.dur(self.last_pos),
+            duration_s: self.now_s(self.last_pos),
+            partial: self.opts.partial,
             rate_estimated: self.tb.estimated,
             rate_nominal: self.opts.rate,
             rate_used: self.tb.rate(),
@@ -2622,7 +2808,8 @@ impl Checker {
                 stats.buffers.push(sb.stats("SB", st.pid));
             }
         }
-        for m in self.sys.values() {
+        // (the system buffers exist per program, but are fed only by the buffer model)
+        for m in self.sys.values().filter(|_| self.opts.buffer_model) {
             m.stats(&mut stats.buffers);
         }
         stats.programs = self.pat.programs.clone();
@@ -2648,13 +2835,15 @@ impl Checker {
             packet: end / 188,
             pid: None,
         };
-        self.sink.time = self.tb.dur(end);
+        self.sink.time = self.now_s(end);
         if !self.ever_synced && self.base + self.carry.len() as u64 > 0 {
             self.sink.emit(Rule::TsSyncLoss, None, || {
                 "no synchronization: never five consecutive sync bytes 188 bytes apart".into()
             });
         }
-        if self.tb.rate().is_none() && self.packets > 0 {
+        if self.opts.partial {
+            self.partial_end();
+        } else if self.tb.rate().is_none() && self.packets > 0 {
             self.sink.emit(Rule::TimeBase, None, || {
                 "no PCR and no --rate: no time base, so no timing check was made".into()
             });

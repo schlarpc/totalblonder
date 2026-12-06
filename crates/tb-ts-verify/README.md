@@ -8,7 +8,7 @@ output, and on captures after the modulator.
 It is written from the standards (ITU-T H.222.0, ETSI TR 101 290, SCTE 54, ATSC A/65, A/53
 Part 3 and Part 5, A/52 Annex A, the buffer tables of H.262), not from the mux crates of this
 workspace, and shares no code with them, so that one misreading cannot hide in both. Every
-check is a rule with an identifier, a severity and a clause and page: 147 rules, listed with
+check is a rule with an identifier, a severity and a clause and page: 189 rules, listed with
 their sources in `docs/notes/ts-conformance-rules.md` (generated from `src/rules.rs`).
 
 ## What it checks
@@ -56,6 +56,7 @@ their sources in `docs/notes/ts-conformance-rules.md` (generated from `src/rules
 | `--pid-timeout S` | PID-MISSING period for elementary and PCR PIDs (1 s) |
 | `--psip-pid-timeout S` | PID-MISSING period for EIT and ETT PIDs (60 s) |
 | `--no-buffer-model` | skip the T-STD and smoothing-buffer model |
+| `--partial` | a partial transport stream, such as one program filtered from a carrier (below); not with `--rate` |
 | `--max-examples N` | findings kept per rule with position and message (8) |
 | `--details`, `--tables` | print every kept finding; print table cycles and buffer peaks |
 | `--json` | one JSON document (below) |
@@ -69,6 +70,49 @@ On the mux's own output give `--rate 38800000` (SPEC §5.1): PCR accuracy is the
 judged against the nominal rate, and TS-RATE checks the PCR clock against it. On a capture
 after the modulator the rate is the modulator's (38,810,701 bit/s for 256-QAM Annex B, with
 its PCRs restamped): give that rate, or none and let the PCRs set it.
+
+## Partial transport streams (`--partial`)
+
+A stream of packets filtered out of another, such as one program of a carrier with the other
+programs and the null packets taken out (the virtual tuner's `/stream/<carrier>/<program>`,
+SPEC §13.6), is a *partial transport stream* (ETSI EN 300 468 §7.0: a subset of the data
+streams of the original, which may have temporal discontinuities). Its byte positions are not
+the schedule it was delivered on. H.222.0 defines the arrival time of every byte from the
+PCRs and the count of bytes of the complete stream between them (§2.4.2.2, equations 2-4 and
+2-5): the filter keeps the PCRs and takes bytes out between them, so the positions give a
+delivery the mux never made, and the T-STD sees bursts it never sent. H.222.0 says as much of
+turning a multi-program stream into a single-program one: it "may necessitate the correction
+of PCR values to account for changes in the PCR locations" (Introduction, Figure Intro. 3).
+Checked as a complete stream, such a stream fails the T-STD (TSTD-TB-OVERFLOW on the video
+PID, typically) and the interval rules, although the carrier it came from passes them.
+
+`--partial` checks it as what it is:
+
+- **Not evaluated**: the 37 rules that measure the arrival schedule (`PARTIAL_OFF` in
+  `src/rules.rs`, each with what it measures; the end of `docs/notes/ts-conformance-rules.md`
+  lists them): the T-STD and the PSIP smoothing buffer, every table repetition interval,
+  PCR repetition, intervals and accuracy, TS-RATE and TS-VBR, PTS-REPETITION, PSIP-RATE,
+  PID-MISSING, PID-UNREFERENCED, PSIP-REQUIRED, EQAM-VIDEO-DRY, and the notes that the
+  buffer model cannot run (ES-VIDEO-SEQ, ES-AVC-LEVEL). `--rate` is refused.
+- **Added**: PARTIAL-PAT-PROGRAM (each program of the PAT has its PMT and carries packets
+  by the end of the stream) and PARTIAL-PID-UNREFERENCED (each packet is on a PID the tables
+  received before it reference, or on a PSI, SIT/DIT, PSIP base or null PID). EN 300 468
+  §7.1.0: a partial TS's PSI is restricted to the PAT and PMTs that describe the streams
+  within it.
+- **Unchanged**: everything else: sync, continuity, section syntax and CRC, versions, the
+  PMT and descriptor rules, PES syntax, PTS and DTS (PES-DTS-ORDER, ES-AUDIO-PTS-STEP,
+  ES-AVC-SRAP-INTERVAL), PCR-DISCONTINUITY (successive PCR values 0 to 100 ms apart, which
+  no position enters), the PSIP tables and the cross-checks between them and the PAT and PMT
+  (so a VCT that still names the carrier's other programs is VCT-PROGRAM).
+- **Time** is the program clock: the value of the latest PCR of the first PCR PID, counted
+  from the first. Findings carry it, the duration is measured on it, and the checks that need
+  elapsed time but not arrival (STT-TIME, EIT-WINDOW, the MGT's settling) use it. The summary
+  gives each PCR PID's largest step between successive values (`max_step_ms`).
+
+How to check a viewer stream of the virtual tuner:
+
+    curl -s --max-time 20 -o view.ts http://HOST:8092/stream/1/1
+    tb-ts-verify --partial --fail-on S3 view.ts
 
 ## Library
 
@@ -117,7 +161,8 @@ schema; a change of meaning or a removal changes it.
 | `schema` | string | `"tb-ts-verify/1"` |
 | `path`, `pass`, `fail_on`, `allowed` | string, bool, string or null, [string] | the file, whether it passed, the threshold and allowed rules (CLI only) |
 | `bytes`, `packets`, `bytes_out_of_sync` | int | bytes read, packets analyzed in sync, bytes skipped out of sync |
-| `duration_s` | number or null | stream duration at the time base's rate |
+| `duration_s` | number or null | stream duration at the time base's rate (with `--partial`, on the program clock) |
+| `partial` | bool | checked as a partial transport stream (`--partial`) |
 | `rate` | object | `estimated` (from PCRs), `nominal` (`--rate`), `deviation_ppm`, `used`, `cbr` (false when the rate between PCRs varies by more than 0.5 %) |
 | `null_share` | number | share of null packets |
 | `tsid` | int or null | the PAT's transport_stream_id |
@@ -127,7 +172,7 @@ schema; a change of meaning or a removal changes it.
 | `counts` | {rule id: int} | violations by rule |
 | `findings` | [object] | the kept findings: `rule`, `severity`, `clause`, `page`, `packet` (byte / 188), `byte` (offset of the packet), `pid` (or null), `time` (s, or null), `message` |
 | `pids` | [object] | `pid`, `role`, `packets`, `scrambled`, `cc_errors`, `bitrate` |
-| `pcr` | [object] | per PCR PID: `pid`, `count`, `max_interval_ms`, `over_40ms`, `over_target`, `max_accuracy_ns`, `max_accuracy_nominal_ns`, `rate` |
+| `pcr` | [object] | per PCR PID: `pid`, `count`, `max_interval_ms`, `over_40ms`, `over_target`, `max_accuracy_ns`, `max_accuracy_nominal_ns`, `rate`, `max_step_ms` (largest step between successive PCR values) |
 | `tables` | [object] | per table (or section) tracked for repetition: `name`, `pid`, `count`, `max_interval_ms`, `limit_ms` |
 | `buffers` | [object] | per buffer of the model: `buffer` (TB, MB, EB, B, TBsys, Bsys, SB), `pid` (TBsys, Bsys: the PMT PID), `size`, `max_fill` (bytes) |
 | `features` | {string: int} | sections seen by table |

@@ -99,11 +99,28 @@ pub(crate) struct TimeBase {
     /// than 0.5 %.
     pub(crate) intervals: u64,
     pub(crate) deviating: u64,
+    /// A partial transport stream: byte positions are no clock, so there is no rate; the
+    /// program clock below is the only time.
+    pub(crate) partial: bool,
+    /// The program clock of a partial stream: system clock ticks since the reference PID's
+    /// first PCR, advanced by the difference of each PCR from the one before.
+    clock: Option<f64>,
 }
 
 impl TimeBase {
+    /// A time base for a partial transport stream (`Options::partial`): no rate, and
+    /// [`TimeBase::clock`] from the PCR values alone.
+    pub(crate) fn partial() -> Self {
+        Self {
+            partial: true,
+            ..Self::new(None)
+        }
+    }
+
     pub(crate) fn new(nominal: Option<f64>) -> Self {
         Self {
+            partial: false,
+            clock: None,
             nominal,
             ref_pid: None,
             origin: None,
@@ -139,12 +156,37 @@ impl TimeBase {
         self.intervals >= 20 && self.deviating * 10 > self.intervals
     }
 
+    /// The program clock of a partial stream, s: the value of the latest PCR of the
+    /// reference PID, counted from its first. A byte's position does not enter it: a byte is
+    /// placed at the PCR before it, so the clock lags the byte by less than the interval
+    /// between that PCR and the next. A step back or of 10 s or more (a new time base, with
+    /// or without discontinuity_indicator) does not move it. `None` for a complete stream.
+    pub(crate) fn clock(&self) -> Option<f64> {
+        self.clock.map(|t| t / SYSTEM_CLOCK)
+    }
+
     /// Feeds a PCR of `pid` whose base ends at byte `pos`.
     pub(crate) fn pcr(&mut self, pid: u16, pos: u64, pcr: u64, discontinuity: bool) {
         match self.ref_pid {
             None => self.ref_pid = Some(pid),
             Some(p) if p != pid => return,
             Some(_) => {}
+        }
+        if self.partial {
+            let step = match self.last {
+                Some((_, l)) if !discontinuity => {
+                    let d = pcr_diff(pcr, l) as f64;
+                    if (0.0..10.0 * SYSTEM_CLOCK).contains(&d) {
+                        d
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            };
+            self.clock = Some(self.clock.unwrap_or(0.0) + step);
+            self.last = Some((pos, pcr));
+            return;
         }
         if discontinuity {
             self.restart(pos, pcr);
@@ -288,6 +330,10 @@ impl PcrTrack {
                 }
             }
             let d = pcr_diff(pcr, l_pcr);
+            let step_ms = d as f64 / SYSTEM_CLOCK * 1000.0;
+            if !discontinuity && d >= 0 && step_ms > self.stats.max_step_ms {
+                self.stats.max_step_ms = step_ms;
+            }
             if !discontinuity && !(0..=(SYSTEM_CLOCK / 10.0) as i64).contains(&d) {
                 sink.emit(Rule::PcrDiscontinuity, pid, || {
                     format!(
@@ -307,6 +353,8 @@ impl PcrTrack {
         self.latched = false;
         self.last = Some((pos, pcr));
         match self.rate_origin {
+            // (a partial stream's bytes between PCRs give it no rate)
+            _ if tb.partial => {}
             None => {
                 self.rate_origin = Some((pos, pcr));
                 self.rate_fit.push(0.0, 0.0);
@@ -384,7 +432,8 @@ impl PcrTrack {
         sink: &mut Sink,
         gate: bool,
     ) {
-        if self.window.len() < 4 {
+        // A partial stream's byte positions are not its schedule: no accuracy to measure.
+        if self.window.len() < 4 || tb.partial {
             for p in self.window.iter_mut() {
                 p.done = true;
             }

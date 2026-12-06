@@ -1301,6 +1301,10 @@ metrics and the log. The same checker runs on files:
 tb-ts-verify capture.ts
 ```
 
+A capture of a whole carrier is checked as above. A stream of one program taken out of a
+carrier, such as a viewer's stream of the virtual tuner, is checked with `--partial`
+("Checking a viewer's stream", below).
+
 **OpenTelemetry.** `[telemetry]` sends log lines, structured events and every metric to an
 OTLP/HTTP endpoint (for example VictoriaLogs and VictoriaMetrics). [`SERVER.md`](SERVER.md)
 lists the events. It is off by default:
@@ -1364,6 +1368,21 @@ viewers. `ring_packets` (8192, about half a second) is how far a viewer may fall
 before it loses packets. A change of `[tuner]` needs a restart. The metrics are
 `tuner_viewers`, `tuner_refused_total`, and per program `tuner_packets_sent_total` and
 `tuner_packets_dropped_total`. SPEC §13.6 has the details.
+
+**Checking a viewer's stream.** Each packet is the cable's, but the stream as a whole is not
+a carrier: the other programs and the null packets are taken out from between the PCRs, and
+the standard times every byte by its place between them. So `tb-ts-verify` on its own
+reports buffer overflows (`TSTD-TB-OVERFLOW`) and interval faults that the carrier does not
+have. Check a viewer's stream as a partial transport stream instead, which leaves out the
+checks of arrival time and keeps the checks of content:
+
+```sh
+curl -s --max-time 20 -o view.ts http://<server>:8092/stream/1/1
+tb-ts-verify --partial --fail-on S3 view.ts
+```
+
+To check the timing of what goes out on the cable, check the carrier itself (a capture of
+its UDP, or `--offline` output) without `--partial`.
 
 The page decodes the picture and the sound in the browser with the project's own decoders
 (WebAssembly, one thread), and shows what it sees: decode time per frame, frames dropped, the

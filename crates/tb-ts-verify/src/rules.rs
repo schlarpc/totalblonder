@@ -516,6 +516,10 @@ rules! {
         "An event that extends over two EITs has the same event_id in both.";
     EtmMissing, "ETM-MISSING", CrossCheck, S3, Yes, "A/65 §6.3.1 Table 6.6, §6.5 Table 6.12", "33, 43",
         "A channel or event with ETM_location 01 has its ETM in this transport stream (checked once the ETT PIDs have cycled, and at the end).";
+    PartialPatProgram, "PARTIAL-PAT-PROGRAM", CrossCheck, S1, Yes, "EN 300 468 §7.0, §7.1.0; H.222.0 §2.4.4.3; TR 101 290 §5.2.1 item 1.5a", "129; 47; 22",
+        "With --partial: every program the PAT lists is present in the stream: by its end, a TS_program_map_section of the program has arrived on its program_map_PID, and its PCR_PID or one of its elementary PIDs has carried a packet. (A partial TS's PSI is restricted to the PAT and PMTs that describe the streams within it; in place of PMT-INTERVAL-TR, whose period is an arrival time.)";
+    PartialPidUnreferenced, "PARTIAL-PID-UNREFERENCED", CrossCheck, S3, Yes, "EN 300 468 §7.0, §7.1.0, §5.1.3 Table 1; H.222.0 §2.4.4.3, §2.4.4.8, Table 2-3; A/65 §6.2; TR 101 290 §5.2.3 item 3.4a", "129, 23; 47, 50, 22; 25; 25",
+        "With --partial: every packet is on a PID the tables received so far reference (a PMT PID of the PAT, a PCR_PID or elementary PID of a PMT of the PAT, a PID of the CAT or of the MGT), or on 0x0000 to 0x0003, 0x001E, 0x001F (DIT, SIT), 0x1FFB or 0x1FFF. Packets before the PAT and every PMT it names have arrived are judged once they have. (In place of PID-UNREFERENCED, whose 0.5 s is an arrival time.)";
 
     // ------------------------------------------------------------------ buffer model
     TstdTbOverflow, "TSTD-TB-OVERFLOW", BufferModel, S2, Yes, "H.222.0 §2.4.2.3, §2.4.2.6; TR 101 290 §5.2.3 item 3.3", "14-15, 19; 25",
@@ -564,6 +568,175 @@ rules! {
         "E-AC-3 on ATSC/cable: every syncframe fscod 00 (48 kHz), bsid 16, numblkscod 11 (six blocks), acmod not 0, strmtyp 0 or 1; all substreams of an access unit together 32 to 3,024 kbit/s. On service_type 0x02 and 0x03 (or when no VCT has given it) one independent substream (strmtyp 00, substreamid 000); on 0x07 at most four independent substreams and one dependent substream, of substream 0, which only a main service beyond 5.1 has, with substream 0 in 3/2 + LFE, at most 7.1.";
     EsAudioPtsStep, "ES-AUDIO-PTS-STEP", Elementary, S4, Yes, "H.222.0 §2.7.4; A/52 §5.4.1, Annex E §E2.3.1", "109; 37",
         "The PTS of successive AC-3 or E-AC-3 PES packets (with a frame at their start) differ by the duration of the frames sent between them, to within one 90 kHz tick: a gap or overlap is legal but audible.";
+}
+
+/// Why a timing rule says nothing about a partial transport stream: the arrival time of every
+/// byte is defined by the PCRs and by the count of bytes of the complete transport stream
+/// between them (H.222.0 §2.4.2.2, equations 2-4 and 2-5, p.13), and a partial TS is a subset
+/// of the original's packets (EN 300 468 §7.0, p.129), so its byte positions are not the
+/// schedule it was delivered on. H.222.0 says as much of the conversion of a multi-program
+/// transport stream into a single-program one: it "may necessitate the correction of PCR
+/// values to account for changes in the PCR locations" (Introduction, Figure Intro. 3, p.viii);
+/// EN 300 468 describes a partial TS's delivery by its own peak rate and smoothing buffer
+/// (§7.2.1, p.131), not by the original's.
+const ARRIVAL: &str = "H.222.0 §2.4.2.2 eq. 2-4, 2-5";
+
+/// The rules `--partial` does not evaluate, each with what it measures on the arrival
+/// schedule. Everything else of the catalog is evaluated as on a complete stream.
+pub const PARTIAL_OFF: &[(Rule, &str)] = &[
+    (
+        Rule::PatIntervalTr,
+        "a period between arrivals of PAT sections (TR 101 290 item 1.3a)",
+    ),
+    (
+        Rule::PatInterval,
+        "a period between arrivals of PAT sections (SCTE 54 §7.5)",
+    ),
+    (
+        Rule::PmtIntervalTr,
+        "a period between arrivals of PMT sections (TR 101 290 item 1.5a); PARTIAL-PAT-PROGRAM checks that each program's PMT is present",
+    ),
+    (
+        Rule::PmtInterval,
+        "a period between arrivals of PMT sections (SCTE 54 §7.5)",
+    ),
+    (
+        Rule::PtsRepetition,
+        "a period between arrivals of PES packets with a PTS (TR 101 290 item 2.5)",
+    ),
+    (
+        Rule::PcrRepetition,
+        "a period between arrivals of PCRs (TR 101 290 item 2.3a)",
+    ),
+    (
+        Rule::PcrAccuracy,
+        "each PCR against the value its byte position gives (TR 101 290 §5.3.2.6): byte positions are what taking packets out changes",
+    ),
+    (
+        Rule::PcrAccuracyNominal,
+        "each PCR against the value its byte position gives at the nominal rate",
+    ),
+    (Rule::PcrInterval40, "a period between arrivals of PCRs"),
+    (Rule::PcrIntervalTarget, "a period between arrivals of PCRs"),
+    (
+        Rule::TsRate,
+        "the rate is bytes between PCRs over their difference (eq. 2-5): a partial TS has fewer bytes than the stream it was cut from",
+    ),
+    (
+        Rule::TsVbr,
+        "the rate between PCRs, as TS-RATE: a partial TS varies by construction",
+    ),
+    (
+        Rule::TimeBase,
+        "a partial TS has no time base of byte positions, by design",
+    ),
+    (
+        Rule::PsipRequired,
+        "the first cycle of each table is an arrival time, and a partial TS need not carry the broadcast's system information (EN 300 468 §7.1.0)",
+    ),
+    (
+        Rule::MgtInterval,
+        "a period between arrivals of MGT sections (SCTE 54 §7.8.1.2)",
+    ),
+    (
+        Rule::VctInterval,
+        "a period between arrivals of VCT sections (SCTE 54 §7.8.1.2)",
+    ),
+    (
+        Rule::SttInterval,
+        "a period between arrivals of STT sections (SCTE 54 §7.8.1.2)",
+    ),
+    (
+        Rule::SttInterval1s,
+        "a period between arrivals of STT sections (A/65 Table 7.1)",
+    ),
+    (
+        Rule::RrtInterval,
+        "a period between arrivals of RRT sections (SCTE 54 §7.8.1.2)",
+    ),
+    (
+        Rule::Eit0Interval,
+        "a period between arrivals of EIT-0 sections (A/65 §7.1)",
+    ),
+    (
+        Rule::PsipRate,
+        "bits that arrive in any 1 s (SCTE 54 §7.8.1.2 Table 2)",
+    ),
+    (
+        Rule::PidMissing,
+        "a period between arrivals of a PID's packets (TR 101 290 item 1.6)",
+    ),
+    (
+        Rule::PidUnreferenced,
+        "0.5 s from a PID's arrival (TR 101 290 item 3.4a); PARTIAL-PID-UNREFERENCED judges it by the tables received before the packet",
+    ),
+    (
+        Rule::TstdTbOverflow,
+        "the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3)",
+    ),
+    (
+        Rule::TstdTbsysOverflow,
+        "the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3)",
+    ),
+    (
+        Rule::TstdTbEmpty,
+        "the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3)",
+    ),
+    (
+        Rule::TstdBsysOverflow,
+        "the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3)",
+    ),
+    (
+        Rule::TstdMbOverflow,
+        "the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3)",
+    ),
+    (
+        Rule::TstdMbEmpty,
+        "the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3)",
+    ),
+    (
+        Rule::TstdEbUnderflow,
+        "the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3)",
+    ),
+    (
+        Rule::TstdBOverflow,
+        "the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3)",
+    ),
+    (
+        Rule::TstdBUnderflow,
+        "the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3)",
+    ),
+    (
+        Rule::TstdDelay,
+        "the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3)",
+    ),
+    (
+        Rule::EqamVideoDry,
+        "the arrival of a PES's first packet against a decoding time",
+    ),
+    (
+        Rule::PsipSbOverflow,
+        "the smoothing buffer fills at the arrival schedule (H.222.0 §2.6.30)",
+    ),
+    (
+        Rule::EsVideoSeq,
+        "a note that the T-STD has no constants for the stream's profile and level: no T-STD runs on a partial TS",
+    ),
+    (
+        Rule::EsAvcLevel,
+        "a note that the T-STD has no constants for the stream's level: no T-STD runs on a partial TS",
+    ),
+];
+
+/// The rules only `--partial` evaluates.
+pub const PARTIAL_ONLY: &[Rule] = &[Rule::PartialPatProgram, Rule::PartialPidUnreferenced];
+
+/// Why `--partial` does not evaluate `rule`, or `None` when it does.
+pub fn partial_off(rule: Rule) -> Option<&'static str> {
+    PARTIAL_OFF
+        .iter()
+        .find(|(r, _)| *r == rule)
+        .map(|(_, why)| *why)
 }
 
 /// Finds a rule by its identifier.
@@ -636,6 +809,32 @@ pub fn catalog_markdown() -> String {
             }
         }
         let _ = writeln!(s);
+    }
+    let _ = writeln!(s, "## Partial transport streams (`--partial`)\n");
+    let _ = writeln!(
+        s,
+        "A partial transport stream is a subset of the packets of another (EN 300 468 §7.0), \
+         such as one program filtered from a carrier. Its byte positions are not the schedule \
+         it was delivered on: the arrival time of each byte is defined by the PCRs and the \
+         bytes of the complete stream between them ({ARRIVAL}, p.13), and the bytes taken out \
+         change it. H.222.0 says so of turning a multi-program stream into a single-program \
+         one, which \"may necessitate the correction of PCR values to account for changes in \
+         the PCR locations\" (Introduction, Figure Intro. 3, p.viii), and EN 300 468 describes \
+         a partial TS's delivery by a peak rate and smoothing buffer of its own (§7.2.1, \
+         p.131). With `--partial` the {} rules below, which measure that schedule, are not \
+         evaluated; the {} rules marked \"With --partial\" above are added; every other rule \
+         is evaluated as on a complete stream. The time of findings, the stream's duration and \
+         the checks that need elapsed time and not arrival (STT-TIME, EIT-WINDOW, the MGT's \
+         settling) use the program clock: the value of the latest PCR of the first PCR_PID, \
+         which a byte's position does not enter. PCR-MISSING is judged at the end: a \
+         program's PCR_PID that carried no PCR in the whole stream.\n",
+        PARTIAL_OFF.len(),
+        PARTIAL_ONLY.len()
+    );
+    let _ = writeln!(s, "| ID | What it measures on the arrival schedule |");
+    let _ = writeln!(s, "|---|---|");
+    for (r, why) in PARTIAL_OFF {
+        let _ = writeln!(s, "| `{}` | {} |", r.info().id, why.replace('|', "\\|"));
     }
     s
 }

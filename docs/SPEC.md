@@ -6180,6 +6180,33 @@ streams never come: ffmpeg probes every program the PAT lists before it plays, a
 them as programs to choose. With a single-program PAT, the URL plays in VLC or ffplay too. The
 cost is one table that is not the cable's byte for byte; the PMT, the streams and PSIP are.
 
+**What the stream is, and how to check it** (settled 2026-12-06). "Byte for byte" is said of
+each packet, not of the stream's timing. The viewer's stream is a *partial transport stream*
+(ETSI EN 300 468 §7.0: a subset of the data streams of the original, which may have temporal
+discontinuities). Its PCRs are the carrier's, unchanged, but the bytes between them are
+fewer, and H.222.0 defines each byte's arrival time from the PCRs and the count of bytes of
+the complete stream between them (§2.4.2.2, equations 2-4 and 2-5). So the viewer's byte
+positions do not give the schedule the mux built, and read as a complete transport stream the
+viewer's stream breaks the T-STD that the carrier keeps: its packets arrive, by its own
+positions, in bursts the mux never sent (TSTD-TB-OVERFLOW on the video PID, the audio's
+buffers, the PAT and PCR intervals). H.222.0 says that turning a multi-program stream into a
+single-program one "may necessitate the correction of PCR values" (Introduction, Figure
+Intro. 3); the tap does not correct them, and over HTTP no receiver clocks the stream by
+them: the player paces by the audio's PTS. The stream is therefore not held to the T-STD as
+sent, and is checked with `tb-ts-verify --partial`, which leaves out the 37 rules that
+measure arrival times (each listed with what it measures in
+`docs/notes/ts-conformance-rules.md`), keeps every rule of content (continuity, sections and
+CRCs, the PMT and descriptors, PES syntax, PTS and DTS, PCR values, PSIP and the cross-checks
+between the tables), and adds that the PAT lists exactly the programs present
+(PARTIAL-PAT-PROGRAM) and that every PID is one the tables reference
+(PARTIAL-PID-UNREFERENCED). Measured 2026-12-06 on bagel: the carrier of a two-program plant
+(1080i and 480i from one file input) passes as a complete stream; program 1 filtered out of
+it by a script written from H.222.0 (not from the tap) fails the T-STD with the other
+packets taken out (25 TSTD-TB-OVERFLOW on the audio PID, MB, EB and B findings), and passes
+it with them replaced by null packets, every kept byte at its place; the server's own viewer
+stream of the same program at the same time fails the same rules in the same numbers, and is
+99.96 % the carrier's packets in order.
+
 **The listener.** HTTP/1.1 on `[tuner] bind`, a thread of its own (not the control API's),
 and a thread per connection. No authentication: the bind address is the access control, as
 for the control API (§13.1). `[tuner]` is a host table (§13.5.1): the lineup cannot turn it

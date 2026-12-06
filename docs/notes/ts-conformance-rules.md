@@ -30,6 +30,7 @@ document the two agree.
 - ITU-T H.262 (02/2000) Tables 8-13 and 8-14 for the video buffer constants; ITU-T H.264
   (V16, 06/2026) for the NAL unit, SPS and slice header syntax and the level limits of Table
   A-1.
+- ETSI EN 300 468 V1.17.1 (2022-10): §7 (partial transport streams), for `--partial`.
 - SPEC.md for this project's own targets (PCR every 30 ms, the nominal rate).
 
 **Columns.**
@@ -117,6 +118,18 @@ elementary stream (the framing the buffer model depends on).
   later editions. VCT-CLIST-EAC3 reports any other length; a stream written to a later
   edition would need it allowed. max_channels is read as counting the LFE, so 7.1 is 8
   (inferred: the text says "the maximum number of audio channels").
+- A byte's arrival time is defined by the PCRs and the bytes of the complete transport
+  stream between them (H.222.0 §2.4.2.2, equations 2-4 and 2-5). One program filtered out of
+  a carrier keeps the carrier's PCRs but loses the bytes between them, so its byte positions
+  give a schedule the mux never built: H.222.0 says the conversion "may necessitate the
+  correction of PCR values" (Introduction, Figure Intro. 3). Such a stream is a partial
+  transport stream (EN 300 468 §7.0: a subset of the original's streams, possibly with
+  temporal discontinuities; §7.1.0: its PSI restricted to the PAT and PMTs that describe the
+  streams within it; §7.2.1: its delivery described by a peak rate and smoothing buffer of
+  its own). EN 300 468 is DVB's; ATSC and SCTE define no partial stream, so the checker
+  takes from it only the definition and the PSI rule. `--partial` turns off the rules that
+  measure the arrival schedule (listed at the end) and adds PARTIAL-PAT-PROGRAM and
+  PARTIAL-PID-UNREFERENCED; the content rules, PSIP among them, are unchanged.
 - A PMT applies to the data that arrives once it is valid, when its last byte has left Bsys
   (H.222.0 §2.4.4, p.46; SPEC §7.8). With the buffer model and a known rate, the checker
   judges each elementary stream's data by the PMT valid when its packet arrives, from its own
@@ -134,10 +147,10 @@ elementary stream (the framing the buffer model depends on).
 | PES | 3 | 6 | 8 | 0 | 17 | 17 |
 | PCR and rate | 2 | 1 | 2 | 4 | 9 | 9 |
 | PSIP | 0 | 0 | 40 | 6 | 46 | 46 |
-| cross-check | 2 | 1 | 11 | 2 | 16 | 16 |
+| cross-check | 3 | 1 | 12 | 2 | 18 | 18 |
 | buffer model | 1 | 9 | 2 | 0 | 12 | 12 |
 | elementary stream | 0 | 3 | 4 | 3 | 10 | 10 |
-| **all** | 26 | 43 | 96 | 22 | 187 | 187 |
+| **all** | 27 | 43 | 97 | 22 | 189 | 189 |
 
 ## Scope: packet
 
@@ -329,6 +342,7 @@ elementary stream (the framing the buffer model depends on).
 |---|---|---|---|---|---|
 | `PID-MISSING` | S1 | TR 101 290 §5.2.1 item 1.6 | 22-23 | A PID referenced by a PMT (elementary and PCR PIDs) or by the MGT carries packets: elementary and PCR PIDs at least every --pid-timeout (1 s), the first within --stream-start-s (3 s) of the PMT that names it, MGT PIDs at least every --psip-pid-timeout (60 s). | yes |
 | `CAT-ERROR` | S1 | TR 101 290 §5.2.2 item 2.6 | 24 | Scrambled packets (transport_scrambling_control not 00) appear only with a CAT present; PID 0x0001 carries only table_id 0x01. | yes |
+| `PARTIAL-PAT-PROGRAM` | S1 | EN 300 468 §7.0, §7.1.0; H.222.0 §2.4.4.3; TR 101 290 §5.2.1 item 1.5a | 129; 47; 22 | With --partial: every program the PAT lists is present in the stream: by its end, a TS_program_map_section of the program has arrived on its program_map_PID, and its PCR_PID or one of its elementary PIDs has carried a packet. (A partial TS's PSI is restricted to the PAT and PMTs that describe the streams within it; in place of PMT-INTERVAL-TR, whose period is an arrival time.) | yes |
 | `PID-CONFLICT` | S2 | H.222.0 §2.4.3.3, §2.4.4.5, §2.4.4.9 | 21, 48, 51 | A PID has one role: it is not both a PMT PID and an elementary PID, nor an elementary PID of two stream types, nor a PSI or PSIP PID used for PES. | yes |
 | `PID-UNREFERENCED` | S3 | TR 101 290 §5.2.3 item 3.4a | 25 | Every PID other than 0x0000 to 0x001F, 0x1FFB and 0x1FFF is referenced by the PAT, a PMT, the CAT or the MGT within 0.5 s of appearing. | yes |
 | `MGT-PID-TABLE` | S3 | A/65 §6.2, §6.5, §6.6 | 25, 41, 44 | Each table_type_PID of the MGT carries the table its table_type names (EIT PIDs table_id 0xCB, ETT PIDs 0xCC). | yes |
@@ -341,6 +355,7 @@ elementary stream (the framing the buffer model depends on).
 | `EIT-INSTANCE` | S3 | A/65 §6.5 | 40 | Every virtual channel (other than data-only service_type 0x04) has an instance (its source_id) in each EIT-k the MGT lists, with num_events_in_section 0 when it has no event. | yes |
 | `EIT-SPAN-ID` | S3 | A/65 §6.5 | 40 | An event that extends over two EITs has the same event_id in both. | yes |
 | `ETM-MISSING` | S3 | A/65 §6.3.1 Table 6.6, §6.5 Table 6.12 | 33, 43 | A channel or event with ETM_location 01 has its ETM in this transport stream (checked once the ETT PIDs have cycled, and at the end). | yes |
+| `PARTIAL-PID-UNREFERENCED` | S3 | EN 300 468 §7.0, §7.1.0, §5.1.3 Table 1; H.222.0 §2.4.4.3, §2.4.4.8, Table 2-3; A/65 §6.2; TR 101 290 §5.2.3 item 3.4a | 129, 23; 47, 50, 22; 25; 25 | With --partial: every packet is on a PID the tables received so far reference (a PMT PID of the PAT, a PCR_PID or elementary PID of a PMT of the PAT, a PID of the CAT or of the MGT), or on 0x0000 to 0x0003, 0x001E, 0x001F (DIT, SIT), 0x1FFB or 0x1FFF. Packets before the PAT and every PMT it names have arrived are judged once they have. (In place of PID-UNREFERENCED, whose 0.5 s is an arrival time.) | yes |
 | `VCT-CHANNEL-TSID` | S4 | A/65 §6.3.1; SCTE 54 §7.8.1.1; standards-digest §2.8 | 33; 17 | A virtual channel names another transport stream (channel_TSID differs from the PAT's): legal, but this project lists only its own programs. | yes |
 | `EIT-SOURCE` | S4 | A/65 §6.5 | 40 | An EIT instance names a source_id that no virtual channel of the VCT has. | yes |
 
@@ -376,3 +391,46 @@ elementary stream (the framing the buffer model depends on).
 | `ES-AVC-LEVEL` | S4 | H.222.0 §2.14.3.1; H.264 Table A-1 | 137-138; 298 | The AVC level (level_idc of the SPS) is one the buffer model has constants for (Table A-1); otherwise its MBn and EBn are not modeled. | yes |
 | `ES-AUDIO-PTS-STEP` | S4 | H.222.0 §2.7.4; A/52 §5.4.1, Annex E §E2.3.1 | 109; 37 | The PTS of successive AC-3 or E-AC-3 PES packets (with a frame at their start) differ by the duration of the frames sent between them, to within one 90 kHz tick: a gap or overlap is legal but audible. | yes |
 
+## Partial transport streams (`--partial`)
+
+A partial transport stream is a subset of the packets of another (EN 300 468 §7.0), such as one program filtered from a carrier. Its byte positions are not the schedule it was delivered on: the arrival time of each byte is defined by the PCRs and the bytes of the complete stream between them (H.222.0 §2.4.2.2 eq. 2-4, 2-5, p.13), and the bytes taken out change it. H.222.0 says so of turning a multi-program stream into a single-program one, which "may necessitate the correction of PCR values to account for changes in the PCR locations" (Introduction, Figure Intro. 3, p.viii), and EN 300 468 describes a partial TS's delivery by a peak rate and smoothing buffer of its own (§7.2.1, p.131). With `--partial` the 37 rules below, which measure that schedule, are not evaluated; the 2 rules marked "With --partial" above are added; every other rule is evaluated as on a complete stream. The time of findings, the stream's duration and the checks that need elapsed time and not arrival (STT-TIME, EIT-WINDOW, the MGT's settling) use the program clock: the value of the latest PCR of the first PCR_PID, which a byte's position does not enter. PCR-MISSING is judged at the end: a program's PCR_PID that carried no PCR in the whole stream.
+
+| ID | What it measures on the arrival schedule |
+|---|---|
+| `PAT-INTERVAL-TR` | a period between arrivals of PAT sections (TR 101 290 item 1.3a) |
+| `PAT-INTERVAL` | a period between arrivals of PAT sections (SCTE 54 §7.5) |
+| `PMT-INTERVAL-TR` | a period between arrivals of PMT sections (TR 101 290 item 1.5a); PARTIAL-PAT-PROGRAM checks that each program's PMT is present |
+| `PMT-INTERVAL` | a period between arrivals of PMT sections (SCTE 54 §7.5) |
+| `PTS-REPETITION` | a period between arrivals of PES packets with a PTS (TR 101 290 item 2.5) |
+| `PCR-REPETITION` | a period between arrivals of PCRs (TR 101 290 item 2.3a) |
+| `PCR-ACCURACY` | each PCR against the value its byte position gives (TR 101 290 §5.3.2.6): byte positions are what taking packets out changes |
+| `PCR-ACCURACY-NOMINAL` | each PCR against the value its byte position gives at the nominal rate |
+| `PCR-INTERVAL-40` | a period between arrivals of PCRs |
+| `PCR-INTERVAL-TARGET` | a period between arrivals of PCRs |
+| `TS-RATE` | the rate is bytes between PCRs over their difference (eq. 2-5): a partial TS has fewer bytes than the stream it was cut from |
+| `TS-VBR` | the rate between PCRs, as TS-RATE: a partial TS varies by construction |
+| `TIME-BASE` | a partial TS has no time base of byte positions, by design |
+| `PSIP-REQUIRED` | the first cycle of each table is an arrival time, and a partial TS need not carry the broadcast's system information (EN 300 468 §7.1.0) |
+| `MGT-INTERVAL` | a period between arrivals of MGT sections (SCTE 54 §7.8.1.2) |
+| `VCT-INTERVAL` | a period between arrivals of VCT sections (SCTE 54 §7.8.1.2) |
+| `STT-INTERVAL` | a period between arrivals of STT sections (SCTE 54 §7.8.1.2) |
+| `STT-INTERVAL-1S` | a period between arrivals of STT sections (A/65 Table 7.1) |
+| `RRT-INTERVAL` | a period between arrivals of RRT sections (SCTE 54 §7.8.1.2) |
+| `EIT0-INTERVAL` | a period between arrivals of EIT-0 sections (A/65 §7.1) |
+| `PSIP-RATE` | bits that arrive in any 1 s (SCTE 54 §7.8.1.2 Table 2) |
+| `PID-MISSING` | a period between arrivals of a PID's packets (TR 101 290 item 1.6) |
+| `PID-UNREFERENCED` | 0.5 s from a PID's arrival (TR 101 290 item 3.4a); PARTIAL-PID-UNREFERENCED judges it by the tables received before the packet |
+| `TSTD-TB-OVERFLOW` | the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3) |
+| `TSTD-TBSYS-OVERFLOW` | the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3) |
+| `TSTD-TB-EMPTY` | the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3) |
+| `TSTD-BSYS-OVERFLOW` | the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3) |
+| `TSTD-MB-OVERFLOW` | the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3) |
+| `TSTD-MB-EMPTY` | the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3) |
+| `TSTD-EB-UNDERFLOW` | the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3) |
+| `TSTD-B-OVERFLOW` | the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3) |
+| `TSTD-B-UNDERFLOW` | the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3) |
+| `TSTD-DELAY` | the T-STD's input is the arrival schedule (H.222.0 §2.4.2.3) |
+| `EQAM-VIDEO-DRY` | the arrival of a PES's first packet against a decoding time |
+| `PSIP-SB-OVERFLOW` | the smoothing buffer fills at the arrival schedule (H.222.0 §2.6.30) |
+| `ES-VIDEO-SEQ` | a note that the T-STD has no constants for the stream's profile and level: no T-STD runs on a partial TS |
+| `ES-AVC-LEVEL` | a note that the T-STD has no constants for the stream's level: no T-STD runs on a partial TS |
