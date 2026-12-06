@@ -17,7 +17,8 @@ pub struct EditRow {
     pub url_text: String,
     /// `streamName<n>` as rendered.
     pub name_text: String,
-    /// `proIdiomEnable<n>` checked.
+    /// `proIdiomEnable<n>` rendered checked, whether or not it is also rendered disabled (a
+    /// disabled box is not submitted, but the box holds Pro:Idiom on all the same).
     pub pro_idiom: bool,
 }
 
@@ -146,7 +147,12 @@ impl StatusEditPage {
                 name_text: text(format!("streamName{n}"))?,
                 pro_idiom: form
                     .control(&format!("proIdiomEnable{n}"))
-                    .is_some_and(|c| c.successful_value().is_some()),
+                    .is_some_and(|c| {
+                        matches!(
+                            c.kind,
+                            crate::html::ControlKind::Checkbox { checked: true, .. }
+                        )
+                    }),
             });
         }
         Ok(StatusEditPage { form, rows })

@@ -2756,7 +2756,7 @@ fn device_plan(
 ) -> Result<DevicePlan, ConfigError> {
     use tb_eqam::plan::{DesiredState, RfPlan, SlotConfig, StreamTable};
     use tb_eqam::supervisor::{ReconcileMode, SupervisorConfig};
-    use tb_eqam::types::{OutputLevel, Owner, Proto, Slot, StreamUrl};
+    use tb_eqam::types::{OutputLevel, Proto, Slot, StreamUrl};
     let m = &f.modulator;
     let need = |at: &Loc, k: &str| {
         at.key(k)
@@ -2777,13 +2777,11 @@ fn device_plan(
         .as_ref()
         .ok_or_else(|| need(lm, "credentials_file"))?;
     let mp = &f.modulator_plan;
-    let (mode, l) = cx.or(&lp.key("mode"), &mp.mode, "report".to_owned());
-    let mode = match one_of(&l, &mode, &["report", "apply"])? {
-        "apply" => ReconcileMode::Apply,
-        _ => ReconcileMode::Report,
+    let (mode, l) = cx.or(&lp.key("mode"), &mp.mode, "apply".to_owned());
+    let mode = match one_of(&l, &mode, &["apply", "report"])? {
+        "report" => ReconcileMode::Report,
+        _ => ReconcileMode::Apply,
     };
-    let (owner, l) = cx.or(&lp.key("owner"), &mp.owner, "TB".to_owned());
-    let owner: Owner = owner.parse().map_err(|e| l.wrap(e))?;
     let level = mp
         .level_dbmv
         .as_ref()
@@ -2804,9 +2802,9 @@ fn device_plan(
         10..=3600,
         " s (the box's pages are slow to read)",
     )?;
-    // Only the slots the file names are managed: a carrier sent to the network, and a slot
-    // cleared on purpose. Every other slot is left as the box holds it.
-    let mut streams = StreamTable::new(owner);
+    // The whole stream table (SPEC §10.2): a carrier sent to the network has its slot; every
+    // other slot is empty, and is cleared on the box whatever it holds.
+    let mut streams = StreamTable::new();
     let mut programs = BTreeMap::new();
     for c in carriers {
         let (proto, a) = match &c.destination {
@@ -2822,21 +2820,6 @@ fn device_plan(
             .map_err(|e| cl.wrap(e))?;
         programs.insert(slot, stream_info_programs(&c.lineup));
     }
-    if let Some(cs) = &mp.clear_slots {
-        let l = lp.of("clear_slots", cs);
-        for &n in cs.get_ref() {
-            let slot = Slot::new(n).map_err(|e| l.wrap(e))?;
-            if streams.get(slot).is_some() {
-                return Err(l.err(format!(
-                    "slot {n} is carrier {n}'s, which is sent to the network"
-                )));
-            }
-            streams = streams
-                .with(slot, SlotConfig::Empty)
-                .map_err(|e| l.wrap(e))?;
-        }
-    }
-    let (write_rf, _) = cx.or(&lp.key("write_rf_plan"), &mp.write_rf_plan, false);
     // The program table (SPEC §10.4): the patch, how often it is checked, and when a table
     // not known to be cleared is an alarm.
     let pl = lm.key("program_table");
@@ -2870,7 +2853,6 @@ fn device_plan(
             status_interval: std::time::Duration::from_secs(every),
             table_uncleared_limit: (alarm_h != 0)
                 .then(|| std::time::Duration::from_secs(alarm_h * 3600)),
-            write_rf_plan: write_rf,
             ..SupervisorConfig::default()
         },
         table_patch: tb_eqam::table_patch::PatchConfig {

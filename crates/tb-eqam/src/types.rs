@@ -180,6 +180,14 @@ impl StreamName {
     /// Longest name the form accepts (`maxlength="10"`).
     pub const MAX_LEN: usize = 10;
 
+    /// The name this server gives the stream of `slot`: `TB1` … `TB16`. The box is this
+    /// server's whole (SPEC §10.2): the name marks nothing and guards nothing, it is the plan's
+    /// default so that the box's own pages say which carrier a row is.
+    pub fn for_slot(slot: Slot) -> StreamName {
+        // two letters and at most two digits: always a valid name
+        StreamName(format!("TB{}", slot.get()))
+    }
+
     /// The name as text.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -208,72 +216,6 @@ impl FromStr for StreamName {
 }
 
 impl fmt::Display for StreamName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// The mark of one server's streams on the box: the stream name of each slot it writes is
-/// the owner followed by the slot number (`TB1` … `TB16` for the owner `TB`). The stream name
-/// is the only free text a slot holds (`statusedit.cgi`, at most 10 letters and digits), so
-/// it is where a server can say that a slot is its own. A slot whose name is neither empty
-/// nor the owner's for that slot belongs to someone else, and the supervisor never writes it
-/// (nor the RF plan, which moves every carrier).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Owner(String);
-
-impl Owner {
-    /// Longest owner: two digits of slot number must still fit [`StreamName::MAX_LEN`].
-    pub const MAX_LEN: usize = StreamName::MAX_LEN - 2;
-
-    /// The stream name this owner gives `slot`.
-    pub fn name_for(&self, slot: Slot) -> StreamName {
-        // An owner is at most 8 letters and digits, and a slot at most two digits: always a
-        // valid name.
-        StreamName(format!("{}{}", self.0, slot.get()))
-    }
-
-    /// Whether a slot named `name` on the box is free for this owner: no name, or its own.
-    pub fn may_write(&self, slot: Slot, name: &str) -> bool {
-        name.is_empty() || name == self.name_for(slot).as_str()
-    }
-
-    /// The owner as text.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Default for Owner {
-    /// `TB`.
-    fn default() -> Self {
-        Owner("TB".into())
-    }
-}
-
-impl FromStr for Owner {
-    type Err = ValueError;
-    /// 1 to 8 ASCII letters and digits, starting with a letter.
-    fn from_str(s: &str) -> Result<Self, ValueError> {
-        let bad = |reason| ValueError::Invalid {
-            what: "owner",
-            reason,
-            text: s.to_owned(),
-        };
-        if s.is_empty() || s.len() > Self::MAX_LEN {
-            return Err(bad("must be 1 to 8 characters"));
-        }
-        if !s.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(bad("only ASCII letters and digits are allowed"));
-        }
-        if !s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) {
-            return Err(bad("must start with a letter"));
-        }
-        Ok(Owner(s.to_owned()))
-    }
-}
-
-impl fmt::Display for Owner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }

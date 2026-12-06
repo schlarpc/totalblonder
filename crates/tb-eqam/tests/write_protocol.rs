@@ -9,7 +9,7 @@ use common::{FakeDevice, SID};
 use tb_eqam::Method;
 use tb_eqam::client::{Client, ClientConfig, ClientEvent, Job, Next};
 use tb_eqam::plan::{ModulePlan, RfPlan, SlotConfig, StreamTable};
-use tb_eqam::types::{Credentials, FirstChannel, OutputLevel, Owner, QamMap, QamMode, Slot};
+use tb_eqam::types::{Credentials, FirstChannel, OutputLevel, QamMap, QamMode, Slot};
 use tb_eqam::write::{WriteError, WriteOutcome, WriteReport};
 
 /// Run one write job through the public client (it logs in first).
@@ -48,7 +48,7 @@ fn targets(dev: &FakeDevice) -> Vec<String> {
 }
 
 fn table() -> StreamTable {
-    StreamTable::new(Owner::default())
+    StreamTable::new()
         .with(
             Slot::new(1).unwrap(),
             SlotConfig::Assigned {
@@ -134,7 +134,11 @@ fn stream_table_write_posts_all_rows_and_verifies() {
         ("RTP://239.10.0.9:5000".to_owned(), "TB9".to_owned())
     );
     assert_eq!(r.before.len(), 16);
-    assert_eq!(r.after[0], "slot 1 = \"UDP://239.10.0.1:5000\" \"TB1\"");
+    assert_eq!(
+        r.after[0],
+        "slot 1 = \"UDP://239.10.0.1:5000\" \"TB1\" Pro:Idiom off"
+    );
+    assert_eq!(r.after[1], "slot 2 = \"\" \"\" Pro:Idiom off");
 }
 
 #[test]
@@ -161,30 +165,35 @@ fn a_second_write_changes_only_the_intended_row_and_keeps_the_rest() {
     assert_eq!(dev.rows[15].1, "TB16");
 }
 
-/// A managed slot holding someone else's stream aborts the write before anything is posted.
+/// The box is this server's whole (SPEC §10.2): a slot of the table that holds a stream under
+/// another name is written over, and a slot the table holds no stream in is cleared, whatever
+/// its name. Both are verified by reading back.
 #[test]
-fn a_slot_of_someone_else_is_never_written() {
+fn every_slot_is_written_whatever_its_name() {
     let mut dev = FakeDevice::surveyed();
     dev.logged_in = true;
     dev.rows[8] = ("UDP://239.20.0.9:5000".into(), "LAB9".into());
+    dev.rows[4] = ("UDP://239.20.0.5:5000".into(), "ESPN".into());
     let r = write_table(&mut dev, table());
-    assert!(
-        matches!(
-            &r.outcome,
-            WriteOutcome::Aborted(WriteError::NotOurs { slot: 9, name }) if name == "LAB9"
-        ),
-        "{:?}",
-        r.outcome
+    assert_eq!(r.outcome, WriteOutcome::Verified, "{r:?}");
+    assert_eq!(r.posts, 1);
+    assert_eq!(
+        dev.rows[8],
+        ("RTP://239.10.0.9:5000".to_owned(), "TB9".to_owned())
     );
-    assert_eq!(r.posts, 0);
-    assert_eq!(dev.rows[8].1, "LAB9");
+    assert_eq!(dev.rows[4], (String::new(), String::new()));
+    assert!(
+        r.before
+            .iter()
+            .any(|l| l == "slot 5 = \"UDP://239.20.0.5:5000\" \"ESPN\" Pro:Idiom off")
+    );
 }
 
 #[test]
 fn already_in_place_posts_nothing() {
     let mut dev = FakeDevice::surveyed();
     dev.logged_in = true;
-    let r = write_table(&mut dev, StreamTable::new(Owner::default()));
+    let r = write_table(&mut dev, StreamTable::new());
     assert_eq!(r.outcome, WriteOutcome::AlreadyInPlace);
     assert_eq!(r.posts, 0);
     assert!(dev.posts().is_empty());
@@ -374,14 +383,24 @@ fn unknown_current_channels_abort_the_sequence() {
     assert!(dev.posts().is_empty());
 }
 
+/// Pro:Idiom is the plan's, and the plan has it off: a box found checked (rendered disabled
+/// or not) is left out of the post, which clears it, and the read-back finds it off. A table
+/// that matches the box but for Pro:Idiom is still written.
 #[test]
-fn a_checked_box_that_would_not_be_submitted_aborts() {
-    let mut dev = FakeDevice::surveyed();
-    dev.pro_idiom3_checked_disabled = true;
-    let r = write_table(&mut dev, table());
-    assert_eq!(
-        r.outcome,
-        WriteOutcome::Aborted(WriteError::WouldChange("proIdiomEnable3".into()))
-    );
-    assert!(dev.posts().is_empty());
+fn pro_idiom_found_on_is_turned_off() {
+    for disabled in [false, true] {
+        let mut dev = FakeDevice::surveyed();
+        dev.pro_idiom[2] = true;
+        dev.pro_idiom_disabled = disabled;
+        let r = write_table(&mut dev, StreamTable::new());
+        assert_eq!(r.outcome, WriteOutcome::Verified, "{r:?}");
+        assert_eq!(r.posts, 1);
+        assert!(
+            !dev.posts()[0]
+                .fields
+                .iter()
+                .any(|(k, _)| k.starts_with("proIdiom"))
+        );
+        assert_eq!(dev.pro_idiom, [false; 16]);
+    }
 }

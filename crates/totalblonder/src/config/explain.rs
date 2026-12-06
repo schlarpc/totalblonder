@@ -242,15 +242,13 @@ pub fn json(plant: &Plant) -> Value {
         "modulator": plant.device.as_ref().map(|d| json!({
             "url": d.base_url,
             "mode": snake(&format!("{:?}", d.supervisor.mode)),
-            "owner": d.desired.streams.owner().to_string(),
-            "managed_slots": d.desired.streams.managed().map(|(s, c)| json!({
+            "slots": d.desired.streams.slots().map(|(s, c)| json!({
                 "slot": s.get(),
                 "stream": match c {
                     tb_eqam::plan::SlotConfig::Assigned { url } => Some(url.to_string()),
                     tb_eqam::plan::SlotConfig::Empty => None,
                 },
             })).collect::<Vec<_>>(),
-            "write_rf_plan": d.supervisor.write_rf_plan,
             "rf_plan": {
                 "level_dbmv": d.desired.rf.level().get(),
                 "modules": d.desired.rf.modules().iter().map(|m| json!({

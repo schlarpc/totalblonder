@@ -6984,15 +6984,6 @@
     "type": "object",
     "additionalProperties": false,
     "properties": {
-     "clear_slots": {
-      "type": "array",
-      "items": {
-       "type": "integer",
-       "minimum": 1,
-       "maximum": 16
-      },
-      "description": "Slots apply mode clears."
-     },
      "level_dbmv": {
       "type": "integer",
       "minimum": 28,
@@ -7002,13 +6993,10 @@
      "mode": {
       "type": "string",
       "enum": [
-       "report",
-       "apply"
+       "apply",
+       "report"
       ],
-      "description": "`report` (the default) writes nothing; `apply` writes within its guards (GUIDE \u00a79.3)."
-     },
-     "owner": {
-      "type": "string"
+      "description": "`apply` (the default) writes back whatever of the box differs from the plan, all of it: the whole stream table and the RF plan; `report` is a dry run that writes nothing (GUIDE \u00a79.3)."
      },
      "rf_module": {
       "type": "array",
@@ -7016,9 +7004,6 @@
        "$ref": "#/components/schemas/RfModule"
       },
       "description": "The four RF modules (needed with [modulator] enabled)."
-     },
-     "write_rf_plan": {
-      "type": "boolean"
      }
     },
     "description": "What the modulator should hold and how its supervisor makes it so. GUIDE \u00a79.3."
@@ -7030,18 +7015,6 @@
     ],
     "additionalProperties": false,
     "properties": {
-     "clear_slots": {
-      "type": [
-       "array",
-       "null"
-      ],
-      "items": {
-       "type": "integer",
-       "minimum": 1,
-       "maximum": 16
-      },
-      "description": "Slots apply mode clears."
-     },
      "level_dbmv": {
       "type": [
        "integer",
@@ -7057,16 +7030,10 @@
        "null"
       ],
       "enum": [
-       "report",
-       "apply"
+       "apply",
+       "report"
       ],
-      "description": "`report` (the default) writes nothing; `apply` writes within its guards (GUIDE \u00a79.3)."
-     },
-     "owner": {
-      "type": [
-       "string",
-       "null"
-      ]
+      "description": "`apply` (the default) writes back whatever of the box differs from the plan, all of it: the whole stream table and the RF plan; `report` is a dry run that writes nothing (GUIDE \u00a79.3)."
      },
      "rf_module": {
       "type": [
@@ -7077,12 +7044,6 @@
        "$ref": "#/components/schemas/RfModule"
       },
       "description": "The four RF modules (needed with [modulator] enabled)."
-     },
-     "write_rf_plan": {
-      "type": [
-       "boolean",
-       "null"
-      ]
      }
     },
     "description": "A JSON merge patch (RFC 7396) of a ModulatorPlan: the keys given are set, null removes one (back to its inherited or default value), a list is replaced whole. What the modulator should hold and how its supervisor makes it so. GUIDE \u00a79.3."

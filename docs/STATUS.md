@@ -180,9 +180,10 @@ error names its key, program, line and column. `--check` (the file alone, run by
 module at build time), `--check --env` (the host), `--check --device` (what apply would write
 on the modulator) and `--check --explain` (the resolved plan, as `GET /api/config`). Table
 versions and the source ids given out are kept in `$STATE_DIRECTORY/state.json`; a source_id
-is never given to another program. The modulator's apply mode writes only the slots of the
-carriers sent to the network (and `clear_slots`), marks them with an owner (`TB1` …), never
-writes a slot named by someone else, and writes the RF plan only with `write_rf_plan`.
+is never given to another program. The modulator's apply mode (the default since 2026-12-06)
+holds the whole box to the plan: every slot (a carrier's stream named `TB1` …, the others
+cleared, Pro:Idiom off) and the whole RF plan (SPEC §10.1.1); `owner`, `clear_slots` and
+`write_rf_plan` are gone.
 Verified: the unit tests of the loader and the supervisor; offline output byte for byte the
 same before and after the rewrite for four configurations (the example, nixark's production
 settings, 16 carriers of 6 programs converted, and the same written by hand with [defaults]

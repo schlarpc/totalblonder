@@ -143,11 +143,10 @@ fn url(path: &[String]) -> String {
 /// reload gives it (`None`: unchanged).
 ///
 /// What Stream Info should list is compared, never written. In `report` mode nothing is
-/// written. In `apply` mode the supervisor writes the stream table only for the slots the
-/// file names (a carrier sent to the network, `clear_slots`), each only while the box names
-/// it nothing or this server's owner mark, after the drift has been seen on
-/// `confirm_polls` polls and within its write limits; a slot the file no longer names is
-/// left as the box holds it. The RF plan is written only with `write_rf_plan`.
+/// written. In `apply` mode the supervisor writes the box back to the plan, all of it (SPEC
+/// §10.2): a slot whose carrier is added gets its stream, a slot whose carrier is taken off
+/// is cleared, and the RF plan's `carriers_on` that follow them are written, each after the
+/// drift has been seen on `confirm_polls` polls and within its write limits.
 pub fn modulator_lines(
     device: Option<&crate::config::DevicePlan>,
     new: Option<&tb_eqam::plan::DesiredState>,
@@ -168,17 +167,12 @@ pub fn modulator_lines(
             continue;
         }
         slots.push(match b {
-            Some(SlotConfig::Assigned { url }) => format!(
+            SlotConfig::Assigned { url } => format!(
                 "slot {}: stream {url}, name {}",
                 s.get(),
-                n.streams.owner().name_for(s)
+                n.streams.name_text(s)
             ),
-            Some(SlotConfig::Empty) => format!("slot {}: cleared (clear_slots)", s.get()),
-            None => format!(
-                "slot {}: no longer managed: left as the box holds it (its input goes absent; \
-                 list it in clear_slots to clear it)",
-                s.get()
-            ),
+            SlotConfig::Empty => format!("slot {}: cleared (no carrier sent there)", s.get()),
         });
     }
     let rf = old.rf != n.rf;
@@ -205,27 +199,20 @@ pub fn modulator_lines(
             }
         }
         ReconcileMode::Apply => {
+            if rf {
+                v.push(format!(
+                    "modulator (apply mode): RF plan write: carriers_on {:?} (after {} polls \
+                     show the drift, within the write limits)",
+                    n.rf.modules().map(|m| m.carriers_on),
+                    d.supervisor.confirm_polls,
+                ));
+            }
             for s in slots {
                 v.push(format!(
                     "modulator (apply mode): stream table write: {s} (after {} polls show the \
-                     drift, only while the box names the slot nothing or {}, within the write \
-                     limits)",
+                     drift, within the write limits)",
                     d.supervisor.confirm_polls,
-                    n.streams.owner()
                 ));
-            }
-            if rf {
-                v.push(if d.supervisor.write_rf_plan {
-                    format!(
-                        "modulator (apply mode): RF plan write (write_rf_plan): carriers_on \
-                         {:?} (only while every slot is free or ours)",
-                        n.rf.modules().map(|m| m.carriers_on)
-                    )
-                } else {
-                    "modulator (apply mode): the RF plan's carriers_on differ: not written \
-                     (write_rf_plan = false), reported as drift"
-                        .into()
-                });
             }
             if v.is_empty() {
                 v.push("modulator: no write".into());
@@ -2608,7 +2595,7 @@ impl Reloader {
         // (the supervisor's desired state: the last step's, never one in between, so a
         // carrier that leaves and comes back in one reload is no drift to write)
         // (nothing of it to a supervisor that this reload replaces: the steps' plans are
-        // for the new one's settings, its owner mark among them)
+        // for the new one's settings)
         if last && !self.replacing {
             self.give_device(new.device.as_ref().map(|d| d.desired.clone()));
         }

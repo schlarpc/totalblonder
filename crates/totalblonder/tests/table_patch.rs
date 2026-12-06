@@ -451,6 +451,8 @@ fn the_supervisors_thread_keeps_the_patch_in_the_unit() {
             .replace("enabled = false\n# url = ", "enabled = true\nurl = ")
             .replace("\n# credentials_file = ", "\ncredentials_file = ")
             .replace("\n# level_dbmv = 40 ", "\nlevel_dbmv = 40 ")
+            // (report mode, which the example does not have: it applies by default)
+            .replacen("\nmode = \"apply\" ", "\nmode = \"report\" ", 1)
             + &[2, 10, 6, 140]
                 .map(|ch| format!("[[modulator_plan.rf_module]]\nfirst_rf_channel = {ch}\n"))
                 .concat();

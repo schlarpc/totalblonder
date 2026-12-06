@@ -65,12 +65,11 @@ pub enum Effect {
     Carrier,
     /// The modulator's supervisor, beside the signal path (SPEC §10.2, §13.4): its desired
     /// state and the program table's settings are taken in place; any other setting (its
-    /// address, mode, owner mark, RF plan, write settings; on and off) ends it and starts it
-    /// again as at a start of the server. Within every guard of the supervisor either way:
-    /// report mode writes nothing; apply mode writes only the slots the file names, never a
-    /// slot named by someone else, after the drift is confirmed and within the write
-    /// limits; the RF plan only with `write_rf_plan`. `--reload --dry-run` lists the writes
-    /// first. A reload makes no write a restart with the same file would not make.
+    /// address, mode, RF plan; on and off) ends it and starts it again as at a start of the
+    /// server. Within every guard of the supervisor either way: report mode writes nothing;
+    /// apply mode writes the box back to the plan, all of it, after the drift is confirmed
+    /// and within the write limits. `--reload --dry-run` lists the writes first. A reload
+    /// makes no write a restart with the same file would not make.
     Modulator,
     /// Beside the signal path (SPEC §13.4): telemetry's exporters, the control API's
     /// listener, the state file. The part is made anew
@@ -216,18 +215,16 @@ pub const KEYS: &[KeyRule] = &[
     r("overload.recover_s", InPlace),
     r("overload.ladder_1440", Switch),
     // [modulator], [modulator_plan]
-    r("modulator_plan.clear_slots", Modulator),
     // the program-table patch: the supervisor's thread takes the new settings (turned on, a
     // check is due at once; turned off, the box is not visited again)
     r("modulator.program_table.patch", InPlace),
     r("modulator.program_table.check_interval_min", InPlace),
     r("modulator.program_table.alarm_after_h", InPlace),
-    // how the modulator is reached or supervised (its address, mode, owner mark, RF plan,
-    // write settings, credentials file; on and off): the supervisor is ended and started
-    // again with them, as at a start
+    // how the modulator is reached or supervised (its address, credentials file; on and
+    // off): the supervisor is ended and started again with them, as at a start
     r("modulator.*", Modulator),
-    // what the box should hold, and how the supervisor makes it so (its mode, owner mark,
-    // RF plan and write settings): as `modulator.*`
+    // what the box should hold, and how the supervisor makes it so (its mode, RF plan): as
+    // `modulator.*`
     r("modulator_plan.*", Modulator),
     // an input's credential: the input is made anew with it
     r("input_secrets", Input),

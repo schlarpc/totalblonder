@@ -171,9 +171,6 @@ pub(super) struct ModulatorKeys {
 #[serde(deny_unknown_fields, default)]
 pub(super) struct ModulatorPlanKeys {
     pub mode: O<String>,
-    pub owner: O<String>,
-    pub clear_slots: O<Vec<u8>>,
-    pub write_rf_plan: O<bool>,
     pub level_dbmv: O<u8>,
     pub rf_module: Vec<S<RfModuleKeys>>,
 }

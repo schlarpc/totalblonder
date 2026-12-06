@@ -125,8 +125,9 @@ pub fn snapshot(
         ReconcileMode::Report => "report",
         ReconcileMode::Apply => "apply",
     };
-    // why a drift of each form is not being written now, if it is not
-    let held = |k: WriteKind| -> Option<String> {
+    // why a drift is not being written now, if it is not (the same for both forms: every
+    // slot and the RF plan are the plan's, SPEC §10.2)
+    let held = |_: WriteKind| -> Option<String> {
         if let Some(l) = left {
             return Some(format!("the supervisor is paused ({l} s left)"));
         }
@@ -136,7 +137,7 @@ pub fn snapshot(
         if let Some(h) = sup.halted() {
             return Some(format!("writes are stopped: {h:?}"));
         }
-        sup.held_back(k)
+        None
     };
     let status = sup.last_status();
     let slots: Vec<Json> = Slot::all()
@@ -160,11 +161,11 @@ pub fn snapshot(
             json!({
                 "slot": s.get(),
                 "rf_channel": desired.rf.channel_of(s).get(),
-                "desired": desired.streams.get(s).map(|_| json!({
-                    "name": desired.streams.name_text(s).unwrap_or_default(),
-                    "url": desired.streams.url_text(s).unwrap_or_default(),
+                "desired": json!({
+                    "name": desired.streams.name_text(s),
+                    "url": desired.streams.url_text(s),
                     "on": desired.rf.carrier_on(s),
-                })),
+                }),
                 "observed": row.map(|r| json!({
                     "name": r.name,
                     "url": match &r.stream {
@@ -353,15 +354,8 @@ mod tests {
         let slots = doc["slots"].as_array().unwrap();
         assert!(slots.iter().all(|s| !s["observed"].is_null()));
         let drifted: Vec<&Json> = slots.iter().filter(|s| s["state"] != "in_sync").collect();
-        // (in apply mode the stream table's drift is written; the RF plan's is held back
-        // unless write_rf_plan: a slot whose carrier differs is held)
-        assert!(
-            drifted
-                .iter()
-                .all(|s| s["state"] == "drift" || s["state"] == "held"),
-            "{doc:#}"
-        );
-        assert!(drifted.iter().any(|s| s["state"] == "drift"), "{doc:#}");
+        // (in apply mode every drift is written: the stream table's and the RF plan's)
+        assert!(drifted.iter().all(|s| s["state"] == "drift"), "{doc:#}");
         assert!(
             !drifted.is_empty(),
             "the example plan differs from the captured box"

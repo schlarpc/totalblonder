@@ -1708,12 +1708,14 @@ fn h264_in_the_carrier_budget() {
     load(&three(11000)).unwrap();
 }
 
-/// The modulator manages only the slots the file names: a carrier sent to the network, and a
-/// slot in `clear_slots`. The RF plan is written only with `write_rf_plan`; `carriers_on`
-/// follows the carriers configured; the carrier rate follows the module's modulation.
+/// The modulator's desired state is the whole box (SPEC §10.2): a carrier sent to the network
+/// has its slot, every other slot is empty (cleared on the box), the mode is `apply` unless
+/// the file says `report`; `carriers_on` follows the carriers configured; the carrier rate
+/// follows the module's modulation. The keys of the ownership design are gone.
 #[test]
 fn the_modulator() {
     use tb_eqam::plan::SlotConfig;
+    use tb_eqam::supervisor::ReconcileMode;
     use tb_eqam::types::Slot;
     let s = |n| Slot::new(n).unwrap();
     let modules = |m1: &str| {
@@ -1739,31 +1741,34 @@ fn the_modulator() {
         )
     };
     let d = load(&two(&m("", ""))).unwrap().device.unwrap();
+    assert_eq!(d.supervisor.mode, ReconcileMode::Apply);
     assert!(matches!(
         d.desired.streams.get(s(1)),
-        Some(SlotConfig::Assigned { .. })
+        SlotConfig::Assigned { .. }
     ));
-    assert_eq!(d.desired.streams.get(s(2)), None);
-    assert_eq!(d.desired.streams.get(s(3)), None);
-    assert_eq!(d.desired.streams.name_text(s(1)).as_deref(), Some("TB1"));
-    assert!(!d.supervisor.write_rf_plan);
+    // a carrier written to a file, and a slot no carrier names: empty
+    assert_eq!(d.desired.streams.get(s(2)), &SlotConfig::Empty);
+    assert_eq!(d.desired.streams.get(s(3)), &SlotConfig::Empty);
+    assert_eq!(d.desired.streams.name_text(s(1)), "TB1");
     // carriers_on derived: carrier 1 on, the others (file or absent) off
     assert_eq!(
         d.desired.rf.modules()[0].carriers_on,
         [true, false, false, false]
     );
-    let d = load(&two(&m(
-        "clear_slots = [3]\nowner = \"LAB\"\nwrite_rf_plan = true",
-        "",
-    )))
-    .unwrap()
-    .device
-    .unwrap();
-    assert_eq!(d.desired.streams.get(s(3)), Some(&SlotConfig::Empty));
-    assert_eq!(d.desired.streams.name_text(s(1)).as_deref(), Some("LAB1"));
-    assert!(d.supervisor.write_rf_plan);
-    assert!(err(&two(&m("clear_slots = [1]", ""))).contains("slot 1"));
-    assert!(err(&two(&m("owner = \"TB-1\"", ""))).contains("owner"));
+    let d = load(&two(&m("mode = \"report\"", "")))
+        .unwrap()
+        .device
+        .unwrap();
+    assert_eq!(d.supervisor.mode, ReconcileMode::Report);
+    for gone in [
+        "clear_slots = [3]",
+        "owner = \"LAB\"",
+        "write_rf_plan = true",
+    ] {
+        let e = err(&two(&m(gone, "")));
+        let key = gone.split(' ').next().unwrap();
+        assert!(e.contains(key), "{gone}: {e}");
+    }
     // the rate by modulation, refusals by the module
     let p = load(&two(&m("", "modulation = \"64b\""))).unwrap();
     assert_eq!(p.carriers[0].rate.bps(), 26_800_000);
@@ -1963,10 +1968,7 @@ fn the_program_table_patch_is_on_by_default() {
     use std::time::Duration;
     let example = example_with_modulator();
     let d = load(&example).unwrap().device.unwrap();
-    assert_eq!(
-        d.supervisor.mode,
-        tb_eqam::supervisor::ReconcileMode::Report
-    );
+    assert_eq!(d.supervisor.mode, tb_eqam::supervisor::ReconcileMode::Apply);
     assert!(d.table_patch.enabled);
     assert_eq!(d.table_patch.check_interval, Duration::from_secs(6 * 3600));
     assert_eq!(

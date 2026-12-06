@@ -2694,12 +2694,12 @@ A typed client: one Rust type per form, parsed from the page and serialized back
   write.
 - Credentials come from a file or systemd credential, never from the TOML file.
 
-Allowed writes **[proposed]**: exactly two forms.
+Allowed writes **[decided]**: exactly two forms.
 
 | Form | Used for | Rules |
 |---|---|---|
-| `statusedit.cgi` | Stream URL and name for input slots 1–16 | All 16 rows in every POST. Names are 1–10 alphanumeric characters, never empty and never containing `,` `-` `.` (manual §4.2; corruption-48 §2 "Triggers and damage") |
-| `qamconfig.cgi` | First channel, carrier on/off, QAM mode, plan and level per RF module | Only as the four-module sequence of §10.3 |
+| `statusedit.cgi` | Stream URL, name and Pro:Idiom for input slots 1–16 | All 16 rows in every POST, each as the plan says. Names are 1–10 alphanumeric characters, never empty and never containing `,` `-` `.` (manual §4.2; corruption-48 §2 "Triggers and damage") |
+| `qamconfig.cgi` | First channel, carrier on/off, QAM mode, plan and level per RF module, CW off | Only as the four-module sequence of §10.3 |
 
 Hard refusal list **[decided]**, enforced in one function that every request passes through
 and covered by unit tests that need no network:
@@ -2717,28 +2717,131 @@ and covered by unit tests that need no network:
 Reads use bare GETs with only `session_id`, which were all exercised safely during the survey
 (device §3, §11.3).
 
+#### 10.1.1 Who holds each setting of the box **[decided 2026-12-06]**
+
+The owner's decision of 2026-12-06: "everything on the modulator is ours. totalblonder is
+authoritative, the modular [the modulator] is subservient." There is no setting on the box that belongs to
+someone else, and no mark that tells this server's slots from another's (the `owner` mark,
+`clear_slots` and `write_rf_plan` of the earlier design are gone). Each setting the box
+exposes is in one of these classes:
+
+- **Plan-owned, reconciled.** The value comes from the plan (the lineup's
+  `[modulator_plan]` and carriers) or from the default stated here. The supervisor reads it,
+  and in apply mode writes it back when it differs (§10.2).
+- **Plan-owned, verified, set by hand.** The value is fixed by this design and checked on
+  every poll; while it is wrong the supervisor writes nothing at all. It is not written by
+  the loop because the write itself is a known hazard.
+- **Host plumbing.** Settings that reach or govern the box itself: its addresses, its
+  logins, its clock and logging. A blind write in a loop could cut the server off from the
+  box, or reboot it, with nothing left to correct the mistake. They are set deliberately, by
+  hand or by a one-off command, never by the reconcile loop; the refusal list (§10.1) makes
+  the loop unable to send them.
+- **Not in use.** Settings that have no effect in MPTS mode or on this unit, left as they
+  are and not read.
+
+Actions (buttons that reboot, flush, delete, clear counters, test or force EAS) are not
+settings; none is ever sent (the refusal list).
+
+| Setting | Where | Class | Value | Why |
+|---|---|---|---|---|
+| Stream URL, slots 1–16 | `statusedit.cgi` `streamGroupAddress<n>`; status page Stream column | Reconciled | The carrier's `destination` (`udp://` or `rtp://`) in its slot; empty in every other slot, whatever it holds (a `file:` carrier's slot, a slot no carrier names) | What the box joins and modulates is the plan's |
+| Stream name, slots 1–16 | `streamName<n>`; status page Name column | Reconciled | `TB<n>` in a slot with a stream; empty otherwise | The name guards nothing; it is fixed so that the box's own pages say which carrier a row is |
+| Pro:Idiom, slots 1–16 | `proIdiomEnable<n>`; status page Pro:Idiom column (`Disabled`) | Reconciled | Off | The box has no license for it (debug.cgi `Pro:Idiom Enable 0`) and nothing this server sends is encrypted. Off is posted by leaving the box out of the POST, as a browser does with an unchecked box |
+| SSM source addresses, slots 1–16 | `streamSourceAddress<n>A/B` | Not in use | — | Rendered disabled under IGMPv2 and not posted. A box in IGMPv3 renders them enabled, and the field-set check then refuses every stream-table write |
+| First channel, modules 1–4 | `qamconfig.cgi` `outputChannelA`; carriers B–D follow; status page RF column | Reconciled | `[[modulator_plan.rf_module]] first_rf_channel` | The RF plan is the plan's |
+| Carriers A–D on/off, modules 1–4 | `outputChannelControl<A..D>`; status page RF column | Reconciled | `carriers_on`; by default on where a carrier is sent to the network, off elsewhere | An unused carrier is off unless the plan turns it on |
+| QAM mode, modules 1–4 | `QAMModeA` | Reconciled | `modulation`, default `256b` | Sets each carrier's payload rate (§10.5) |
+| Channel plan, modules 1–4 | `QAMMap` | Reconciled | `channel_plan`, default `std` | |
+| Output level | `outputLevel` (module 1's page; global); status page heading | Reconciled | `level_dbmv` (required) | |
+| CW test carrier, modules 1–4 | `chkCW1` | Reconciled | Off | A test carrier replaces the module's QAM output |
+| `mux_sync`'s program table | the unit's RAM, over telnet and FTP | Reconciled (§10.4) | The one-word patch in place | Its own schedule and guards, in either mode |
+| TS mode | `mode.cgi` `tsMode`; page header | Verified, set by hand | MPTS | A switch retunes module 2 from stale bytes (corruption-48 §1 "Knock-on") and rebuilds every slot. Alarm `NotMpts`; no write of any form while it holds |
+| Configuration mode | `admin.cgi` `configMode` (the one bare read, Administrator only) | Verified, set by hand | Manual | Defect B (§10.3). The only form that sets it is `admin.cgi`, which also holds every network setting and password. Alarm `NotManualMode`; in apply mode no write until Manual has been seen |
+| Control port address, mask, gateway | `admin.cgi` `ipAddress`, `subnetMask`, `defaultGateway` | Host plumbing | — | The server reaches the box there; a wrong value loses the box until IP RESET at the front panel (EQAM-420B.md "Recovery") |
+| Local Control 1 address, mask | `admin.cgi` `local1*` | Host plumbing | — | The second management port; EAS triggers arrive on it |
+| GigE data port addresses, masks, gateways | `admin.cgi` `ipAddressGigE_2a`, `_2b` and theirs | Host plumbing | — | A changed GigE address reboots the box at once (firmware §4.1); the data VLANs are fixed outside this server (§18 item 1) |
+| IGMP version | `admin.cgi` `igmpType` | Host plumbing | — | Changes how the box joins every stream and which fields the stream form renders |
+| Administrator and Guest user names and passwords | `admin.cgi` `adminUsername`, `admin…`/`guest…Password*` | Host plumbing | — | The server's own logins (web, telnet and FTP share the Administrator's); a wrong write locks the server out |
+| Web login idle timeout | `network.cgi` `loginTimeout` | Host plumbing | — | Sets how long a login holds one of the box's places (§10.1, the Guest limit) |
+| Unit name and location | `network.cgi` `unitName`, `unitLocation` | Host plumbing | — | Cosmetic, but posted in one form with `loginTimeout`; not worth a writer |
+| Watchdog | `admin.cgi` `watchdogEnable` | Host plumbing | — | Decides whether the box reboots itself |
+| Syslog destination, port, levels | `admin.cgi` `logDestination`, `logPort`, `errors`/`info`/`feedback` | Host plumbing | — | Where the box's log goes (§18 item 11); takes effect at the next boot |
+| Time server, clock, DST | `admin.cgi` `timeServer`; `time.cgi` | Host plumbing | — | The box's clock stamps only its event log; the PSIP time is the server's (STT) |
+| Event-log lines shown | `errorlog.cgi` `showLines` | Host plumbing | — | A display setting of the page the supervisor reads |
+| License | `license.cgi` `licenseValue` | Host plumbing | — | Unlicensed options only (Pro:Idiom) |
+| Configuration restore | `config.cgi` upload | Host plumbing | — | The restore parser is unsafe (corruption-48 §3 row L4) |
+| EAS streams, trigger interface and port | `eas.cgi` `g1/g2EASstreamName1`, `g1/g2groupIP`, `easTriggerEthInterface`, `easTriggerPort` | Not in use | Unset (`UDP://0.0.0.0:0`, port 0, as surveyed) | No EAS source is planned. The form carries the EAS test and force actions as hidden flags in the same POST, and an EAS event replaces every program (manual §4.5); `tb-eqam` has no reader or writer for it. Open: verify it unset from the status page's EAS rows |
+| Virtual channel table | `streamconfig.cgi` | Not in use | — | SPTS mode only; in MPTS the box passes the server's tables through. Its stored rows are garbage (device §11.3), its script assumes 64 rows where MPTS renders 16, and the region overlaps the corruption: not posted |
+
 ### 10.2 Supervisor
 
-A pure state machine fed by polled pages. Desired state comes from the configuration file
-(§13.2): TS mode MPTS, the RF plan, and one stream URL and name per carrier.
+A pure state machine fed by polled pages. Desired state is the whole box (§10.1.1), from the
+configuration file (§13.2): TS mode MPTS and Manual configuration mode (checked), the whole
+RF plan, and all 16 rows of the stream table (a URL and name per carrier sent to the network,
+every other slot empty, Pro:Idiom off everywhere).
 
 | Poll | Interval **[proposed]** | What is read |
 |---|---|---|
-| `status.cgi` | 30 s | Per carrier: stream URL, input present, bitrate, RF channel and on/off, module lock; page header: mode, uptime, temperature (device §3; manual §5) |
+| `status.cgi` | 30 s | Per carrier: stream URL, name, Pro:Idiom, input present, bitrate, RF channel and on/off, module lock; page header: mode, uptime, temperature (device §3; manual §5) |
 | `qamconfig.cgi?slotNumber=1..4` | 5 min | The RF plan as stored |
 | `streaminfo.cgi` | 5 min | PMT PIDs, program numbers and stream types the box detects in each MPTS, compared with what we emit (manual §4.3) |
 | `diagnostic.cgi`, `debug.cgi` | 5 min | Oversubscription, TS sync errors, buffer overflows, 100 ms timeouts, bitrates (device §3, §11.3) |
 | `errorlog.cgi` | 5 min | Event log lines; the log is lost on power loss (manual §5) |
+| `admin.cgi` (bare) | 5 min | The configuration mode; only with an Administrator session |
 
 The RF plan is read from the rendered QAM pages, not from the configuration export, because
 the export is known to disagree with the modulators on this unit (device §5).
 
-Drift is any difference between desired and observed state. The supervisor has two modes:
-`report` (default until M4 has passed) and `apply`, which rewrites the affected form. Writes
-are rate-limited (one reconcile per 10 minutes, three per day). If the same drift returns
-after three re-applies, the supervisor stops writing and raises an alarm, because something
-else is changing the configuration. A drop in uptime means the box rebooted; that triggers an
-immediate full comparison, and a visit for the program-table patch (§10.4).
+Drift is any difference between desired and observed state, in any slot or module: a slot
+that holds a stream under another name, or a stream in a slot the plan leaves empty, is
+drift like any other, and apply mode writes it over.
+
+**Modes [decided 2026-12-06].** `apply` (the default) writes back the form whose drift it
+sees. `report` is the same supervisor with its writes taken out: it reads, compares and
+alarms (`Drift`, raised once with every difference), and never writes. Report mode is kept,
+deliberately, as a dry run, for three reasons: a box brought up new, reset or moved from
+another use holds whatever it holds, and apply mode would overwrite all of it within a minute
+of the first login, so the first look at a box should be one that cannot write; report mode
+polls with the read-only account where the credentials file has one, so it never takes the
+single Administrator session from a person working at the box; and production on `nixark`
+runs it until the owner has read what apply would write there (`--check --device`, the same
+comparison done once). It costs one branch, and a test holds it to writing nothing whatever
+differs (`report_mode_writes_nothing_whatever_differs`).
+
+**Guards on a write.** Apply mode does not write blind:
+
+1. Drift must be seen on `confirm_polls` (2) status polls in a row.
+2. Nothing is written while the page header says other than MPTS, and (with an
+   Administrator session) before the admin page has shown Manual mode (§10.3).
+3. Writes are rate-limited: one reconcile per 10 minutes, three per day. A reconcile writes
+   the RF plan first, then the stream table, one request at a time (§10.1).
+4. Each write reads its form first and aborts on an unexpected field set, and reads the form
+   and the status page back after posting (§10.1, §10.3).
+5. A write that fails after it has posted, that does not read back, or that aborts for a
+   cause that will not clear by itself (an unexpected form, a refused request) halts every
+   write: the alarm `WritesHalted` with the write's report, an error in the log (`device
+   write FAILED`), and no further write until the supervisor is started again (a restart of
+   the server, or a reload that replaces it). A write that aborts before posting for a
+   transient cause (no answer, logged out) raises `WriteAborted` and is tried again no
+   sooner than guards 1 and 3 allow.
+6. If the same drift returns after three re-applies, the supervisor stops writing and raises
+   an alarm, because something else is changing the configuration.
+
+The loop sends nothing that §10.1.1 classes as host plumbing: the refusal list refuses every
+form but the two above, and a test drives two days of drift in every form and finds no other
+request (`host_plumbing_is_never_written_by_the_reconcile_loop`).
+
+**Logins.** The box admits one Administrator session (a second login ends the first) and
+four Guest sessions, each held until it is logged out or idle for 15 minutes (§10.1). The
+supervisor holds one session for its life: the Administrator's in apply mode, the Guest's in
+report mode where there is one. It logs out when it stops; a restart or a reload of
+`[modulator]` is one new login. `--check --device` is one more (Guest where there is one),
+logged out when it is done. The program-table patch logs in over telnet and FTP (§10.4),
+which do not count against the web logins.
+
+A drop in uptime means the box rebooted; that triggers an immediate full comparison, and a
+visit for the program-table patch (§10.4). A rebooted box that lost its stream table or RF
+plan is written back to the plan within the guards above.
 
 ### 10.3 Firmware defects A and B
 
@@ -5126,23 +5229,20 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   state file (`StateFile::save` keeps every tsid's), so a carrier that comes back goes on
   from them. A carrier with the id, tsid or destination of one still ending is added once
   that one has ended: the server waits (2026-12-03; refused before). **The modulator** (`Plan::modulator`): the supervisor's desired state
-  follows (its slot managed or not, the programs Stream Info should list, the RF plan's
-  `carriers_on`, which the load derives from the carriers), as do `clear_slots` and
+  follows (its slot filled or emptied, the programs Stream Info should list, the RF plan's
+  `carriers_on`, which the load derives from the carriers), as does
   `[modulator.program_table]`, whose settings the supervisor's thread takes in place
   (§10.4). Any other change of `[modulator]` or `[modulator_plan]` starts the supervisor again ("Beside the
   signal path", below). Report mode writes nothing. Apply mode keeps
-  every guard: only the slots the file names are written, each only while the box names it
-  nothing or the owner's mark, after `confirm_polls` polls of drift, within the write
-  limits; `clear_slots` and `write_rf_plan` stay explicit. `--reload --dry-run` lists the
-  exact writes first (`reload::modulator_lines`). **What the box sees when a carrier's input
-  goes away**: its stream's last packets (the programs' ends, then the PAT with no program
-  for half a second), then nothing, as at a stop of the server. The slot is no longer
-  managed: the supervisor neither compares nor writes it, and it stays as the box holds it
-  (its input absent), unless the new file lists it in `clear_slots`, which apply mode then
-  clears; the RF carrier stays on unless the RF plan is written (`write_rf_plan`), else the
-  `carriers_on` difference is reported as drift. Clearing a slot, or turning a carrier off,
-  is left to the operator because the slot may be reused soon and the box takes a carrier
-  off its RF only by an RF plan write, which moves every carrier. **Stays restart-only**:
+  every guard of §10.2: after `confirm_polls` polls of drift, within the write limits.
+  `--reload --dry-run` lists the exact writes first (`reload::modulator_lines`). **What the
+  box sees when a carrier's input goes away**: its stream's last packets (the programs'
+  ends, then the PAT with no program for half a second), then nothing, as at a stop of the
+  server. Its slot is then empty in the desired state, as every slot no carrier is sent to
+  is (§10.1.1): apply mode clears it on the box, and turns its RF carrier off with the RF
+  plan's `carriers_on` unless the file sets `carriers_on` itself (changed 2026-12-06: the
+  slot was left as the box held it unless listed in `clear_slots`, and the RF plan written
+  only with `write_rf_plan`). **Stays restart-only**:
   `[output]`'s interfaces and pacing (every pacer and socket of an interface is made with
   them). Evidence: STATUS §1.6.
 - **A running carrier made anew [built 2026-12-03]** (class *carrier*: a carrier's
@@ -5244,8 +5344,8 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     that names none any more keeps nothing from then on (`state_persisted 0`). The hub's
     tick thread takes no lock for this: it hands its write to the memory thread as before.
   - *The modulator's supervisor* (`[modulator]`, `[modulator_plan]`, `[tuning.modulator]`: `url`, `mode`,
-    `owner`, `credentials_file`, `level_dbmv`, the RF modules, `write_rf_plan`,
-    `status_interval_s`, `enabled`; class *modulator*; `device::Supervision`). The
+    `credentials_file`, `level_dbmv`, the RF modules, `status_interval_s`, `enabled`; class
+    *modulator*; `device::Supervision`). The
     supervisor is beside the signal path: it reads the box's pages and, in apply mode,
     posts two forms. A change of these settings replaces it whole. First the new one is
     made as a start makes it (`runtime::supervisor_job`, the one function of both: the
@@ -5258,14 +5358,13 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     would not make.** It holds by construction: the new supervisor is the supervisor of
     a start (`device::run` with a new `tb_eqam::controller::Controller`). It has read
     nothing and confirmed no drift, so every guard of §10.2 stands before any write as
-    at a start: report mode never writes; apply mode writes only the slots the file
-    names, each only while the box names it nothing or the owner's mark, after
-    `confirm_polls` polls have shown the drift, within the write limits; `clear_slots`
-    and `write_rf_plan` stay explicit. The write limits count from the new supervisor's
-    start, as they do at a restart. `--reload --dry-run` lists the writes first
-    (`reload::beside::supervisor_lines`): since the new supervisor compares the box with
-    everything the file asks of it, the lines name every slot the file names and the RF
-    plan, not a difference from the running plan; what the box already holds is not
+    at a start: report mode never writes; apply mode writes the box back to the file,
+    all of it, after `confirm_polls` polls have shown the drift, within the write limits.
+    The write limits count from the new supervisor's start, as they do at a restart.
+    `--reload --dry-run` lists the writes first (`reload::beside::supervisor_lines`):
+    since the new supervisor compares the box with everything the file asks of it, the
+    lines name every slot of a carrier, the slots cleared and the RF plan, not a
+    difference from the running plan; what the box already holds is not
     written. `--check --device` reads the box and gives the values. A change of the RF
     modules that changes a carrier's rate is still refused (the carrier's rate needs a
     restart). A pause asked through the API (`POST /api/modulator/pause`) holds for the
@@ -5296,8 +5395,8 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
       its address resolved: a failure there is *failed* with nothing applied) and started
       when the last step is applied. Until then the old supervisor runs on with the
       settings and the desired state it had, and is given nothing of the steps' plans: a
-      desired state of a file with another owner mark never reaches a supervisor made for
-      the old mark. So it agrees with "the last step's desired state only" (above), and the
+      desired state of a step's file never reaches a supervisor made for another file. So
+      it agrees with "the last step's desired state only" (above), and the
       rule stands: the only supervisor that may write for the new file is the one a restart
       with that file would start, with that file's whole desired state. Between step 1 and
       the last step `GET /api/config` shows the modulator's new settings while the old
@@ -5468,7 +5567,6 @@ inherited keys are named under `defaults`.
 | `overload.enabled` | in place |  |
 | `overload.recover_s` | in place |  |
 | `overload.ladder_1440` | switch |  |
-| `modulator_plan.clear_slots` | modulator |  |
 | `modulator.program_table.patch` | in place |  |
 | `modulator.program_table.check_interval_min` | in place |  |
 | `modulator.program_table.alarm_after_h` | in place |  |
@@ -5597,7 +5695,8 @@ allows breaking the format; no aliases):
 - `[modulator]` keeps what reaches and maintains the box: `enabled`, `url`,
   `credentials_file`, `[modulator.program_table]`. What the box should hold and how the
   supervisor makes it so moves to a new lineup table, **`[modulator_plan]`**: `mode`,
-  `owner`, `clear_slots`, `write_rf_plan`, `level_dbmv`, `[[modulator_plan.rf_module]]`. The
+  `level_dbmv`, `[[modulator_plan.rf_module]]` (`owner`, `clear_slots` and `write_rf_plan`
+  were removed on 2026-12-06: the box is the server's whole, §10.1.1). The
   supervisor runs when `[modulator] enabled`; it then needs `level_dbmv` and the four RF
   modules of `[modulator_plan]`, as it needed them in `[modulator]` (corrected while
   building: the design said it would run without the table, on defaults; the box's level and
@@ -5741,7 +5840,7 @@ resolved with its default and why, in `GET /api/config` (the explained plan, §1
 | `input.rtmp[]` (`id`, `bind`, `app`), `input.udp[]` (`id`, `bind`, `sender`), `input.srt[]` (`id`, `bind`, `buffer_ms`), `input.hls[]` (`id`, `url`, `max_variant_kbps`), `input.file[]` (`id`, `path`) | lineup | the sources; a port within `[listen]`, a path within `file_dirs` |
 | `guide.*` (`schedule_file`, `length_h`, `daylight_saving`), `rating_system[]` (`region`, `name`, `dimension[]`: `name`, `graduated`, `values[]`: `abbrev`, `text`) | lineup | guide data |
 | `statmux.enabled`, `overload.*` (`enabled`, `recover_s`, `ladder_1440`) | lineup | statmux and overload settings |
-| `modulator_plan.*` (`mode`, `owner`, `clear_slots`, `write_rf_plan`, `level_dbmv`, `rf_module[]`: `first_rf_channel`, `modulation`, `channel_plan`, `carriers_on`) | lineup | the modulator's lineup sync |
+| `modulator_plan.*` (`mode`, `level_dbmv`, `rf_module[]`: `first_rf_channel`, `modulation`, `channel_plan`, `carriers_on`) | lineup | the modulator's lineup sync |
 | `input_secrets.*` | **not exposed**: not in `GET /api/config` either (it names the ids, never the values) | credentials |
 | `modulator.credentials_file` | read (the path) | a credential's place, host plumbing |
 | `modulator.enabled`, `modulator.url`, `modulator.program_table.*` | read | the box's address, and the firmware patch's upkeep: host plumbing |

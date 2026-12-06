@@ -1036,6 +1036,13 @@ its configuration and status, and compares them with the configuration file. `[m
 says how the box is reached (a host key); `[modulator_plan]` says what the box should hold
 and how the supervisor makes it so (part of the lineup, which the control API changes, §15.1).
 
+**The box is this server's, all of it.** totalblonder is authoritative and the box follows
+it. Whatever the box holds in its stream table and its RF plan, the supervisor writes it back
+to the plan. Nothing on the box is "someone else's": a stream another person or another
+server put in a slot is cleared or written over. The few settings it does not write are the
+ones that would cut it off from the box (its addresses, its passwords): see "What it never
+writes" below.
+
 ```toml
 [modulator]
 enabled = true
@@ -1043,10 +1050,7 @@ url = "http://192.0.2.50"                # the box's management address
 credentials_file = "/run/credentials/totalblonder.service/eqam"
 
 [modulator_plan]
-mode = "report"                          # or "apply"
-owner = "TB"                             # the box's stream names TB1 ... TB16 are this server's
-clear_slots = []                         # slots that apply empties on purpose
-write_rf_plan = false                    # apply leaves the RF plan alone
+mode = "apply"                           # the default; "report" is a dry run
 level_dbmv = 40                          # the output level, 28 to 41
 
   [[modulator_plan.rf_module]]                # exactly four, modules 1 to 4 in order
@@ -1067,47 +1071,67 @@ level_dbmv = 40                          # the output level, 28 to 41
 With `enabled = true`, `url`, `credentials_file`, and in `[modulator_plan]` `level_dbmv` and
 the four RF modules, are required. Each RF module is a block of four carriers in a row: module 1 sends slots 1–4,
 module 2 slots 5–8, and so on. `carriers_on` turns a module's four carriers on or off. By
-default a carrier is on where the file configures a carrier for its slot. A carrier's rate
-follows its module's `modulation` (§4).
+default a carrier is on where the file configures a carrier sent to the network for its slot,
+and off everywhere else. A carrier's rate follows its module's `modulation` (§4).
 
 - **The credentials file** holds the Administrator's user name and password on two lines. A
   read-only account (the box's Guest) may follow on lines 3 and 4. The Administrator's lines
   are also the login for the program-table patch (§9.4), which uses telnet and FTP.
-- **`mode = "report"`** (the default) reads and alarms but never writes. With a read-only
-  account in the file, the supervisor polls as that account, so it never logs a person out of
-  the web interface.
-- **`mode = "apply"`** also rewrites the box's stream table when it drifts from the file. It
-  needs the Administrator account and writes only after it has seen Manual mode. Writes are
-  rate-limited, and stop with an alarm if the same drift keeps coming back.
+- **`mode = "apply"`** (the default) writes back whatever differs. It logs in as the
+  Administrator and writes only after it has seen Manual mode.
+- **`mode = "report"`** is a dry run: the same reads, comparisons and alarms, and no write.
+  Use it to bring up a box whose state you do not know, and read its drift alarm (or
+  `--check --device`) before you let it apply. With a read-only account in the file, report
+  mode polls as that account, so it never logs a person out of the web interface.
 
-**What apply writes.** The supervisor manages only the slots the file names: the slot of each
-carrier sent to the network (`udp://` or `rtp://`), and the slots in `clear_slots`, which it
-empties. It leaves every other slot as the box holds it. A `file:` carrier's slot is not
-managed.
+**What apply writes.** The whole stream table and the whole RF plan:
 
-- **`owner`** (default `"TB"`) is this server's mark on the box. The server names the streams
-  of its slots `TB1` to `TB16`, by slot. A slot with another name belongs to someone else.
-  The supervisor never writes it, and reports the drift instead.
-- **`clear_slots`** lists slots to empty on purpose. A slot of a network carrier cannot be in
-  it.
-- **`write_rf_plan`** (default `false`): with `true`, apply also writes the RF plan (the
-  `[[modulator.rf_module]]` tables and `level_dbmv`). The RF plan moves every carrier, so it
-  is written only when every slot is free or this server's. With `false`, a difference in
-  the RF plan is reported only.
+- **Every input slot, 1 to 16.** The slot of each carrier sent to the network (`udp://` or
+  `rtp://`) gets its URL and the name `TB1` … `TB16` (by slot). Every other slot (a `file:`
+  carrier's, a slot no carrier names) is cleared: no URL, no name, whatever it held. Pro:Idiom
+  is off in every slot.
+- **The RF plan**, in every module: the first channel, the QAM mode, the channel plan, each
+  carrier on or off, the output level, and the CW test carrier off. It is written as the
+  four-module save of SPEC §10.3.
 
-Run `totalblonder --config my.toml --check --device` before you set `mode = "apply"`. It
-reads the box and prints what apply would write there now, and writes nothing.
+**What it never writes.** The box's own network addresses (the control port and both GigE
+ports), its gateway and masks, the Administrator and Guest passwords, the configuration mode,
+the TS mode (MPTS), the clock, syslog and IGMP settings, the EAS settings, and the actions
+(reboot, flush, delete). These are set by hand, once; a mistake in them could lock the server
+out of the box. SPEC §10.1 lists every setting the box exposes and which kind it is.
 
-- **Alarms:** unreachable, not in MPTS mode, not in Manual mode, drift, reboot, an input
-  absent, an RF module not locked, oversubscription, rising TS sync errors, programs that
-  differ from what is sent, event-log lines that matter, and the two alarms of the program
-  table (§9.4).
+**Guards.** A write is checked before and after:
+
+- It waits until two status polls in a row (a minute) show the same difference.
+- It reads the form, checks every field is the one it expects, posts every field, and reads
+  the form and the status page back. A write that does not read back, or that fails after it
+  has posted, stops every write of the supervisor with the alarm `WritesHalted` and an error
+  in the log (`device write FAILED`). It is not tried again until the supervisor starts again
+  (a restart of the server, or a reload of `[modulator]`).
+- At most one reconcile in 10 minutes and three a day. A difference that comes back after
+  three writes stops writes too: something else is changing the box.
+- Nothing is written while the box is not in MPTS mode, or before the admin page has shown
+  Manual mode.
+
+Run `totalblonder --config my.toml --check --device` before you point a server in apply
+mode at a box. It reads the box (with the read-only account when there is one, and logs out),
+prints what apply would write there now, value by value, and writes nothing.
+
+- **Alarms:** unreachable, not in MPTS mode, not in Manual mode, drift, writes halted, a
+  write aborted, reboot, an input absent, an RF module not locked, oversubscription, rising TS
+  sync errors, programs that differ from what is sent, event-log lines that matter, no login
+  left, and the two alarms of the program table (§9.4).
 - **Polling:** `[tuning.modulator] status_interval_s` (30, 10 to 3600) is how often the
   status page is read.
 
 The supervisor can only send a fixed list of requests. It cannot reach the page that changes
 network settings, passwords, reboots or deletes, except for one bare read of that page
 (`notes/device.md`).
+
+**Logins.** The box admits one Administrator session (a second login ends the first) and
+four Guest sessions; a login holds its place until it is logged out or has been idle for 15
+minutes. The supervisor holds one session and logs it out when it stops. `--check --device`
+and the helper scripts each take one more: log out after the scripts (`tools/eqam_logout.sh`).
 
 To keep the box's own log, point its syslog at your log store in its admin page. Logging
 starts at the box's next boot.
@@ -1122,7 +1146,9 @@ curl -X POST http://127.0.0.1:8090/api/modulator/resume
 ```
 
 While it is paused the supervisor neither reads nor writes, `device_paused` is 1 and
-`/healthz` says `degraded` with the time left.
+`/healthz` says `degraded` with the time left. In apply mode, what you change by hand in the
+stream table or the RF plan is written back to the plan once the supervisor goes on: change
+the plan (the lineup) to keep it.
 
 **Changing the supervisor's settings.** `[modulator]`, `[modulator_plan]` and `[tuning.modulator]` change by a
 reload (§15): the supervisor logs out and starts again with the new settings. No carrier is
@@ -2040,20 +2066,19 @@ totalblonder --config FILE --reload --dry-run   # what a reload would do; nothin
 `--dry-run` makes every check and plan a reload makes and prints what it would apply
 (result `planned`), or why it would be refused, and the modulator writes it implies, one line
 each. With the supervisor in `report` mode nothing is ever written (`modulator (report
-mode): no write; …: reported as drift`). In `apply` mode a carrier added makes its slot
-managed, and the line says exactly what is written (`stream table write: slot 3: stream
-UDP://239.1.1.3:5000, name TB3`): only once the box has shown the drift on
-`confirm_polls` polls, only while the box names the slot nothing or this server's owner mark,
-and within the write limits. The RF plan (the module's `carriers_on`, which follows the
-carriers) is written only with `write_rf_plan`; otherwise the line says it is reported as
-drift. Read these lines before you reload a plant whose supervisor is in `apply` mode.
+mode): no write; …: reported as drift`). In `apply` mode a carrier added fills its slot and a
+carrier taken off empties it, and the line says exactly what is written (`stream table
+write: slot 3: stream UDP://239.1.1.3:5000, name TB3`, `slot 3: cleared`), with the RF plan's
+`carriers_on`, which follow the carriers (`RF plan write: carriers_on …`): each only once the
+box has shown the drift on `confirm_polls` polls, and within the write limits. Read these
+lines before you reload a plant whose supervisor is in `apply` mode.
 
-When the reload changes the supervisor's own settings (the box's address, the mode, the
-owner mark, the RF plan), the supervisor starts again, and the lines name everything the
-file asks of the box, as for a start: `modulator: the supervisor at http://… in apply mode,
-owner mark TB`, then one line for each slot the file names (`stream table write, where the
-box differs: slot 3: …`) and one for the RF plan. What the box already holds is not written;
-`totalblonder --config FILE --check --device` reads the box and shows the values.
+When the reload changes the supervisor's own settings (the box's address, the mode, the RF
+plan), the supervisor starts again, and the lines name everything the file asks of the box,
+as for a start: `modulator: the supervisor at http://… in apply mode`, then one line for each
+slot of a carrier (`stream table write, where the box differs: slot 3: …`), one for the slots
+cleared, and one for the RF plan. What the box already holds is not written; `totalblonder
+--config FILE --check --device` reads the box and shows the values.
 
 `--reload` asks the server that runs FILE. It finds it by the file's path (a Unix socket
 the server names after the path it was started with), not by what the file says, so it also
@@ -2130,7 +2155,7 @@ server makes it in steps and does the waiting:
 | A program moved: to another carrier, or to another `number` on its carrier (its `virtual_channel` and `source_id` the same) | It is taken off where it was and added where it goes, as above, its guide following it. A TV on it loses it; one that re-tunes by channel number finds it on the new carrier if it updates its list from the tables there (many do; others need a scan) |
 | A carrier added (`[[carrier]]` with its programs) | The other carriers are not touched. The new carrier's stream starts at once (null packets, then its tables, alone for
 `start_preamble_ms`, as at a start); each of its programs joins it as a program added (above): its tables go with its first picture, and TVs list it after a scan. With the statmux it has a pool of its own. Its modulator slot: see `--dry-run` (report mode writes nothing; the box shows the input once the slot is set) |
-| A carrier taken off | Each of its programs is taken off as above (the last picture, then its channel leaves the tables); then its PAT, with no program, goes out for half a second, and then its stream stops: the box sees its input go away, as at a stop of the server. The slot is no longer managed: it is left as the box holds it (list it in `[modulator_plan] clear_slots` to have apply mode clear it). The other carriers are not touched. A carrier with the same id, transport stream id or destination is added again once its stream has ended: the server waits (a few seconds) |
+| A carrier taken off | Each of its programs is taken off as above (the last picture, then its channel leaves the tables); then its PAT, with no program, goes out for half a second, and then its stream stops: the box sees its input go away, as at a stop of the server. Its slot is emptied: in apply mode the supervisor clears it on the box (its URL and name), and turns its RF carrier off unless `carriers_on` says otherwise; report mode reports it. The other carriers are not touched. A carrier with the same id, transport stream id or destination is added again once its stream has ended: the server waits (a few seconds) |
 | A running carrier's `destination`, `tsid` or `interface_address` | Two steps. The carrier is taken off as above: each of its channels ends with its last picture, then the stream stops. About 5 seconds after the reload (its programs' PIDs rest that long) the carrier is added as above, and each channel comes back with its first picture. A TV on one of its channels must tune again; after a new `tsid`, or on a new RF place, it needs a scan. The other carriers are not touched. The modulator's slot gets the new address only at the end (see `--dry-run`) |
 | `[tuning.output]` `carrier_rate_bps`, `pcr_interval_ms`, `null_floor_share` | These are every carrier's: every carrier is taken off, and all come back 5 seconds after the reload, as above. All channels are off for that time (about 4 seconds without a picture's packets, measured offline). The inputs, the decoders and the GPU keep running (a restart stops them too) |
 | `[input] clock` | Every program with an input: as for a new input (a freeze, a few seconds of standby or slate, its input back), all at once. Programs without an input are not touched |
@@ -2138,8 +2163,7 @@ server makes it in steps and does the waiting:
 | `[control]` (`bind`, `enabled`) | Nothing on air. The API answers at the new address; the old address is closed once the request it is answering (the reload itself, if you asked there) has its answer. Turned off, nothing listens, and `--reload` and SIGHUP still work. The new address must be free while the old one is still open: to another address on the same port, go by another port first |
 | `[telemetry]`, `[tuning.telemetry]` (the URLs, `enabled`, `log_level`, the intervals, the resource, the headers) | Nothing on air. Logs, events and metrics go to the new collector from the reload on (the reload's own event among them). What the old exporters still held is sent to the old collector in the background; the reload does not wait for it |
 | `[modulator.program_table]` (`patch`, `check_interval_min`, `alarm_after_h`) | Nothing on air. The supervisor takes the new settings at once: turned on, it checks the patch now; turned off, it stops using telnet and FTP (§9.4) |
-| `[modulator]`, `[modulator_plan]` and `[tuning.modulator]` otherwise: `url`, `credentials_file`, `enabled`, `mode`, `owner`, `level_dbmv`, `[[modulator_plan.rf_module]]`, `write_rf_plan`, `status_interval_s` | Nothing on air from the server. The supervisor logs out of the box and starts again with the new settings, as it starts with the server: it logs in (in `apply` mode as the Administrator, which ends a web session you have open), reads the box and compares. It writes nothing that a restart with the same file would not write: nothing in `report` mode; in `apply` mode only what `--reload --dry-run` lists, under every guard (§9.3). **Read the dry run first when the mode is or becomes `apply`**: the box takes a written slot or RF plan on air. A change of an RF module that changes a carrier's rate (its QAM mode) is refused |
-| `[modulator_plan] clear_slots` | Nothing on air. In `apply` mode the slot is cleared on the box (its URL and name) under the same guards as any write; in `report` mode it is reported as drift |
+| `[modulator]`, `[modulator_plan]` and `[tuning.modulator]` otherwise: `url`, `credentials_file`, `enabled`, `mode`, `level_dbmv`, `[[modulator_plan.rf_module]]`, `status_interval_s` | Nothing on air from the server. The supervisor logs out of the box and starts again with the new settings, as it starts with the server: it logs in (in `apply` mode as the Administrator, which ends a web session you have open), reads the box and compares. It writes nothing that a restart with the same file would not write: nothing in `report` mode; in `apply` mode only what `--reload --dry-run` lists, under every guard (§9.3). **Read the dry run first when the mode is or becomes `apply`**: the box takes a written slot or RF plan on air. A change of an RF module that changes a carrier's rate (its QAM mode) is refused |
 | `audio` (a track added or taken off; a track's `codec`, `layout`, `rate_kbps`, `language`, `input_track`) | The picture and the other tracks are not touched. Each changed track changes at one audio frame (32 ms), one track at a time: the PMT (and the channel's entry in the guide's table of channels) names the new track from its first frame, or drops a removed one after its last. A TV playing that track restarts its sound decoder there: expect a short gap or click, and some sets switch to the main track or need the viewer to pick the language again. A track added appears in the TV's audio menu; one taken off disappears (a TV on it falls back to the main track). With the statmux, a wider or added track starts only once video has given up its rate (a fraction of a second); a narrower or removed one gives it back a second after its last frame. No rescan |
 
 **What is refused, and why.** The server refuses a change it cannot make without a gap or an

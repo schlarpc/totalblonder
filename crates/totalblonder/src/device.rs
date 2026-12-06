@@ -2,8 +2,9 @@
 //! over plain HTTP/1.0 to the box's Boa server. Every request has passed `tb_eqam::screen`
 //! before it reaches [`Http::send`]: this module cannot build a request of its own.
 //!
-//! Mode `report` (the default) never writes the web forms; `apply` must be configured
-//! explicitly.
+//! The box is this server's whole (SPEC §10.2): mode `apply` (the default) writes back
+//! whatever of its stream table and RF plan differs from the plan; `report`, a dry run, never
+//! writes the web forms.
 //!
 //! The same thread keeps the program-table patch in the unit (SPEC §10.4), whatever the mode:
 //! when the controller says a visit is due, [`unit_link::UnitLink`] carries out the telnet
@@ -448,17 +449,16 @@ impl DeviceDesired {
 
 /// What the supervisor's thread runs, as the running plan has it (`[modulator]`): a
 /// supervisor with its settings and desired state, or none (the modulator is off). A reload
-/// that changes how the modulator is reached or supervised (its address, mode, owner mark,
-/// RF plan, write settings, credentials file; on and off) replaces it whole (SPEC §13.4,
-/// §10.2): the thread ends the supervisor it runs, which logs its session out, and starts
-/// one with the new settings exactly as a start of the server does ([`supervise`]).
+/// that changes how the modulator is reached or supervised (its address, mode, RF plan,
+/// credentials file; on and off) replaces it whole (SPEC §13.4, §10.2): the thread ends the
+/// supervisor it runs, which logs its session out, and starts one with the new settings
+/// exactly as a start of the server does ([`supervise`]).
 ///
 /// So a reload writes nothing to the box that a restart with the same file would not: the
 /// new supervisor begins as one begins at a start, with no drift confirmed and nothing
 /// read; every guard of `tb_eqam::supervisor` stands between it and a write (report mode
-/// writes nothing; apply mode writes only the slots the file names, only while the box
-/// names them nothing or this server's owner mark, after `confirm_polls` polls, within the
-/// write limits; the RF plan only with `write_rf_plan`).
+/// writes nothing; apply mode writes the box back to the plan after `confirm_polls` polls,
+/// within the write limits, and stops writing at a write that does not read back).
 #[derive(Debug, Clone, Default)]
 pub struct Supervision(std::sync::Arc<std::sync::Mutex<(u64, Option<Job>)>>);
 
@@ -709,7 +709,18 @@ fn run_until(
             match &a {
                 Action::Alarm(al) => {
                     alarms += 1;
-                    tracing::warn!("device alarm: {al:?}");
+                    // A write that failed, or did not read back, stops the supervisor's
+                    // writes until a person resumes them: an error, not a warning.
+                    let stops = matches!(
+                        al,
+                        tb_eqam::supervisor::Alarm::WritesHalted(_)
+                            | tb_eqam::supervisor::Alarm::WriteAborted(_)
+                    );
+                    if stops {
+                        tracing::error!("device alarm: {al:?}");
+                    } else {
+                        tracing::warn!("device alarm: {al:?}");
+                    }
                     let detail = format!("{al:?}");
                     let kind = detail
                         .split(['(', ' ', '{'])
@@ -717,7 +728,11 @@ fn run_until(
                         .unwrap_or("")
                         .to_owned();
                     let ev = tb_telemetry::wide!("device.alarm", alarm = kind, detail = detail);
-                    ev.level(tracing::Level::WARN);
+                    ev.level(if stops {
+                        tracing::Level::ERROR
+                    } else {
+                        tracing::Level::WARN
+                    });
                     ev.emit();
                 }
                 Action::Clear(k) => {
@@ -725,11 +740,29 @@ fn run_until(
                     tb_telemetry::wide!("device.alarm_cleared", alarm = format!("{k:?}")).emit();
                 }
                 Action::WriteLogged(w) => {
+                    use tb_eqam::write::WriteOutcome;
                     let (level, line) = view::write_line(w);
                     notes.note(level, line);
-                    tracing::warn!("device write: {w:?}");
-                    let ev = tb_telemetry::wide!("device.write", detail = format!("{w:?}"));
-                    ev.level(tracing::Level::WARN);
+                    let failed = matches!(
+                        w.outcome,
+                        WriteOutcome::Aborted(_) | WriteOutcome::Failed(_)
+                    );
+                    if failed {
+                        tracing::error!("device write FAILED: {w:?}");
+                    } else {
+                        tracing::warn!("device write: {w:?}");
+                    }
+                    let ev = tb_telemetry::wide!(
+                        "device.write",
+                        form = w.kind.as_str(),
+                        failed = failed,
+                        detail = format!("{w:?}")
+                    );
+                    ev.level(if failed {
+                        tracing::Level::ERROR
+                    } else {
+                        tracing::Level::WARN
+                    });
                     ev.emit();
                 }
                 Action::EventLogLine(l) => {
@@ -891,8 +924,8 @@ fn run_until(
 
 /// `--check --device`: logs in to the modulator (with the read-only account where the
 /// credentials file has one), reads the status page and the four RF module pages, logs out,
-/// and returns what `reconcile = "apply"` would write there now, value by value, and what it
-/// would hold back and why. With the program-table patch on, it then looks at the patch over
+/// and returns what `mode = "apply"` would write there now, value by value: the whole box is
+/// compared with the plan. With the program-table patch on, it then looks at the patch over
 /// telnet and FTP as the Administrator, with a visit that has no writing step, and says
 /// whether the server would write it. Nothing is written, whatever the configured mode.
 /// `unit` is as in [`Supervised`].
@@ -960,22 +993,16 @@ pub fn dry_run(
     let s = link.ctl.supervisor();
     let drift = s.drift();
     let mut out = format!("modulator {}: read\n", plan.base_url);
-    let managed: Vec<String> = plan
-        .desired
-        .streams
-        .managed()
-        .map(|(slot, _)| slot.to_string())
-        .collect();
     for (k, form, what) in [
-        (
-            WriteKind::StreamTable,
-            "statusedit.cgi",
-            format!("stream table (slots {})", managed.join(", ")),
-        ),
         (
             WriteKind::RfPlan,
             "qamconfig.cgi",
-            "RF plan (modules 1, 2, 3, 4 in order)".to_owned(),
+            "RF plan (modules 1, 2, 3, 4 in order)",
+        ),
+        (
+            WriteKind::StreamTable,
+            "statusedit.cgi",
+            "stream table (all 16 slots)",
         ),
     ] {
         let items: Vec<String> = drift
@@ -987,16 +1014,16 @@ pub fn dry_run(
             out += &format!("{what}: as configured; apply writes nothing\n");
             continue;
         }
-        match s.held_back(k) {
-            Some(why) => out += &format!("{what}: differs, and apply would NOT write it: {why}\n"),
-            None => out += &format!("{what}: apply would post {form} with:\n"),
-        }
+        out += &format!("{what}: apply would post {form} with:\n");
         out += &items.join("\n");
         out.push('\n');
     }
     for a in alarms {
-        if let Alarm::NotOurs { slot, name } = a {
-            out += &format!("slot {slot} holds {name:?}, which is not this server's\n");
+        if let Alarm::NotMpts(m) = a {
+            out += &format!(
+                "the box is in {m:?} mode, not MPTS: apply writes nothing until it is set to \
+                 MPTS by hand (SPEC §10.3)\n"
+            );
         }
     }
     drop(link);

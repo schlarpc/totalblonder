@@ -241,13 +241,11 @@ check_interval_min = 360      # how often the patch is checked, 5..=720
 alarm_after_h = 24            # alarm when the table has not been known cleared for this long: since the
                               # box's boot or the last good check of the patch (0: no alarm)
 
-[modulator_plan]              # what the box should hold, and how the supervisor makes it so (SPEC §10.2)
-mode = "report"               # "report" (compare and alarm) or "apply" (write the managed slots too)
-owner = "TB"                  # this server's mark: the stream names of its slots are TB1 ... TB16. A slot
-                              # named otherwise is someone else's, never written (nor is the RF plan then)
-clear_slots = []              # slots apply empties on purpose; a slot not named here or by a carrier is
-                              # left alone
-write_rf_plan = false         # apply writes the RF plan below too (off: RF differences are reported only)
+[modulator_plan]              # what the box holds, all of it: the server's whole (SPEC §10.2). Each carrier
+                              # sent to the network has its slot (named TB1 ... TB16); every other slot is
+                              # cleared, whatever it holds; Pro:Idiom is off; the RF plan is this one
+mode = "apply"                # "apply" (write back whatever differs) or "report" (a dry run: compare and
+                              # alarm, write nothing; for bringing up a box, read-only account)
 # level_dbmv = 40             # the output level, 28..=41 (needed with the modulator on)
 
 # [[modulator_plan.rf_module]]   # exactly four, modules 1 to 4 in order (the box's plan: notes/device.md §4;

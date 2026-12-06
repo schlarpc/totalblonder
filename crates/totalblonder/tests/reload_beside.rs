@@ -853,19 +853,20 @@ const WRITE_WINDOW: Duration = Duration::from_secs(45);
 
 /// SPEC §13.4, §10.2: `[modulator]` changes by a reload that replaces the supervisor whole,
 /// within every guard, and makes no write a restart with the same file would not make.
-/// The box is a stand-in that shows slot 1 named `TB1`; the file clears slot 1.
+/// The box is a stand-in that shows slot 1 named `TB1` and slot 9 `TB9`, every carrier on;
+/// the file's carriers are written to files, so every slot is to be empty, and its RF plan
+/// keeps every carrier on.
 ///
 /// - Report mode at address A: the supervisor logs in as the read-only account, and
 ///   writes nothing.
 /// - A reload names address B: it logs out of A, which hears nothing more, and logs in at
 ///   B as the read-only account. Nothing is written.
-/// - `--reload --dry-run` of apply mode lists the write (slot 1 cleared) and that the RF
-///   plan is not written; nothing changes.
+/// - `--reload --dry-run` of apply mode lists the writes (every slot cleared, the RF plan);
+///   nothing changes.
 /// - A reload to apply mode: it logs in at B as the Administrator, and after two polls
-///   posts the stream table's form, once. That is what a server started with the same file
-///   posts to a box of its own in the same time (shown at the end).
-/// - A reload to another owner mark, still in apply mode: slot 1 is `TB1`, not the new
-///   mark's, so nothing is written.
+///   posts the stream table's form, once, with slots 1 and 9 cleared (the RF plan already
+///   holds). That is what a server started with the same file posts to a box of its own in
+///   the same time (shown at the end).
 /// - The modulator turned off: logged out, nothing more asked, its series gone.
 ///
 /// The carriers are clean throughout.
@@ -878,15 +879,22 @@ fn the_modulators_supervisor_follows_its_settings() {
     let (a, b, c) = (BoxDouble::start(), BoxDouble::start(), BoxDouble::start());
     let creds = dir.path().join("eqam");
     std::fs::write(&creds, "Admin\npw\nGuest\npw\n").unwrap();
+    // ("": report mode, which is no longer the default)
     let modulator = |base: &str, more: &str| {
+        let more = if more.is_empty() {
+            "mode = \"report\""
+        } else {
+            more
+        };
+        let on = "carriers_on = [true, true, true, true]";
         format!(
             "[modulator]\nenabled = true\nurl = \"{base}\"\ncredentials_file = \"{}\"\n\
-             [modulator_plan]\nlevel_dbmv = 40\nclear_slots = [1]\n{more}\n\
+             [modulator_plan]\nlevel_dbmv = 40\n{more}\n\
              [modulator.program_table]\npatch = false\n\
-             [[modulator_plan.rf_module]]\nfirst_rf_channel = 2\n\
-             [[modulator_plan.rf_module]]\nfirst_rf_channel = 10\n\
-             [[modulator_plan.rf_module]]\nfirst_rf_channel = 6\n\
-             [[modulator_plan.rf_module]]\nfirst_rf_channel = 140\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 2\n{on}\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 10\n{on}\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 6\n{on}\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 140\n{on}\n\
              [tuning.modulator]\nstatus_interval_s = 10\n",
             creds.display()
         )
@@ -931,10 +939,11 @@ fn the_modulators_supervisor_follows_its_settings() {
     assert!(
         r.text.contains(
             "would apply: modulator (apply mode): stream table write, where the box differs: \
-             slot 1: cleared (clear_slots) (after 2 polls"
+             slots 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16: cleared, whatever \
+             they hold (after 2 polls"
         ) && r
             .text
-            .contains("the RF plan is not written (write_rf_plan = false)"),
+            .contains("modulator (apply mode): RF plan write, where the box differs"),
         "{}",
         r.text
     );
@@ -951,15 +960,17 @@ fn the_modulators_supervisor_follows_its_settings() {
     for l in server.log().lines().filter(|l| l.contains("device write")) {
         eprintln!("  {l}");
     }
-    // the one write: the stream table's form, slot 1 cleared, slot 9 (not named by the
-    // file) posted back as the box holds it
+    // the one write: the stream table's form, slots 1 and 9 cleared with every other (no
+    // carrier is sent to the network); the RF plan already holds
     assert_eq!(by_reload.len(), 1, "{by_reload:?}");
     assert!(
         by_reload[0].starts_with("POST /cgi-bin/statusedit.cgi "),
         "{by_reload:?}"
     );
     assert!(
-        by_reload[0].contains("streamName1=&") && by_reload[0].contains("streamName9=TB9"),
+        (1..=16).all(|n| by_reload[0]
+            .split(['&', ' '])
+            .any(|f| f == format!("streamName{n}="))),
         "{by_reload:?}"
     );
     assert!(
@@ -973,22 +984,6 @@ fn the_modulators_supervisor_follows_its_settings() {
             .filter(|r| r.at < t2)
             .all(|r| !r.is_write()),
         "report mode wrote at B"
-    );
-
-    // another owner mark: slot 1 is TB1, not LAB's: no write
-    let t3 = Instant::now();
-    let r = server.reload(&text(
-        control,
-        dir.path(),
-        &modulator(&b.base, "mode = \"apply\"\nowner = \"LAB\""),
-    ));
-    assert!(r.ok && r.text.contains("owner mark LAB"), "{}", r.text);
-    assert!(wait_for(Duration::from_secs(40), || b.logins(t3) == ["Admin"]));
-    std::thread::sleep(Duration::from_secs(35).saturating_sub(t3.elapsed()));
-    assert!(
-        b.writes(t3).is_empty(),
-        "a slot that is not ours was written: {:?}",
-        b.writes(t3)
     );
 
     // off: logged out, nothing more asked, its series and its pause gone

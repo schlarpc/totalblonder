@@ -30,8 +30,8 @@ pub struct BesideChange {
     /// `[state] file`: the state file's path (`Some(None)`: nothing is kept any more).
     pub state: Option<Option<std::path::PathBuf>>,
     /// `[modulator]`, `[tuning.modulator]`, but what the running supervisor takes in place
-    /// (the desired state that follows the carriers and `clear_slots`,
-    /// `[modulator.program_table]`): the supervisor as the new plan has it (`Some(None)`:
+    /// (the desired state that follows the carriers, `[modulator.program_table]`): the
+    /// supervisor as the new plan has it (`Some(None)`:
     /// the modulator is turned off). The running supervisor is ended and this one started
     /// as at a start of the server.
     pub supervisor: Option<Option<DevicePlan>>,
@@ -133,57 +133,50 @@ pub fn supervisor_lines(new: Option<&DevicePlan>) -> Vec<String> {
             "modulator: the supervisor stops; no write; the box is left as it is".to_owned(),
         ];
     };
-    let owner = d.desired.streams.owner();
     let apply = d.supervisor.mode == ReconcileMode::Apply;
     let mut v = vec![format!(
-        "modulator: the supervisor at {} in {} mode, owner mark {owner}: it logs in, reads \
-         the box and compares, as at a start; Stream Info is compared, never written",
+        "modulator: the supervisor at {} in {} mode: it logs in, reads the box and compares, \
+         as at a start; Stream Info is compared, never written",
         d.base_url,
         if apply { "apply" } else { "report" },
     )];
-    let slots: Vec<String> = d
-        .desired
-        .streams
-        .managed()
-        .map(|(s, c)| match c {
-            SlotConfig::Assigned { url } => {
-                format!("slot {}: stream {url}, name {}", s.get(), owner.name_for(s))
-            }
-            SlotConfig::Empty => format!("slot {}: cleared (clear_slots)", s.get()),
-        })
-        .collect();
     if !apply {
-        v.push(format!(
+        v.push(
             "modulator (report mode): no write; what differs on the box is reported as drift \
-             ({} slots named, the RF plan)",
-            slots.len()
-        ));
+             (the whole stream table, the RF plan)"
+                .to_owned(),
+        );
         return v;
     }
-    for s in &slots {
+    let guard = format!(
+        "(after {} polls show the drift, within the write limits)",
+        d.supervisor.confirm_polls
+    );
+    let mut empty = Vec::new();
+    for (s, c) in d.desired.streams.slots() {
+        match c {
+            SlotConfig::Assigned { url } => v.push(format!(
+                "modulator (apply mode): stream table write, where the box differs: slot {}: \
+                 stream {url}, name {} {guard}",
+                s.get(),
+                d.desired.streams.name_text(s)
+            )),
+            SlotConfig::Empty => empty.push(s.to_string()),
+        }
+    }
+    if !empty.is_empty() {
         v.push(format!(
-            "modulator (apply mode): stream table write, where the box differs: {s} (after {} \
-             polls show the drift, only while the box names the slot nothing or {owner}, \
-             within the write limits)",
-            d.supervisor.confirm_polls,
+            "modulator (apply mode): stream table write, where the box differs: slots {}: \
+             cleared, whatever they hold {guard}",
+            empty.join(", ")
         ));
     }
-    if slots.is_empty() {
-        v.push("modulator (apply mode): no slot is named: no stream table write".to_owned());
-    }
-    v.push(if d.supervisor.write_rf_plan {
-        format!(
-            "modulator (apply mode): RF plan write (write_rf_plan), where the box differs: \
-             level {:?}, carriers_on {:?} and each module's channel, QAM mode and map (only \
-             while every slot is free or ours)",
-            d.desired.rf.level(),
-            d.desired.rf.modules().map(|m| m.carriers_on)
-        )
-    } else {
-        "modulator (apply mode): the RF plan is not written (write_rf_plan = false); a \
-         difference is reported as drift"
-            .to_owned()
-    });
+    v.push(format!(
+        "modulator (apply mode): RF plan write, where the box differs: level {} dBmV, \
+         carriers_on {:?} and each module's channel, QAM mode and map, CW off {guard}",
+        d.desired.rf.level().get(),
+        d.desired.rf.modules().map(|m| m.carriers_on)
+    ));
     v
 }
 

@@ -5,7 +5,8 @@
 //! way a browser would, fetch again and compare.
 //!
 //! * `StreamTableWrite` posts `statusedit.cgi` with all 16 rows every time (the CGI zeroes
-//!   rows missing from a POST), then reads `statusedit.cgi` and `status.cgi` back.
+//!   rows missing from a POST), each as the desired table says whatever the box held there,
+//!   then reads `statusedit.cgi` and `status.cgi` back.
 //! * `RfPlanWrite` is the only way to post `qamconfig.cgi`: it checks the page header says
 //!   MPTS, then saves modules 1, 2, 3, 4 in that order every time (defect A mitigation,
 //!   SPEC §10.3), then reads all four pages and the status page's RF column back.
@@ -36,7 +37,7 @@ use crate::pages::statusedit::{FieldSetMismatch, StatusEditPage};
 use crate::plan::{PlanError, RfPlan, SlotConfig, StreamTable, check_unique_channels};
 use crate::refusal::{Refusal, Request, screen};
 use crate::request::{ReadPage, RequestDraft, Response, TransportFailure, WriteAuthority};
-use crate::types::{RfModule, SessionId, TsMode};
+use crate::types::{RfModule, SessionId, Slot, TsMode};
 
 /// Which form a write was for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -100,18 +101,6 @@ pub enum WriteError {
         /// Value.
         value: String,
     },
-    /// A managed slot holds a stream named by someone else: another server's (its owner mark
-    /// differs) or one entered by hand. It is never overwritten; clear it on the box by hand.
-    #[error(
-        "slot {slot} holds {name:?}, which is not this server's (owner mark): clear it on the \
-         box's Stream Edit page by hand, or change the configuration"
-    )]
-    NotOurs {
-        /// The slot.
-        slot: u8,
-        /// The stream name it holds.
-        name: String,
-    },
     /// A request was refused by the screen (a bug in this crate if it happens).
     #[error("{0}")]
     Refused(Refusal),
@@ -121,10 +110,6 @@ pub enum WriteError {
     /// The read-back differs.
     #[error("read-back differs in {} values", .0.len())]
     ReadBack(Vec<Mismatch>),
-    /// Posting the form as a browser would would also change this field (a checked box
-    /// rendered disabled is not submitted, so the CGI would clear it).
-    #[error("posting would also change {0}")]
-    WouldChange(String),
     /// A module's current channels are not shown on the status page, so the intermediate
     /// states of the four-module sequence cannot be checked for duplicates.
     #[error("current channels of module {0} are unknown")]
@@ -258,37 +243,32 @@ enum TablePhase {
     Finished,
 }
 
-/// The stream-table write: all 16 rows of `statusedit.cgi`.
+/// The stream-table write: all 16 rows of `statusedit.cgi`, every one as the desired table
+/// says (its URL, its name, Pro:Idiom off), whatever the box held there.
 #[derive(Debug)]
 pub(crate) struct StreamTableWrite {
     desired: StreamTable,
     session: SessionId,
     phase: TablePhase,
     report: WriteReport,
-    /// Pro:Idiom boxes as first read, to check they survive the post.
-    pro_idiom_before: Vec<bool>,
-    /// Every row's URL and name as first read: an unmanaged row must read back unchanged.
-    before_rows: Vec<(String, String)>,
 }
 
 impl StreamTableWrite {
     /// Start a write of `desired` with `session`; returns the machine and its first step.
     pub(crate) fn start(desired: StreamTable, session: SessionId) -> (Self, WriteStep) {
         let after = desired
-            .managed()
+            .slots()
             .map(|(s, _)| {
                 format!(
-                    "slot {s} = {:?} {:?}",
-                    desired.url_text(s).unwrap_or_default(),
-                    desired.name_text(s).unwrap_or_default()
+                    "slot {s} = {:?} {:?} Pro:Idiom off",
+                    desired.url_text(s),
+                    desired.name_text(s)
                 )
             })
             .collect();
         let mut m = StreamTableWrite {
             desired,
             session,
-            pro_idiom_before: vec![],
-            before_rows: vec![],
             phase: TablePhase::FetchForm,
             report: WriteReport {
                 kind: WriteKind::StreamTable,
@@ -352,54 +332,39 @@ impl StreamTableWrite {
                 if let Err(e) = page.check_fields() {
                     return self.stop(WriteError::FieldSet(e));
                 }
-                if let Some(c) = page.form().controls.iter().find(|c| {
-                    c.disabled && matches!(c.kind, ControlKind::Checkbox { checked: true, .. })
-                }) {
-                    return self.stop(WriteError::WouldChange(c.name.clone()));
-                }
-                // A managed slot that holds another server's stream (or a stream someone
-                // entered by hand) is not this server's to change.
-                if let Some(r) = page.rows.iter().find(|r| {
-                    self.desired.get(r.slot).is_some()
-                        && !self.desired.may_write(r.slot, &r.name_text)
-                }) {
-                    return self.stop(WriteError::NotOurs {
-                        slot: r.slot.get(),
-                        name: r.name_text.clone(),
-                    });
-                }
-                self.pro_idiom_before = page.rows.iter().map(|r| r.pro_idiom).collect();
-                self.before_rows = page
-                    .rows
-                    .iter()
-                    .map(|r| (r.url_text.clone(), r.name_text.clone()))
-                    .collect();
                 self.report.before = page
                     .rows
                     .iter()
-                    .map(|r| format!("slot {} = {:?} {:?}", r.slot, r.url_text, r.name_text))
+                    .map(|r| {
+                        format!(
+                            "slot {} = {:?} {:?} Pro:Idiom {}",
+                            r.slot,
+                            r.url_text,
+                            r.name_text,
+                            if r.pro_idiom { "on" } else { "off" }
+                        )
+                    })
                     .collect();
                 let in_place = page.rows.iter().all(|r| {
-                    self.desired
-                        .url_text(r.slot)
-                        .is_none_or(|u| u == r.url_text)
-                        && self
-                            .desired
-                            .name_text(r.slot)
-                            .is_none_or(|n| n == r.name_text)
+                    self.desired.url_text(r.slot) == r.url_text
+                        && self.desired.name_text(r.slot) == r.name_text
+                        && !r.pro_idiom
                 });
                 if in_place {
                     return self.finish(WriteOutcome::AlreadyInPlace);
                 }
+                // Every row is the desired table's: a slot it holds no stream in is posted
+                // empty, whatever the box had there, and no Pro:Idiom box is sent (a box left
+                // out of the post is cleared, as a browser's unchecked box is).
                 let mut overrides = vec![(String::from("session_id"), self.session.wire())];
-                // Only the managed slots are overridden; the others go back as the form holds
-                // them.
-                for (s, _) in self.desired.managed() {
-                    let (url, name) = (self.desired.url_text(s), self.desired.name_text(s));
-                    overrides.push((format!("streamGroupAddress{s}"), url.unwrap_or_default()));
-                    overrides.push((format!("streamName{s}"), name.unwrap_or_default()));
+                for (s, _) in self.desired.slots() {
+                    overrides.push((format!("streamGroupAddress{s}"), self.desired.url_text(s)));
+                    overrides.push((format!("streamName{s}"), self.desired.name_text(s)));
                 }
-                let body = match browser_body(page.form(), &overrides, &[], Some("btnSave")) {
+                let pro_idiom: Vec<String> =
+                    Slot::all().map(|s| format!("proIdiomEnable{s}")).collect();
+                let drop: Vec<&str> = pro_idiom.iter().map(String::as_str).collect();
+                let body = match browser_body(page.form(), &overrides, &drop, Some("btnSave")) {
                     Ok(b) => b,
                     Err(e) => return self.stop(e),
                 };
@@ -441,18 +406,8 @@ impl StreamTableWrite {
                 };
                 let mut mm = Vec::new();
                 for r in &page.rows {
-                    // a slot this server does not manage must read back as it was
-                    let before = self.before_rows.get(r.slot.index());
-                    let want_url = self
-                        .desired
-                        .url_text(r.slot)
-                        .or_else(|| before.map(|b| b.0.clone()))
-                        .unwrap_or_default();
-                    let want_name = self
-                        .desired
-                        .name_text(r.slot)
-                        .or_else(|| before.map(|b| b.1.clone()))
-                        .unwrap_or_default();
+                    let want_url = self.desired.url_text(r.slot);
+                    let want_name = self.desired.name_text(r.slot);
                     if r.url_text != want_url {
                         mm.push(Mismatch {
                             what: format!("slot {} url", r.slot),
@@ -467,12 +422,11 @@ impl StreamTableWrite {
                             observed: r.name_text.clone(),
                         });
                     }
-                    let before = self.pro_idiom_before.get(r.slot.index()).copied();
-                    if before != Some(r.pro_idiom) {
+                    if r.pro_idiom {
                         mm.push(Mismatch {
                             what: format!("slot {} Pro:Idiom", r.slot),
-                            expected: format!("{before:?}"),
-                            observed: format!("{:?}", Some(r.pro_idiom)),
+                            expected: String::from("off"),
+                            observed: String::from("on"),
                         });
                     }
                 }
@@ -499,25 +453,30 @@ impl StreamTableWrite {
     }
 }
 
-/// Differences between a stream table and the status page's Stream and Name columns, in the
-/// slots the table manages (the others are not this server's business).
+/// The status page's Pro:Idiom cell of a slot with Pro:Idiom off (every slot of the surveyed
+/// unit, device §4).
+pub const PRO_IDIOM_OFF: &str = "Disabled";
+
+/// Differences between a stream table and the status page's Stream, Name and Pro:Idiom
+/// columns, in every slot: the box is this server's whole.
 pub fn stream_mismatches(desired: &StreamTable, page: &StatusPage) -> Vec<Mismatch> {
     let mut mm = Vec::new();
     for row in &page.rows {
-        let Some(d) = desired.get(row.slot) else {
-            continue;
-        };
-        let (want_url, want_name) = match d {
+        let (want_url, want_name) = match desired.get(row.slot) {
             SlotConfig::Empty => (StreamCell::NotAssigned, String::new()),
-            SlotConfig::Assigned { url } => (
-                StreamCell::Url(*url),
-                desired.owner().name_for(row.slot).to_string(),
-            ),
+            SlotConfig::Assigned { url } => (StreamCell::Url(*url), desired.name_text(row.slot)),
         };
+        if row.pro_idiom != PRO_IDIOM_OFF {
+            mm.push(Mismatch {
+                what: format!("slot {} Pro:Idiom", row.slot),
+                expected: PRO_IDIOM_OFF.to_owned(),
+                observed: row.pro_idiom.clone(),
+            });
+        }
         if row.stream != want_url {
             mm.push(Mismatch {
                 what: format!("slot {} url", row.slot),
-                expected: desired.url_text(row.slot).unwrap_or_default(),
+                expected: desired.url_text(row.slot),
                 observed: match &row.stream {
                     StreamCell::NotAssigned => String::new(),
                     StreamCell::Url(u) => u.to_string(),

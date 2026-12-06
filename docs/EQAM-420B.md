@@ -93,6 +93,17 @@ Three defects in the firmware's configuration handling are confirmed in disassem
 
 ## Rules for working with the box
 
+- **The box is totalblonder's, all of it** (the owner's decision, 2026-12-06). In apply mode
+  the server's supervisor writes back the whole stream table (all 16 slots: a stream where
+  a carrier is sent, empty elsewhere, whatever was there; Pro:Idiom off) and the whole RF
+  plan whenever they differ from its plan. A change made by hand in those forms is undone
+  within minutes: change the lineup instead, or pause the supervisor
+  (`POST /api/modulator/pause`) while you work. It never writes the network settings,
+  passwords, configuration mode, TS mode, clock, syslog or EAS settings; [`SPEC.md`](SPEC.md)
+  §10.1.1 lists every setting and who holds it.
+- **Logins.** One Administrator session at a time (a second login ends the first) and four
+  Guest sessions, each held until logged out or idle for 15 minutes. The supervisor holds
+  one (the Administrator's in apply mode) and logs it out when it stops.
 - Never submit the admin page (`admin.cgi`) except by hand, deliberately: it holds the network
   settings, passwords, reboot, flush and delete. These GET URLs act at once: `admin.cgi` with
   `btnReboot`, `btnFlush` or `btnDeleteConfig` in the query. `tools/eqam_get.sh` refuses any

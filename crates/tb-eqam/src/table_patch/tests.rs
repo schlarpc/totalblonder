@@ -1133,7 +1133,7 @@ fn a_file_that_cannot_be_removed_is_trouble_after_two_visits() {
 fn controller(mode: crate::supervisor::ReconcileMode, limit_h: u64) -> Controller {
     let desired = crate::plan::DesiredState {
         rf: crate::plan::testing::live_plan(),
-        streams: crate::plan::StreamTable::new(crate::types::Owner::default()),
+        streams: crate::plan::StreamTable::new(),
         programs: Default::default(),
     };
     let supervisor = SupervisorConfig {
@@ -1315,7 +1315,7 @@ fn nothing_is_visited_while_paused_unreachable_or_without_the_account() {
     // a controller made without the patch has no account for it and never visits
     let desired = crate::plan::DesiredState {
         rf: crate::plan::testing::live_plan(),
-        streams: crate::plan::StreamTable::new(crate::types::Owner::default()),
+        streams: crate::plan::StreamTable::new(),
         programs: Default::default(),
     };
     let mut c = Controller::new(

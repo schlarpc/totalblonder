@@ -85,8 +85,12 @@ pub struct FakeDevice {
     pub statusedit_extra: String,
     /// Show module 4's channels as `-` on the status page.
     pub module4_unknown: bool,
-    /// Render slot 3's Pro:Idiom box checked and disabled.
-    pub pro_idiom3_checked_disabled: bool,
+    /// Pro:Idiom on, per slot: the edit form's box checked, the status page's cell
+    /// `Enabled`. A post sets it from whether the box was sent.
+    pub pro_idiom: [bool; 16],
+    /// Render the checked Pro:Idiom boxes disabled too (the page's script disables boxes past
+    /// two a port): a browser does not send them.
+    pub pro_idiom_disabled: bool,
     /// Assigned slots whose input is present (green); the others are red.
     pub present: Vec<usize>,
 }
@@ -117,7 +121,8 @@ impl FakeDevice {
             logout_after: None,
             statusedit_extra: String::new(),
             module4_unknown: false,
-            pro_idiom3_checked_disabled: false,
+            pro_idiom: [false; 16],
+            pro_idiom_disabled: false,
             present: vec![],
         }
     }
@@ -207,6 +212,7 @@ impl FakeDevice {
                         let url = fget(&format!("streamGroupAddress{n}")).unwrap_or_default();
                         let name = fget(&format!("streamName{n}")).unwrap_or_default();
                         self.rows[n - 1] = (url, name);
+                        self.pro_idiom[n - 1] = fget(&format!("proIdiomEnable{n}")).is_some();
                     }
                 }
                 self.statusedit()
@@ -286,6 +292,9 @@ impl FakeDevice {
                     1,
                 );
             }
+            if self.pro_idiom[n - 1] {
+                tail = tail.replacen(">Disabled</td>", ">Enabled</td>", 1);
+            }
             let m = &self.modules[(n - 1) / 4];
             let k = (n - 1) % 4;
             let orig = carriers(match (n - 1) / 4 {
@@ -325,11 +334,18 @@ impl FakeDevice {
                 &format!("name=\"streamName{n}\" maxlength=\"10\" size=\"12\" value=\"{name}\""),
             );
         }
-        if self.pro_idiom3_checked_disabled {
-            s = s.replace(
-                "<input  name=\"proIdiomEnable3\"",
-                "<input disabled checked=\"true\" name=\"proIdiomEnable3\"",
-            );
+        for n in 1..=16 {
+            if self.pro_idiom[n - 1] {
+                let attrs = if self.pro_idiom_disabled {
+                    "disabled checked=\"true\""
+                } else {
+                    "checked=\"true\""
+                };
+                s = s.replace(
+                    &format!("<input  name=\"proIdiomEnable{n}\""),
+                    &format!("<input {attrs} name=\"proIdiomEnable{n}\""),
+                );
+            }
         }
         if !self.statusedit_extra.is_empty() {
             s = s.replace(
