@@ -12,6 +12,11 @@
 //! orchestration in [`encoder`]. [`parse`] reads frames back strictly and [`decode`] turns them
 //! into PCM by the standard's equations, for tests.
 //!
+//! [`player`] is the decoder for players (the browser's virtual tuner, built for
+//! `wasm32-unknown-unknown`): a stream of AC-3 or E-AC-3 bytes in, f32 PCM out, with coupling,
+//! every AC-3 sample rate, a fast f32 IMDCT, the Lo/Ro downmix and dynamic range control, and
+//! silence in place of a damaged frame. [`decode`] is its oracle in the tests.
+//!
 //! E-AC-3 ([`eac3`], [`Eac3Encoder`]) wraps the same audio blocks in the Annex E syntax: one
 //! independent substream, six blocks per syncframe, so that it keeps the AC-3 frame grid, and a
 //! bit rate free in steps of 0.5 kbit/s. [`Eac3SevenOneEncoder`] makes 7.1 as two substreams: a
@@ -58,6 +63,7 @@ pub mod exponents;
 pub mod inspect;
 pub mod mdct;
 pub mod parse;
+pub mod player;
 pub mod quantize;
 pub mod syntax;
 pub mod tables;

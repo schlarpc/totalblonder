@@ -87,7 +87,7 @@ program's size through shared host memory, and the hub uploads them, as the slat
 | `tb-mux` | pure | One carrier's constant-rate multiplexer: slot clock with exact PCR, T-STD admission, table carousel, video by `DTS − D` through token buckets, audio by PTS, late-AU policy |
 | `tb-output` | adapter | Datagram framing (UDP, RTP), sinks (UDP unicast/multicast with interface and TTL, file), the pacer |
 | `tb-audio` | pure | Resampling with a trimmed ratio, channel mapping, BS.1770 loudness, the −24 LKFS normalizer and −2 dBTP limiter, the AC-3 sample clock |
-| `tb-ac3` | pure | AC-3 and E-AC-3 encoder (A/52, Annex E), with a strict parser and a reference decoder for tests |
+| `tb-ac3` | pure | AC-3 and E-AC-3 encoder (A/52, Annex E), with a strict parser, a reference decoder for tests, and a streaming decoder for players (`tb_ac3::player`, the virtual tuner's, built for WebAssembly) |
 | `tb-captions` | pure | SubRip/WebVTT cues to CEA-608 and CEA-708 bytes, per-picture `cc_data()` |
 | `tb-ts-verify` | pure + CLI | Independent transport stream checker (TR 101 290, cable table rules, PSIP cross-checks, T-STD) |
 | `tb-eqam` | pure | The modulator's web forms: refusal screen, typed pages, whole-form writes, supervisor; the program-table patch over telnet and FTP (the visit, its closed set of operations, its schedule) |
