@@ -333,7 +333,7 @@ mod tests {
         assert!(slots.iter().all(|s| s["state"] == "not_read"));
         assert_eq!(snap.doc["reachable"], false);
         let page = StatusPage::parse(include_bytes!(
-            "../../../tb-eqam/tests/fixtures/status.cgi.html"
+            "testdata/status.cgi.html"
         ))
         .unwrap();
         sup.on_event(
