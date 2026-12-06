@@ -1858,6 +1858,35 @@ mod tests {
         ));
     }
 
+    /// Finding 14 of the review of 2026-12-06: a reload that starts (202) names where it is
+    /// followed: `Location: /api/reloads/{id}`.
+    #[test]
+    #[ignore = "finding 14 (2026-12-06): a 202 has no Location"]
+    fn a_started_reload_says_where_it_is_followed() {
+        let mut r = Registry::default();
+        r.set_reload(Arc::new(|_| {
+            let mut rep = crate::reload::Report::no_file(0);
+            rep.result = crate::reload::Outcome::Started;
+            Ok(rep)
+        }));
+        let a = handle(
+            &r,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/reload".into(),
+                ..HttpRequest::default()
+            },
+        );
+        assert_eq!(a.status, "202 Accepted");
+        assert!(
+            a.headers
+                .iter()
+                .any(|(n, v)| *n == "Location" && v.starts_with("/api/reloads/")),
+            "{:?}",
+            a.headers
+        );
+    }
+
     /// `/healthz` says why the server is degraded (an experiment is set).
     #[test]
     fn degraded_health() {

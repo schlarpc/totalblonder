@@ -2756,6 +2756,53 @@ mod tests {
         );
     }
 
+    /// Finding 14 of the review of 2026-12-06: a reload can be followed. Each reload (a write
+    /// of the API, `POST /api/reload`) has an id in its report; `GET /api/reloads/{id}` gives
+    /// its state and report, `GET /api/reloads` the last ones; an id the server no longer
+    /// keeps is 404. (A started reload's 202 names it in `Location`: `control`'s test.)
+    #[test]
+    #[ignore = "finding 14 (2026-12-06): a reload has no id and cannot be followed"]
+    fn a_reload_is_kept_by_its_id() {
+        let s = server(true);
+        let w = s.json(
+            "PATCH",
+            "/api/lineup/carrier/1/program/a",
+            &serde_json::json!({ "short_name": "ID" }),
+            &[],
+        );
+        let id = w.json()["report"]["id"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{}", w.body));
+        let r = s.ask("POST", "/api/reload", &[], "");
+        let id2 = r.json()["id"].as_u64().unwrap();
+        assert!(id2 > id);
+        let g = s.ask("GET", &format!("/api/reloads/{id}"), &[], "");
+        assert_eq!(g.code, 200, "{}", g.body);
+        let j = g.json();
+        assert_eq!(
+            (
+                j["id"].as_u64(),
+                j["in_flight"].as_bool(),
+                j["report"]["result"].as_str()
+            ),
+            (Some(id), Some(false), Some("applied")),
+            "{}",
+            g.body
+        );
+        let all = s.ask("GET", "/api/reloads", &[], "").json();
+        let ids: Vec<u64> = all["reloads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_u64())
+            .collect();
+        assert_eq!(ids, vec![id2, id], "the newest first");
+        assert_eq!(s.ask("GET", "/api/reloads/999", &[], "").code, 404);
+        // a dry run is no reload: no id
+        let d = s.ask("POST", "/api/reload?dry_run=1", &[], "");
+        assert!(d.json()["id"].is_null(), "{}", d.body);
+    }
+
     /// Finding 1 of the review of 2026-12-06 (SPEC §13.5.3 "Dry run"): a dry run is asked
     /// for exactly one way, and a query the route does not know is refused, never ignored:
     /// `?dry_run=true`, a bare `?dry_run`, `?dry_run=yes`, `?dryrun=1` and `?DRY_RUN=1` all
