@@ -346,9 +346,8 @@ fn real_main() -> anyhow::Result<()> {
         return print_lineup(&path, &host_text);
     }
     // The host file and, when it names one, its lineup file (SPEC §13.5.1). A start makes a
-    // missing lineup file from the seed; a check only reads the seed.
-    let read =
-        config::source::read_host(host_text, !check).with_context(|| path.display().to_string())?;
+    // missing lineup file from the seed once the plan loads; a check only reads the seed.
+    let read = config::source::read_host(host_text).with_context(|| path.display().to_string())?;
     let text = read.text.clone();
     if !reload_at.is_empty() && offline.is_none() {
         bail!("--reload-at goes with --offline (in real time: SIGHUP, or --reload)\n{USAGE}");
@@ -357,6 +356,13 @@ fn real_main() -> anyhow::Result<()> {
         .with_context(|| path.display().to_string())?;
     for n in &read.notes {
         plant.warnings.push(n.clone());
+    }
+    if !check
+        && let Some(n) = config::source::make_seeded(&read)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| path.display().to_string())?
+    {
+        plant.warnings.push(n);
     }
     // (a start runs whatever the count: a reload that would pass the limit is refused, SPEC
     // §13.5.4)

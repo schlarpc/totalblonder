@@ -750,6 +750,7 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
                 path: file.clone(),
                 text: new_text.clone(),
                 seed: None,
+                seeded: false,
             }),
             notes: Vec::new(),
         })
@@ -914,7 +915,7 @@ mod tests {
             host_text += o.lineup;
         }
         std::fs::write(&host, &host_text).unwrap();
-        let read = source::read(&host, false).unwrap();
+        let read = source::read(&host).unwrap();
         let plant = if o.host_env {
             crate::config::load_with(&read.text, &crate::config::Host::from_env()).unwrap()
         } else {
@@ -1599,7 +1600,6 @@ mod tests {
     /// Finding 5 (SPEC §13.5.1 `seed`, §13.4): a reload that is refused applies nothing, and
     /// so makes no lineup file from the seed either; an accepted one does.
     #[test]
-    #[ignore = "finding 5 (2026-12-06): a refused reload makes the lineup file from the seed"]
     fn a_refused_reload_makes_no_lineup_file() {
         // (a seed with a carrier more: a carrier added is refused by this server)
         const MORE: &str = "[[carrier]]\nid = 2\ndestination = \"udp://239.1.1.2:5000\"\n";

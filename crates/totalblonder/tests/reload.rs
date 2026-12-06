@@ -3052,7 +3052,7 @@ fn a_lineup_file_reloads_with_its_host_file() {
         format!("{renamed}[tuning.output]\nnull_floor_share = 0.03\n"),
     )
     .unwrap();
-    let base = totalblonder::config::source::read_host(host("0"), false)
+    let base = totalblonder::config::source::read_host(host("0"))
         .unwrap()
         .text;
     let r = run(

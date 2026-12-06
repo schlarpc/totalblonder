@@ -47,10 +47,13 @@ pub struct Read {
 pub struct LineupFile {
     /// Where it is (`[lineup] file`).
     pub path: PathBuf,
-    /// Its text (the seed's, when it did not exist and was seeded).
+    /// Its text (the seed's, or empty with no seed, when it does not exist: `seeded`).
     pub text: String,
     /// The seed (`[lineup] seed`), if the host file names one.
     pub seed: Option<PathBuf>,
+    /// It does not exist, and `text` is what it is made from ([`make_seeded`]) once the
+    /// configuration is taken: by a start that loads it, by a reload that is accepted.
+    pub seeded: bool,
 }
 
 /// `[lineup]` as the host file gives it, read before the loader runs.
@@ -149,16 +152,16 @@ pub fn join(host: &str, lineup: Option<(&Path, &str)>) -> Result<String, ConfigE
 }
 
 /// What reading the host file at `path` gives: the host file, its lineup file when it names
-/// one (or the seed, when the lineup file does not exist: copied to it when `seed` is true,
-/// else only read, as `--check` does), joined.
-pub fn read(path: &Path, seed: bool) -> Result<Read, ConfigError> {
+/// one (or the seed, when the lineup file does not exist: read only; [`make_seeded`] copies
+/// it once the configuration is taken), joined. Nothing is written.
+pub fn read(path: &Path) -> Result<Read, ConfigError> {
     let host =
         std::fs::read_to_string(path).map_err(|e| bare(format!("{}: {e}", path.display())))?;
-    read_host(host, seed)
+    read_host(host)
 }
 
 /// [`read`] of a host file's text.
-pub fn read_host(host: String, seed: bool) -> Result<Read, ConfigError> {
+pub fn read_host(host: String) -> Result<Read, ConfigError> {
     let w = where_of(&host)?;
     let Some(file) = w.file else {
         return Ok(Read {
@@ -169,6 +172,7 @@ pub fn read_host(host: String, seed: bool) -> Result<Read, ConfigError> {
         });
     };
     let mut notes = Vec::new();
+    let mut seeded = false;
     let seed_text = match &w.seed {
         Some(s) => Some(
             std::fs::read_to_string(s)
@@ -192,23 +196,8 @@ pub fn read_host(host: String, seed: bool) -> Result<Read, ConfigError> {
             t
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let t = seed_text.unwrap_or_default();
-            if seed {
-                write_atomic(&file, &t)
-                    .map_err(|e| bare(format!("lineup.file {}: {e}", file.display())))?;
-                notes.push(match &w.seed {
-                    Some(s) => format!(
-                        "the lineup file {} was made from the seed {}",
-                        file.display(),
-                        s.display()
-                    ),
-                    None => format!(
-                        "the lineup file {} was made empty (no seed)",
-                        file.display()
-                    ),
-                });
-            }
-            t
+            seeded = true;
+            seed_text.unwrap_or_default()
         }
         Err(e) => return Err(bare(format!("lineup.file {}: {e}", file.display()))),
     };
@@ -220,9 +209,40 @@ pub fn read_host(host: String, seed: bool) -> Result<Read, ConfigError> {
             path: file,
             text,
             seed: w.seed,
+            seeded,
         }),
         notes,
     })
+}
+
+/// Makes the lineup file of `read` from its seed (SPEC §13.5.1 `seed`), when it was missing
+/// and `read` is taken: at a start that loads it, at a reload that is accepted (a refused or
+/// invalid one makes nothing: it applies nothing). A file that appeared since is left as it
+/// is. `Ok`: what the operator should know, if anything was made.
+pub fn make_seeded(read: &Read) -> Result<Option<String>, String> {
+    let Some(l) = read.lineup.as_ref().filter(|l| l.seeded) else {
+        return Ok(None);
+    };
+    if l.path.exists() {
+        return Ok(Some(format!(
+            "the lineup file {} was made by someone else while this configuration was read: \
+             left as it is (it is not the lineup that runs until a reload)",
+            l.path.display()
+        )));
+    }
+    write_atomic(&l.path, &l.text)
+        .map_err(|e| format!("lineup.file {}: {e}", l.path.display()))?;
+    Ok(Some(match &l.seed {
+        Some(s) => format!(
+            "the lineup file {} was made from the seed {}",
+            l.path.display(),
+            s.display()
+        ),
+        None => format!(
+            "the lineup file {} was made empty (no seed)",
+            l.path.display()
+        ),
+    }))
 }
 
 /// Writes `text` to `path` so that a crash leaves the old file or the new one, never a part
@@ -320,7 +340,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let h = host(dir.path(), "");
         std::fs::write(dir.path().join("lineup.toml"), PROGRAM).unwrap();
-        let r = read_host(h.clone(), false).unwrap();
+        let r = read_host(h.clone()).unwrap();
         let p = crate::config::load(&r.text).unwrap();
         assert_eq!(p.carriers.len(), 1);
         assert_eq!(p.lineup.file, Some(dir.path().join("lineup.toml")));
@@ -350,13 +370,14 @@ mod tests {
         assert_eq!(e.at.map(|a| a.0), Some(10), "{e}");
         // the single-file mode: the text as it is, its lineup the lineup tables
         let one = format!("[control]\nbind = \"127.0.0.1:0\"\n{PROGRAM}");
-        let r = read_host(one.clone(), false).unwrap();
+        let r = read_host(one.clone()).unwrap();
         assert_eq!((r.text.as_str(), r.lineup), (one.as_str(), None));
         assert_eq!(split(&one), (None, PROGRAM.to_owned()));
     }
 
-    /// The seed: copied to a missing lineup file at a start (not by `--check`), not read for
-    /// the lineup once the file exists, and said when it differs from the lineup in use.
+    /// The seed: read for a missing lineup file, copied to it only by [`make_seeded`] (a
+    /// start, an accepted reload; never `--check`), not read for the lineup once the file
+    /// exists, and said when it differs from the lineup in use.
     #[test]
     fn a_missing_lineup_file_is_made_from_the_seed() {
         let dir = tempfile::tempdir().unwrap();
@@ -364,11 +385,11 @@ mod tests {
         std::fs::write(&seed, PROGRAM).unwrap();
         let h = host(dir.path(), &format!("seed = \"{}\"\n", seed.display()));
         let file = dir.path().join("lineup.toml");
-        let r = read_host(h.clone(), false).unwrap();
-        assert_eq!(r.lineup.unwrap().text, PROGRAM);
-        assert!(!file.exists(), "--check writes nothing");
-        let r = read_host(h.clone(), true).unwrap();
-        assert!(r.notes[0].contains("made from the seed"), "{:?}", r.notes);
+        let r = read_host(h.clone()).unwrap();
+        assert_eq!(r.lineup.as_ref().unwrap().text, PROGRAM);
+        assert!(!file.exists(), "a read writes nothing");
+        let note = make_seeded(&r).unwrap().unwrap();
+        assert!(note.contains("made from the seed"), "{note}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), PROGRAM);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
@@ -377,7 +398,8 @@ mod tests {
         );
         // the file is the API's: a seed that differs is said, not used
         std::fs::write(&seed, "").unwrap();
-        let r = read_host(h.clone(), true).unwrap();
+        let r = read_host(h.clone()).unwrap();
+        assert_eq!(make_seeded(&r), Ok(None));
         assert_eq!(r.lineup.unwrap().text, PROGRAM);
         assert!(
             r.notes[0].contains("differs from the lineup in use"),
@@ -386,7 +408,7 @@ mod tests {
         );
         // no seed, no file: an empty lineup
         let h = host(&dir.path().join("none"), "");
-        assert_eq!(read_host(h, false).unwrap().lineup.unwrap().text, "");
+        assert_eq!(read_host(h).unwrap().lineup.unwrap().text, "");
     }
 
     /// `[lineup] file_dirs`: a lineup file names paths only inside them; `[listen]`: an

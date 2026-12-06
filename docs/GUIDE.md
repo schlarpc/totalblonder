@@ -253,8 +253,10 @@ listen only on a port listed there (on NixOS, the ports the firewall opens). Cre
 never in the lineup: an input's stream key or passphrase is in the host file's
 `[input_secrets]`, so the API can neither read nor set one.
 
-**The seed.** When the lineup file does not exist, the server copies the seed to it at a
-start or a reload (`--check` reads the seed and writes nothing). Once the lineup file exists,
+**The seed.** When the lineup file does not exist, the server uses the seed, and copies it to
+the file at a start or at a reload that is accepted; a reload that is refused or invalid
+leaves the file missing, and its report says so (`--check` reads the seed and writes
+nothing). Once the lineup file exists,
 the seed is not read for the lineup; when it differs from the lineup in use, the reload's
 report says so. To take a new seed, `PUT` it to the API (§15.1), or remove the lineup file and
 reload.

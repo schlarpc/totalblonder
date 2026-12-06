@@ -5562,7 +5562,12 @@ with no change.
 
 - `file`: the lineup file's path. The server writes it (§13.5.5).
 - `seed`: a lineup file to start from. When `file` does not exist at a start or a reload,
-  the seed is copied to it (atomically, §13.5.5) and used. When `file` exists the seed is
+  the seed is used, and copied to it (atomically, §13.5.5) once it is taken: by a start whose
+  plan loads, by a reload that is accepted (`config::source::make_seeded`). A reload that is
+  refused or invalid applies nothing and makes no file; its report says the file is missing
+  and was not made. (Until 2026-12-06 the file was made as the reload read it, refused or
+  not: the server then ran one lineup and the new file held another, and every API write
+  was 409. The review's fifth finding.) When `file` exists the seed is
   not read for the lineup; if it differs from the lineup in use, the reload report and the
   start's log carry a note saying so (`the seed … differs from the lineup in use; the lineup
   file is the API's: PUT the seed to /api/lineup to take it`). `--check` reads the seed when

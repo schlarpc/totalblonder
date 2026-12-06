@@ -844,8 +844,8 @@ impl Reloader {
     /// one that must wait, is `started`: [`Reloader::poll`] carries it on.
     pub fn reload(&mut self, path: &Path, now: i64) -> Report {
         // (the host file, and its lineup file or the seed, which a missing lineup file is
-        // made from: SPEC §13.5.1)
-        let read = crate::config::source::read(path, true).map_err(|e| e.to_string());
+        // made from when the reload is accepted: SPEC §13.5.1)
+        let read = crate::config::source::read(path).map_err(|e| e.to_string());
         self.reload_read(read, &path.display().to_string(), now)
     }
 
@@ -860,8 +860,32 @@ impl Reloader {
         now: i64,
     ) -> Report {
         let notes = read.as_ref().map(|r| r.notes.clone()).unwrap_or_default();
+        let taken = read.as_ref().ok().cloned();
         let mut report = self.transaction_opt(read.map(|r| r.text), label, now, false);
         report.notes.extend(notes);
+        // a missing lineup file is made from the seed when the reload is accepted, and only
+        // then: a refused or invalid reload applies nothing (SPEC §13.5.1 `seed`)
+        if let Some(r) = taken.as_ref().filter(|r| r.lineup.as_ref().is_some_and(|l| l.seeded)) {
+            if matches!(
+                report.result,
+                Outcome::Applied | Outcome::Unchanged | Outcome::Started
+            ) {
+                match crate::config::source::make_seeded(r) {
+                    Ok(n) => report.notes.extend(n),
+                    Err(e) => {
+                        let why = format!("the lineup that runs is not the file on disk: {e}");
+                        report.notes.push(why.clone());
+                        self.lineup.lock().unwrap_or_else(|e| e.into_inner()).unsaved = Some(why);
+                    }
+                }
+            } else if let Some(l) = &r.lineup {
+                report.notes.push(format!(
+                    "the lineup file {} is missing, and is not made from the seed: this reload \
+                     is not accepted",
+                    l.path.display()
+                ));
+            }
+        }
         self.publish(report, label)
     }
 
@@ -945,7 +969,7 @@ impl Reloader {
     /// with the modulator writes it implies; nothing is applied, a reload in flight goes on,
     /// and the status and the metrics of reloads do not change.
     pub fn dry_run(&mut self, path: &Path, now: i64) -> Report {
-        let read = crate::config::source::read(path, false).map_err(|e| e.to_string());
+        let read = crate::config::source::read(path).map_err(|e| e.to_string());
         self.dry_run_read(read, &path.display().to_string(), now)
     }
 
