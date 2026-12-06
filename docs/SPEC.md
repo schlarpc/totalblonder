@@ -3676,8 +3676,11 @@ its reload generation and the last reload's report), `POST /api/reload` (§13.4)
 guide_bind` is a second listener that serves `GET /guide.xml` and answers 404 to everything
 else, so a DVR on the network can read the guide while the control API stays on loopback; a
 reload moves it or turns it off as it does the control API's (§13.4, class *beside*), and
-it may not be the control API's own address. **Proposed:** the rest of the list below, among them
-the other control endpoints.
+it may not be the control API's own address. **Designed 2026-12-06:** the lineup through the
+API, `/api/lineup/…` read and written, and the OpenAPI document `GET /api/openapi.json`,
+which is the reference of every endpoint (§13.5). **Proposed:** the endpoints of the list
+below that §13.5 does not cover (live state per carrier, program, statmux, device and probe,
+and the guide's events); the configuration endpoints of the list are replaced by §13.5's.
 
 ```
 GET   /api/state                         everything below in one document
@@ -5459,6 +5462,349 @@ inherited keys are named under `defaults`.
 | `tuning.telemetry.*` | beside |  |
 | `tuning.modulator.*` | modulator |  |
 <!-- end generated -->
+
+### 13.5 The control surface: the lineup through the API **[designed 2026-12-06]**
+
+**Goal.** Everything of the configuration that shapes what goes on the air is readable and
+changeable through the control API: the carriers, their programs (identity, inputs, video,
+audio, captions, passthrough, importance), the inputs, the defaults the programs inherit,
+the guide's settings and ratings, the statmux and the overload governor, and what the
+modulator should hold. A change goes through the reload transaction (§13.4) and is written
+to a file the server owns, so it survives a restart. Host plumbing is not exposed for
+writing: interfaces and addresses, listen addresses, telemetry endpoints, the state file,
+the GPU, the tuning, and credentials. **Credentials are never readable or writable through
+the API.**
+
+**The reference is the OpenAPI document.** `GET /api/openapi.json` serves an OpenAPI 3.1
+document of every endpoint of the control API, the ones built before this section among
+them, with the schemas of every request body, response body and error. A reader of the API
+needs this section and that document only.
+
+#### 13.5.1 Two files, each key in one
+
+The configuration is split in two files by who owns each key. Nothing is merged and nothing
+is layered: **every key lives in exactly one of the two files**, and the loader refuses a
+key in the other one.
+
+- **The host file** (`--config FILE`; on NixOS `/etc/totalblonder/config.toml`, generated
+  from the module's `settings`, read-only). It says what the machine is and how it is
+  reached: `[output]` (interfaces, Δ, self-check), `[control]`, `[state]`, `[telemetry]`,
+  `[gpu]`, `[tuning]`, `[modulator]` (the box's address, its credentials file and the
+  program-table patch), `[input_secrets]`, `[listen]` and `[lineup]` (below). The server
+  never writes it.
+- **The lineup file** (`[lineup] file`; on NixOS `/var/lib/totalblonder/lineup.toml`, in
+  the unit's state directory). It says what goes on the air: `[[carrier]]` with its
+  `[[carrier.program]]`s, `[defaults]`, `[input]` and its `[[input.KIND]]` lists, `[guide]`,
+  `[statmux]`, `[overload]`, `[[rating_system]]` and `[modulator_plan]`. The server writes it
+  for the API; a person may edit it too and reload.
+
+A host file with no `[lineup]` table holds every key itself, as before: the **single-file
+mode**. The API then reads the lineup and refuses every write (409, `no_lineup_file`): the
+server writes only a file it was told it owns. Tests, `tools/scale` and the example run in
+this mode; so does a NixOS host whose lineup Nix owns (§13.5.4).
+
+**The split by table, and the schema changes it takes.** The split is by top-level table, so
+that each table is wholly in one file and the two texts can be put together as they are
+(below). Two tables of the old schema had keys of both kinds, and are changed (the owner
+allows breaking the format; no aliases):
+
+- `[modulator]` keeps what reaches and maintains the box: `enabled`, `url`,
+  `credentials_file`, `[modulator.program_table]`. What the box should hold and how the
+  supervisor makes it so moves to a new lineup table, **`[modulator_plan]`**: `mode`,
+  `owner`, `clear_slots`, `write_rf_plan`, `level_dbmv`, `[[modulator_plan.rf_module]]`. The
+  supervisor runs when `[modulator] enabled`; without a `[modulator_plan]` table it runs with
+  the plan's defaults (report mode).
+- An input's secret (`[[input.rtmp]] key`, `[[input.srt]] passphrase`) moves to the host
+  file's **`[input_secrets]`**, by input id: `[input_secrets] studio = "…"` is the stream
+  key of the RTMP input `studio`, or the passphrase of the SRT input `studio`. An RTMP input
+  with no entry there is refused ("credentials are never set through the API: add
+  `[input_secrets] studio` to the host file"); an SRT input with none takes callers without
+  a passphrase, as before. A secret whose id names no RTMP or SRT input is a warning. So an
+  input that needs a credential can be added through the API only once the host file holds
+  its secret: the credential comes from where credentials are kept (agenix, the module),
+  never over the API.
+
+Nothing else moves. The API's shapes are the file's (§13.5.2), so there is no second schema
+to converge: the JSON of a resource is the TOML table it is, in another encoding.
+
+**Putting the two together** (`config::source`). The server reads the host file; if it has
+`[lineup] file`, it reads that file (or the seed, below), checks that each file holds only
+its own top-level tables, and loads the host text followed by the lineup text as one
+document with `config::load_with`, unchanged. Because each top-level table is in one file
+only, the joined text is the same TOML as the two files. The lineup file must not have
+top-level values written inline (`guide = { … }`): they would join the host file's last
+table; the loader refuses them and says to write `[guide]`. An error names its file and the
+line in it (`line 12 of /var/lib/totalblonder/lineup.toml`). The reload transaction diffs
+and plans the joined documents, so its classes, its steps and its report are those of §13.4
+with no change.
+
+**`[lineup]`** (host file):
+
+- `file`: the lineup file's path. The server writes it (§13.5.5).
+- `seed`: a lineup file to start from. When `file` does not exist at a start or a reload,
+  the seed is copied to it (atomically, §13.5.5) and used. When `file` exists the seed is
+  not read for the lineup; if it differs from the lineup in use, the reload report and the
+  start's log carry a note saying so (`the seed … differs from the lineup in use; the lineup
+  file is the API's: PUT the seed to /api/lineup to take it`). `--check` reads the seed when
+  the file is missing and writes nothing, so a build sandbox checks the host file and the
+  seed together. With no seed and no file the lineup is empty: no carriers (a valid plant;
+  the API adds them).
+- `file_dirs`: the directories the lineup's paths may name. A lineup file is written by
+  whoever reaches the API, and its paths make the server read files and put them on the air
+  (`[[input.file]] path`, a program's `captions.file`, `[guide] schedule_file`) or write
+  them (a carrier's `file://` destination). Each such path in the lineup file must be
+  absolute, without `..`, and inside one of these directories; the default is none, so a
+  lineup file names no path until the host allows one. (Without the fence an API client
+  could name the modulator's credentials file as a schedule and read it back in the
+  loader's error.) A symbolic link inside such a directory is followed: the directories
+  are the host's to keep clean. The single-file mode has no fence: its one file is the
+  host's.
+
+**`[listen]`** (host file): `tcp_ports` and `udp_ports`, the ports the host lets inputs
+listen on (the NixOS module opens exactly these in the firewall). With the table, an
+`[[input.rtmp]]` whose port is not in `tcp_ports`, or an `[[input.udp]]` or `[[input.srt]]`
+whose port is not in `udp_ports`, is refused at load: "port 1936 is not open on this host
+(`[listen] tcp_ports`)". Without it, any port. This replaces the module's derivation of the
+firewall from the inputs at evaluation, which the API would leave behind (§13.5.4).
+
+#### 13.5.2 The resource map
+
+**One model, two encodings.** A resource is a part of the lineup file, addressed by its key
+path, and its JSON is the TOML of that part (tables are objects, arrays of tables are
+arrays, values keep their types). Under `/api/lineup`, a path segment is a key, and the
+segment after an array of tables selects one element: by its id where the elements have one
+(`carrier` by `id`, `program` by `id`, each `input.KIND` by `id`, `rating_system` by
+`name`), else by its place, from 1 (`audio`, `rf_module`, a rating system's `dimension`). So
+`/api/lineup/carrier/1/program/news/video` is the `video` table of the program `news` of
+carrier 1, and `/api/lineup/carrier/1/program/news/audio/2` its second track.
+
+| Method | On | Does |
+|---|---|---|
+| `GET` | any path | the part as JSON; `GET /api/lineup?format=toml` the whole file as TOML |
+| `PUT` | a table, a value, an element | replaces it; an element that does not exist is added (its id is taken from the path, or must agree with it) |
+| `PATCH` | a table, an element | a JSON merge patch (RFC 7396): keys set, `null` removes a key (back to its default or inherited value); arrays are replaced whole |
+| `POST` | an array of tables | appends the element in the body; 409 `exists` when its id is taken |
+| `DELETE` | a key, an element | removes it |
+| `PUT` | `/api/lineup` | replaces the whole lineup (JSON, or TOML with `Content-Type: application/toml`) |
+
+What the key paths are is the schema's: the OpenAPI document's `Lineup` schema lists every
+key, and a test holds it to the loader's schema (§13.5.6). A path the schema does not have
+is 404 on `GET`, and a write that names an unknown key is refused by the loader (422, with
+its located error). A program is moved to another carrier by one `PUT /api/lineup` (the
+reload makes it a move, §13.4 *member*); a `DELETE` and a `POST` would take it off the air
+in between.
+
+**Every key of the schema, and where it is.** "Lineup" means readable and writable under
+`/api/lineup` at its key path, with every verb of the table above. "Read" means readable only,
+resolved with its default and why, in `GET /api/config` (the explained plan, §13.2).
+
+| Keys | Through the API | Why |
+|---|---|---|
+| `carrier[]` (`id`, `destination`, `tsid`, `interface_address`) | lineup | the lineup; `interface_address` picks one of the host's interfaces, which the loader checks |
+| `carrier[].program[]` (`number`, `id`, `short_name`, `long_name`, `virtual_channel`, `source_id`, `service_type`, `live_input`) | lineup | the services |
+| inherited keys at each level: `video.*` (`format`, `codec`, `max_kbps`, `min_kbps`, `weight`, `preset`, `threads`, `raster`, `aspect`, `film`, `ladder`, `passthrough`, `vbv_delay`), `audio[]` (`language`, `codec`, `layout`, `rate_kbps`, `label`, `input_track`, `passthrough`, `trusted_dialnorm`), `standby_input`, `captions.*` (`from`, `file`, `language`), `passthrough`, `importance` | lineup, under `defaults`, `carrier/{id}` and `…/program/{id}` | resolution, format, rates, sources and standby; `captions.file` within `[lineup] file_dirs` |
+| `input.decode`, `input.clock` | lineup | the operator's choice (`decode` needs a restart, and is refused live as in §13.4) |
+| `input.rtmp[]` (`id`, `bind`, `app`), `input.udp[]` (`id`, `bind`, `sender`), `input.srt[]` (`id`, `bind`, `buffer_ms`), `input.hls[]` (`id`, `url`, `max_variant_kbps`), `input.file[]` (`id`, `path`) | lineup | the sources; a port within `[listen]`, a path within `file_dirs` |
+| `guide.*` (`schedule_file`, `length_h`, `daylight_saving`), `rating_system[]` (`region`, `name`, `dimension[]`: `name`, `graduated`, `values[]`: `abbrev`, `text`) | lineup | guide data |
+| `statmux.enabled`, `overload.*` (`enabled`, `recover_s`, `ladder_1440`) | lineup | statmux and overload settings |
+| `modulator_plan.*` (`mode`, `owner`, `clear_slots`, `write_rf_plan`, `level_dbmv`, `rf_module[]`: `first_rf_channel`, `modulation`, `channel_plan`, `carriers_on`) | lineup | the modulator's lineup sync |
+| `input_secrets.*` | **not exposed**: not in `GET /api/config` either (it names the ids, never the values) | credentials |
+| `modulator.credentials_file` | read (the path) | a credential's place, host plumbing |
+| `modulator.enabled`, `modulator.url`, `modulator.program_table.*` | read | the box's address, and the firmware patch's upkeep: host plumbing |
+| `output.delay_ms`, `output.self_check`, `output.interface[]` (`address`, `modulator_port`, `multicast_ttl`) | read | interfaces and the output's time base: host |
+| `control.*` (`enabled`, `bind`, `guide_bind`) | read | listen addresses; an API that moves itself is a reload of the host file |
+| `state.file` | read | host plumbing |
+| `telemetry.*` (`enabled`, `logs_url`, `metrics_url`, `log_level`, `service_name`, `instance_name`, `resource`, `headers`) | read, `headers` redacted (§13.2) | telemetry endpoints and their credentials |
+| `gpu.index` | read | the machine |
+| `tuning.*` (every key) | read | restated standards and values measured on one machine: an engineering change, made and reviewed where the host's configuration is kept, not an operator's |
+| `lineup.*`, `listen.*` | read | where the lineup is kept and what the host allows it |
+
+Nothing else is in the schema; the test of §13.5.6 fails when a key is added without a row
+in the OpenAPI document. **The other endpoints** keep their paths and answers (§13.1):
+`GET /healthz`, `GET /api/metrics`, `GET /api/state`, `GET /api/config`, `POST
+/api/reload`, `POST /api/program/{id}/source`, `POST /api/modulator/pause` and `/resume`,
+`POST /api/gpu/calibrate`, `GET /guide.xml`, and the new `GET /api/openapi.json`. The
+"Proposed" endpoints of §13.1 that read live state (per carrier, per program, the statmux,
+the device, the probe) and the guide's event endpoints are not part of this work.
+
+**Why resources and not one TOML patch endpoint.** A client changes one program without
+sending, or racing on, the whole file; a 404 names what does not exist; the path says what
+is changed and the report says what it did. The whole-document `GET` and `PUT` are kept
+because two things need them: a change of several parts in one transaction (a move, a new
+carrier with its programs and inputs), and the export to the flake (§13.5.4). Both are the
+same model, so neither is a translation of the other.
+
+#### 13.5.3 How a write applies
+
+A write is carried out by the server's main thread, one at a time, as every reload is
+(§13.4). The API's thread hands it the change and waits for the answer.
+
+1. Read the lineup file on disk. If it is not the lineup the server runs (it was edited and
+   not reloaded), refuse: 409 `lineup_edited` (reload it first, or `PUT` the whole lineup).
+   An API write never carries a hand edit along unseen.
+2. If the request has `If-Match`, it must be the lineup's ETag (below), else 412
+   `precondition_failed`. Without `If-Match` the write applies to the lineup as it is.
+3. Make the new lineup: the parsed file (`toml_edit`) with the addressed part replaced,
+   patched, added or removed. A body that is not JSON (or TOML for the whole document), a
+   path into nothing, an id that disagrees with its path: 400 or 404 or 422 with an error
+   object, nothing applied.
+4. Run the reload transaction on the host text and the new lineup text, exactly as a reload
+   of the files would (`Reloader::reload_text`): every check of `--check` and `--check
+   --env`, the classes, the plan, the steps.
+5. If the transaction **applied**, **started** (a reload of several steps, §13.4) or found it
+   **unchanged**, write the new lineup file (§13.5.5); otherwise write nothing. The file is
+   written for `started` too: the file is the operator's last word, and the server is on its
+   way to it, as after a reload of an edited file.
+
+**The answer.** The status is the reload's (§13.4): 200 applied or unchanged, 202 started,
+409 refused (a key needs a restart), 422 invalid (the loader's located error, or a host
+check), 500 failed. The body is `{ "report": <the reload's report>, "etag": <the lineup's
+ETag after it>, "written": <whether the file was written> }`. A refused or invalid write
+changes neither the server nor the file. Errors of the request itself (400, 404, 405, 409
+`exists`, 409 `lineup_edited`, 409 `no_lineup_file`, 412, 413, 415) are `{ "error": {
+"code": …, "message": … } }`.
+
+**Dry run.** `?dry_run=1` on any write runs the same steps up to the transaction's plan and
+answers as `POST /api/reload?dry_run=1` does: result `planned`, the steps and their waits,
+the modulator writes it implies; nothing is applied or written; `written` is false.
+
+**Concurrency.** The ETag of the lineup is a hash of the lineup file's bytes (the strong
+`ETag` header of every `GET` under `/api/lineup` and of every write's answer). Two API
+writers are serialized by the main thread; one that sends `If-Match` with the ETag it read
+gets 412 when the other wrote first, and reads again. A person who edits the file and an API
+write race as follows: an edit not yet reloaded makes every API write 409 `lineup_edited`
+until it is reloaded (step 1); an edit made while a write is in its transaction is found
+when the server compares the file again just before it replaces it, and the write then
+fails with 409 `lineup_edited` after the transaction applied: the server runs the API's
+lineup, the file holds the person's, and `/healthz` is degraded ("the lineup that runs is
+not the file on disk") until the next reload, which takes the file. A reload by `SIGHUP`
+while an API write waits runs before or after it, never inside.
+
+#### 13.5.4 NixOS, and getting the lineup back into the flake
+
+The module (`nix/module.nix`) has two modes, `lineup.owner`:
+
+- **`"api"`** (the default). `services.totalblonder.settings` is the host file only; a lineup
+  key there fails evaluation, naming `lineup.seed`. `lineup.seed` (a path to a TOML file, or
+  `lineup.settings` as an attribute set) is the seed. The module sets `[lineup] file =
+  "/var/lib/totalblonder/lineup.toml"` and `seed = "/etc/totalblonder/lineup-seed.toml"`
+  and checks the host file with the seed at build time (`--check`). **`nixos-rebuild
+  switch` never touches the lineup file.** A change of the host file or of the seed is a
+  reload (`reloadTriggers`): the host file's changes apply, the lineup stays the API's, and a
+  seed that differs from the lineup in use is said in the reload's report, which the switch
+  prints. Nothing of the operator's work is overwritten, and nothing is overwritten
+  silently: the one way the seed replaces a lineup that exists is a `PUT` of it.
+- **`"nix"`**. `lineup.settings` (or `lineup.seed` read at evaluation) is joined into the
+  one file at `/etc/totalblonder/config.toml`, as before this section: the single-file mode.
+  The API reads the lineup and refuses writes (409 `no_lineup_file`). A file the server
+  wrote in an earlier `"api"` period stays in the state directory, unread.
+
+**What the module no longer derives at evaluation, and why.** In `"api"` mode the lineup is
+not known at evaluation, so nothing may be derived from it there:
+
+- *The firewall.* It was opened for the ports of the inputs in `settings`. Now it is opened
+  for `inputPorts.tcp` and `inputPorts.udp`, which the module also writes into the host
+  file's `[listen]`, so the server refuses an input on a port the firewall does not open
+  (§13.5.1). Adding an input on a new port through the API is therefore refused with that
+  reason; opening the port is a change of the host's configuration, as it should be. The
+  same in both modes.
+- *TasksMax.* It was derived from the carriers, inputs and programs. Now the server
+  derives what a plan needs (`check::tasks_needed`, the same count: four, one per carrier
+  and per interface, two per input a program uses, the decoder workers' limits, 16 per H.264
+  program, 128 for the driver and telemetry) and compares it with the limit of its own
+  control group (`pids.max`) at start, at `--check --env` and at every reload: a plan that
+  needs more is refused with both numbers. The module's default is a fixed 16384, about
+  what the largest plant the modulator takes needs (16 carriers of 6 programs, each with a
+  live and a standby input, decoded on the card, every program H.264: 15,452). It still
+  bounds a runaway; the server's check is what stops a lineup that would not fit.
+- *The GPU's device nodes* come from `gpuVendor` or `tuning.gpu.kind`, and *the credentials
+  path* and *telemetry* from host options: all in the host file, still derived at
+  evaluation, with no change.
+
+**Off NixOS** (GUIDE §2) the same two choices: one file (no `[lineup]`, the API read-only),
+or a host file with `[lineup] file` at a path the server's user may write, and a seed if
+wanted. With no `[listen]` table the server checks no port (there is no firewall it knows
+of); without a control group limit it checks no task count.
+
+**Getting the API's changes back into the flake.** `GET /api/lineup?format=toml` (or
+`totalblonder --config FILE --lineup`, which asks through the reload socket and works with
+the API off) prints the lineup file the server runs, comments and all. Save it in the flake
+(`hosts/nixark/totalblonder-lineup.toml`) and point `lineup.seed` at it: the flake then holds
+exactly what runs, the next switch is a reload that changes nothing, and a reinstalled host
+starts from it. To push an edited seed onto a running server: `curl -X PUT -H
+'Content-Type: application/toml' --data-binary @/etc/totalblonder/lineup-seed.toml
+http://127.0.0.1:8090/api/lineup`, which is a reload with its report.
+
+**Alternatives considered.**
+
+- *One file that the API writes, seeded by Nix.* The host's plumbing (an interface, the
+  telemetry address) would then be the API's too, and a change of it in the flake would
+  never reach the server. Rejected: host changes must come from the host's configuration.
+- *A layer of the API's changes over Nix's file* (Nix the base, the API's keys win). Every
+  list (carriers, programs, inputs) needs merge rules by id, a removal needs a tombstone, and
+  a change in the flake of a key the API has set is shadowed with no word. Rejected: the
+  rule "each key in one place" has no merge and no shadow.
+- *Nix owns everything, the API is read-only.* That is the `"nix"` mode; it does not meet
+  the goal alone.
+- *The server writes the change into the flake* (a commit to the repository). It would need
+  the repository and a credential to push, on the production host. Rejected; the export is
+  one command.
+
+#### 13.5.5 Writing the lineup file
+
+The server writes the file as a whole each time: a temporary file in the same directory
+(`.lineup.toml.<pid>.tmp`, mode 0600, the unit's `UMask` gives the same), the text written
+and `fsync`ed, `rename` over the file, and the directory `fsync`ed, so a crash leaves the
+old file or the new one, never a part. Comments and layout survive: the server edits the
+parsed file (`toml_edit`) and replaces only the part a request names, so a person's comments
+elsewhere in the file stay where they were; comments inside a part that is replaced whole
+are gone with it (a `PATCH` keeps those of the keys it does not name). A seed is copied the
+same way. If the rename fails after the transaction applied, the server runs a lineup that
+is not on disk: the answer is 500 with the report, and `/healthz` is degraded until a reload
+or a write succeeds.
+
+#### 13.5.6 The OpenAPI document, kept true
+
+The document is written by hand and checked in (`crates/totalblonder/openapi.json`); the
+server serves the file it was built with. Tests bind it to the code in both directions:
+
+- *Every route.* The control API dispatches through one static table of routes
+  (`control::ROUTES`: method and path template), and a handler registered at run time for a
+  path not in the table is refused at registration. A test holds the table to the
+  document's `paths` both ways: a route without an operation, or an operation without a
+  route, fails.
+- *Every key.* A test walks the loader's schema (`schema_keys`) for the lineup's tables and
+  the document's `Lineup` schema, and holds the two sets of key paths and their JSON types
+  equal.
+- *Every answer.* The tests of the API validate every response body they get, and every
+  request body they send, against the document's schema for that operation and status (a
+  small validator of the JSON Schema keywords the document uses: `type`, `properties`,
+  `required`, `additionalProperties`, `items`, `enum`, `$ref`, `oneOf`), so an answer that
+  the code builds by hand (`serde_json::json!`, in `control.rs`, `config/explain.rs`,
+  `reload.rs`) and the document cannot drift apart unseen.
+
+**Why not generated from the code.** Generation (utoipa, schemars) needs a typed struct for
+every answer, and the answers of `/api/config`, `/api/state` and the reload's report are
+built by hand from the plan; the lineup's schema types hold `toml::Spanned` values and
+defaults that the loader applies, which a generator would describe wrongly. Typing all of
+them first is a large change of code that works, for a document that would still need its
+prose written by hand. The checked-in document with the three tests is true by the same
+measure a generated one would be, for the routes and keys, and stronger for the answers,
+which are checked as sent.
+
+#### 13.5.7 Not proven, open
+
+- Liveness of a write: a write waits for the main thread at most 60 s, as `POST
+  /api/reload` does.
+- The race of a hand edit inside a write's transaction (§13.5.3) leaves a window of one
+  comparison and one rename; it is detected after, not prevented.
+- No authentication, as before (§13.1): the bind address is the access control, and the
+  API can now change the lineup. `file_dirs` and `[listen]` bound what a client can make
+  the server read, write or listen on; an `[[input.hls]]` URL still makes the server fetch
+  any address it reaches.
+- `POST /api/program/{id}/source` serves only the programs of the start: a program a reload
+  adds has no source control (found while routing it; its handler is made per program at
+  start).
 
 ## 14. Capacity estimates
 
