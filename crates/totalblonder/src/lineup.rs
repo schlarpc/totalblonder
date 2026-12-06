@@ -2252,6 +2252,111 @@ mod tests {
         assert!(!g.body.contains("UTF-16"), "{}", g.body);
     }
 
+    /// Finding 9 of the review of 2026-12-06: several changes in one transaction, made on the
+    /// file as every write is: `PATCH /api/lineup` with a JSON Patch (RFC 6902,
+    /// `application/json-patch+json`) over the API's own key paths (an element by its id or
+    /// its place, `-` for a list's end). One reload for all of it; a `test` that fails, or any
+    /// operation that cannot be made, applies nothing; a program moved to another carrier is
+    /// one `move`. A PUT of a program whose id another carrier has says how to move it.
+    #[test]
+    #[ignore = "finding 9 (2026-12-06): no JSON Patch; a move is a whole PUT"]
+    fn a_json_patch_is_one_reload() {
+        let s = server(true);
+        let jp = |body: &Json, more: &[(&str, &str)]| {
+            let mut h = vec![("Content-Type", "application/json-patch+json")];
+            h.extend_from_slice(more);
+            s.ask("PATCH", "/api/lineup", &h, &body.to_string())
+        };
+        let g = jp(
+            &serde_json::json!([
+                { "op": "test", "path": "/carrier/1/program/a/short_name", "value": "A" },
+                { "op": "replace", "path": "/carrier/1/program/a/short_name", "value": "JP" },
+                { "op": "add", "path": "/carrier/1/program/a/long_name", "value": "Patched" },
+                { "op": "add", "path": "/carrier/1/program/a/audio", "value": [] },
+                { "op": "add", "path": "/carrier/1/program/a/audio/-", "value": { "language": "eng" } },
+                { "op": "copy", "from": "/carrier/1/program/a/audio/1",
+                  "path": "/carrier/1/program/a/audio/-" },
+                { "op": "remove", "path": "/carrier/1/program/a/audio/2" }
+            ]),
+            &[],
+        );
+        assert_eq!(result_of(&g), (200, "applied".into(), true), "{}", g.body);
+        assert_eq!(
+            g.json()["report"]["generation"],
+            2,
+            "one reload: {}",
+            g.body
+        );
+        let f = s.file();
+        assert!(
+            f.contains("short_name = \"JP\"   # the name on the TV")
+                && f.contains("long_name = \"Patched\""),
+            "{f}"
+        );
+        assert_eq!(
+            s.ask("GET", "/api/lineup/carrier/1/program/a/audio", &[], "")
+                .json(),
+            serde_json::json!([{ "language": "eng" }])
+        );
+        // a test that fails, an operation that cannot be made: nothing
+        let g = jp(
+            &serde_json::json!([
+                { "op": "replace", "path": "/carrier/1/program/a/short_name", "value": "NO" },
+                { "op": "test", "path": "/carrier/1/program/a/short_name", "value": "JP" }
+            ]),
+            &[],
+        );
+        assert_eq!(code_of(&g), (409, Some("test_failed".into())), "{}", g.body);
+        assert!(g.body.contains("op 2"), "{}", g.body);
+        let g = jp(
+            &serde_json::json!([{ "op": "remove", "path": "/carrier/1/program/zz" }]),
+            &[],
+        );
+        assert_eq!(code_of(&g).0, 404, "{}", g.body);
+        let g = jp(
+            &serde_json::json!([{ "op": "replace", "path": "carrier", "value": 1 }]),
+            &[],
+        );
+        assert_eq!(code_of(&g), (400, Some("bad_body".into())), "{}", g.body);
+        assert_eq!(s.file(), f, "nothing applied");
+        // only the whole lineup takes a JSON Patch
+        let g = s.ask(
+            "PATCH",
+            "/api/lineup/carrier/1",
+            &[("Content-Type", "application/json-patch+json")],
+            "[]",
+        );
+        assert_eq!(code_of(&g).0, 415, "{}", g.body);
+        // a move, planned: one transaction, the program the same program
+        let c2 = serde_json::json!({ "id": 2, "destination": "udp://239.1.1.2:5000" });
+        let g = jp(
+            &serde_json::json!([
+                { "op": "add", "path": "/carrier/-", "value": c2 },
+                { "op": "move", "from": "/carrier/1/program/a", "path": "/carrier/2/program/-" }
+            ]),
+            &[],
+        );
+        let r = g.json()["report"].to_string();
+        assert!(r.contains("carrier[2]"), "{}", g.body);
+        // a PUT of a program another carrier has: how to move it
+        let mut doc = s.ask("GET", "/api/lineup", &[], "").json();
+        doc["carrier"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "id": 2, "destination": "udp://239.1.1.2:5000" }));
+        let g = s.json("PUT", "/api/lineup/carrier/2", &doc["carrier"][1], &[]);
+        let a = s
+            .ask("GET", "/api/lineup/carrier/1/program/a", &[], "")
+            .json();
+        let _ = g;
+        let g = s.json("PUT", "/api/lineup/carrier/2/program/a", &a, &[]);
+        assert!(
+            g.body.contains("\"op\": \"move\"") || g.body.contains("\\\"op\\\":\\\"move\\\""),
+            "{}",
+            g.body
+        );
+    }
+
     /// Finding 1 of the review of 2026-12-06 (SPEC §13.5.3 "Dry run"): a dry run is asked
     /// for exactly one way, and a query the route does not know is refused, never ignored:
     /// `?dry_run=true`, a bare `?dry_run`, `?dry_run=yes`, `?dryrun=1` and `?DRY_RUN=1` all
