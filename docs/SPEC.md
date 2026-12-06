@@ -6166,8 +6166,15 @@ PSIP base PID 0x1FFB (the MGT, the CVCT, the STT and the RRT, A/65 §6.1, which 
 keep and give the player the channel's names and the time). Left out: the other programs'
 PMTs and streams, the null packets, and the EIT and ETT PIDs (finding them needs the MGT; the
 player has `/api/channels`). Each kept PID's packets begin at a packet that starts a section
-or a PES packet (`payload_unit_start_indicator`); a packet with no payload (a PCR alone) goes
-at once. The stream begins with the PAT, and every packet but the PAT goes out byte for byte
+or a PES packet (`payload_unit_start_indicator`), and nothing of a PID goes before that
+packet: a packet with no payload (a PCR alone) waits for its PID's first unit. Such a packet
+carries the continuity counter of the last payload packet of its PID (the counter does not move
+without payload, H.222.0 §2.4.3.3), which before the first unit is a packet left out, so the
+viewer's first payload packet would follow it with a jump (fixed 2026-12-06; it was one
+CC-ERROR on the PCR PID at the start of a viewer stream). Setting discontinuity_indicator on
+the first packet instead would announce a new time base on the PCR PID (§2.4.3.5). The first
+PCR the viewer gets comes with or after the PCR PID's first unit (on the video PID, at most one
+picture later); the player takes no time from the PCR. The stream begins with the PAT, and every packet but the PAT goes out byte for byte
 as it went out on the cable. A whole PAT without the program, after one that listed it, ends
 the stream (the program has left the carrier); so does the carrier's end.
 
@@ -6206,7 +6213,8 @@ packets taken out (25 TSTD-TB-OVERFLOW on the audio PID, MB, EB and B findings),
 it with them replaced by null packets, every kept byte at its place; the server's own viewer
 stream of the same program at the same time fails the same rules in the same numbers, and is
 99.96 % the carrier's packets in order. Run on viewer streams, `--partial` finds no fault of
-timing and two of content, both the tap's, open below.
+timing and two of content, both the tap's: the continuity error at the start (fixed, above)
+and one open below.
 
 **The listener.** HTTP/1.1 on `[tuner] bind`, a thread of its own (not the control API's),
 and a thread per connection. No authentication: the bind address is the access control, as
@@ -6302,16 +6310,9 @@ takes off a program; a stream of a program not yet on the wire waits (10 s at mo
 PAT entry. The server counts the tuner's threads (`max_viewers` + 33) in the tasks a plan
 needs (`check::tasks_needed`, §13.5.4), which it compares with the unit's `TasksMax`.
 
-Two findings against the tap, open (2026-12-06, from `tb-ts-verify --partial` on viewer
-streams; each pinned by an ignored test in `tap::tests`, which the fix turns on):
+A finding against the tap, open (2026-12-06, from `tb-ts-verify --partial` on viewer
+streams; pinned by an ignored test in `tap::tests`, which the fix turns on):
 
-- **A continuity error at the start.** A PCR alone (adaptation field only) on a kept PID
-  goes at once, before the PID's first unit. It carries the counter of the last payload
-  packet of its PID (the counter does not move without payload, H.222.0 §2.4.3.3), which
-  the filter left out, so the viewer's first payload packet on the PID follows it with a
-  jump and no discontinuity_indicator: one CC-ERROR on the PCR PID at the start of a viewer
-  stream ("continuity_counter 9 after 13" at packet 10 of a 1080i viewer capture).
-  `a_pcr_alone_before_the_first_unit_keeps_the_continuity`.
 - **The PSIP describes the carrier.** 0x1FFB goes out byte for byte, so the viewer's VCT
   names the carrier's other programs as channels of this transport stream, while its PAT
   lists one program; A/65 §6.3.1 asks program_number 0 for a channel not present in the

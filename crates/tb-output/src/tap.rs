@@ -24,7 +24,8 @@
 //! the elementary streams, and the PSIP base PID 0x1FFB (MGT, CVCT, STT, RRT: A/65 §6.1).
 //! Everything else (other programs, nulls, the EIT and ETT PIDs) is left out. Each kept PID's
 //! packets begin at a packet that starts a section or a PES packet
-//! (`payload_unit_start_indicator`), and every kept packet but the PAT goes out byte for byte
+//! (`payload_unit_start_indicator`), and nothing of a PID goes before it (a PCR alone would
+//! carry the continuity counter of a packet left out, H.222.0 §2.4.3.3); every kept packet but the PAT goes out byte for byte
 //! as it was made for the cable.
 //!
 //! **The PAT is rewritten** to list the program alone: same `transport_stream_id`, same
@@ -463,10 +464,16 @@ impl ProgramFilter {
         if !kept {
             return Fate::Going;
         }
-        // Each PID begins at a unit's start; a packet with no payload (a PCR alone) is not in
-        // a unit and goes as it comes.
-        if !self.started.has(pid) && !payload.is_empty() {
-            if !pusi {
+        // Each PID begins at a unit's start, and nothing of it goes before: a packet with no
+        // payload (a PCR alone) carries the continuity_counter of the last payload packet of
+        // its PID (the counter does not move without payload, H.222.0 §2.4.3.3), which before
+        // the PID's first unit is a packet left out, so the viewer's first payload packet would
+        // follow it with a jump. From the first unit on, the counters the viewer sees are the
+        // cable's, continuous. (A discontinuity_indicator instead would announce a new time
+        // base on a PCR PID, §2.4.3.5. The player takes no time from the PCR; the first PCR
+        // comes with or after the PID's first unit, at most one PES later.)
+        if !self.started.has(pid) {
+            if !pusi || payload.is_empty() {
                 return Fate::Going;
             }
             self.started.set(pid, true);
@@ -866,9 +873,10 @@ mod tests {
         assert_eq!(out.iter().map(pid).collect::<Vec<_>>(), [0x00, 0x30]);
     }
 
-    /// A PCR alone (no payload) on a kept PID goes before the PID's first unit.
+    /// A PCR alone (no payload) on a kept PID waits for the PID's first unit: before it, it is
+    /// left out; after it, it goes as it comes.
     #[test]
-    fn a_pcr_alone_goes_at_once() {
+    fn a_pcr_alone_goes_once_its_pid_has_begun() {
         // (adaptation field only: adaptation_field_control 2, a PCR flag)
         let mut p = [0xFF; PACKET_LEN];
         p[..6].copy_from_slice(&[0x47, 0x00, 0x31, 0x20, 183, 0x10]);
@@ -878,12 +886,16 @@ mod tests {
                 psi(0, 0, &pat(1, 0, &[(1, 0x30)])),
                 psi(0x30, 0, &pmt(1, 0, 0x31, &[(0x02, 0x31)])),
                 p,
+                packet(0x31, true, 1, &[0, 0, 1, 0xE0]),
+                p,
             ],
         );
-        assert_eq!(out.len(), 3);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[2][1] & 0x40, 0x40, "the unit first");
+        assert_eq!(out[3], p);
     }
 
-    /// Finding (2026-12-06, `tb-ts-verify --partial` on a viewer stream of the server: CC-ERROR
+    /// Found 2026-12-06 (`tb-ts-verify --partial` on a viewer stream of the server: CC-ERROR
     /// at packet 10, "continuity_counter 9 after 13"). H.222.0 §2.4.3.3: continuity_counter
     /// does not move in a packet without payload, so a PCR alone carries the counter of the
     /// last payload packet of its PID. Sent before the PID's first unit, it carries the
@@ -892,7 +904,6 @@ mod tests {
     /// start of the stream, which a player counts. The packets out of the filter, per PID,
     /// must be continuous from the first one on.
     #[test]
-    #[ignore = "finding: a PCR alone before a PID's first unit breaks its continuity (H.222.0 §2.4.3.3)"]
     fn a_pcr_alone_before_the_first_unit_keeps_the_continuity() {
         let mut pcr_alone = [0xFF; PACKET_LEN];
         // adaptation field only, a PCR flag; the counter of the payload packet before it (3)
