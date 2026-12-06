@@ -5716,6 +5716,16 @@ and `?dry_run=true`, a bare `?dry_run`, `?dryrun=1` or `?DRY_RUN=1` applied the 
 review's first finding.) `/healthz` and `/guide.xml`, outside `/api`, do not look at their
 query: a monitor or a DVR may add one to defeat a cache, and they change nothing.
 
+**What takes something off the air names what it replaces.** A write that takes a carrier
+or a program off the air, by any verb (a `DELETE` of it, a whole `PUT` or a merge patch that
+leaves it out; a program moved to another carrier is not off the air), that removes a whole
+list (`DELETE /api/lineup/input/rtmp`), or that removes an element by its place (an audio
+track, an RF module: the places move as the list changes, so a retry would remove another)
+must carry `If-Match` (any tag; a stale one is 412 as always). Without it the answer is 428
+`precondition_required`, saying what would go off the air, with the `ETag` to send; nothing
+is changed. A dry run needs none. (Until 2026-12-06 any of these applied at once: the
+review's thirteenth finding, and the sixteenth's for removal by place.)
+
 **Conditional requests** (RFC 9110 §13). `If-Match` and `If-None-Match` compare weakly:
 `"x"`, `W/"x"` and a bare `x` name the same tag (a write's body gives `etag` bare, the `ETag`
 header quoted; either is taken back). A 412 says that the lineup changed and carries the
@@ -5934,7 +5944,7 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | DELETE | `/api/lineup/{path}` | remove a key (its default) or an element | write answers |
 
 *Write answers*: 200 applied, unchanged or planned; 202 started; 409 refused, or `exists`,
-`lineup_edited`, `no_lineup_file`; 412 `precondition_failed`; 422 invalid, `id_mismatch`,
+`lineup_edited`, `no_lineup_file`; 412 `precondition_failed`; 428 `precondition_required`; 422 invalid, `id_mismatch`,
 `id_needed`; 400 `bad_body`; 404 `not_found`; 405 `not_a_table`, `not_a_list`, `method`; 413;
 415; 500 failed or `lineup_not_written`; 503 `busy`; 400 `bad_query`. A reload's outcome is the body
 `{report, etag, written}`; a request's own error is `{error: {code, message}}`. Every write

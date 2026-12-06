@@ -985,6 +985,22 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
         Ok(t) => t,
         Err(r) => return error(r.status, r.code, r.message),
     };
+    // (what takes something off the air, or removes by place, must name what it replaces)
+    if !req.dry
+        && req.if_match.is_none()
+        && let Some(why) = needs_if_match(&running.text, &new_text, req)
+    {
+        let mut e = error(
+            "428 Precondition Required",
+            "precondition_required",
+            format!(
+                "{why}: send If-Match: {etag} (the ETag of the lineup that runs; GET it first) \
+                 to confirm, or ?dry_run=1 to see what it would do"
+            ),
+        );
+        e.etag = Some(etag);
+        return e;
+    }
     // 4. the reload transaction, on the host file the server runs and the new lineup
     let read = source::join(&running.host, Some((&file, &new_text)))
         .map(|text| source::Read {
@@ -1139,6 +1155,81 @@ pub fn health(
         }
         (!why.is_empty()).then(|| why.join("; "))
     })
+}
+
+/// Why the write `req`, from the lineup `old` to `new`, must carry `If-Match` (finding 13
+/// and 16 of the review of 2026-12-06), if it must: it takes carriers or programs off the
+/// air (by any verb), it removes a whole list, or it removes an element by its place, which
+/// names another element once the list has changed.
+fn needs_if_match(old: &str, new: &str, req: &Request) -> Option<String> {
+    let (Ok(a), Ok(b)) = (json_of(old), json_of(new)) else {
+        return None;
+    };
+    let ids = |j: &Json, k: &str| -> Vec<String> {
+        j.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.get(k).and_then(id_json))
+            .collect()
+    };
+    let programs = |j: &Json| -> Vec<(String, String)> {
+        j["carrier"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|c| {
+                let cid = c.get("id").and_then(id_json).unwrap_or_default();
+                ids(&c["program"], "id")
+                    .into_iter()
+                    .map(move |p| (cid.clone(), p))
+            })
+            .collect()
+    };
+    let mut off = Vec::new();
+    let kept_carriers = ids(&b["carrier"], "id");
+    let (pa, pb) = (programs(&a), programs(&b));
+    for c in ids(&a["carrier"], "id") {
+        if !kept_carriers.contains(&c) {
+            let on: Vec<&str> = pa
+                .iter()
+                .filter(|(x, _)| *x == c)
+                .map(|(_, p)| p.as_str())
+                .collect();
+            off.push(if on.is_empty() {
+                format!("carrier {c}")
+            } else {
+                format!("carrier {c} (its programs {})", on.join(", "))
+            });
+        }
+    }
+    for (c, p) in &pa {
+        if kept_carriers.contains(c) && !pb.iter().any(|(_, q)| q == p) {
+            off.push(format!("program {p} (carrier {c})"));
+        }
+    }
+    if !off.is_empty() {
+        return Some(format!("this takes off the air: {}", off.join("; ")));
+    }
+    if req.method == Method::Delete && !req.path.is_empty() {
+        let path: Vec<&str> = req.path.iter().map(String::as_str).collect();
+        if get(&a, &path).is_ok_and(|j| j.is_array() && is_list(&j)) {
+            return Some(format!(
+                "this removes the whole list /api/lineup/{}",
+                url_of(&path)
+            ));
+        }
+        if let [.., key, _] = path.as_slice()
+            && id_key(key).is_none()
+            && get(&a, &path[..path.len() - 1]).is_ok_and(|j| is_list(&j))
+        {
+            return Some(format!(
+                "this removes /api/lineup/{} by its place, and the places move as the list \
+                 changes",
+                url_of(&path)
+            ));
+        }
+    }
+    None
 }
 
 /// The lineup file on disk: its text, or `None` when it is missing. `Err`: it cannot be read
@@ -1824,7 +1915,6 @@ mod tests {
     /// leaves it out), must name what it replaces by `If-Match`, else 428 saying what would go
     /// off the air; a dry run, and a write that takes nothing off, need none.
     #[test]
-    #[ignore = "finding 13 (2026-12-06): a carrier or a program is taken off with no If-Match"]
     fn taking_something_off_the_air_needs_if_match() {
         let s = server(true);
         let etag = s.ask("GET", "/api/lineup", &[], "").etag.unwrap();

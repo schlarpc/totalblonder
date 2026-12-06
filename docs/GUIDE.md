@@ -2090,10 +2090,12 @@ curl -X PATCH -d '{"short_name": "NEWS2"}' $API/api/lineup/carrier/1/program/new
 # refused with 400, never taken for a write)
 curl -X PATCH -d '{"video": {"format": "1080i"}}' "$API/api/lineup/carrier/1/program/news?dry_run=1"
 
-# add a program, replace one, take one off
+# add a program, replace one, take one off (what takes a program or a carrier off the air,
+# or removes a whole list or an element by its place, needs If-Match: else 428)
 curl -X POST -d @program.json $API/api/lineup/carrier/1/program
 curl -X PUT  -d @program.json $API/api/lineup/carrier/1/program/sports
-curl -X DELETE $API/api/lineup/carrier/1/program/sports
+ETAG=$(curl -sI $API/api/lineup | sed -n 's/^ETag: //Ip' | tr -d '\r')
+curl -X DELETE -H "If-Match: $ETAG" $API/api/lineup/carrier/1/program/sports
 
 # one value
 curl -X PUT -d true $API/api/lineup/statmux/enabled

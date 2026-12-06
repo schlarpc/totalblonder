@@ -653,7 +653,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is. With it, a whole PUT is taken also while the lineup file was edited and not reloaded, or is missing: it replaces both the edit and the lineup that runs."
+      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is. With it, a whole PUT is taken also while the lineup file was edited and not reloaded, or is missing: it replaces both the edit and the lineup that runs. Required (else 428) when the write takes a carrier or a program off the air, removes a whole list, or removes an element by its place."
      }
     ],
     "requestBody": {
@@ -810,6 +810,24 @@
        }
       }
      },
+     "428": {
+      "description": "`precondition_required`: the write takes a carrier or a program off the air (a DELETE of it, a whole PUT or a merge patch that leaves it out), removes a whole list, or removes an element by its place; it must carry If-Match. The message says what would go off the air; nothing was changed. A dry run needs no If-Match.",
+      "headers": {
+       "ETag": {
+        "description": "The ETag of the lineup that runs now.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
      "500": {
       "description": "Failed: the reload failed (a WriteResult), or it applied and the file could not be written (`lineup_not_written`, in `error`; /healthz is degraded).",
       "content": {
@@ -858,7 +876,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is. Required (else 428) when the write takes a carrier or a program off the air, removes a whole list, or removes an element by its place."
      }
     ],
     "requestBody": {
@@ -1015,6 +1033,24 @@
        }
       }
      },
+     "428": {
+      "description": "`precondition_required`: the write takes a carrier or a program off the air (a DELETE of it, a whole PUT or a merge patch that leaves it out), removes a whole list, or removes an element by its place; it must carry If-Match. The message says what would go off the air; nothing was changed. A dry run needs no If-Match.",
+      "headers": {
+       "ETag": {
+        "description": "The ETag of the lineup that runs now.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
      "500": {
       "description": "Failed: the reload failed (a WriteResult), or it applied and the file could not be written (`lineup_not_written`, in `error`; /healthz is degraded).",
       "content": {
@@ -1152,7 +1188,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is. Required (else 428) when the write takes a carrier or a program off the air, removes a whole list, or removes an element by its place."
      }
     ],
     "requestBody": {
@@ -1303,6 +1339,24 @@
        }
       }
      },
+     "428": {
+      "description": "`precondition_required`: the write takes a carrier or a program off the air (a DELETE of it, a whole PUT or a merge patch that leaves it out), removes a whole list, or removes an element by its place; it must carry If-Match. The message says what would go off the air; nothing was changed. A dry run needs no If-Match.",
+      "headers": {
+       "ETag": {
+        "description": "The ETag of the lineup that runs now.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
      "500": {
       "description": "Failed: the reload failed (a WriteResult), or it applied and the file could not be written (`lineup_not_written`, in `error`; /healthz is degraded).",
       "content": {
@@ -1351,7 +1405,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is. Required (else 428) when the write takes a carrier or a program off the air, removes a whole list, or removes an element by its place."
      }
     ],
     "requestBody": {
@@ -1508,6 +1562,24 @@
        }
       }
      },
+     "428": {
+      "description": "`precondition_required`: the write takes a carrier or a program off the air (a DELETE of it, a whole PUT or a merge patch that leaves it out), removes a whole list, or removes an element by its place; it must carry If-Match. The message says what would go off the air; nothing was changed. A dry run needs no If-Match.",
+      "headers": {
+       "ETag": {
+        "description": "The ETag of the lineup that runs now.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
      "500": {
       "description": "Failed: the reload failed (a WriteResult), or it applied and the file could not be written (`lineup_not_written`, in `error`; /healthz is degraded).",
       "content": {
@@ -1556,7 +1628,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is. Required (else 428) when the write takes a carrier or a program off the air, removes a whole list, or removes an element by its place."
      }
     ],
     "requestBody": {
@@ -1707,6 +1779,24 @@
        }
       }
      },
+     "428": {
+      "description": "`precondition_required`: the write takes a carrier or a program off the air (a DELETE of it, a whole PUT or a merge patch that leaves it out), removes a whole list, or removes an element by its place; it must carry If-Match. The message says what would go off the air; nothing was changed. A dry run needs no If-Match.",
+      "headers": {
+       "ETag": {
+        "description": "The ETag of the lineup that runs now.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
      "500": {
       "description": "Failed: the reload failed (a WriteResult), or it applied and the file could not be written (`lineup_not_written`, in `error`; /healthz is degraded).",
       "content": {
@@ -1755,7 +1845,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is. Required (else 428) when the write takes a carrier or a program off the air, removes a whole list, or removes an element by its place."
      }
     ],
     "responses": {
@@ -1897,6 +1987,24 @@
        }
       }
      },
+     "428": {
+      "description": "`precondition_required`: the write takes a carrier or a program off the air (a DELETE of it, a whole PUT or a merge patch that leaves it out), removes a whole list, or removes an element by its place; it must carry If-Match. The message says what would go off the air; nothing was changed. A dry run needs no If-Match.",
+      "headers": {
+       "ETag": {
+        "description": "The ETag of the lineup that runs now.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
      "500": {
       "description": "Failed: the reload failed (a WriteResult), or it applied and the file could not be written (`lineup_not_written`, in `error`; /healthz is degraded).",
       "content": {
@@ -1940,7 +2048,7 @@
       "properties": {
        "code": {
         "type": "string",
-        "description": "A stable word: not_found, bad_body, bad_query, exists, id_mismatch, id_needed, not_a_table, not_a_list, method, lineup_edited, lineup_unreadable, lineup_not_written, no_lineup_file, precondition_failed, too_large, busy."
+        "description": "A stable word: not_found, bad_body, bad_query, exists, id_mismatch, id_needed, not_a_table, not_a_list, method, lineup_edited, lineup_unreadable, lineup_not_written, no_lineup_file, precondition_failed, precondition_required, too_large, busy."
        },
        "message": {
         "type": "string",
