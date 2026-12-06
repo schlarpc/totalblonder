@@ -1323,7 +1323,9 @@ the lineup (each edit waits under Pending: Check is a dry run with the reload's 
 applies exactly what was checked, with `If-Match`, so a lineup changed meanwhile is refused
 with 412 and Re-read takes it up), forces a program's source at once, and shows the
 modulator's 16 slots, desired against observed, with pause and resume. It has no
-authentication: it reaches exactly what the control API reaches, from wherever `[control]
+authentication: it reaches exactly what the control API reaches (a page of another site in
+the same browser cannot use it to change anything: the API refuses a write a browser marks as
+from another site, 403 `cross_origin`), from wherever `[control]
 bind` is reachable, and whoever reaches it controls the headend. On nixark the API listens on
 127.0.0.1:8090 only; from your own machine:
 

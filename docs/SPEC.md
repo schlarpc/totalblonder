@@ -3645,7 +3645,17 @@ capacity: the lowest-priority program stepped to 480i after 7 s, then one progra
 ### 13.1 Control API
 
 Plain HTTP/1.1 on `[control] bind`, default `127.0.0.1:8090`. No authentication; the bind
-address is the access control. The address, and whether the API is on, change by a reload
+address is the access control. **Not from another site's page** (2026-12-06): a request that
+changes something (`POST`, `PUT`, `PATCH`, `DELETE`) and that a browser marks as from another
+origin, by `Sec-Fetch-Site: cross-site` or `same-site` or an `Origin` that is not `http://`
+and the request's `Host`, is 403 `cross_origin` and changes nothing (`control::cross_origin`).
+The bind address keeps other hosts out, not a browser on the operator's own machine, and a
+page of any site can send a `POST` with no preflight to `127.0.0.1:8090`: until then it could
+force a program to its slate, start a GPU timing or add a lineup element. A client that is not
+a browser sends neither header and is answered as before; the web UI (§13.8) is same-origin.
+A `GET` changes nothing and its answer is not readable by another origin (no CORS header).
+DNS rebinding (a name of the attacker's that resolves to 127.0.0.1, whose `Origin` and `Host`
+then agree) is not stopped by this; it is open, §13.5.7. The address, and whether the API is on, change by a reload
 (§13.4).
 
 **Who may reload.** A reload has three doors: the API's `POST /api/reload`, `SIGHUP`, and
@@ -6027,6 +6037,11 @@ which are checked as sent.
   API can now change the lineup. `file_dirs` and `[listen]` bound what a client can make
   the server read, write or listen on; an `[[input.hls]]` URL still makes the server fetch
   any address it reaches.
+- A page of another site in the operator's browser is refused writes (§13.1, 403
+  `cross_origin`). DNS rebinding is not: a name that resolves to the server's address gives a
+  page an `Origin` that agrees with its `Host`. Refusing a `Host` that is not an address or
+  `localhost` would close it, and would also refuse an operator who reaches the API by the
+  host's name.
 
 - *What the web UI's drafts need beyond this section* (2026-12-06), none built. Covered
   here: writing the configuration with a dry run first (§13.5.3), and the lineup as

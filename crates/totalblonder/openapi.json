@@ -3,7 +3,7 @@
  "info": {
   "title": "totalblonder control API",
   "version": "1",
-  "description": "The control API of a totalblonder server (SPEC \u00a713.1, \u00a713.5). Plain HTTP/1.1, no authentication: the bind address (`[control] bind`, default 127.0.0.1:8090) is the access control. One request per connection; a request's head is at most 8 KiB (else 431) and its body at most 1 MiB (else 413). A path that is no route is 404 `not_found`; a route asked with a method it does not take is 405 `method` with `Allow`; both in the Error shape, as every error of the API is (but /guide.xml's 503, text). Every GET route also takes HEAD (the same head, no body). A query is checked against the route's parameters: a key the route does not take, a key given twice, or a value a parameter does not have is 400 `bad_query`, never ignored (`/healthz` and `/guide.xml` are the exceptions: their query is not looked at).\n\n**The lineup** (`/api/lineup`) is what goes on the air: carriers, programs, inputs, defaults, the guide, statmux and overload settings, the modulator plan. Its JSON is the lineup file's TOML in another encoding; a path is a key path. A write is a reload (SPEC \u00a713.4) of the host file and the new lineup: it is answered with the reload's report and written to the lineup file only when the reload is accepted. Host plumbing (interfaces, listen addresses, telemetry, the GPU, tuning) is read-only, in GET /api/config; credentials are never readable or writable here.",
+  "description": "The control API of a totalblonder server (SPEC \u00a713.1, \u00a713.5). Plain HTTP/1.1, no authentication: the bind address (`[control] bind`, default 127.0.0.1:8090) is the access control. One request per connection; a request's head is at most 8 KiB (else 431) and its body at most 1 MiB (else 413). A path that is no route is 404 `not_found`; a route asked with a method it does not take is 405 `method` with `Allow`; both in the Error shape, as every error of the API is (but /guide.xml's 503, text). Every GET route also takes HEAD (the same head, no body). A query is checked against the route's parameters: a key the route does not take, a key given twice, or a value a parameter does not have is 400 `bad_query`, never ignored (`/healthz` and `/guide.xml` are the exceptions: their query is not looked at).\n\n**The lineup** (`/api/lineup`) is what goes on the air: carriers, programs, inputs, defaults, the guide, statmux and overload settings, the modulator plan. Its JSON is the lineup file's TOML in another encoding; a path is a key path. A write is a reload (SPEC \u00a713.4) of the host file and the new lineup: it is answered with the reload's report and written to the lineup file only when the reload is accepted. Host plumbing (interfaces, listen addresses, telemetry, the GPU, tuning) is read-only, in GET /api/config; credentials are never readable or writable here. A request that changes something (POST, PUT, PATCH, DELETE) that a browser marks as from another site (`Sec-Fetch-Site: cross-site` or `same-site`, or an `Origin` other than this server's) is 403 `cross_origin`: a page of another site open in the operator's browser cannot act through the API; curl and scripts send neither header.",
   "license": {
    "name": "MIT",
    "identifier": "MIT"
@@ -361,6 +361,16 @@
         }
        }
       }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "tags": [
@@ -574,6 +584,16 @@
      },
      "431": {
       "$ref": "#/components/responses/TooLarge"
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "tags": [
@@ -636,6 +656,16 @@
      },
      "431": {
       "$ref": "#/components/responses/TooLarge"
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "tags": [
@@ -681,6 +711,16 @@
      },
      "431": {
       "$ref": "#/components/responses/TooLarge"
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "tags": [
@@ -733,6 +773,16 @@
        "text/plain": {
         "schema": {
          "type": "string"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
         }
        }
       }
@@ -1084,6 +1134,16 @@
         }
        }
       }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "tags": [
@@ -1318,6 +1378,16 @@
      },
      "503": {
       "description": "The server's main thread did not take the write (`busy`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
       "content": {
        "application/json": {
         "schema": {
@@ -1735,6 +1805,16 @@
         }
        }
       }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "description": "Appends a carrier (its id must be free: else 409 `exists`). A write, a reload (SPEC \u00a713.5.3).",
@@ -2066,6 +2146,16 @@
         }
        }
       }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "description": "Replaces the carrier, or adds it when there is none of this id. A write, a reload.",
@@ -2302,6 +2392,16 @@
         }
        }
       }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "description": "A JSON merge patch of the carrier. A write, a reload.",
@@ -2516,6 +2616,16 @@
      },
      "503": {
       "description": "The server's main thread did not take the write (`busy`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
       "content": {
        "application/json": {
         "schema": {
@@ -2881,6 +2991,16 @@
         }
        }
       }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "description": "Appends a program to the carrier (its id must be free: else 409 `exists`); 201 with its Location. A write, a reload.",
@@ -3221,6 +3341,16 @@
         }
        }
       }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "description": "Replaces the program, or adds it when the carrier has none of this id. A program of this id on another carrier is invalid: move it with a JSON Patch (PATCH /api/lineup). A write, a reload.",
@@ -3457,6 +3587,16 @@
         }
        }
       }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "description": "A JSON merge patch of the program. A write, a reload.",
@@ -3671,6 +3811,16 @@
      },
      "503": {
       "description": "The server's main thread did not take the write (`busy`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
       "content": {
        "application/json": {
         "schema": {
@@ -4048,6 +4198,16 @@
         }
        }
       }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "tags": [
@@ -4281,6 +4441,16 @@
      },
      "503": {
       "description": "The server's main thread did not take the write (`busy`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
       "content": {
        "application/json": {
         "schema": {
@@ -4546,6 +4716,16 @@
         }
        }
       }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "tags": [
@@ -4760,6 +4940,16 @@
      },
      "503": {
       "description": "The server's main thread did not take the write (`busy`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
       "content": {
        "application/json": {
         "schema": {
@@ -4985,6 +5175,16 @@
      },
      "431": {
       "$ref": "#/components/responses/TooLarge"
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "tags": [
@@ -5063,6 +5263,16 @@
      },
      "431": {
       "$ref": "#/components/responses/TooLarge"
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     },
     "tags": [
@@ -6314,7 +6524,8 @@
          "precondition_required",
          "test_failed",
          "busy",
-         "changed"
+         "changed",
+         "cross_origin"
         ]
        },
        "message": {

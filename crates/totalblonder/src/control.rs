@@ -1058,6 +1058,9 @@ pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
     } else {
         req.method.as_str()
     };
+    if let Some(why) = cross_origin(req) {
+        return json_error("403 Forbidden", "cross_origin", &why);
+    }
     let mut a = dispatch(reg, req, method);
     // a GET of the lineup, the state or the plan: its ETag, and 304 for `If-None-Match`
     // (RFC 9110 §13.1.2)
@@ -1089,6 +1092,41 @@ pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
         }
     }
     a
+}
+
+/// Why a request that changes something is refused as coming from another origin, if it is:
+/// a browser says where a request comes from (`Sec-Fetch-Site`, Fetch Metadata; `Origin`,
+/// RFC 6454), and a page of another site may send a `POST` with no preflight. The API has no
+/// credential, so such a request would act for whoever runs the browser (SPEC §13.1). Refused:
+/// `Sec-Fetch-Site` `cross-site` or `same-site`, or an `Origin` that is not
+/// `http://` and this request's `Host` (`null` included). Not looked at: a `GET` or `HEAD`,
+/// which change nothing and whose answer the other origin's page cannot read (no CORS header is
+/// sent), and a request with neither header (curl, a script: not a browser's).
+fn cross_origin(req: &HttpRequest) -> Option<String> {
+    if matches!(req.method.as_str(), "GET" | "HEAD") {
+        return None;
+    }
+    let site = req.header("sec-fetch-site").map(str::to_ascii_lowercase);
+    if let Some(s) = site.as_deref()
+        && matches!(s, "cross-site" | "same-site")
+    {
+        return Some(format!(
+            "{} {}: the browser says this request comes from another site (Sec-Fetch-Site: {s}); \
+             the control API takes changes only from its own pages and from clients that are not \
+             browsers",
+            req.method, req.path
+        ));
+    }
+    let origin = req.header("origin")?.trim();
+    let host = req.header("host").unwrap_or("").trim();
+    let own = !host.is_empty() && origin.eq_ignore_ascii_case(&format!("http://{host}"));
+    (!own).then(|| {
+        format!(
+            "{} {}: Origin {origin} is not this server's (http://{host}): the control API takes \
+             changes only from its own pages and from clients that are not browsers",
+            req.method, req.path
+        )
+    })
 }
 
 /// Whether the entity tags of an `If-Match` or `If-None-Match` list name `etag` (a quoted
@@ -2516,7 +2554,6 @@ mod tests {
     /// be refused (403 `cross_origin`) and change nothing; one from the UI's own origin, and
     /// one with neither header (curl, scripts), are carried out as before.
     #[test]
-    #[ignore = "finding: a cross-site POST is carried out (fixed in the next commit)"]
     fn a_request_from_another_site_changes_nothing() {
         let done = Arc::new(AtomicBool::new(false));
         let mut r = Registry::default();
