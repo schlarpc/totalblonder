@@ -9,7 +9,6 @@ import { stageMode, stagedMode } from './lineup.js';
 const $ = (id) => document.getElementById(id);
 const dev = new Polled('/api/modulator');
 let lastDrift = ''; // (compared as made: a <details> opened by a person stays open)
-const LABEL = { in_sync: 'in sync', drift: 'drift · correcting', held: 'drift · held back', not_read: 'not read yet' };
 
 export async function poll() {
   const a = await dev.poll();
@@ -17,11 +16,10 @@ export async function poll() {
   if (a.status === 404) {
     $('dev-on').hidden = true;
     $('dev-off').hidden = false;
-    $('dev-off').textContent = `${a.error} (GET /api/modulator)`;
-    $('dev-meta').textContent = 'off';
+    $('dev-off').textContent = 'The modulator is not supervised by this server.';
     return;
   }
-  if (!a.ok && a.status !== 304) { showErr(`GET /api/modulator: ${a.error}`); return; }
+  if (!a.ok && a.status !== 304) { showErr(a.error); return; }
   $('dev-on').hidden = false;
   $('dev-off').hidden = true;
   if (a.status !== 304) showErr(null);
@@ -34,63 +32,54 @@ function showErr(t) {
 }
 
 const url = (u) => (u ? u.replace(/^udp:\/\//i, '') : 'empty');
+const STATE = { in_sync: '', drift: 'drift: being corrected', held: 'drift: write held back', not_read: 'not read yet' };
 
 function draw(d) {
   if (!d) return;
-  $('dev-meta').textContent = `${d.base_url}`;
   const sup = $('dev-sup');
-  sup.textContent = d.paused ? `paused ${duration(d.paused_left_s)}` : d.reachable ? `${d.mode}` : 'unreachable';
-  sup.className = `v ${d.paused ? 'is-warn' : d.reachable ? 'is-ok' : 'is-bad'}`;
+  sup.textContent = !d.reachable ? 'unreachable' : d.paused ? `paused ${duration(d.paused_left_s)}` : d.mode;
+  sup.className = `v ${!d.reachable ? 'is-bad' : d.paused ? 'is-warn' : ''}`;
+  $('dev-drift-ro').hidden = d.drift.length === 0;
+  $('dev-drift').textContent = `${d.drift.length} item${d.drift.length === 1 ? '' : 's'}`;
+  // (the last read's age only when it is late: the status page is read every 30 s)
+  const late = d.read_age_s == null || d.read_age_s > 120;
+  $('dev-age-ro').hidden = !late || d.paused;
   $('dev-age').textContent = d.read_age_s == null ? 'never' : `${duration(d.read_age_s)} ago`;
-  $('dev-drift').textContent = d.drift.length;
-  $('dev-drift').className = `v ${d.drift.length ? 'is-warn' : 'is-ok'}`;
-  $('dev-writes').textContent = `${d.writes.stream_table} · ${d.writes.rf_plan}`;
-  $('dev-writes').parentElement.title = 'stream table · RF plan';
-  $('dev-level').textContent = `${d.level_dbmv} dBmV`;
-  $('dev-temp').textContent = d.temperature_tenths_f == null ? '—' : `${(d.temperature_tenths_f / 10).toFixed(1)} °F`;
   const staged = stagedMode();
   for (const m of ['report', 'apply']) {
     const b = $(`mode-${m}`);
     const on = (staged ?? d.mode) === m;
     b.setAttribute('aria-pressed', String(on));
     b.classList.toggle('is-on', on);
-    b.title = staged && staged === m ? 'staged: check and apply it under Pending' : '';
+    b.title = staged && staged === m ? 'Staged: check and apply it under Changes' : '';
   }
   const pb = $('btn-pause');
   pb.textContent = d.paused ? 'Resume' : 'Pause 30 min';
   pb.classList.toggle('is-on', d.paused);
   const held = [];
   if (d.halted) held.push(`Writes stopped: ${d.halted}`);
-  if (d.held_back.stream_table) held.push(`Stream table: ${d.held_back.stream_table}`);
-  if (d.held_back.rf_plan) held.push(`RF plan: ${d.held_back.rf_plan}`);
-  if (d.alarms.length) held.push(`Supervisor alarms: ${d.alarms.join(', ')}`);
+  if (d.drift.length && d.held_back.stream_table) held.push(`Stream table not written: ${d.held_back.stream_table}`);
+  if (d.drift.length && d.held_back.rf_plan) held.push(`RF plan not written: ${d.held_back.rf_plan}`);
+  $('dev-held').hidden = held.length === 0;
   $('dev-held').textContent = held.join(' · ');
-  const html = d.rf_modules.map((m) => {
-    const lock = m.locked == null ? ['is-unknown', 'not read'] : m.locked ? ['is-locked', 'locked'] : ['is-unlocked', 'NOT LOCKED'];
+  const rows = d.rf_modules.map((m) => {
     const slots = d.slots.filter((s) => Math.ceil(s.slot / 4) === m.module);
-    return `<section class="rfm" aria-label="RF module ${m.module}">
-      <header class="rfm-head"><span class="rfm-name">RF module ${m.module}</span><span class="rfm-meta">ch ${slots.map((s) => s.rf_channel).join(', ')} · carriers on ${m.carriers_on.map((x) => (x ? 'I' : 'O')).join('')}</span><span class="lock ${lock[0]}">${lock[1]}</span></header>
-      <div class="slots">${slots.map((s) => {
-        const des = s.desired ? `${s.desired.name || '—'} ${url(s.desired.url)}${s.desired.on ? '' : ' (off)'}` : '—';
-        const obs = s.observed ? `${s.observed.name || '—'} ${url(s.observed.url)}${s.observed.on ? '' : ' (off)'}` : 'not read';
-        const input = s.observed ? (s.observed.input === 'present' ? `${mbps(s.observed.bitrate_bps)} Mbit/s` : s.observed.input.replace('_', ' ')) : '—';
-        return `<div class="slot st-${s.state}${d.paused ? ' is-stale' : ''}">
-          <div class="slot-top"><span class="slot-n">Slot ${s.slot}</span><span class="slot-rf">RF ${s.rf_channel}</span></div>
-          <span class="slot-state">${esc(LABEL[s.state] ?? s.state)}</span>
-          <dl class="slot-dl">
-            <div><dt>desired</dt><dd>${esc(des)}</dd></div>
-            <div class="${s.drift.length ? 'is-diff' : ''}"><dt>observed</dt><dd>${esc(obs)}</dd></div>
-            <div><dt>input</dt><dd class="num">${esc(input)}</dd></div>
-          </dl>
-        </div>`;
-      }).join('')}</div></section>`;
+    const lock = m.locked === false ? ' <span class="tag bad">not locked</span>' : '';
+    return `<tbody><tr class="mod"><th colspan="6" scope="rowgroup">RF module ${m.module}${lock}</th></tr>${slots.map((s) => {
+      const say = (x) => `${x.name || x.url ? `${x.name} ${url(x.url)}`.trim() : 'empty'}${x.on ? '' : ' (carrier off)'}`;
+      const des = s.desired ? say(s.desired) : '—';
+      const obs = s.observed ? say(s.observed) : '';
+      const input = !s.observed ? '' : s.observed.input === 'present' ? `${mbps(s.observed.bitrate_bps)} Mbit/s` : s.observed.input === 'absent' ? 'absent' : '';
+      const why = s.drift.map((x) => `${x.what}: the box has ${x.observed || 'nothing'}, the plan says ${x.expected || 'nothing'}`).join('\n');
+      return `<tr class="st-${s.state}"><td class="n">${s.slot}</td><td class="n">${s.rf_channel}</td><td>${esc(des)}</td><td class="${s.drift.length ? 'is-diff' : ''}" title="${esc(why)}">${esc(obs)}</td><td class="n">${esc(input)}</td><td class="state">${esc(STATE[s.state] ?? s.state)}</td></tr>`;
+    }).join('')}</tbody>`;
   }).join('');
+  const html = `<thead><tr><th scope="col">Slot</th><th scope="col">RF</th><th scope="col">Plan</th><th scope="col">Box</th><th scope="col">Input</th><th scope="col"><span class="vh">State</span></th></tr></thead>${rows}`;
   if ($('slots').innerHTML !== html) $('slots').innerHTML = html;
-  const next = d.paused ? 'paused: not written' : d.mode === 'report' ? 'report mode: not written' : d.held_back.stream_table ? 'held back' : 'apply corrects it';
-  const dl = d.drift.map((x) => `<li>${esc(x.what)}: the box has ${esc(x.observed || 'nothing')}, the plan says ${esc(x.expected || 'nothing')} · ${esc(x.form === 'rf_plan' && d.held_back.rf_plan ? 'held back' : next)}</li>`).join('');
-  const folded = d.drift.length > 6
-    ? `<li class="fold"><details><summary>${d.drift.length} drift items</summary><ul class="drift-list">${dl}</ul></details></li>`
-    : dl;
+  // (the drift not of one slot: the RF modules' settings)
+  const other = d.drift.filter((x) => !/^slot \d+ /.test(x.what));
+  const items = other.map((x) => `<li>${esc(x.what)}: the box has ${esc(x.observed || 'nothing')}, the plan says ${esc(x.expected || 'nothing')}</li>`).join('');
+  const folded = !other.length ? '' : `<details><summary>${other.length} RF setting${other.length === 1 ? '' : 's'} differ</summary><ul class="drift-list">${items}</ul></details>`;
   if (lastDrift !== folded) { lastDrift = folded; $('drift').innerHTML = folded; }
 }
 
@@ -108,7 +97,7 @@ export function bind(redrawPending) {
     b.disabled = true;
     const a = await call('POST', paused ? '/api/modulator/resume' : '/api/modulator/pause?minutes=30');
     b.disabled = false;
-    showErr(a.ok ? null : `${paused ? 'resume' : 'pause'}: ${a.error}`);
+    showErr(a.ok ? null : `${paused ? 'Resume' : 'Pause'}: ${a.error}`);
     dev.tag = null;
     await poll();
   });

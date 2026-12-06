@@ -484,7 +484,7 @@ impl Watch {
                 if code > best && code <= 3 && settled {
                     let why = if forced != 0 {
                         format!(
-                            "forced to {} by the operator (POST /api/program/{svc}/source?force=auto ends it)",
+                            "forced to {} by the operator (until it is set back to auto)",
                             source_name(forced)
                         )
                     } else {
@@ -524,8 +524,8 @@ impl Watch {
                         origin: "program",
                         title: format!("{name} {vc} stepped down"),
                         detail: format!(
-                            "{} → {} for the GPU's load; it steps back up when the GPU has had \
-                             room for [overload] recover_s",
+                            "{} → {} for the GPU's load; it steps back up once the GPU has had \
+                             room for a while",
                             fmt(0),
                             fmt(rung)
                         ),

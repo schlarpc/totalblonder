@@ -6409,26 +6409,41 @@ are 308 to it), same-origin with the API: two screens. *Plant*: the GPU's tick u
 ticks and decoder card as LED ladders; the alarms, each with its acknowledge (or reset, for a
 cleared one) and an Ack all that names the highest `seq` shown; per carrier its fill split by
 program (each program's produced rate in its color, audio and tables gray, null unlit), the
-pool, committed rate, audio and tables and null share; per program its source lamp, channel,
-name, format and step-down, the rate ladder with the statmux floor marked, the rate (gliding
-between polls), the grant and complexity; the inputs; the event log. *Line-up and modulator*:
+pool, committed rate, audio and tables and null share; per program its channel, name, format,
+the rate ladder with the statmux floor marked, the rate produced and the rate granted (the
+statmux's complexity in its tooltip); the inputs; the event log.
+
+*Only what is not normal is marked* (the owner's rule, 2026-12-06: a flourish must say state or
+hierarchy). A program on its live input has no lamp and no tag; standby, slate, a force and a
+step-down have both. An input is marked only when it is away, a modulator slot only when it
+differs or was not read, an RF module only when it is not locked; health is said only when it
+is degraded (its reasons in the header), the alarm button only while there are alarms. Title
+bars carry the title alone (a carrier's RF channel beside it); no label names an endpoint, a
+key path or a reload class: a pending change reads `20.1 WALL: max rate 14.0 → 12.0 Mbit/s`
+(the key path in its tooltip), a result's change reads the program, the field and what viewers
+see (`that program's picture freezes or goes black for about 1 s`). Motion is kept where it is
+state: an unacknowledged alarm's lamp flashes, a cleared one flashes slowly, a slot whose
+drift is being corrected flashes its mark (one held back does not), the meters move with the
+rates. The rates are shown exact, as the 2 s averages the server gives, not gliding between
+polls: a number in motion blurs the reading an operator compares with a limit. *Line-up and modulator*:
 the programs from `GET /api/lineup` in an editable table (channel, name, carrier, format,
 ceiling, live and standby input; a key the program does not set shows what it inherits); an
-edit waits as a pending change; Check sends the pending changes as one JSON Patch with
+edit waits under Changes; Check sends the pending changes as one JSON Patch with
 `?dry_run=1` and shows the report as the API gives it (result, changes with their classes and
 impact, errors placed by line, refusals, actions, waits, notes); Apply, enabled only after a
 Check of exactly these changes planned, sends the same patch with `If-Match` the ETag the
 table was read with, and follows a reload in steps through `Location` (`/api/reloads/{id}`)
 until it is no longer in flight; Discard; Re-read (the pending changes stay, to be checked
 again). The source force (`POST /api/program/{id}/source`) acts at once from the table: it is
-not part of the file. The modulator: the readouts of `GET /api/modulator`, its 16 slots by RF
-module, desired against observed, each in sync, drifting, held back or not read, the drift
-list, the mode (a pending change of `modulator_plan.mode`, as any edit) and pause or resume (at
+not part of the file. The modulator: its mode (or paused, or unreachable), the drift count while there
+is drift, the last read's age when it is late; its 16 slots in one table by RF module, the plan
+against the box, each marked only when it drifts (being corrected, or the write held back) or
+was not read; the RF settings that differ, folded; the mode (a pending change of `modulator_plan.mode`, as any edit) and pause or resume (at
 once).
 
 **How it is made** (`crates/totalblonder/ui/`). Plain HTML, CSS and JavaScript modules, no
 framework, no bundler, nothing built: `api.js` (requests, a poll kept with `If-None-Match`),
-`overview.js`, `lineup.js`, `modulator.js`, `main.js` (the tabs on the URL's hash, the header,
+`overview.js`, `lineup.js`, `modulator.js`, `main.js`, `fmt.js` (the tabs on the URL's hash, the header,
 the alarms, the events, the polling). It polls `GET /api/live` every 500 ms with one request at
 a time, reads `/api/events?since=` when `events_last` moves (and from 0 when
 `started_at_unix_ms` says the server restarted), and `GET /api/modulator` every 2 s while its

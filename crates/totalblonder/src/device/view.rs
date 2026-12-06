@@ -243,7 +243,7 @@ pub fn snapshot(
             "modulator:paused".into(),
             Severity::Minor,
             "Modulator supervisor paused".into(),
-            format!("no reads, no writes for {l} s more (POST /api/modulator/resume)"),
+            format!("no reads and no writes for {l} s more"),
         );
     }
     if !drift.is_empty() {
@@ -299,7 +299,7 @@ pub fn snapshot(
                 format!("modulator:{other:?}").to_lowercase(),
                 Severity::Minor,
                 format!("Modulator: {other:?}"),
-                "the supervisor's alarm (GUIDE §9.3)".into(),
+                "raised by the modulator's supervisor".into(),
             ),
         }
     }

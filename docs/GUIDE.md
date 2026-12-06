@@ -1319,7 +1319,7 @@ Set `logs_url`, `metrics_url` or both. `[tuning.telemetry]` sets `metrics_interv
 **The operator's web UI** (SPEC §13.8) is on the control API's own address:
 `http://127.0.0.1:8090/` (it sends you to `/ui/`). *Plant* shows the GPU, the alarms, each
 carrier's fill and programs, the inputs and the event log, live; *Line-up & modulator* edits
-the lineup (each edit waits under Pending: Check is a dry run with the reload's report, Apply
+the lineup (each edit waits under Changes: Check is a dry run with the reload's report, Apply
 applies exactly what was checked, with `If-Match`, so a lineup changed meanwhile is refused
 with 412 and Re-read takes it up), forces a program's source at once, and shows the
 modulator's 16 slots, desired against observed, with pause and resume. It has no

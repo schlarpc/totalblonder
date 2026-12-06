@@ -192,16 +192,15 @@ export function draw() {
       ${cell(isChanged(id, 'max_kbps'), `<input id="${fid('mk')}" aria-label="${esc(id)} max kbit/s" type="number" step="500" min="0" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}" data-f="max_kbps" class="f-num">`)}
       ${cell(isChanged(id, 'live_input'), `<select id="${fid('li')}" aria-label="${esc(id)} live input" data-f="live_input">${inputOpts(v('live_input'), '— none —')}</select>`)}
       ${cell(isChanged(id, 'standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOpts(v('standby_input'), `inherit (${inh('standby_input')})`)}</select>`)}
-      <td class="c-now"><span class="src src-${lp?.source ?? 'none'}">${esc(lp?.source ?? '—')}</span></td>
+      <td class="c-now"><span class="src src-${lp?.source ?? 'none'}">${esc(nowWord(lp))}</span></td>
       <td><select id="${fid('fo')}" class="f-force" aria-label="${esc(id)} force source (acts now)" data-force="${esc(id)}">${['auto', 'standby', 'slate'].map((f) => opt(f, lp?.forced ?? 'auto')).join('')}</select></td>
       <td class="c-act">${dirty ? `<button type="button" class="btn-revert" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
     </tr>`;
   }).join('');
   host.innerHTML = `<table class="lineup"><thead><tr>
-    <th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Program id</th><th scope="col">Carrier</th><th scope="col">Format</th><th scope="col">Max kbit/s</th><th scope="col">Live input</th><th scope="col">Standby</th><th scope="col">Now</th><th scope="col">Force</th><th scope="col"><span class="vh">Actions</span></th>
+    <th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Program id</th><th scope="col">Carrier</th><th scope="col">Format</th><th scope="col">Max kbit/s</th><th scope="col">Live input</th><th scope="col">Standby</th><th scope="col">On air</th><th scope="col">Force</th><th scope="col"><span class="vh">Actions</span></th>
     </tr></thead><tbody>${rows || '<tr><td colspan="11">No programs.</td></tr>'}</tbody></table>`;
   if (focus) document.getElementById(focus)?.focus();
-  $('lineup-tag').textContent = S.etag ? `ETag ${S.etag}` : '—';
   drawPending();
 }
 
@@ -210,12 +209,20 @@ function updateNow() {
   host.querySelectorAll('tr[data-id]').forEach((tr) => {
     const lp = liveProgram(tr.dataset.id);
     const el = tr.querySelector('.src');
-    if (lp && el && el.textContent !== lp.source) { el.className = `src src-${lp.source}`; el.textContent = lp.source; }
+    if (lp && el && el.textContent !== nowWord(lp)) { el.className = `src src-${lp.source}`; el.textContent = nowWord(lp); }
     const f = tr.querySelector('[data-force]');
     if (lp && f && document.activeElement !== f && f.value !== lp.forced) f.value = lp.forced;
   });
 }
 
+/** A program's source on the air, said only when it is not its live input. */
+const nowWord = (lp) => (!lp || lp.source === 'live' ? '' : lp.source);
+
+const FIELD_NAME = {
+  virtual_channel: 'channel', short_name: 'name', carrier: 'carrier', format: 'format',
+  max_kbps: 'max rate', live_input: 'live input', standby_input: 'standby input',
+  min_kbps: 'floor rate', long_name: 'long name', source_id: 'source id', number: 'program number',
+};
 const FIELD_KEY = {
   virtual_channel: 'virtual_channel', short_name: 'short_name', carrier: '(moved)', format: 'video.format',
   max_kbps: 'video.max_kbps', live_input: 'live_input', standby_input: 'standby_input',
@@ -223,18 +230,23 @@ const FIELD_KEY = {
 
 function drawPending() {
   const pend = pending();
-  const { ops, notes } = patch();
-  $('pend-count').textContent = `${pend.length} change${pend.length === 1 ? '' : 's'}`;
+  const { notes } = patch();
   const host = $('pending');
   if (!pend.length) {
-    host.innerHTML = '<p class="empty">No changes. Edit a field in the table; the change waits here until you check and apply it.</p>';
+    host.innerHTML = '<p class="empty">No changes.</p>';
   } else {
     host.innerHTML = `<ul class="pending">${pend.map((x) => {
       const key = x.field === 'mode' ? 'modulator_plan.mode' : `carrier.${x.carrier}.program.${x.id}.${FIELD_KEY[x.field]}`;
-      const show = (s) => (s === '' ? (x.field === 'live_input' ? 'none' : 'inherited') : s);
-      return `<li><code class="key">${esc(key)}</code><span class="from">${esc(show(x.from))}</span><span aria-hidden="true">→</span><span class="to">${esc(show(x.to))}</span></li>`;
-    }).join('')}${notes.map((n) => `<li><span class="derived">${esc(n)}</span></li>`).join('')}</ul>
-    <details><summary class="rep-meta">The JSON Patch (${ops.length} operation${ops.length === 1 ? '' : 's'})</summary><pre class="rep-list">${esc(JSON.stringify(ops, null, 1))}</pre></details>`;
+      const show = (v) => {
+        if (v === '') return x.field === 'live_input' ? 'none' : `as inherited (${inherited(x.id, x.field)})`;
+        if (x.field === 'max_kbps') return `${(Number(v) / 1000).toFixed(1)} Mbit/s`;
+        if (x.field === 'carrier') return `carrier ${v}`;
+        return v;
+      };
+      const who = x.field === 'mode' ? 'Modulator' : programLabel(x.id);
+      const what = x.field === 'mode' ? 'mode' : FIELD_NAME[x.field];
+      return `<li title="${esc(key)}"><span class="who">${esc(who)}: ${esc(what)}</span><span class="from">${esc(show(x.from))}</span><span aria-hidden="true">→</span><span class="to">${esc(show(x.to))}</span></li>`;
+    }).join('')}${notes.map((n) => `<li><span class="derived">${esc(n)}</span></li>`).join('')}</ul>`;
   }
   drawActions();
 }
@@ -246,6 +258,20 @@ function drawActions() {
   $('btn-apply').classList.toggle('is-on', can);
   $('btn-check').disabled = n === 0 || S.busy;
   $('btn-discard').disabled = n === 0 || S.busy;
+}
+
+/** "20.2 NEWS", as the operator knows a program. */
+function programLabel(id) {
+  const lp = liveProgram(id);
+  return lp ? `${lp.virtual_channel} ${lp.short_name}` : id;
+}
+
+/** A reload's change in the operator's terms: the program and the field. */
+function changeLabel(c) {
+  const last = c.key.split('.').pop().replace(/\[\]$/, '');
+  const field = FIELD_NAME[last] ?? last.replace(/_/g, ' ');
+  if (c.program) return `${programLabel(c.program)}: ${c.key.endsWith('program[]') ? `${c.change} (${c.url.split('/').slice(0, 2).join(' ')})` : field}`;
+  return `${field}: ${c.change}`;
 }
 
 // ------------------------------------------------------------------ the report
@@ -260,17 +286,17 @@ function report(a, what) {
   const host = $('report');
   const r = a.body?.report;
   if (!r) {
-    host.innerHTML = `<div class="rep-head"><span class="outcome out-error">${esc(a.status || 'no answer')}</span><span class="rep-meta">${esc(what)}</span></div><p class="err">${esc(a.error)}</p>`;
+    host.innerHTML = `<div class="rep-head"><span class="outcome out-error">refused</span><span class="rep-meta">${esc(what)}</span></div><p class="err">${esc(a.error)}</p>`;
     return;
   }
-  const meta = [what, `HTTP ${a.status}`, r.id != null ? `reload ${r.id}` : 'no reload id (dry run)', `generation ${r.generation}`, clock(r.at_unix * 1000)];
-  if (a.body.written != null) meta.push(a.body.written ? 'file written' : 'file not written');
+  const meta = [what, clock(r.at_unix * 1000)];
+  if (r.id != null) meta.push(`reload ${r.id}`);
   let html = `<div class="rep-head"><span class="outcome out-${esc(r.result)}">${esc(r.result)}</span><span class="rep-meta">${esc(meta.join(' · '))}</span></div>`;
   if (r.steps && (r.steps.of > 1 || r.result === 'started')) html += `<p class="rep-meta">steps ${r.steps.done} of ${r.steps.of}${r.result === 'started' ? ' · in flight' : ''}</p>`;
-  if (r.error) html += `<p class="err">${esc(r.error)}</p>`;
-  html += list('Errors', r.errors.map((e) => `${esc(e.message)}<span class="sub">${esc(e.url)}${e.line != null ? ` · line ${e.line}, column ${e.column}` : ''}</span>`));
+  if (r.error && !r.errors.length) html += `<p class="err">${esc(r.error)}</p>`;
+  html += list('Errors', r.errors.map((e) => `<span title="${esc(e.url)}">${esc(e.message)}</span>${e.line != null ? `<span class="sub">line ${e.line} of the line-up</span>` : ''}`));
   html += list('Refused', r.refusals.map((x) => `${esc(x.subject)}: ${esc(x.message)}`));
-  html += list('Changes', r.changes.map((c) => `${esc(c.key)} <span class="cls cls-${esc(c.class.replace(' ', '-'))}">${esc(c.class)}</span><span class="sub">${esc(c.url)} · ${esc(c.change)} · ${esc(c.impact)}</span>`));
+  html += list('On the air', r.changes.map((c) => `<span title="${esc(c.url)} (${esc(c.class)})">${esc(changeLabel(c))}</span><span class="sub">${esc(c.impact)}</span>`));
   html += list(r.result === 'planned' ? 'Would do' : 'Done', r.actions.map(esc));
   html += list('Still to do', r.pending.map(esc));
   html += list('Waits for', r.waiting.map(esc));
@@ -288,7 +314,7 @@ async function check() {
   const sig = signature();
   const a = await call('PATCH', '/api/lineup?dry_run=1', { body: ops, type: 'application/json-patch+json' });
   S.busy = false;
-  report(a, 'Check: PATCH /api/lineup?dry_run=1');
+  report(a, 'Check');
   S.checked = a.ok && a.body?.report?.result === 'planned' ? sig : null;
   drawActions();
 }
@@ -300,7 +326,7 @@ async function apply() {
   const a = await call('PATCH', '/api/lineup', {
     body: ops, type: 'application/json-patch+json', headers: S.etag ? { 'If-Match': quoted(S.etag) } : {},
   });
-  report(a, 'Apply: PATCH /api/lineup with If-Match');
+  report(a, 'Apply');
   if (a.status === 202) {
     const loc = a.headers.get('Location') || (a.body?.report?.id != null ? `/api/reloads/${a.body.report.id}` : null);
     if (loc) await follow(loc, a);
@@ -321,8 +347,8 @@ async function follow(loc, first) {
   for (let i = 0; i < 600; i++) {
     await new Promise((r) => setTimeout(r, 500));
     const a = await call('GET', loc);
-    if (!a.ok) { report(a, `GET ${loc}`); return; }
-    report({ status: a.status, body: { report: a.body.report, written: first.body?.written }, error: '' }, `following GET ${loc}`);
+    if (!a.ok) { report(a, 'Apply, following'); return; }
+    report({ status: a.status, body: { report: a.body.report, written: first.body?.written }, error: '' }, 'Apply, in steps');
     if (!a.body.in_flight) return;
   }
 }
@@ -331,11 +357,9 @@ async function force(id, to, sel) {
   sel.disabled = true;
   const a = await call('POST', `/api/program/${encodeURIComponent(id)}/source?force=${to}`);
   sel.disabled = false;
-  if (a.ok) showErr(null);
-  const note = $('lineup-err');
+  const note = a.ok ? $('lineup-note') : $('lineup-err');
   note.hidden = false;
-  note.textContent = a.ok ? `${id}: force ${a.body.force} (was ${a.body.was}). ${a.body.note}` : `force ${id}: ${a.error}`;
-  note.classList.toggle('err', !a.ok);
+  note.textContent = a.ok ? `${programLabel(id)}: forced ${a.body.force}. ${a.body.note}` : `Force ${programLabel(id)}: ${a.error}`;
 }
 
 export function stageMode(mode) {

@@ -1,6 +1,6 @@
 // The plant overview: the GPU, the carriers with their programs, the inputs (GET /api/live).
 
-import { esc, mbps, pct, ladder, light, zone, reducedMotion } from './fmt.js';
+import { esc, mbps, pct, ladder, light, zone } from './fmt.js';
 
 const $ = (id) => document.getElementById(id);
 const FILL_SEGS = 64;
@@ -24,13 +24,13 @@ function build(carriers) {
     const u = document.createElement('article');
     u.className = 'unit';
     u.setAttribute('aria-label', `Carrier ${c.id}`);
-    const rf = c.rf_channel != null ? `RF ch ${c.rf_channel}` : 'no RF plan';
-    u.innerHTML = `<div class="unit-head"><h2>Carrier ${c.id}</h2><span class="silk">${esc(rf)}</span><span class="model">TSID 0x${c.tsid.toString(16).padStart(4, '0')}</span></div>
+    const rf = c.rf_channel != null ? `<span class="silk">RF channel ${c.rf_channel}</span>` : '';
+    u.innerHTML = `<div class="unit-head"><h2>Carrier ${c.id}</h2>${rf}</div>
       <div class="car">
-        <div class="car-id"><span class="big">${c.id}<small>of 16</small></span>
-          <dl><dt>slot</dt><dd>${c.id}</dd><dt>RF</dt><dd>${esc(c.rf_channel ?? '—')}</dd><dt>rate</dt><dd>${mbps(c.rate_bps, 3)} Mbit/s</dd><dt>out</dt><dd>${esc(c.destination)}</dd><dt>statmux</dt><dd>${c.statmux ? 'on' : 'off'}</dd></dl></div>
+        <div class="car-id">
+          <dl><dt>Rate</dt><dd>${mbps(c.rate_bps, 3)} Mbit/s</dd><dt>Output</dt><dd>${esc(c.destination)}</dd><dt>TSID</dt><dd>0x${c.tsid.toString(16).padStart(4, '0')}</dd>${c.statmux ? '' : '<dt>Statmux</dt><dd>off</dd>'}</dl></div>
         <div class="car-main">
-          <div class="fill"><div class="silk">Carrier fill · ${mbps(c.rate_bps, 1)} Mbit/s</div><div class="ladder fill-lad" role="img"></div>
+          <div class="fill"><div class="ladder fill-lad" role="img"></div>
             <div class="fill-cap"><span>committed <b class="f-com">—</b></span><span>pool <b class="f-pool">—</b></span><span>audio + tables <b class="f-aux">—</b></span><span>null <b class="f-null">—</b></span></div></div>
           <div class="progs"></div>
         </div></div>`;
@@ -44,7 +44,7 @@ function build(carriers) {
         <span class="rate"><span class="r">—</span><small>/ ${mbps(p.max_bps, 1)} Mb/s</small><span class="cx"></span></span>`;
       progs.appendChild(row);
       const segs = ladder(row.querySelector('.ladder'), RATE_SEGS, Math.round((p.min_bps / p.max_bps) * RATE_SEGS));
-      return { id: p.id, row, segs, shown: null, target: null };
+      return { id: p.id, row, segs };
     });
     host.appendChild(u);
     units.set(c.id, { u, fill: ladder(u.querySelector('.fill-lad'), FILL_SEGS), rows });
@@ -54,7 +54,6 @@ function build(carriers) {
 /** Draws the live document; `stale` dims the meters. */
 export function draw(live, stale) {
   const g = live.gpu;
-  $('gpu-name').textContent = g.device;
   light(gpu.tick, g.tick_use, zone(g.late_at));
   $('n-tick').textContent = pct(g.tick_use);
   $('lad-tick').setAttribute('aria-valuenow', Math.round((g.tick_use ?? 0) * 100));
@@ -65,9 +64,13 @@ export function draw(live, stale) {
   light(gpu.dec, dec == null ? null : dec / 100, zone(0.92));
   $('n-dec').textContent = dec == null ? '—' : `${dec} %`;
   $('lad-dec').setAttribute('aria-valuenow', dec ?? 0);
-  const late = g.late_share ? ` Late ticks now: ${pct(g.late_share, 1)}.` : '';
-  const lost = g.given_up ? ` Pictures given up in 2 s: ${g.given_up}.` : '';
-  $('gpu-note').textContent = `Tick use is the share of the time the video ticks take. The mark is where a tick is late (${pct(g.late_at)} of its period); the encoder then codes with less effort, then gives pictures up.${late}${lost}`;
+  // (only what is not normal: late ticks, pictures given up)
+  const note = [
+    g.late_share ? `${pct(g.late_share, 1)} of ticks late` : null,
+    g.given_up ? `${g.given_up} pictures given up in 2 s` : null,
+  ].filter(Boolean).join(' · ');
+  $('gpu-note').hidden = !note;
+  $('gpu-note').textContent = note;
 
   const sig = JSON.stringify(live.carriers.map((c) => [c.id, c.rf_channel, c.programs.map((p) => [p.id, p.virtual_channel, p.short_name, p.max_bps, p.min_bps])]));
   if (sig !== shape) { shape = sig; build(live.carriers); }
@@ -113,33 +116,16 @@ export function draw(live, stale) {
       light(r.segs, rate == null ? null : rate / p.max_bps);
       r.row.querySelector('.ladder').setAttribute('aria-valuenow', Math.round((rate ?? 0) / 1000));
       r.row.querySelector('.ladder').classList.toggle('is-stale', stale);
-      r.row.querySelector('.cx').textContent = [
-        p.granted_bps != null ? `grant ${mbps(p.granted_bps)}` : null,
-        p.complexity != null ? `C ${(p.complexity / 1e6).toFixed(1)} M` : null,
-      ].filter(Boolean).join(' · ');
-      r.target = rate;
-      if (r.shown == null || reducedMotion()) r.shown = rate;
+      r.row.querySelector('.cx').textContent = p.granted_bps != null ? `granted ${mbps(p.granted_bps)}` : '';
+      r.row.querySelector('.cx').title = p.complexity != null ? `statmux complexity ${(p.complexity / 1e6).toFixed(1)} M` : '';
+      r.row.querySelector('.r').textContent = rate == null ? '—' : mbps(rate);
     }
   }
   $('ro-out').textContent = `${(out / 1e6).toFixed(1)} Mb/s`;
   const ins = live.inputs.map((i) => {
-    const cls = i.present === true ? 'in-yes' : i.present === false ? 'in-no' : '';
-    const word = i.present === true ? 'delivering' : i.present === false ? 'AWAY' : 'not used';
-    return `<li class="${cls}">${esc(i.id)} <span class="sub">${esc(i.kind)} · ${word}</span></li>`;
+    const cls = i.present === false ? 'in-no' : '';
+    const word = i.present === false ? ' · away' : i.present == null ? ' · not used' : '';
+    return `<li class="${cls}">${esc(i.id)}<span class="sub">${esc(i.kind)}${word}</span></li>`;
   }).join('');
   if ($('inputs').innerHTML !== ins) $('inputs').innerHTML = ins;
 }
-
-/** Numbers glide toward their newest value between polls. */
-export function glide() {
-  const still = reducedMotion();
-  for (const { rows } of units.values()) {
-    for (const r of rows) {
-      if (r.target == null) { r.row.querySelector('.r').textContent = '—'; continue; }
-      r.shown = still || r.shown == null ? r.target : r.shown + (r.target - r.shown) * 0.12;
-      r.row.querySelector('.r').textContent = (r.shown / 1e6).toFixed(2);
-    }
-  }
-  requestAnimationFrame(glide);
-}
-
