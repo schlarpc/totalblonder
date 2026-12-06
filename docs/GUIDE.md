@@ -141,8 +141,9 @@ picture with the channel's name. §4 adds inputs, sound and more programs.
 | `[control]` | The metrics and health API (§10) |
 | `[state]` | The state file: table versions and the source ids given out, kept across restarts |
 | `[telemetry]` | OpenTelemetry export of logs and metrics (§10) |
-| `[modulator]`, `[[modulator.rf_module]]` | The modulator supervisor (§9.3) |
+| `[modulator]`, `[modulator_plan]`, `[[modulator_plan.rf_module]]` | The modulator supervisor (§9.3) |
 | `[[rating_system]]` | Parental-control rating systems of your own (§7.3) |
+| `[input_secrets]` | The inputs' credentials by input id: an RTMP stream key, an SRT passphrase (§5) |
 | `[tuning.output]`, `[tuning.gpu]`, `[tuning.decode]`, `[tuning.statmux]`, `[tuning.overload]`, `[tuning.passthrough]`, `[tuning.guide]`, `[tuning.telemetry]`, `[tuning.modulator]` | Internal tuning, restated standards and values measured on one machine. Every key has a default. Change one only for a reason you can measure. |
 
 The example configuration,
@@ -374,10 +375,14 @@ server can decode gives a silent program, and the server logs a warning that say
 id = "studio"
 bind = "0.0.0.0:1935"
 app = "live"
-key = "wall"
+
+[input_secrets]
+studio = "wall"   # the stream key, by the input's id
 ```
 
-The producer publishes to `rtmp://HOST:1935/live/wall`. In OBS, set the server to
+The stream key is a credential, so it is kept apart from the input, in `[input_secrets]` under
+the input's id: in the host file when the lineup has its own file (§15.1), where the control API
+can neither read nor set it. An RTMP input with no key there is refused. The producer publishes to `rtmp://HOST:1935/live/wall`. In OBS, set the server to
 `rtmp://HOST/live` and the stream key to `wall`. With ffmpeg:
 
 ```sh
@@ -393,8 +398,10 @@ several audio tracks in one stream (they reach the program's audio tracks in ord
 [[input.srt]]
 id = "field"
 bind = "0.0.0.0:9000"
-passphrase = "at least ten characters"   # optional; AES-128
 buffer_ms = 200                         # how long lost packets may take to be resent
+
+[input_secrets]
+field = "at least ten characters"       # optional: the passphrase (AES-128), 10 to 79 characters
 ```
 
 `buffer_ms` (default 200, 20 to 5000) is SRT's receive buffer, which SRT calls "latency".
@@ -946,36 +953,40 @@ Make these changes once, by hand, in the box's web interface:
 ### 9.3 The supervisor
 
 The `[modulator]` table turns on a supervisor that logs in to the box's web interface, reads
-its configuration and status, and compares them with the configuration file.
+its configuration and status, and compares them with the configuration file. `[modulator]`
+says how the box is reached (a host key); `[modulator_plan]` says what the box should hold
+and how the supervisor makes it so (part of the lineup, which the control API changes, §15.1).
 
 ```toml
 [modulator]
 enabled = true
 url = "http://192.0.2.50"                # the box's management address
 credentials_file = "/run/credentials/totalblonder.service/eqam"
+
+[modulator_plan]
 mode = "report"                          # or "apply"
 owner = "TB"                             # the box's stream names TB1 ... TB16 are this server's
 clear_slots = []                         # slots that apply empties on purpose
 write_rf_plan = false                    # apply leaves the RF plan alone
 level_dbmv = 40                          # the output level, 28 to 41
 
-  [[modulator.rf_module]]                # exactly four, modules 1 to 4 in order
+  [[modulator_plan.rf_module]]                # exactly four, modules 1 to 4 in order
   first_rf_channel = 2
   modulation = "256b"                    # "256b" (the default) or "64b"
   channel_plan = "std"                   # "std" (the default), "hrc" or "irc"
 
-  [[modulator.rf_module]]
+  [[modulator_plan.rf_module]]
   first_rf_channel = 6
 
-  [[modulator.rf_module]]
+  [[modulator_plan.rf_module]]
   first_rf_channel = 10
 
-  [[modulator.rf_module]]
+  [[modulator_plan.rf_module]]
   first_rf_channel = 14
 ```
 
-With `enabled = true`, `url`, `credentials_file`, `level_dbmv` and the four RF modules are
-required. Each RF module is a block of four carriers in a row: module 1 sends slots 1–4,
+With `enabled = true`, `url`, `credentials_file`, and in `[modulator_plan]` `level_dbmv` and
+the four RF modules, are required. Each RF module is a block of four carriers in a row: module 1 sends slots 1–4,
 module 2 slots 5–8, and so on. `carriers_on` turns a module's four carriers on or off. By
 default a carrier is on where the file configures a carrier for its slot. A carrier's rate
 follows its module's `modulation` (§4).
@@ -1034,7 +1045,7 @@ curl -X POST http://127.0.0.1:8090/api/modulator/resume
 While it is paused the supervisor neither reads nor writes, `device_paused` is 1 and
 `/healthz` says `degraded` with the time left.
 
-**Changing the supervisor's settings.** `[modulator]` and `[tuning.modulator]` change by a
+**Changing the supervisor's settings.** `[modulator]`, `[modulator_plan]` and `[tuning.modulator]` change by a
 reload (§15): the supervisor logs out and starts again with the new settings. No carrier is
 touched. A pause in force holds for the new supervisor.
 
@@ -1671,7 +1682,7 @@ changes move a channel out of that list, and viewers must scan again to find it:
   another carrier, with its channel and `source_id` the same, is found again by most sets
   when they re-tune, by all after a scan);
 - a carrier's `id` or `tsid`;
-- a carrier's RF channel (`[[modulator.rf_module]]` `first_rf_channel` or `channel_plan`, or
+- a carrier's RF channel (`[[modulator_plan.rf_module]]` `first_rf_channel` or `channel_plan`, or
   the box's own RF settings).
 
 These changes do not need a rescan: `short_name`, `long_name`, and the guide (the schedule
@@ -1890,7 +1901,7 @@ server makes it in steps and does the waiting:
 | A program moved: to another carrier, or to another `number` on its carrier (its `virtual_channel` and `source_id` the same) | It is taken off where it was and added where it goes, as above, its guide following it. A TV on it loses it; one that re-tunes by channel number finds it on the new carrier if it updates its list from the tables there (many do; others need a scan) |
 | A carrier added (`[[carrier]]` with its programs) | The other carriers are not touched. The new carrier's stream starts at once (null packets, then its tables, alone for
 `start_preamble_ms`, as at a start); each of its programs joins it as a program added (above): its tables go with its first picture, and TVs list it after a scan. With the statmux it has a pool of its own. Its modulator slot: see `--dry-run` (report mode writes nothing; the box shows the input once the slot is set) |
-| A carrier taken off | Each of its programs is taken off as above (the last picture, then its channel leaves the tables); then its PAT, with no program, goes out for half a second, and then its stream stops: the box sees its input go away, as at a stop of the server. The slot is no longer managed: it is left as the box holds it (list it in `[modulator] clear_slots` to have apply mode clear it). The other carriers are not touched. A carrier with the same id, transport stream id or destination is added again once its stream has ended: the server waits (a few seconds) |
+| A carrier taken off | Each of its programs is taken off as above (the last picture, then its channel leaves the tables); then its PAT, with no program, goes out for half a second, and then its stream stops: the box sees its input go away, as at a stop of the server. The slot is no longer managed: it is left as the box holds it (list it in `[modulator_plan] clear_slots` to have apply mode clear it). The other carriers are not touched. A carrier with the same id, transport stream id or destination is added again once its stream has ended: the server waits (a few seconds) |
 | A running carrier's `destination`, `tsid` or `interface_address` | Two steps. The carrier is taken off as above: each of its channels ends with its last picture, then the stream stops. About 5 seconds after the reload (its programs' PIDs rest that long) the carrier is added as above, and each channel comes back with its first picture. A TV on one of its channels must tune again; after a new `tsid`, or on a new RF place, it needs a scan. The other carriers are not touched. The modulator's slot gets the new address only at the end (see `--dry-run`) |
 | `[tuning.output]` `carrier_rate_bps`, `pcr_interval_ms`, `null_floor_share` | These are every carrier's: every carrier is taken off, and all come back 5 seconds after the reload, as above. All channels are off for that time (about 4 seconds without a picture's packets, measured offline). The inputs, the decoders and the GPU keep running (a restart stops them too) |
 | `[input] clock` | Every program with an input: as for a new input (a freeze, a few seconds of standby or slate, its input back), all at once. Programs without an input are not touched |
@@ -1898,8 +1909,8 @@ server makes it in steps and does the waiting:
 | `[control]` (`bind`, `enabled`) | Nothing on air. The API answers at the new address; the old address is closed once the request it is answering (the reload itself, if you asked there) has its answer. Turned off, nothing listens, and `--reload` and SIGHUP still work. The new address must be free while the old one is still open: to another address on the same port, go by another port first |
 | `[telemetry]`, `[tuning.telemetry]` (the URLs, `enabled`, `log_level`, the intervals, the resource, the headers) | Nothing on air. Logs, events and metrics go to the new collector from the reload on (the reload's own event among them). What the old exporters still held is sent to the old collector in the background; the reload does not wait for it |
 | `[modulator.program_table]` (`patch`, `check_interval_min`, `alarm_after_h`) | Nothing on air. The supervisor takes the new settings at once: turned on, it checks the patch now; turned off, it stops using telnet and FTP (§9.4) |
-| `[modulator]` and `[tuning.modulator]` otherwise: `url`, `mode`, `owner`, `credentials_file`, `level_dbmv`, `[[modulator.rf_module]]`, `write_rf_plan`, `status_interval_s`, `enabled` | Nothing on air from the server. The supervisor logs out of the box and starts again with the new settings, as it starts with the server: it logs in (in `apply` mode as the Administrator, which ends a web session you have open), reads the box and compares. It writes nothing that a restart with the same file would not write: nothing in `report` mode; in `apply` mode only what `--reload --dry-run` lists, under every guard (§9.3). **Read the dry run first when the mode is or becomes `apply`**: the box takes a written slot or RF plan on air. A change of an RF module that changes a carrier's rate (its QAM mode) is refused |
-| `[modulator] clear_slots` | Nothing on air. In `apply` mode the slot is cleared on the box (its URL and name) under the same guards as any write; in `report` mode it is reported as drift |
+| `[modulator]`, `[modulator_plan]` and `[tuning.modulator]` otherwise: `url`, `credentials_file`, `enabled`, `mode`, `owner`, `level_dbmv`, `[[modulator_plan.rf_module]]`, `write_rf_plan`, `status_interval_s` | Nothing on air from the server. The supervisor logs out of the box and starts again with the new settings, as it starts with the server: it logs in (in `apply` mode as the Administrator, which ends a web session you have open), reads the box and compares. It writes nothing that a restart with the same file would not write: nothing in `report` mode; in `apply` mode only what `--reload --dry-run` lists, under every guard (§9.3). **Read the dry run first when the mode is or becomes `apply`**: the box takes a written slot or RF plan on air. A change of an RF module that changes a carrier's rate (its QAM mode) is refused |
+| `[modulator_plan] clear_slots` | Nothing on air. In `apply` mode the slot is cleared on the box (its URL and name) under the same guards as any write; in `report` mode it is reported as drift |
 | `audio` (a track added or taken off; a track's `codec`, `layout`, `rate_kbps`, `language`, `input_track`) | The picture and the other tracks are not touched. Each changed track changes at one audio frame (32 ms), one track at a time: the PMT (and the channel's entry in the guide's table of channels) names the new track from its first frame, or drops a removed one after its last. A TV playing that track restarts its sound decoder there: expect a short gap or click, and some sets switch to the main track or need the viewer to pick the language again. A track added appears in the TV's audio menu; one taken off disappears (a TV on it falls back to the main track). With the statmux, a wider or added track starts only once video has given up its rate (a fraction of a second); a narrower or removed one gives it back a second after its last frame. No rescan |
 
 **What is refused, and why.** The server refuses a change it cannot make without a gap or an
@@ -1960,5 +1971,5 @@ seconds.
 | Move the control API, or turn it on or off | `[control]`, reload (nothing on air) |
 | Move the state file | `[state] file`, reload (nothing on air; the old file's content goes with it) |
 | Do several of these with a change that takes steps (a carrier's tsid and the control address in one file) | reload once: the control API, the state file and telemetry change at the first step, the supervisor at the last; `--reload` follows it to the end |
-| Point the supervisor at another box, or change its mode | `[modulator]`, `--reload --dry-run`, read its modulator lines, reload |
+| Point the supervisor at another box, or change its mode | `[modulator]` `url`, or `[modulator_plan]` `mode`, `--reload --dry-run`, read its modulator lines, reload |
 | Know what runs | `GET /api/config`: the plan, its generation, the last reload, whether one is in flight |

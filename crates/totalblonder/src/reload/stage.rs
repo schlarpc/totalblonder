@@ -327,7 +327,8 @@ const BESIDE: [&str; 3] = ["telemetry", "control", "state"];
 /// cannot be bound, a state file that cannot be written) fails the reload with nothing
 /// applied. A file in between that kept the running file's would put the change at a later
 /// step, after steps that stay applied. None of these sections bears on any other part of
-/// the plan, so a file is as legal with the new ones as with the old. `[modulator]` is not
+/// the plan, so a file is as legal with the new ones as with the old. `[modulator]` (and
+/// `[modulator_plan]`) is not
 /// among them: it bears on the carriers (their rates, their slots), so each file keeps its
 /// own, and the reload starts the supervisor of its last step once, at that step
 /// (`Reloader::advance`).

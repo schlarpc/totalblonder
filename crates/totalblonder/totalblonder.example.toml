@@ -132,8 +132,7 @@ path = "/srv/totalblonder/standby.ts"
 [[input.rtmp]]
 id = "studio"                 # an RTMP publisher (rtmp://HOST:1935/live/wall)
 bind = "127.0.0.1:1935"
-app = "live"                  # (the default)
-key = "wall"                  # the stream key (printed as its length only)
+app = "live"                  # (the default); its stream key is in [input_secrets], below
 
 # [[input.udp]]
 # id = "encoder"              # MPEG-TS over UDP or RTP
@@ -143,7 +142,6 @@ key = "wall"                  # the stream key (printed as its length only)
 # [[input.srt]]
 # id = "field"                # MPEG-TS over SRT, one caller at a time
 # bind = "0.0.0.0:9000"
-# passphrase = "at least ten characters"   # optional, AES-128 (printed redacted)
 # buffer_ms = 200             # SRT's receive buffer (its "latency"): how long it waits for a lost packet
 #
 # [[input.hls]]
@@ -203,18 +201,11 @@ service_name = "totalblonder"
 [telemetry.headers]           # more HTTP headers on every export request (printed redacted)
 # Authorization = "Basic …"
 
-[modulator]                   # the EQAM-420B's supervisor (SPEC §10)
+[modulator]                   # the EQAM-420B: how it is reached and kept, its supervisor on or off
 enabled = false
 # url = "http://10.42.0.184"
 # credentials_file = "/run/credentials/totalblonder.service/eqam"   # user, password; optionally a
                               # read-only user and password on lines 3-4 (polled with in report mode)
-mode = "report"               # "report" (compare and alarm) or "apply" (write the managed slots too)
-owner = "TB"                  # this server's mark: the stream names of its slots are TB1 ... TB16. A slot
-                              # named otherwise is someone else's, never written (nor is the RF plan then)
-clear_slots = []              # slots apply empties on purpose; a slot not named here or by a carrier is
-                              # left alone
-write_rf_plan = false         # apply writes the RF plan below too (off: RF differences are reported only)
-# level_dbmv = 40             # the output level, 28..=41
 
 [modulator.program_table]     # the box's mux_sync lets its program table grow until it overruns its
                               # memory (about 86 h with two programs on a carrier): GUIDE §9, SPEC §10.4
@@ -227,11 +218,25 @@ check_interval_min = 360      # how often the patch is checked, 5..=720
 alarm_after_h = 24            # alarm when the table has not been known cleared for this long: since the
                               # box's boot or the last good check of the patch (0: no alarm)
 
-# [[modulator.rf_module]]     # exactly four, modules 1 to 4 in order (the box's plan: notes/device.md §4)
+[modulator_plan]              # what the box should hold, and how the supervisor makes it so (SPEC §10.2)
+mode = "report"               # "report" (compare and alarm) or "apply" (write the managed slots too)
+owner = "TB"                  # this server's mark: the stream names of its slots are TB1 ... TB16. A slot
+                              # named otherwise is someone else's, never written (nor is the RF plan then)
+clear_slots = []              # slots apply empties on purpose; a slot not named here or by a carrier is
+                              # left alone
+write_rf_plan = false         # apply writes the RF plan below too (off: RF differences are reported only)
+# level_dbmv = 40             # the output level, 28..=41 (needed with the modulator on)
+
+# [[modulator_plan.rf_module]]   # exactly four, modules 1 to 4 in order (the box's plan: notes/device.md §4;
+                              # needed with the modulator on)
 # first_rf_channel = 2
 # modulation = "256b"         # "256b" (the default), "64b"; Annex A ("16a" ... "256a") cannot carry a carrier
 # channel_plan = "std"        # "std" (the default), "hrc" or "irc"
 # carriers_on = [true, true, true, true]   # (default: on where a carrier is configured)
+
+[input_secrets]               # the inputs' credentials, by input id (printed as their length only)
+studio = "wall"               # the RTMP input "studio"'s stream key (rtmp://HOST:1935/live/wall)
+# field = "at least ten characters"   # an SRT input's passphrase (AES-128), 10 to 79 characters
 
 # Ratings of our own (SPEC §7.7), sent as a Rating Region Table: receivers list it among their
 # parental controls. Schedule events rate in it ("ratings", src/schedule.rs). Region 3..=255; at most

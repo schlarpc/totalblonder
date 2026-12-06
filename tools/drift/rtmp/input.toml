@@ -2,4 +2,6 @@
 id = "in0"
 bind = "127.0.0.1:19350"
 app = "live"
-key = "sync"
+
+[input_secrets]
+in0 = "sync"

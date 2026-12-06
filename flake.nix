@@ -126,6 +126,8 @@
             device = {
               enabled = true;
               url = "http://192.0.2.1";
+            };
+            devicePlan = {
               level_dbmv = 40;
               rf_module = map (ch: { first_rf_channel = ch; }) [ 2 10 6 140 ];
             };
@@ -134,7 +136,9 @@
             fileCfg = (pkgs.formats.toml { }).generate "tb-test.toml" {
               tuning.gpu.kind = "hip";
               modulator = device;
-              input.rtmp = [ { id = "a"; bind = "0.0.0.0:1936"; key = "k"; } ];
+              modulator_plan = devicePlan;
+              input.rtmp = [ { id = "a"; bind = "0.0.0.0:1936"; } ];
+              input_secrets.a = "k";
             };
             fromFile = eval {
               configFile = fileCfg;
@@ -170,6 +174,7 @@
               settings = {
                 tuning.gpu.kind = "ref";
                 modulator = device;
+                modulator_plan = devicePlan;
               };
             };
             own = eval {
@@ -177,6 +182,7 @@
               settings = {
                 tuning.gpu.kind = "ref";
                 modulator = device // { credentials_file = "/etc/eqam"; };
+                modulator_plan = devicePlan;
               };
             };
             amd = eval { settings.tuning.gpu.kind = "hip"; };
@@ -194,11 +200,12 @@
               settings = {
                 tuning.gpu.kind = "ref";
                 input = {
-                  rtmp = [ { id = "a"; bind = "0.0.0.0:1935"; key = "k"; } ];
+                  rtmp = [ { id = "a"; bind = "0.0.0.0:1935"; } ];
                   udp = [ { id = "b"; bind = "[::]:5004"; } ];
                   srt = [ { id = "d"; bind = "0.0.0.0:9000"; } ];
                   file = [ { id = "c"; path = "/x.ts"; } ];
                 };
+                input_secrets.a = "k";
               };
             };
             svc = c: c.systemd.services.totalblonder.serviceConfig;

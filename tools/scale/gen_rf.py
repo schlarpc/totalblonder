@@ -42,11 +42,13 @@ multicast_ttl = 1
 enabled = true
 url = "http://10.42.0.184"
 credentials_file = "/run/credentials/tb-scale.service/eqam"
+
+[modulator_plan]
 level_dbmv = 40
 mode = "apply"
 ''')
 for first in (2, 10, 6, 140):
-    print(f"[[modulator.rf_module]]\ncarriers_on = [true, true, true, true]\nfirst_rf_channel = {first}\n")
+    print(f"[[modulator_plan.rf_module]]\ncarriers_on = [true, true, true, true]\nfirst_rf_channel = {first}\n")
 print('''[gpu]
 index = 0
 

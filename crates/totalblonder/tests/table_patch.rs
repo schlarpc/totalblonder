@@ -452,7 +452,7 @@ fn the_supervisors_thread_keeps_the_patch_in_the_unit() {
             .replace("\n# credentials_file = ", "\ncredentials_file = ")
             .replace("\n# level_dbmv = 40 ", "\nlevel_dbmv = 40 ")
             + &[2, 10, 6, 140]
-                .map(|ch| format!("[[modulator.rf_module]]\nfirst_rf_channel = {ch}\n"))
+                .map(|ch| format!("[[modulator_plan.rf_module]]\nfirst_rf_channel = {ch}\n"))
                 .concat();
     let plan = totalblonder::config::load(&example)
         .unwrap()

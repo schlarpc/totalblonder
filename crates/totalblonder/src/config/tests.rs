@@ -1139,7 +1139,7 @@ fn seven_one_audio() {
             &[&format!(
                 "{st}\nlive_input = \"in\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]"
             )],
-            "[[input.rtmp]]\nid = \"in\"\nbind = \"0.0.0.0:1935\"\nkey = \"k\"\n",
+            "[[input.rtmp]]\nid = \"in\"\nbind = \"0.0.0.0:1935\"\n[input_secrets]\nin = \"k\"\n",
         )
     };
     let par = "service_type = \"parameterized\"";
@@ -1718,16 +1718,16 @@ fn the_modulator() {
     let s = |n| Slot::new(n).unwrap();
     let modules = |m1: &str| {
         format!(
-            "[[modulator.rf_module]]\nfirst_rf_channel = 2\n{m1}\n\
-             [[modulator.rf_module]]\nfirst_rf_channel = 10\n\
-             [[modulator.rf_module]]\nfirst_rf_channel = 6\n\
-             [[modulator.rf_module]]\nfirst_rf_channel = 140\n"
+            "[[modulator_plan.rf_module]]\nfirst_rf_channel = 2\n{m1}\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 10\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 6\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 140\n"
         )
     };
     let m = |extra: &str, m1: &str| {
         format!(
             "[modulator]\nenabled = true\nurl = \"http://10.0.0.1\"\ncredentials_file = \"/x\"\n\
-             level_dbmv = 40\n{extra}\n{}",
+             [modulator_plan]\nlevel_dbmv = 40\n{extra}\n{}",
             modules(m1)
         )
     };
@@ -1849,11 +1849,12 @@ fn silent_changes_are_errors_or_warnings() {
 #[test]
 fn an_input_takes_only_the_keys_of_its_kind() {
     let ok = load(
-        "[[input.srt]]\nid = \"a\"\nbind = \"0.0.0.0:9000\"\npassphrase = \"0123456789\"\n\
+        "[[input.srt]]\nid = \"a\"\nbind = \"0.0.0.0:9000\"\n\
          [[input.file]]\nid = \"b\"\npath = \"/x.ts\"\n\
          [[input.udp]]\nid = \"c\"\nbind = \"0.0.0.0:5000\"\nsender = \"10.0.0.1\"\n\
          [[input.hls]]\nid = \"d\"\nurl = \"https://h/x.m3u8\"\nmax_variant_kbps = 8000\n\
-         [[input.rtmp]]\nid = \"e\"\nbind = \"0.0.0.0:1935\"\nkey = \"k\"\n",
+         [[input.rtmp]]\nid = \"e\"\nbind = \"0.0.0.0:1935\"\n\
+         [input_secrets]\na = \"0123456789\"\ne = \"k\"\n",
     )
     .unwrap();
     assert_eq!(ok.inputs.len(), 5);
@@ -1872,6 +1873,10 @@ fn an_input_takes_only_the_keys_of_its_kind() {
         ),
         (
             "[[input.rtmp]]\nid = \"e\"\nbind = \"0.0.0.0:1935\"\n",
+            "[input_secrets] \"e\"",
+        ),
+        (
+            "[[input.rtmp]]\nid = \"e\"\nbind = \"0.0.0.0:1935\"\nkey = \"k\"\n",
             "key",
         ),
         ("[[input.tcp]]\nid = \"f\"\n", "tcp"),
@@ -1894,8 +1899,9 @@ fn an_input_takes_only_the_keys_of_its_kind() {
 fn secrets_are_redacted_wherever_a_plan_is_printed() {
     let p = load(
         "[telemetry.headers]\nAuthorization = \"Bearer hunter2-token\"\n\
-         [[input.srt]]\nid = \"a\"\nbind = \"0.0.0.0:9000\"\npassphrase = \"correct horse battery\"\n\
-         [[input.rtmp]]\nid = \"b\"\nbind = \"0.0.0.0:1935\"\nkey = \"sekritkey\"\n",
+         [[input.srt]]\nid = \"a\"\nbind = \"0.0.0.0:9000\"\n\
+         [[input.rtmp]]\nid = \"b\"\nbind = \"0.0.0.0:1935\"\n\
+         [input_secrets]\na = \"correct horse battery\"\nb = \"sekritkey\"\n",
     )
     .unwrap();
     let printed = format!("{p:?}\n{}", explain::text(&p));
@@ -1944,7 +1950,7 @@ pub(crate) fn example_with_modulator() -> String {
         t = t.replacen(from, to, 1);
     }
     for ch in [2, 10, 6, 140] {
-        t += &format!("[[modulator.rf_module]]\nfirst_rf_channel = {ch}\n");
+        t += &format!("[[modulator_plan.rf_module]]\nfirst_rf_channel = {ch}\n");
     }
     t
 }

@@ -1419,11 +1419,11 @@ mod tests {
     #[test]
     fn the_modulator_follows_the_programs() {
         let m = "[modulator]\nenabled = true\nurl = \"http://10.0.0.1\"\n\
-                 credentials_file = \"/x\"\nlevel_dbmv = 40\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 2\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 10\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 6\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 140\n";
+                 credentials_file = \"/x\"\n[modulator_plan]\nlevel_dbmv = 40\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 2\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 10\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 6\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 140\n";
         let a = format!("{m}{}", base("", ""));
         let more = a.replace(
             "[[input.udp]]\nid = \"in\"",
@@ -1459,11 +1459,11 @@ mod tests {
         let m = |table: &str| {
             format!(
                 "[modulator]\nenabled = true\nurl = \"http://10.0.0.1\"\n\
-                 credentials_file = \"/x\"\nlevel_dbmv = 40\n{table}\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 2\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 10\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 6\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 140\n{}",
+                 credentials_file = \"/x\"\n[modulator_plan]\nlevel_dbmv = 40\n{table}\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 2\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 10\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 6\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 140\n{}",
                 base("", "")
             )
         };
@@ -1507,11 +1507,11 @@ mod tests {
         let m = |extra: &str| {
             format!(
                 "[modulator]\nenabled = true\nurl = \"http://10.0.0.1\"\n\
-                 credentials_file = \"/x\"\nlevel_dbmv = 40\n{extra}\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 2\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 10\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 6\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 140\n"
+                 credentials_file = \"/x\"\n[modulator_plan]\nlevel_dbmv = 40\n{extra}\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 2\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 10\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 6\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 140\n"
             )
         };
         let c2 = "[[carrier]]\nid = 2\ndestination = \"udp://239.1.1.2:5000\"\n\
@@ -1751,11 +1751,11 @@ mod tests {
         let m = |extra: &str| {
             format!(
                 "[modulator]\nenabled = true\nurl = \"http://10.0.0.1\"\n\
-                 credentials_file = \"/x\"\nlevel_dbmv = 40\n{extra}\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 2\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 10\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 6\n\
-                 [[modulator.rf_module]]\nfirst_rf_channel = 140\n{}",
+                 credentials_file = \"/x\"\n[modulator_plan]\nlevel_dbmv = 40\n{extra}\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 2\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 10\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 6\n\
+                 [[modulator_plan.rf_module]]\nfirst_rf_channel = 140\n{}",
                 base("", "")
             )
         };
@@ -1843,7 +1843,7 @@ mod tests {
         );
         let p = run(
             &m(""),
-            &m("").replace("[[modulator.rf_module]]\nfirst_rf_channel = 2", "[modulator.program_table]\npatch = false\n[[modulator.rf_module]]\nfirst_rf_channel = 2"),
+            &m("").replace("[[modulator_plan.rf_module]]\nfirst_rf_channel = 2", "[modulator.program_table]\npatch = false\n[[modulator_plan.rf_module]]\nfirst_rf_channel = 2"),
         )
         .unwrap();
         assert!(

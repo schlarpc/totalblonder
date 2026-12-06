@@ -875,12 +875,12 @@ fn the_modulators_supervisor_follows_its_settings() {
     let modulator = |base: &str, more: &str| {
         format!(
             "[modulator]\nenabled = true\nurl = \"{base}\"\ncredentials_file = \"{}\"\n\
-             level_dbmv = 40\nclear_slots = [1]\n{more}\n\
+             [modulator_plan]\nlevel_dbmv = 40\nclear_slots = [1]\n{more}\n\
              [modulator.program_table]\npatch = false\n\
-             [[modulator.rf_module]]\nfirst_rf_channel = 2\n\
-             [[modulator.rf_module]]\nfirst_rf_channel = 10\n\
-             [[modulator.rf_module]]\nfirst_rf_channel = 6\n\
-             [[modulator.rf_module]]\nfirst_rf_channel = 140\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 2\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 10\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 6\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 140\n\
              [tuning.modulator]\nstatus_interval_s = 10\n",
             creds.display()
         )
@@ -1071,11 +1071,11 @@ fn a_reload_in_steps_carries_what_is_beside() {
         let head = format!(
             "[control]\nbind = \"{control}\"\n[state]\nfile = \"{}\"\n\
              [modulator]\nenabled = true\nurl = \"{}\"\ncredentials_file = \"{}\"\n\
-             level_dbmv = 40\n[modulator.program_table]\npatch = false\n\
-             [[modulator.rf_module]]\nfirst_rf_channel = 2\n\
-             [[modulator.rf_module]]\nfirst_rf_channel = 10\n\
-             [[modulator.rf_module]]\nfirst_rf_channel = 6\n\
-             [[modulator.rf_module]]\nfirst_rf_channel = 140\n\
+             [modulator_plan]\nlevel_dbmv = 40\n[modulator.program_table]\npatch = false\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 2\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 10\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 6\n\
+             [[modulator_plan.rf_module]]\nfirst_rf_channel = 140\n\
              [tuning.modulator]\nstatus_interval_s = 10\n",
             state.display(),
             boxd.base,

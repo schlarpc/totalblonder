@@ -154,8 +154,8 @@ pub const KEYS: &[KeyRule] = &[
     r("overload.enabled", InPlace),
     r("overload.recover_s", InPlace),
     r("overload.ladder_1440", Switch),
-    // [modulator]
-    r("modulator.clear_slots", Modulator),
+    // [modulator], [modulator_plan]
+    r("modulator_plan.clear_slots", Modulator),
     // the program-table patch: the supervisor's thread takes the new settings (turned on, a
     // check is due at once; turned off, the box is not visited again)
     r("modulator.program_table.patch", InPlace),
@@ -165,6 +165,12 @@ pub const KEYS: &[KeyRule] = &[
     // write settings, credentials file; on and off): the supervisor is ended and started
     // again with them, as at a start
     r("modulator.*", Modulator),
+    // what the box should hold, and how the supervisor makes it so (its mode, owner mark,
+    // RF plan and write settings): as `modulator.*`
+    r("modulator_plan.*", Modulator),
+    // an input's credential: the input is made anew with it
+    r("input_secrets", Input),
+    r("input_secrets.*", Input),
     // [telemetry]
     r("telemetry.*", Beside),
     // what a program inherits

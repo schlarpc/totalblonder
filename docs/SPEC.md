@@ -2803,7 +2803,7 @@ boot, after a `mux_sync` killed and started again without one, and with no `mux_
 patch: corruption-48 §10, the last sections].** While it
 supervises the modulator it visits the unit over telnet and FTP as the Administrator, checks
 whether the patched instruction is there, and writes it if the firmware's is there and every
-guard holds. This does not depend on `[modulator] mode`: `report` and `apply` govern the web
+guard holds. This does not depend on `[modulator_plan] mode`: `report` and `apply` govern the web
 forms, and production, which runs in `report`, gets the patch. The decisions are a state
 machine without I/O in `tb_eqam::table_patch`; `totalblonder::device::unit_link` moves the
 bytes.
@@ -3717,7 +3717,10 @@ the schema accepts, set or in a commented line, with its default; a test holds i
 table per channel: its identity, its inputs, its video and audio), `[defaults]`, the inputs
 (`[[input.rtmp]]`, `[[input.udp]]`, `[[input.srt]]`, `[[input.hls]]`, `[[input.file]]`, each
 with only its own keys), `[output]`, `[guide]`, `[gpu]`, `[statmux]`, `[overload]`,
-`[control]`, `[state]`, `[telemetry]`, `[modulator]`, `[[rating_system]]`. Internal tuning,
+`[control]`, `[state]`, `[telemetry]`, `[modulator]` (how the box is reached and kept),
+`[modulator_plan]` (what it should hold, and the supervisor's mode), `[input_secrets]` (the
+inputs' credentials by input id: an RTMP stream key, an SRT passphrase), `[[rating_system]]`.
+Internal tuning,
 restated standards and values measured on one machine are under `[tuning.*]`, each with a
 default. A program inherits `video` (key by key), `audio` (whole), `standby_input`,
 `captions`, `passthrough` and `importance` from its carrier and from `[defaults]`; the
@@ -5078,7 +5081,7 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   follows (its slot managed or not, the programs Stream Info should list, the RF plan's
   `carriers_on`, which the load derives from the carriers), as do `clear_slots` and
   `[modulator.program_table]`, whose settings the supervisor's thread takes in place
-  (§10.4). Any other change of `[modulator]` starts the supervisor again ("Beside the
+  (§10.4). Any other change of `[modulator]` or `[modulator_plan]` starts the supervisor again ("Beside the
   signal path", below). Report mode writes nothing. Apply mode keeps
   every guard: only the slots the file names are written, each only while the box names it
   nothing or the owner's mark, after `confirm_polls` polls of drift, within the write
@@ -5192,7 +5195,7 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     no state file gets one the same way (every version on air is saved at once); one
     that names none any more keeps nothing from then on (`state_persisted 0`). The hub's
     tick thread takes no lock for this: it hands its write to the memory thread as before.
-  - *The modulator's supervisor* (`[modulator]`, `[tuning.modulator]`: `url`, `mode`,
+  - *The modulator's supervisor* (`[modulator]`, `[modulator_plan]`, `[tuning.modulator]`: `url`, `mode`,
     `owner`, `credentials_file`, `level_dbmv`, the RF modules, `write_rf_plan`,
     `status_interval_s`, `enabled`; class *modulator*; `device::Supervision`). The
     supervisor is beside the signal path: it reads the box's pages and, in apply mode,
@@ -5380,16 +5383,20 @@ inherited keys are named under `defaults`.
 | `gpu.index` | restart | the GPU and its arenas are set up at start |
 | `control.enabled` | beside |  |
 | `control.bind` | beside |  |
+| `control.guide_bind` | beside |  |
 | `state.file` | beside |  |
 | `statmux.enabled` | restart | turning the statmux on or off changes every carrier's rate model |
 | `overload.enabled` | in place |  |
 | `overload.recover_s` | in place |  |
 | `overload.ladder_1440` | switch |  |
-| `modulator.clear_slots` | modulator |  |
+| `modulator_plan.clear_slots` | modulator |  |
 | `modulator.program_table.patch` | in place |  |
 | `modulator.program_table.check_interval_min` | in place |  |
 | `modulator.program_table.alarm_after_h` | in place |  |
 | `modulator.*` | modulator |  |
+| `modulator_plan.*` | modulator |  |
+| `input_secrets` | input |  |
+| `input_secrets.*` | input |  |
 | `telemetry.*` | beside |  |
 | `defaults.video.format` | switch |  |
 | `defaults.video.codec` | switch |  |

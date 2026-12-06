@@ -29,7 +29,11 @@ pub(super) struct File {
     pub statmux: StatmuxKeys,
     pub overload: OverloadKeys,
     pub modulator: ModulatorKeys,
+    pub modulator_plan: ModulatorPlanKeys,
     pub telemetry: TelemetryKeys,
+    /// The inputs' credentials, by input id: an RTMP input's stream key, an SRT input's
+    /// passphrase (SPEC §13.5.1: a host key, never part of the lineup).
+    pub input_secrets: BTreeMap<String, S<String>>,
     pub defaults: Inherit,
     pub carrier: Vec<S<CarrierKeys>>,
     pub input: InputKeys,
@@ -108,19 +112,26 @@ pub(super) struct OverloadKeys {
     pub ladder_1440: O<bool>,
 }
 
-/// `[modulator]`.
+/// `[modulator]`: how the box is reached and kept (a host key, SPEC §13.5.1).
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct ModulatorKeys {
     pub enabled: O<bool>,
     pub url: O<String>,
     pub credentials_file: O<String>,
+    pub program_table: ProgramTableKeys,
+}
+
+/// `[modulator_plan]`: what the box should hold and how the supervisor makes it so (a lineup
+/// key, SPEC §13.5.1).
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct ModulatorPlanKeys {
     pub mode: O<String>,
     pub owner: O<String>,
     pub clear_slots: O<Vec<u8>>,
     pub write_rf_plan: O<bool>,
     pub level_dbmv: O<u8>,
-    pub program_table: ProgramTableKeys,
     pub rf_module: Vec<S<RfModuleKeys>>,
 }
 
@@ -134,7 +145,7 @@ pub(super) struct ProgramTableKeys {
     pub alarm_after_h: O<u64>,
 }
 
-/// `[[modulator.rf_module]]`: modules 1 to 4, in order.
+/// `[[modulator_plan.rf_module]]`: modules 1 to 4, in order.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RfModuleKeys {
@@ -276,7 +287,6 @@ pub(super) struct RtmpKeys {
     pub id: S<String>,
     pub bind: S<String>,
     pub app: O<String>,
-    pub key: S<String>,
 }
 
 /// `[[input.udp]]`.
@@ -294,7 +304,6 @@ pub(super) struct UdpKeys {
 pub(super) struct SrtKeys {
     pub id: S<String>,
     pub bind: S<String>,
-    pub passphrase: O<String>,
     pub buffer_ms: O<u64>,
 }
 

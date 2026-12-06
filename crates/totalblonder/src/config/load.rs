@@ -516,7 +516,20 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                     .app
                     .as_ref()
                     .map_or_else(|| "live".to_owned(), |a| a.get_ref().clone()),
-                key: tb_rtmp::StreamKey::from(x.key.get_ref().clone()),
+                key: tb_rtmp::StreamKey::from(
+                    f.input_secrets
+                        .get(x.id.get_ref())
+                        .ok_or_else(|| {
+                            loc.err(format!(
+                                "no stream key: add [input_secrets] {:?} = \"…\" to the host \
+                                 file (credentials are kept there, never in the lineup, SPEC \
+                                 §13.5.1)",
+                                x.id.get_ref()
+                            ))
+                        })?
+                        .get_ref()
+                        .clone(),
+                ),
             });
         }
         for x in &i.udp {
@@ -537,11 +550,12 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         for x in &i.srt {
             let loc = add(li.key("srt"), &x.get_ref().id, "srt")?;
             let x = x.get_ref();
-            let passphrase = match &x.passphrase {
+            let passphrase = match f.input_secrets.get(x.id.get_ref()) {
                 None => None,
                 Some(p) => Some(SrtPassphrase::new(p.get_ref().clone()).ok_or_else(|| {
-                    loc.of("passphrase", p)
-                        .err("must be 10 to 79 characters (SRT's limits)")
+                    root.key("input_secrets")
+                        .of(x.id.get_ref(), p)
+                        .err("the passphrase must be 10 to 79 characters (SRT's limits)")
                 })?),
             };
             let (ms, l) = cx.or(&loc.key("buffer_ms"), &x.buffer_ms, 200);
@@ -573,6 +587,15 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                 id: x.id.get_ref().clone(),
                 path: PathBuf::from(x.path.get_ref()),
             });
+        }
+    }
+
+    // a secret no input takes
+    for id in f.input_secrets.keys() {
+        if !matches!(input_kind.get(id), Some(("rtmp" | "srt", _))) {
+            cx.warnings.push(format!(
+                "input_secrets.{id} names no RTMP or SRT input: it has no effect"
+            ));
         }
     }
 
@@ -658,9 +681,10 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
 
     // ---------------------------------------------------------------- the modulator's modules
     let lm = root.key("modulator");
+    let lmp = root.key("modulator_plan");
     let (mod_on, _) = cx.or(&lm.key("enabled"), &f.modulator.enabled, false);
-    let modules = if !f.modulator.rf_module.is_empty() {
-        Some(rf_modules(&mut cx, &lm, &f, &f.carrier)?)
+    let modules = if !f.modulator_plan.rf_module.is_empty() {
+        Some(rf_modules(&mut cx, &lmp, &f, &f.carrier)?)
     } else {
         None
     };
@@ -906,7 +930,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     let device = if mod_on {
         Some(device_plan(
             &mut cx,
-            &lm,
+            (&lm, &lmp),
             &root.key("tuning").key("modulator"),
             &f,
             modules,
@@ -1016,10 +1040,10 @@ fn rf_modules(
 ) -> Result<[ModuleKeys; 4], ConfigError> {
     use tb_eqam::plan::ModulePlan;
     use tb_eqam::types::FirstChannel;
-    if f.modulator.rf_module.len() != 4 {
+    if f.modulator_plan.rf_module.len() != 4 {
         return Err(lm.key("rf_module").err(format!(
             "{} given: exactly four, modules 1, 2, 3, 4 in that order",
-            f.modulator.rf_module.len()
+            f.modulator_plan.rf_module.len()
         )));
     }
     let network: HashSet<u8> = carriers
@@ -1028,7 +1052,7 @@ fn rf_modules(
         .map(|c| *c.get_ref().id.get_ref())
         .collect();
     let mut out = Vec::new();
-    for (k, m) in f.modulator.rf_module.iter().enumerate() {
+    for (k, m) in f.modulator_plan.rf_module.iter().enumerate() {
         let n = k + 1;
         let loc = lm.key("rf_module").nth(n).at(m.span());
         let m = m.get_ref();
@@ -2570,10 +2594,10 @@ fn telemetry_plan(
     })
 }
 
-/// The modulator's supervisor (SPEC §10, `[modulator]`).
+/// The modulator's supervisor (SPEC §10, `[modulator]` and `[modulator_plan]`).
 fn device_plan(
     cx: &mut Cx,
-    lm: &Loc,
+    (lm, lp): (&Loc, &Loc),
     tm: &Loc,
     f: &File,
     modules: Option<[ModuleKeys; 4]>,
@@ -2583,11 +2607,11 @@ fn device_plan(
     use tb_eqam::supervisor::{ReconcileMode, SupervisorConfig};
     use tb_eqam::types::{OutputLevel, Owner, Proto, Slot, StreamUrl};
     let m = &f.modulator;
-    let need = |k: &str| {
-        lm.key(k)
+    let need = |at: &Loc, k: &str| {
+        at.key(k)
             .err("needed when the modulator is on (modulator.enabled = true)")
     };
-    let url = m.url.as_ref().ok_or_else(|| need("url"))?;
+    let url = m.url.as_ref().ok_or_else(|| need(lm, "url"))?;
     let ul = lm.of("url", url);
     match url::Url::parse(url.get_ref()) {
         Ok(u)
@@ -2600,20 +2624,24 @@ fn device_plan(
     let creds = m
         .credentials_file
         .as_ref()
-        .ok_or_else(|| need("credentials_file"))?;
-    let (mode, l) = cx.or(&lm.key("mode"), &m.mode, "report".to_owned());
+        .ok_or_else(|| need(lm, "credentials_file"))?;
+    let mp = &f.modulator_plan;
+    let (mode, l) = cx.or(&lp.key("mode"), &mp.mode, "report".to_owned());
     let mode = match one_of(&l, &mode, &["report", "apply"])? {
         "apply" => ReconcileMode::Apply,
         _ => ReconcileMode::Report,
     };
-    let (owner, l) = cx.or(&lm.key("owner"), &m.owner, "TB".to_owned());
+    let (owner, l) = cx.or(&lp.key("owner"), &mp.owner, "TB".to_owned());
     let owner: Owner = owner.parse().map_err(|e| l.wrap(e))?;
-    let level = m.level_dbmv.as_ref().ok_or_else(|| need("level_dbmv"))?;
+    let level = mp
+        .level_dbmv
+        .as_ref()
+        .ok_or_else(|| need(lp, "level_dbmv"))?;
     let level =
-        OutputLevel::new(*level.get_ref()).map_err(|e| lm.of("level_dbmv", level).wrap(e))?;
-    let modules = modules.ok_or_else(|| need("rf_module"))?;
+        OutputLevel::new(*level.get_ref()).map_err(|e| lp.of("level_dbmv", level).wrap(e))?;
+    let modules = modules.ok_or_else(|| need(lp, "rf_module"))?;
     let rf =
-        RfPlan::new(level, modules.map(|m| m.plan)).map_err(|e| lm.key("rf_module").wrap(e))?;
+        RfPlan::new(level, modules.map(|m| m.plan)).map_err(|e| lp.key("rf_module").wrap(e))?;
     let (every, l) = cx.or(
         &tm.key("status_interval_s"),
         &f.tuning.modulator.status_interval_s,
@@ -2643,8 +2671,8 @@ fn device_plan(
             .map_err(|e| cl.wrap(e))?;
         programs.insert(slot, stream_info_programs(&c.lineup));
     }
-    if let Some(cs) = &m.clear_slots {
-        let l = lm.of("clear_slots", cs);
+    if let Some(cs) = &mp.clear_slots {
+        let l = lp.of("clear_slots", cs);
         for &n in cs.get_ref() {
             let slot = Slot::new(n).map_err(|e| l.wrap(e))?;
             if streams.get(slot).is_some() {
@@ -2657,7 +2685,7 @@ fn device_plan(
                 .map_err(|e| l.wrap(e))?;
         }
     }
-    let (write_rf, _) = cx.or(&lm.key("write_rf_plan"), &m.write_rf_plan, false);
+    let (write_rf, _) = cx.or(&lp.key("write_rf_plan"), &mp.write_rf_plan, false);
     // The program table (SPEC §10.4): the patch, how often it is checked, and when a table
     // not known to be cleared is an alarm.
     let pl = lm.key("program_table");
