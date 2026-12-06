@@ -2809,6 +2809,98 @@ mod tests {
         assert!(d.json()["id"].is_null(), "{}", d.body);
     }
 
+    /// Findings 10 and 11 of the review of 2026-12-06: the report says what changes, what is
+    /// wrong and what is refused as items a program can read (the path as segments and in the
+    /// URL's form, the class, the program, whether it is added or removed, what viewers see),
+    /// beside the lines for a person, which name removals as such.
+    #[test]
+    #[ignore = "findings 10, 11 (2026-12-06): the report is strings in three path syntaxes"]
+    fn the_report_is_items_and_plain_lines() {
+        let s = server(true);
+        let w = s.json(
+            "PATCH",
+            "/api/lineup/carrier/1/program/a",
+            &serde_json::json!({ "short_name": "IT" }),
+            &[],
+        );
+        let c = &w.json()["report"]["changes"][0];
+        assert_eq!(
+            (
+                c["path"].clone(),
+                c["url"].as_str(),
+                c["class"].as_str(),
+                c["change"].as_str(),
+                c["program"].as_str()
+            ),
+            (
+                serde_json::json!(["carrier", "1", "program", "a", "short_name"]),
+                Some("carrier/1/program/a/short_name"),
+                Some("tables"),
+                Some("changed"),
+                Some("a")
+            ),
+            "{}",
+            w.body
+        );
+        assert!(
+            c["impact"]
+                .as_str()
+                .unwrap_or("")
+                .contains("nothing on air"),
+            "{c}"
+        );
+        // invalid: the error as an item, in the API's path and the file's line
+        let w = s.json(
+            "PUT",
+            "/api/lineup/carrier/1/program/a/video/max_kbps",
+            &1.into(),
+            &[],
+        );
+        let e = &w.json()["report"]["errors"][0];
+        assert_eq!(
+            e["url"].as_str(),
+            Some("carrier/1/program/a/video/max_kbps"),
+            "{}",
+            w.body
+        );
+        assert!(
+            e["line"].as_u64().is_some() && e["message"].is_string(),
+            "{e}"
+        );
+        // refused: items
+        let c2 = serde_json::json!({ "id": 2, "destination": "udp://239.1.1.2:5000" });
+        let w = s.json("POST", "/api/lineup/carrier", &c2, &[]);
+        let r = &w.json()["report"]["refusals"];
+        assert!(
+            r.as_array()
+                .is_some_and(|a| !a.is_empty() && a[0]["message"].is_string()),
+            "{}",
+            w.body
+        );
+        // a program taken off: said as removed, what viewers see
+        let etag = s.ask("GET", "/api/lineup", &[], "").etag.unwrap();
+        let w = s.ask(
+            "DELETE",
+            "/api/lineup/carrier/1/program/a?dry_run=1",
+            &[("If-Match", &etag)],
+            "",
+        );
+        let j = w.json();
+        assert!(
+            j["report"]["keys"]
+                .to_string()
+                .contains("removed: carrier[1].program[a]"),
+            "{}",
+            w.body
+        );
+        let c = &j["report"]["changes"][0];
+        assert_eq!(c["change"], "removed", "{}", w.body);
+        assert!(
+            c["impact"].as_str().unwrap_or("").contains("off the air"),
+            "{c}"
+        );
+    }
+
     /// Finding 1 of the review of 2026-12-06 (SPEC §13.5.3 "Dry run"): a dry run is asked
     /// for exactly one way, and a query the route does not know is refused, never ignored:
     /// `?dry_run=true`, a bare `?dry_run`, `?dry_run=yes`, `?dryrun=1` and `?DRY_RUN=1` all
