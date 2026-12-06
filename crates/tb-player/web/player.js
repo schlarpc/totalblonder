@@ -32,6 +32,7 @@ class Player {
     this.queued = 0;        // audio samples sent to the worklet
     this.played = null;     // {played, ctxTime}
     this.videoClock = null; // {pts, wall}: without audio
+    this.smoothed = null;   // {t, wall}: the audio clock as frames are timed (smooth())
     this.lastAudioWall = 0;
     this.nextPts = null;
     this.current = null;
@@ -149,7 +150,7 @@ class Player {
       const since = p.playing ? Math.max(0, ctx.currentTime - p.ctxTime) : 0;
       const heard = p.played - a.sample + (since - latency) * a.rate;
       this.videoClock = null;
-      return a.pts + (heard * TICKS) / a.rate;
+      return this.smooth(a.pts + (heard * TICKS) / a.rate, now);
     }
     if (audioAlive) return null; // audio is starting: wait for it
     if (!this.frames.length && !this.current) return null;
@@ -158,6 +159,26 @@ class Player {
       this.videoClock = { pts: f.pts, wall: now };
     }
     return this.videoClock.pts + ((now - this.videoClock.wall) * TICKS) / 1000;
+  }
+
+  // The audio clock as the frames are timed by: it runs with the page's time and is pulled
+  // a twentieth of the way toward the audio's position at each animation frame, so a step in
+  // that position (a report of the worklet arriving late, outputLatency changing) does not
+  // move it a whole frame at once. Measured in Chrome 157 at 138 animation frames a second:
+  // the raw clock skipped about one 1080i frame in twenty. A difference of 100 ms or more is
+  // taken at once (a start, a re-anchor).
+  smooth(raw, now) {
+    const s = this.smoothed;
+    if (s) {
+      const predicted = s.t + ((now - s.wall) * TICKS) / 1000;
+      if (Math.abs(raw - predicted) < 0.1 * TICKS) {
+        const t = Math.max(s.t, predicted + (raw - predicted) * 0.05);
+        this.smoothed = { t, wall: now };
+        return t;
+      }
+    }
+    this.smoothed = { t: raw, wall: now };
+    return raw;
   }
 
   tick(now) {
