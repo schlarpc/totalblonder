@@ -6434,7 +6434,8 @@ impact, errors placed by line, refusals, actions, waits, notes); Apply, enabled 
 Check of exactly these changes planned, sends the same patch with `If-Match` the ETag the
 table was read with, and follows a reload in steps through `Location` (`/api/reloads/{id}`)
 until it is no longer in flight; Discard; Re-read (the pending changes stay, to be checked
-again). The source force (`POST /api/program/{id}/source`) acts at once from the table: it is
+again). The page says when the line-up changed under pending changes, by the live document's
+generation and the server's start (`started_at_unix_ms`): another client's write, or a restart. The source force (`POST /api/program/{id}/source`) acts at once from the table: it is
 not part of the file. The modulator: its mode (or paused, or unreachable), the drift count while there
 is drift, the last read's age when it is late; its 16 slots in one table by RF module, the plan
 against the box, each marked only when it drifts (being corrected, or the write held back) or

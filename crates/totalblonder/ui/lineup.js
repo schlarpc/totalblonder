@@ -16,13 +16,16 @@ const FORMATS = ['1080i', '1080p', '720p', '480i'];
 const S = {
   lineup: null,   // GET /api/lineup's body
   etag: null,     // its ETag (the If-Match of Apply)
-  generation: null, // the generation it was read at
+  generation: null, // the server's start and the generation it was read at (`started:generation`)
   drafts: new Map(), // "program|field" → value ('' = not set at the program)
   checked: null,  // the pending changes' signature the last Check planned
   busy: false,
   live: null,
   changedUnder: false,
 };
+
+/** The server's run and configuration generation, as one value: either changing means re-read. */
+const runOf = (live) => `${live.started_at_unix_ms}:${live.generation}`;
 
 const programs = () => {
   const out = [];
@@ -129,7 +132,7 @@ export async function load() {
   if (!a.ok) { showErr(`GET /api/lineup: ${a.error}`); return; }
   S.lineup = a.body;
   S.etag = a.headers.get('ETag');
-  S.generation = S.live?.generation ?? null;
+  S.generation = S.live ? runOf(S.live) : null;
   S.changedUnder = false;
   showErr(null);
   draw();
@@ -148,11 +151,13 @@ export function onLive(live) {
   if (!S.lineup) return;
   // (the selects' options and the inherited values come from the live document)
   if (JSON.stringify(live.inputs.map((i) => i.id)) !== before) draw();
-  if (S.generation != null && live.generation !== S.generation) {
+  // (read before the first live document: it is that one's)
+  if (S.generation == null) S.generation = runOf(live);
+  if (runOf(live) !== S.generation) {
     if (pending().length === 0 && !S.busy) { load(); return; }
     if (!S.changedUnder) {
       S.changedUnder = true;
-      showErr(`The configuration changed since this line-up was read (generation ${S.generation} → ${live.generation}). Your pending changes are against the old one: Apply will be refused (412). Re-read it (Re-read line-up keeps your changes), then check again.`);
+      showErr('The line-up changed since it was read here (a change elsewhere, or the server restarted). Apply will be refused. Re-read line-up keeps your changes; then check again.');
       drawActions();
     }
   }
