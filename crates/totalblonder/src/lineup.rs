@@ -2900,6 +2900,58 @@ mod tests {
         );
     }
 
+    /// Finding 18 of the review of 2026-12-06: `GET /api/config` is data: no value is a Rust
+    /// `Debug` text (`OverloadPlan { … }`, `Hip(0)`, `DigitalTv`), times are in seconds, the
+    /// spellings are the file's, a carrier's budget is items, and it has `lineup.*` and
+    /// `listen.*` as SPEC §13.5.2 says.
+    #[test]
+    #[ignore = "finding 18 (2026-12-06): /api/config holds Rust Debug strings"]
+    fn the_plan_reads_as_data() {
+        let s = server(true);
+        let c = s.ask("GET", "/api/config", &[], "").json();
+        fn walk(v: &Json, at: &str, bad: &mut Vec<String>) {
+            match v {
+                Json::String(t)
+                    if t.contains(" { ")
+                        || t.ends_with(" }")
+                        || t.contains("Some(")
+                        || t.contains("(0)")
+                        || t.chars().next().is_some_and(char::is_uppercase)
+                            && t.chars().any(char::is_uppercase)
+                            && !t.contains(' ')
+                            && t.chars().skip(1).any(char::is_uppercase) =>
+                {
+                    bad.push(format!("{at}: {t}"));
+                }
+                Json::Object(o) => o
+                    .iter()
+                    .for_each(|(k, x)| walk(x, &format!("{at}.{k}"), bad)),
+                Json::Array(a) => a
+                    .iter()
+                    .enumerate()
+                    .for_each(|(i, x)| walk(x, &format!("{at}[{i}]"), bad)),
+                _ => {}
+            }
+        }
+        let mut bad = Vec::new();
+        walk(&c, "", &mut bad);
+        assert!(bad.is_empty(), "Debug text in /api/config: {bad:#?}");
+        let p = &c["carriers"][0]["programs"][0];
+        assert_eq!(p["service_type"], "digital_tv", "{p}");
+        assert!(
+            c["inputs"][0]["id"] == "studio" && c["inputs"][0]["kind"] == "rtmp",
+            "{c}"
+        );
+        assert!(c["overload"]["recover_s"].is_number(), "{}", c["overload"]);
+        assert!(c["carriers"][0]["budget"][0]["bps"].is_number(), "{c}");
+        assert!(c["defaults_and_derived"][0]["key"].is_string(), "{c}");
+        assert!(c["gpu"]["device"].is_string(), "{}", c["gpu"]);
+        assert!(
+            c["lineup"]["file"].is_string() && c["listen"].is_object(),
+            "{c}"
+        );
+    }
+
     /// Finding 1 of the review of 2026-12-06 (SPEC §13.5.3 "Dry run"): a dry run is asked
     /// for exactly one way, and a query the route does not know is refused, never ignored:
     /// `?dry_run=true`, a bare `?dry_run`, `?dry_run=yes`, `?dryrun=1` and `?DRY_RUN=1` all
