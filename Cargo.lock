@@ -1996,6 +1996,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tb-golden",
  "thiserror 2.0.21",
 ]
 
