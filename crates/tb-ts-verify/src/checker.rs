@@ -325,6 +325,8 @@ pub struct Checker {
     partial_early: BTreeSet<u16>,
     /// A partial stream: the PAT and every PMT it names have been received.
     partial_ready: bool,
+    /// A partial stream: the program clock when the MGT in force was received.
+    mgt_clock: f64,
     /// A partial stream: (program clock, position) once a second, for forgetting old
     /// tables without a byte rate.
     clock_marks: std::collections::VecDeque<(f64, u64)>,
@@ -395,6 +397,7 @@ impl Checker {
             mgt_mismatch: BTreeMap::new(),
             partial_early: BTreeSet::new(),
             partial_ready: false,
+            mgt_clock: 0.0,
             clock_marks: std::collections::VecDeque::new(),
             next_tick: TICK_PACKETS,
             next_slow: 1.0,
@@ -1439,6 +1442,7 @@ impl Checker {
         }
         if let Some(entries) = psip::parse_mgt(&sec.data, h.ext, &mut self.sink) {
             self.mgt = Some((h.version, entries));
+            self.mgt_clock = self.tb.clock().unwrap_or(0.0);
             self.mgt_mismatch.clear();
             self.refresh_roles();
             self.partial_tables();
@@ -1770,6 +1774,25 @@ impl Checker {
                     Some(pcr_pid),
                     format!("program {prog}: its PCR_PID carried no PCR in the whole stream"),
                 ));
+            }
+        }
+        // PARTIAL-MGT-PID: the MGT in force for at least the PSIP PID period (on the program
+        // clock), and a table_type_PID of it that carried nothing in the whole stream.
+        if let (Some(end), Some((_, entries))) = (self.tb.clock(), &self.mgt)
+            && end - self.mgt_clock >= self.opts.psip_pid_timeout_s
+        {
+            for e in entries.iter().filter(|e| e.pid != 0x1FFB) {
+                let i = self.pid_slot[usize::from(e.pid)];
+                if i == u16::MAX || self.pids[usize::from(i)].packets == 0 {
+                    let (tt, pid, held) = (e.table_type, e.pid, end - self.mgt_clock);
+                    out.push((
+                        Rule::PartialMgtPid,
+                        Some(pid),
+                        format!(
+                            "the MGT lists table_type 0x{tt:04X} on PID 0x{pid:04X}, which carried no packet in the {held:.1} s it was in force"
+                        ),
+                    ));
+                }
             }
         }
         for (rule, pid, msg) in out {

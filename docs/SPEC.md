@@ -6205,8 +6205,9 @@ measure arrival times (each listed with what it measures in
 `docs/notes/ts-conformance-rules.md`), keeps every rule of content (continuity, sections and
 CRCs, the PMT and descriptors, PES syntax, PTS and DTS, PCR values, PSIP and the cross-checks
 between the tables), and adds that the PAT lists exactly the programs present
-(PARTIAL-PAT-PROGRAM) and that every PID is one the tables reference
-(PARTIAL-PID-UNREFERENCED). Measured 2026-12-06 on bagel: the carrier of a two-program plant
+(PARTIAL-PAT-PROGRAM), that every PID is one the tables reference
+(PARTIAL-PID-UNREFERENCED), and that every PID the MGT lists carries packets
+(PARTIAL-MGT-PID). Measured 2026-12-06 on bagel: the carrier of a two-program plant
 (1080i and 480i from one file input) passes as a complete stream; program 1 filtered out of
 it by a script written from H.222.0 (not from the tap) fails the T-STD with the other
 packets taken out (25 TSTD-TB-OVERFLOW on the audio PID, MB, EB and B findings), and passes

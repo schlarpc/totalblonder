@@ -8,7 +8,7 @@ output, and on captures after the modulator.
 It is written from the standards (ITU-T H.222.0, ETSI TR 101 290, SCTE 54, ATSC A/65, A/53
 Part 3 and Part 5, A/52 Annex A, the buffer tables of H.262), not from the mux crates of this
 workspace, and shares no code with them, so that one misreading cannot hide in both. Every
-check is a rule with an identifier, a severity and a clause and page: 189 rules, listed with
+check is a rule with an identifier, a severity and a clause and page: 190 rules, listed with
 their sources in `docs/notes/ts-conformance-rules.md` (generated from `src/rules.rs`).
 
 ## What it checks
@@ -98,7 +98,10 @@ PID, typically) and the interval rules, although the carrier it came from passes
   by the end of the stream) and PARTIAL-PID-UNREFERENCED (each packet is on a PID the tables
   received before it reference, or on a PSI, SIT/DIT, PSIP base or null PID). EN 300 468
   §7.1.0: a partial TS's PSI is restricted to the PAT and PMTs that describe the streams
-  within it.
+  within it. And PARTIAL-MGT-PID: each PID the MGT lists (but 0x1FFB) carries packets, for
+  an MGT in force at least `--psip-pid-timeout` (60 s) of the program clock (A/65 §1.1.2:
+  the MGT defines the PSIP tables included in this transport stream); a shorter capture is
+  judged with a shorter `--psip-pid-timeout`.
 - **Unchanged**: everything else: sync, continuity, section syntax and CRC, versions, the
   PMT and descriptor rules, PES syntax, PTS and DTS (PES-DTS-ORDER, ES-AUDIO-PTS-STEP,
   ES-AVC-SRAP-INTERVAL), PCR-DISCONTINUITY (successive PCR values 0 to 100 ms apart, which

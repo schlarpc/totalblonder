@@ -518,6 +518,8 @@ rules! {
         "A channel or event with ETM_location 01 has its ETM in this transport stream (checked once the ETT PIDs have cycled, and at the end).";
     PartialPatProgram, "PARTIAL-PAT-PROGRAM", CrossCheck, S1, Yes, "EN 300 468 §7.0, §7.1.0; H.222.0 §2.4.4.3; TR 101 290 §5.2.1 item 1.5a", "129; 47; 22",
         "With --partial: every program the PAT lists is present in the stream: by its end, a TS_program_map_section of the program has arrived on its program_map_PID, and its PCR_PID or one of its elementary PIDs has carried a packet. (A partial TS's PSI is restricted to the PAT and PMTs that describe the streams within it; in place of PMT-INTERVAL-TR, whose period is an arrival time.)";
+    PartialMgtPid, "PARTIAL-MGT-PID", CrossCheck, S3, Yes, "A/65 §1.1.1, §1.1.2, §6.2; EN 300 468 §7.1.0", "10-11, 25; 129",
+        "With --partial: every table_type_PID of the MGT other than 0x1FFB carries packets. The MGT defines the PSIP tables included in this transport stream (A/65 §1.1.2), so a partial stream that keeps the original's MGT and leaves out the tables it lists breaks it. Judged at the end, for the MGT in force, when it was in force for at least --psip-pid-timeout (60 s) of the program clock: a PID that carried no packet in the whole stream. (In place of PID-MISSING for the MGT's PIDs, whose period is an arrival time.)";
     PartialPidUnreferenced, "PARTIAL-PID-UNREFERENCED", CrossCheck, S3, Yes, "EN 300 468 §7.0, §7.1.0, §5.1.3 Table 1; H.222.0 §2.4.4.3, §2.4.4.8, Table 2-3; A/65 §6.2; TR 101 290 §5.2.3 item 3.4a", "129, 23; 47, 50, 22; 25; 25",
         "With --partial: every packet is on a PID the tables received so far reference (a PMT PID of the PAT, a PCR_PID or elementary PID of a PMT of the PAT, a PID of the CAT or of the MGT), or on 0x0000 to 0x0003, 0x001E, 0x001F (DIT, SIT), 0x1FFB or 0x1FFF. Packets before the PAT and every PMT it names have arrived are judged once they have. (In place of PID-UNREFERENCED, whose 0.5 s is an arrival time.)";
 
@@ -729,7 +731,11 @@ pub const PARTIAL_OFF: &[(Rule, &str)] = &[
 ];
 
 /// The rules only `--partial` evaluates.
-pub const PARTIAL_ONLY: &[Rule] = &[Rule::PartialPatProgram, Rule::PartialPidUnreferenced];
+pub const PARTIAL_ONLY: &[Rule] = &[
+    Rule::PartialPatProgram,
+    Rule::PartialPidUnreferenced,
+    Rule::PartialMgtPid,
+];
 
 /// Why `--partial` does not evaluate `rule`, or `None` when it does.
 pub fn partial_off(rule: Rule) -> Option<&'static str> {

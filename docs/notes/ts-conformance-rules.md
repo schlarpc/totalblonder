@@ -128,8 +128,9 @@ elementary stream (the framing the buffer model depends on).
   streams within it; §7.2.1: its delivery described by a peak rate and smoothing buffer of
   its own). EN 300 468 is DVB's; ATSC and SCTE define no partial stream, so the checker
   takes from it only the definition and the PSI rule. `--partial` turns off the rules that
-  measure the arrival schedule (listed at the end) and adds PARTIAL-PAT-PROGRAM and
-  PARTIAL-PID-UNREFERENCED; the content rules, PSIP among them, are unchanged.
+  measure the arrival schedule (listed at the end) and adds PARTIAL-PAT-PROGRAM,
+  PARTIAL-PID-UNREFERENCED and PARTIAL-MGT-PID; the content rules, PSIP among them, are
+  unchanged.
 - A PMT applies to the data that arrives once it is valid, when its last byte has left Bsys
   (H.222.0 §2.4.4, p.46; SPEC §7.8). With the buffer model and a known rate, the checker
   judges each elementary stream's data by the PMT valid when its packet arrives, from its own
@@ -147,10 +148,10 @@ elementary stream (the framing the buffer model depends on).
 | PES | 3 | 6 | 8 | 0 | 17 | 17 |
 | PCR and rate | 2 | 1 | 2 | 4 | 9 | 9 |
 | PSIP | 0 | 0 | 40 | 6 | 46 | 46 |
-| cross-check | 3 | 1 | 12 | 2 | 18 | 18 |
+| cross-check | 3 | 1 | 13 | 2 | 19 | 19 |
 | buffer model | 1 | 9 | 2 | 0 | 12 | 12 |
 | elementary stream | 0 | 3 | 4 | 3 | 10 | 10 |
-| **all** | 27 | 43 | 97 | 22 | 189 | 189 |
+| **all** | 27 | 43 | 98 | 22 | 190 | 190 |
 
 ## Scope: packet
 
@@ -355,6 +356,7 @@ elementary stream (the framing the buffer model depends on).
 | `EIT-INSTANCE` | S3 | A/65 §6.5 | 40 | Every virtual channel (other than data-only service_type 0x04) has an instance (its source_id) in each EIT-k the MGT lists, with num_events_in_section 0 when it has no event. | yes |
 | `EIT-SPAN-ID` | S3 | A/65 §6.5 | 40 | An event that extends over two EITs has the same event_id in both. | yes |
 | `ETM-MISSING` | S3 | A/65 §6.3.1 Table 6.6, §6.5 Table 6.12 | 33, 43 | A channel or event with ETM_location 01 has its ETM in this transport stream (checked once the ETT PIDs have cycled, and at the end). | yes |
+| `PARTIAL-MGT-PID` | S3 | A/65 §1.1.1, §1.1.2, §6.2; EN 300 468 §7.1.0 | 10-11, 25; 129 | With --partial: every table_type_PID of the MGT other than 0x1FFB carries packets. The MGT defines the PSIP tables included in this transport stream (A/65 §1.1.2), so a partial stream that keeps the original's MGT and leaves out the tables it lists breaks it. Judged at the end, for the MGT in force, when it was in force for at least --psip-pid-timeout (60 s) of the program clock: a PID that carried no packet in the whole stream. (In place of PID-MISSING for the MGT's PIDs, whose period is an arrival time.) | yes |
 | `PARTIAL-PID-UNREFERENCED` | S3 | EN 300 468 §7.0, §7.1.0, §5.1.3 Table 1; H.222.0 §2.4.4.3, §2.4.4.8, Table 2-3; A/65 §6.2; TR 101 290 §5.2.3 item 3.4a | 129, 23; 47, 50, 22; 25; 25 | With --partial: every packet is on a PID the tables received so far reference (a PMT PID of the PAT, a PCR_PID or elementary PID of a PMT of the PAT, a PID of the CAT or of the MGT), or on 0x0000 to 0x0003, 0x001E, 0x001F (DIT, SIT), 0x1FFB or 0x1FFF. Packets before the PAT and every PMT it names have arrived are judged once they have. (In place of PID-UNREFERENCED, whose 0.5 s is an arrival time.) | yes |
 | `VCT-CHANNEL-TSID` | S4 | A/65 §6.3.1; SCTE 54 §7.8.1.1; standards-digest §2.8 | 33; 17 | A virtual channel names another transport stream (channel_TSID differs from the PAT's): legal, but this project lists only its own programs. | yes |
 | `EIT-SOURCE` | S4 | A/65 §6.5 | 40 | An EIT instance names a source_id that no virtual channel of the VCT has. | yes |
@@ -393,7 +395,7 @@ elementary stream (the framing the buffer model depends on).
 
 ## Partial transport streams (`--partial`)
 
-A partial transport stream is a subset of the packets of another (EN 300 468 §7.0), such as one program filtered from a carrier. Its byte positions are not the schedule it was delivered on: the arrival time of each byte is defined by the PCRs and the bytes of the complete stream between them (H.222.0 §2.4.2.2 eq. 2-4, 2-5, p.13), and the bytes taken out change it. H.222.0 says so of turning a multi-program stream into a single-program one, which "may necessitate the correction of PCR values to account for changes in the PCR locations" (Introduction, Figure Intro. 3, p.viii), and EN 300 468 describes a partial TS's delivery by a peak rate and smoothing buffer of its own (§7.2.1, p.131). With `--partial` the 37 rules below, which measure that schedule, are not evaluated; the 2 rules marked "With --partial" above are added; every other rule is evaluated as on a complete stream. The time of findings, the stream's duration and the checks that need elapsed time and not arrival (STT-TIME, EIT-WINDOW, the MGT's settling) use the program clock: the value of the latest PCR of the first PCR_PID, which a byte's position does not enter. PCR-MISSING is judged at the end: a program's PCR_PID that carried no PCR in the whole stream.
+A partial transport stream is a subset of the packets of another (EN 300 468 §7.0), such as one program filtered from a carrier. Its byte positions are not the schedule it was delivered on: the arrival time of each byte is defined by the PCRs and the bytes of the complete stream between them (H.222.0 §2.4.2.2 eq. 2-4, 2-5, p.13), and the bytes taken out change it. H.222.0 says so of turning a multi-program stream into a single-program one, which "may necessitate the correction of PCR values to account for changes in the PCR locations" (Introduction, Figure Intro. 3, p.viii), and EN 300 468 describes a partial TS's delivery by a peak rate and smoothing buffer of its own (§7.2.1, p.131). With `--partial` the 37 rules below, which measure that schedule, are not evaluated; the 3 rules marked "With --partial" above are added; every other rule is evaluated as on a complete stream. The time of findings, the stream's duration and the checks that need elapsed time and not arrival (STT-TIME, EIT-WINDOW, the MGT's settling) use the program clock: the value of the latest PCR of the first PCR_PID, which a byte's position does not enter. PCR-MISSING is judged at the end: a program's PCR_PID that carried no PCR in the whole stream.
 
 | ID | What it measures on the arrival schedule |
 |---|---|

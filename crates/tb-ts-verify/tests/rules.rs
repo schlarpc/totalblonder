@@ -162,6 +162,22 @@ static CASES: &[Case] = &[
         },
     },
     Case {
+        name: "partial: the MGT lists EIT-0, whose PID was taken out",
+        rules: &["PARTIAL-MGT-PID"],
+        make: || {
+            let spec = Spec::default();
+            let pid = spec.eit_pid;
+            let (s, mut o) = partial(spec, |_, s| {
+                for i in s.of_pid(pid) {
+                    s.null(i);
+                }
+            });
+            // (the 3 s stream judged as if its MGT had been in force long enough)
+            o.psip_pid_timeout_s = 2.0;
+            (s, o)
+        },
+    },
+    Case {
         name: "partial: packets on a PID no table references",
         rules: &["PARTIAL-PID-UNREFERENCED"],
         make: || partial(Spec::default(), |_, s| stray_pid(s)),
