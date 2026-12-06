@@ -518,8 +518,8 @@ pub fn rf_status_mismatches(plan: &RfPlan, page: &StatusPage) -> Vec<Mismatch> {
         if row.rf.state != want {
             mm.push(Mismatch {
                 what: format!("slot {} carrier", row.slot),
-                expected: format!("{want:?}"),
-                observed: format!("{:?}", row.rf.state),
+                expected: want.to_string(),
+                observed: row.rf.state.to_string(),
             });
         }
     }
@@ -559,31 +559,68 @@ pub fn module_mismatches(plan: &RfPlan, page: &QamConfigPage) -> Vec<Mismatch> {
         );
         push(
             format!("module {m} carrier {l} on"),
-            want.carriers_on[i].to_string(),
-            page.carriers_on[i].to_string(),
+            on_off(want.carriers_on[i]).to_owned(),
+            on_off(page.carriers_on[i]).to_owned(),
         );
     }
     push(
         format!("module {m} QAM mode"),
-        format!("{:?}", Some(want.qam)),
-        format!("{:?}", page.qam),
+        want.qam.to_string(),
+        shown(page.qam),
     );
     push(
         format!("module {m} QAM map"),
-        format!("{:?}", Some(want.map)),
-        format!("{:?}", page.map),
+        want.map.to_string(),
+        shown(page.map),
     );
     push(
         format!("module {m} output level"),
-        format!("{:?}", Some(plan.level())),
-        format!("{:?}", page.level),
+        plan.level().to_string(),
+        shown(page.level),
     );
     push(
         format!("module {m} CW"),
-        String::from("false"),
-        page.cw.to_string(),
+        String::from("off"),
+        on_off(page.cw).to_owned(),
     );
     mm
+}
+
+/// A switch as a person reads it.
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+/// A value the page shows, or "not shown" (never the text of a value: a difference between
+/// the two is a difference between the strings).
+fn shown<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map_or_else(|| String::from("not shown"), |v| v.to_string())
+}
+
+/// A module's plan as a write's line: `module 1 = first channel 2, 256-QAM Annex B, STD,
+/// carriers A B on, 40 dBmV`.
+fn module_line(
+    m: RfModule,
+    p: &crate::plan::ModulePlan,
+    level: crate::types::OutputLevel,
+) -> String {
+    let on: Vec<&str> = ["A", "B", "C", "D"]
+        .into_iter()
+        .zip(p.carriers_on)
+        .filter(|(_, on)| *on)
+        .map(|(l, _)| l)
+        .collect();
+    format!(
+        "module {m} = first channel {}, {}, {}, carriers {}, {level}",
+        p.first_channel.channel(),
+        p.qam,
+        p.map,
+        if on.is_empty() {
+            String::from("all off")
+        } else {
+            format!("{} on", on.join(" "))
+        },
+    )
 }
 
 #[derive(Debug)]
@@ -611,17 +648,7 @@ impl RfPlanWrite {
     pub(crate) fn start(plan: RfPlan, session: SessionId) -> (Self, WriteStep) {
         let after = RfModule::all()
             .iter()
-            .map(|m| {
-                let p = plan.module(*m);
-                format!(
-                    "module {m} = first {} {:?} {:?} on {:?} level {}",
-                    p.first_channel.channel(),
-                    p.qam,
-                    p.map,
-                    p.carriers_on,
-                    plan.level().get()
-                )
-            })
+            .map(|m| module_line(*m, plan.module(*m), plan.level()))
             .collect();
         let mut w = RfPlanWrite {
             plan,
@@ -708,7 +735,12 @@ impl RfPlanWrite {
                 self.report.before = page
                     .rows
                     .iter()
-                    .map(|r| format!("slot {} rf = {:?}", r.slot, r.rf))
+                    .map(|r| {
+                        let ch =
+                            r.rf.channel
+                                .map_or_else(|| String::from("-"), |c| c.to_string());
+                        format!("slot {} rf = channel {ch} {}", r.slot, r.rf.state)
+                    })
                     .collect();
                 if let Some(i) = current.iter().position(Option::is_none) {
                     let m = u8::try_from(i + 1).unwrap_or(0);
@@ -863,8 +895,8 @@ impl RfPlanWrite {
                 if page.header.mode != TsMode::Mpts {
                     mm.push(Mismatch {
                         what: String::from("mode"),
-                        expected: String::from("Mpts"),
-                        observed: format!("{:?}", page.header.mode),
+                        expected: TsMode::Mpts.to_string(),
+                        observed: page.header.mode.to_string(),
                     });
                 }
                 mm.extend(rf_status_mismatches(&self.plan, &page));

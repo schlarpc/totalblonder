@@ -429,6 +429,21 @@ impl QamMode {
     }
 }
 
+/// As the box's pages and a person read it: `256-QAM Annex B`.
+impl fmt::Display for QamMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            QamMode::Qam64B => "64-QAM Annex B",
+            QamMode::Qam256B => "256-QAM Annex B",
+            QamMode::Qam16A => "16-QAM Annex A",
+            QamMode::Qam32A => "32-QAM Annex A",
+            QamMode::Qam64A => "64-QAM Annex A",
+            QamMode::Qam128A => "128-QAM Annex A",
+            QamMode::Qam256A => "256-QAM Annex A",
+        })
+    }
+}
+
 impl FromStr for QamMode {
     type Err = ValueError;
     /// The labels the page shows and the configuration uses: `64B`, `256B`, `16A` … `256A`.
@@ -491,6 +506,17 @@ impl QamMap {
     }
 }
 
+/// The box's label: `STD`, `IRC` or `HRC`.
+impl fmt::Display for QamMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            QamMap::Std => "STD",
+            QamMap::Irc => "IRC",
+            QamMap::Hrc => "HRC",
+        })
+    }
+}
+
 impl FromStr for QamMap {
     type Err = ValueError;
     /// `STD`, `IRC` or `HRC`.
@@ -528,6 +554,13 @@ impl OutputLevel {
     }
 }
 
+/// `40 dBmV`.
+impl fmt::Display for OutputLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} dBmV", self.0)
+    }
+}
+
 /// Transport-stream mode from the page header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TsMode {
@@ -535,6 +568,16 @@ pub enum TsMode {
     Spts,
     /// Multiple Program Transport Stream mode (16 inputs): the only mode this crate writes in.
     Mpts,
+}
+
+/// The box's label: `SPTS` or `MPTS`.
+impl fmt::Display for TsMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            TsMode::Spts => "SPTS",
+            TsMode::Mpts => "MPTS",
+        })
+    }
 }
 
 /// A web session id: a decimal number from `login.cgi` (a random 31-bit value; device §2).

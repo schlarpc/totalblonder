@@ -49,6 +49,17 @@ pub enum CarrierState {
     Cw,
 }
 
+/// `on`, `off` or `CW`.
+impl std::fmt::Display for CarrierState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CarrierState::On => "on",
+            CarrierState::Off => "off",
+            CarrierState::Cw => "CW",
+        })
+    }
+}
+
 /// The RF column of one carrier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RfCell {
