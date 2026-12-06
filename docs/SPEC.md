@@ -3680,11 +3680,13 @@ its reload generation and the last reload's report), `POST /api/reload` (§13.4)
 guide_bind` is a second listener that serves `GET /guide.xml` and answers 404 to everything
 else, so a DVR on the network can read the guide while the control API stays on loopback; a
 reload moves it or turns it off as it does the control API's (§13.4, class *beside*), and
-it may not be the control API's own address. **Proposed:** the endpoints of the list
-below that §13.5 does not cover (live state per carrier, program, statmux, device and probe,
-and the guide's events); the configuration endpoints of the list are replaced by §13.5's.
+it may not be the control API's own address. **The API that exists is §13.5.8's table** (and the OpenAPI document). The list below is
+**an old proposal, not the API**: nothing in it but the lines marked [built] is served, and
+its configuration endpoints are replaced by §13.5's. Kept as the record of what live state
+the web UI may need (§13.5.7), not as a reference.
 
 ```
+# PROPOSED, NOT BUILT (but the lines marked [built]); the API is §13.5.8
 GET   /api/state                         everything below in one document
 GET   /api/carriers                      per carrier: rate, null share, programs, pacer stats
 GET   /api/carriers/{c}/programs/{p}     source in use, encoder, rate cap, queue depths
@@ -5370,7 +5372,7 @@ error), in `/healthz` (degraded while the files on disk are not what runs, read 
 last reload was refused, invalid or failed when it was; `lineup::health`), in `GET
 /api/config`'s `reload` member (the generation, when
 it was loaded, whether a reload is in flight, the last report) and in the metrics
-`config_reload_total{result}` and `config_generation`. A started reload has two events: one
+`config_reload_total{result}`, `config_generation` and `lineup_seed_differs`. A started reload has two events: one
 when it starts and one when it ends, and it is counted once, by how it ended.
 
 **What a plant fixed at start assumed**, and how each assumption is now safe:
@@ -5598,9 +5600,16 @@ with no change.
   and was not made. (Until 2026-12-06 the file was made as the reload read it, refused or
   not: the server then ran one lineup and the new file held another, and every API write
   was 409. The review's fifth finding.) When `file` exists the seed is
-  not read for the lineup; if it differs from the lineup in use, the reload report and the
-  start's log carry a note saying so (`the seed … differs from the lineup in use; the lineup
-  file is the API's: PUT the seed to /api/lineup to take it`). `--check` reads the seed when
+  not read for the lineup. Whether it differs from the lineup in use is compared parsed
+  (keys and values: a comment or the layout is no difference) and kept in the gauge
+  `lineup_seed_differs` (1 or 0, as the last reload of the files read them). The start's
+  log, and the report of the reload that first reads a seed that differs (the seed changed
+  since the last reload, by its ETag), carry a note (`the seed … differs from the lineup in
+  use; the lineup file is the API's: PUT the seed to /api/lineup to take it`); the reports
+  after do not repeat it. `/healthz` is not degraded by it: a lineup changed through the API
+  differs from its seed by design, until it is exported to the flake (§13.5.4). (Until
+  2026-12-06 the comparison was of bytes and every report said it: the review's twentieth
+  finding.) `--check` reads the seed when
   the file is missing and writes nothing, so a build sandbox checks the host file and the
   seed together. With no seed and no file the lineup is empty: no carriers (a valid plant;
   the API adds them).

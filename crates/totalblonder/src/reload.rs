@@ -494,6 +494,9 @@ pub struct ReloadStats {
     pub results: [Counter; 5],
     /// The generation running (`config_generation`).
     pub generation: Gauge,
+    /// 1 while the seed's lineup is not the lineup file's (`lineup_seed_differs`), as the
+    /// last reload of the files read them.
+    pub seed_differs: Gauge,
 }
 
 impl ReloadStats {
@@ -510,6 +513,11 @@ impl ReloadStats {
             "config_generation",
             vec![],
             crate::control::Value::Gauge(self.generation.clone()),
+        );
+        reg.add(
+            "lineup_seed_differs",
+            vec![],
+            crate::control::Value::Gauge(self.seed_differs.clone()),
         );
     }
 }
@@ -933,6 +941,9 @@ pub struct Reloader {
     next_id: u64,
     /// The id of the transaction being made (`None`: a dry run).
     current_id: Option<u64>,
+    /// The ETag of the seed the last reload of the files read (`None`: none yet; the start's
+    /// is said by the start's warnings).
+    seed_seen: Option<String>,
     /// The text of the transaction being made: the lineup that runs once it is accepted.
     target_text: String,
     /// The messages sent to the video hub, and what it says of them.
@@ -1001,6 +1012,7 @@ impl Reloader {
             lineup: Arc::new(Mutex::new(LineupNow::of(&text))),
             next_id: 0,
             current_id: None,
+            seed_seen: None,
             target_text: String::new(),
             text,
             plant,
@@ -1059,6 +1071,19 @@ impl Reloader {
         let mut report = self.transaction_opt(read.map(|r| r.text), label, now, false);
         report.notes.extend(notes);
         self.seed_after(taken.as_ref(), &mut report);
+        // (a seed that differs from the lineup file: the gauge always, the note only when the
+        // seed itself changed since the last reload, not as a routine line of every report)
+        if let Some(st) = taken
+            .as_ref()
+            .and_then(|r| r.lineup.as_ref())
+            .and_then(|l| l.seed_state.as_ref())
+        {
+            self.stats.seed_differs.set(u64::from(st.differs));
+            if st.differs && self.seed_seen.as_deref() != Some(st.etag.as_str()) {
+                report.notes.push(st.note.clone());
+            }
+            self.seed_seen = Some(st.etag.clone());
+        }
         self.publish(report, label, Door::Files)
     }
 

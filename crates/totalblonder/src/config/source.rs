@@ -38,8 +38,22 @@ pub struct Read {
     pub host: String,
     /// The lineup file, when the host file names one.
     pub lineup: Option<LineupFile>,
-    /// What the operator should know (a seed that differs from the lineup in use).
+    /// What the operator should know (a seed that differs from the lineup in use, which a
+    /// reload says only when the seed itself changed: [`SeedState`]).
     pub notes: Vec<String>,
+}
+
+/// The seed of a lineup file that exists, beside it (SPEC §13.5.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedState {
+    /// The seed's ETag ([`etag`] of its text): a reload says the seed differs only when this
+    /// changed since the last.
+    pub etag: String,
+    /// Its lineup is not the lineup file's: compared parsed (keys and values), so a comment
+    /// or the layout is no difference.
+    pub differs: bool,
+    /// The note that says so.
+    pub note: String,
 }
 
 /// The lineup file of a host file that names one.
@@ -54,6 +68,8 @@ pub struct LineupFile {
     /// It does not exist, and `text` is what it is made from ([`make_seeded`]) once the
     /// configuration is taken: by a start that loads it, by a reload that is accepted.
     pub seeded: bool,
+    /// It exists and the host file names a seed: the seed beside it.
+    pub seed_state: Option<SeedState>,
 }
 
 /// `[lineup]` as the host file gives it, read before the loader runs.
@@ -171,8 +187,9 @@ pub fn read_host(host: String) -> Result<Read, ConfigError> {
             notes: Vec::new(),
         });
     };
-    let mut notes = Vec::new();
+    let notes = Vec::new();
     let mut seeded = false;
+    let mut seed_state = None;
     let seed_text = match &w.seed {
         Some(s) => Some(
             std::fs::read_to_string(s)
@@ -182,16 +199,26 @@ pub fn read_host(host: String) -> Result<Read, ConfigError> {
     };
     let text = match std::fs::read_to_string(&file) {
         Ok(t) => {
-            if let (Some(s), Some(st)) = (&w.seed, &seed_text)
-                && *st != t
-            {
-                notes.push(format!(
-                    "the seed {} differs from the lineup in use ({}): the lineup file is the \
-                     API's, and the seed is used only when it does not exist; PUT the seed to \
-                     /api/lineup to take it (SPEC §13.5.4)",
-                    s.display(),
-                    file.display()
-                ));
+            if let (Some(s), Some(st)) = (&w.seed, &seed_text) {
+                // (compared parsed: a comment or the layout is no difference)
+                let differs = match (
+                    toml::from_str::<toml::Table>(st),
+                    toml::from_str::<toml::Table>(&t),
+                ) {
+                    (Ok(a), Ok(b)) => a != b,
+                    _ => *st != t,
+                };
+                seed_state = Some(SeedState {
+                    etag: etag(st),
+                    differs,
+                    note: format!(
+                        "the seed {} differs from the lineup in use ({}): the lineup file is \
+                         the API's, and the seed is used only when it does not exist; PUT the \
+                         seed to /api/lineup to take it (SPEC §13.5.4)",
+                        s.display(),
+                        file.display()
+                    ),
+                });
             }
             t
         }
@@ -210,6 +237,7 @@ pub fn read_host(host: String) -> Result<Read, ConfigError> {
             text,
             seed: w.seed,
             seeded,
+            seed_state,
         }),
         notes,
     })
@@ -395,15 +423,42 @@ mod tests {
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        // the file is the API's: a seed that differs is said, not used
+        // the file is the API's: a seed that differs is said, not used; one that differs
+        // only by a comment or its layout does not differ
+        let r = read_host(h.clone()).unwrap();
+        assert_eq!(
+            r.lineup
+                .as_ref()
+                .unwrap()
+                .seed_state
+                .as_ref()
+                .map(|s| s.differs),
+            Some(false)
+        );
+        std::fs::write(
+            &seed,
+            format!("# a comment\n{}", PROGRAM.replace(" = ", "=")),
+        )
+        .unwrap();
+        let r = read_host(h.clone()).unwrap();
+        assert_eq!(
+            r.lineup
+                .as_ref()
+                .unwrap()
+                .seed_state
+                .as_ref()
+                .map(|s| s.differs),
+            Some(false)
+        );
         std::fs::write(&seed, "").unwrap();
         let r = read_host(h.clone()).unwrap();
         assert_eq!(make_seeded(&r), Ok(None));
-        assert_eq!(r.lineup.unwrap().text, PROGRAM);
+        let l = r.lineup.unwrap();
+        assert_eq!(l.text, PROGRAM);
+        let st = l.seed_state.unwrap();
         assert!(
-            r.notes[0].contains("differs from the lineup in use"),
-            "{:?}",
-            r.notes
+            st.differs && st.note.contains("differs from the lineup in use"),
+            "{st:?}"
         );
         // no seed, no file: an empty lineup
         let h = host(&dir.path().join("none"), "");

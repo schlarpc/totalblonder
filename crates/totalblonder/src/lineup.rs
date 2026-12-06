@@ -1366,6 +1366,7 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
                 text: new_text.clone(),
                 seed: None,
                 seeded: false,
+                seed_state: None,
             }),
             notes: Vec::new(),
         })
@@ -2959,7 +2960,6 @@ mod tests {
     /// (`lineup_seed_differs`), and is said in a reload's report when the seed changed, not in
     /// every report after.
     #[test]
-    #[ignore = "finding 20 (2026-12-06): the seed is compared by bytes and said at every reload"]
     fn a_seed_that_differs_is_a_gauge_and_said_once() {
         let s = server_with(Opts {
             seed: Some(LINEUP),

@@ -357,6 +357,14 @@ fn real_main() -> anyhow::Result<()> {
     for n in &read.notes {
         plant.warnings.push(n.clone());
     }
+    if let Some(st) = read
+        .lineup
+        .as_ref()
+        .and_then(|l| l.seed_state.as_ref())
+        .filter(|s| s.differs)
+    {
+        plant.warnings.push(st.note.clone());
+    }
     if !check
         && let Some(n) = config::source::make_seeded(&read)
             .map_err(anyhow::Error::msg)

@@ -64,7 +64,13 @@ To run the server:
 TB_AVWORKER=/path/to/tb-avworker totalblonder --config my.toml
 ```
 
-`TB_AVWORKER` is needed when any program has a live input. The NixOS module sets it for you.
+`TB_AVWORKER` is needed when any program has an input, a file (`[[input.file]]`) as much as a
+stream: every input is decoded by that worker. It is the `tb-avworker` the build above made:
+`$(nix build --print-out-paths .#tb-avworker)/bin/tb-avworker`, or `./result*/bin/tb-avworker`
+after the `nix build` above (each output gets its own `result` link); without
+`TB_AVWORKER` the server looks for `tb-avworker` beside its own binary. If neither is there,
+`--check --env` fails ("decoder worker: no decoder worker: set TB_AVWORKER …") and so does
+the start. The NixOS module sets it for you.
 
 **Not on NixOS.** The same build runs on other Linux distributions with nothing to set up.
 The server finds the GPU's libraries itself:
@@ -274,6 +280,8 @@ which RF channel it goes out on (§9).
 [[carrier]]
 id = 1                                   # the modulator's input slot
 destination = "udp://239.10.0.1:5000"    # where its MPTS is sent; also rtp:// or file:/path.ts
+                                         # (a file grows by the carrier's rate: about 4.8 MB/s,
+                                         # 17 GB an hour, at 256-QAM's 38.6 Mbit/s)
 # tsid = 0x0101                          # the transport stream id (default: 0x0100 + id)
 ```
 
@@ -547,7 +555,16 @@ path = "/srv/totalblonder/standby.ts"
 ```
 
 An MPEG-TS file is played in a loop, paced by its own time stamps. This is useful as a
-standby source, and one file may be the standby input of every program.
+standby source, and one file may be the standby input of every program. Like every input it
+is decoded by the decoder worker (`TB_AVWORKER`, §2). With a lineup file (§3.1) the path must
+be inside a directory of the host file's `[lineup] file_dirs` (none by default):
+
+```toml
+# the host file
+[lineup]
+file = "/var/lib/totalblonder/lineup.toml"
+file_dirs = ["/srv/totalblonder"]
+```
 
 ### 5.1 The decoder sandbox
 
