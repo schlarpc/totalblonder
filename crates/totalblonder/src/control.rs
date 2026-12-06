@@ -2508,6 +2508,71 @@ mod tests {
         assert!(seen >= 10, "only {seen} paths found: the scan is broken");
     }
 
+    /// Finding (2026-12-06, with the web UI): a page of another site, open in the operator's
+    /// browser, can make the control API act. A browser sends a cross-site `POST` with no
+    /// preflight when it has no body or a form's type, and says where it comes from
+    /// (`Origin`, `Sec-Fetch-Site`); the API carried it out: a program forced to its slate
+    /// from `http://evil.example`. A request that a browser marks as from another origin must
+    /// be refused (403 `cross_origin`) and change nothing; one from the UI's own origin, and
+    /// one with neither header (curl, scripts), are carried out as before.
+    #[test]
+    #[ignore = "finding: a cross-site POST is carried out (fixed in the next commit)"]
+    fn a_request_from_another_site_changes_nothing() {
+        let done = Arc::new(AtomicBool::new(false));
+        let mut r = Registry::default();
+        let d = done.clone();
+        r.add_action(
+            "/api/program/{id}/source",
+            Arc::new(move |_: &Call<'_>| {
+                d.store(true, Ordering::Relaxed);
+                ("200 OK", "{}\n".to_owned())
+            }),
+        );
+        let post = |headers: &[(&str, &str)]| {
+            done.store(false, Ordering::Relaxed);
+            let mut h: Vec<(String, String)> = vec![("host".into(), "127.0.0.1:8090".into())];
+            h.extend(
+                headers
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+            );
+            let a = handle(
+                &r,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/program/news/source".into(),
+                    query: "force=slate".into(),
+                    headers: h,
+                    body: Vec::new(),
+                },
+            );
+            (a.status, done.load(Ordering::Relaxed))
+        };
+        for cross in [
+            &[("origin", "http://evil.example")][..],
+            &[
+                ("origin", "http://evil.example"),
+                ("sec-fetch-site", "cross-site"),
+            ][..],
+            &[("sec-fetch-site", "cross-site")][..],
+            &[("origin", "null")][..],
+            &[("origin", "http://127.0.0.1:9999")][..],
+        ] {
+            assert_eq!(post(cross), ("403 Forbidden", false), "{cross:?}");
+        }
+        for fine in [
+            &[][..],
+            &[
+                ("origin", "http://127.0.0.1:8090"),
+                ("sec-fetch-site", "same-origin"),
+            ][..],
+            &[("sec-fetch-site", "same-origin")][..],
+            &[("sec-fetch-site", "none")][..],
+        ] {
+            assert_eq!(post(fine), ("200 OK", true), "{fine:?}");
+        }
+    }
+
     /// `/healthz` says why the server is degraded (an experiment is set).
     #[test]
     fn degraded_health() {
