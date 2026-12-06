@@ -5596,7 +5596,15 @@ segment after an array of tables selects one element: by its id where the elemen
 (`carrier` by `id`, `program` by `id`, each `input.KIND` by `id`, `rating_system` by
 `name`), else by its place, from 1 (`audio`, `rf_module`, a rating system's `dimension`). So
 `/api/lineup/carrier/1/program/news/video` is the `video` table of the program `news` of
-carrier 1, and `/api/lineup/carrier/1/program/news/audio/2` its second track.
+carrier 1, and `/api/lineup/carrier/1/program/news/audio/2` its second track. A key path
+is sent with its slashes plain, each segment percent-decoded alone (`program/a%2Fb` is the
+program `a/b`), or as one segment with its slashes encoded (`carrier%2F1%2Fprogram%2Fnews`),
+which is how a client generated from the OpenAPI document expands `{path}` (RFC 6570 simple
+expansion); in that form every `%2F` separates, and an id with a slash is reached only with
+plain slashes. The two are told apart by whether the path has a plain slash after
+`/api/lineup/`; no key of the lineup's top level has a slash, so one segment that holds
+`%2F` is never one key. (Until 2026-12-06 the encoded form was 404: the review's seventh
+finding.) An error names a path in the first form, an id's slash encoded.
 
 | Method | On | Does |
 |---|---|---|

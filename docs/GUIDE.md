@@ -2068,7 +2068,9 @@ The full reference is the OpenAPI document, `GET /api/openapi.json`, and SPEC §
 **Addresses are key paths.** A part of the lineup is addressed by its keys, as in the file,
 `/`-separated. After a list of tables, the next segment picks one element: a carrier by its
 `id`, a program by its `id`, an input by its `id`, a rating system by its `name`, anything
-else by its place, from 1. The JSON is the file's TOML, key for key.
+else by its place, from 1. The JSON is the file's TOML, key for key. A client may also send
+the whole key path as one segment with its slashes encoded (`carrier%2F1%2Fprogram%2Fnews`),
+as clients generated from the OpenAPI document do.
 
 ```sh
 API=http://127.0.0.1:8090

@@ -422,6 +422,15 @@ fn matches(template: &str, path: &str) -> Option<Vec<String>> {
         match *seg {
             "{path}" => {
                 let rest = p.get(k..)?;
+                // (sent as one segment, its slashes encoded, as a generated client expands
+                // `{path}` (RFC 6570 simple expansion): `%2F` separates. With its slashes
+                // plain, each segment is decoded alone, so `a%2Fb` is one id)
+                let rest: Vec<&str> = match rest {
+                    [one] if one.contains("%2F") || one.contains("%2f") => {
+                        one.split("%2F").flat_map(|s| s.split("%2f")).collect()
+                    }
+                    _ => rest.to_vec(),
+                };
                 if rest.is_empty() || rest.iter().any(|s| s.is_empty()) {
                     return None;
                 }

@@ -951,7 +951,7 @@
      "schema": {
       "type": "string"
      },
-     "description": "A key path of the lineup, `/`-separated (`carrier/1/program/news/video`). After an array of tables, a segment selects one element: by `id` (carrier, program, each input kind), by `name` (rating_system), else by its place from 1 (`audio/2`, `rf_module/1`). Slashes inside it are part of the path."
+     "description": "A key path of the lineup, `/`-separated (`carrier/1/program/news/video`). After an array of tables, a segment selects one element: by `id` (carrier, program, each input kind), by `name` (rating_system), else by its place from 1 (`audio/2`, `rf_module/1`). Sent with its slashes plain (`carrier/1/program/news`), each segment is percent-decoded alone, so `a%2Fb` is one id `a/b`. Sent as one segment with its slashes encoded (`carrier%2F1%2Fprogram%2Fnews`, as a generated client expands `{path}`), every `%2F` separates; an id with a slash in it is then reached only with plain slashes."
     }
    ],
    "get": {

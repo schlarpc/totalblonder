@@ -268,11 +268,20 @@ fn refuse(status: &'static str, code: &'static str, message: impl Into<String>) 
     }
 }
 
+/// A key path as a URL names it: its segments `/`-separated, a slash inside one (an id)
+/// encoded.
+fn url_of(path: &[&str]) -> String {
+    path.iter()
+        .map(|s| s.replace('%', "%25").replace('/', "%2F"))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn not_found(path: &[&str]) -> Refusal {
     refuse(
         "404 Not Found",
         "not_found",
-        format!("/api/lineup/{}: not in the lineup", path.join("/")),
+        format!("/api/lineup/{}: not in the lineup", url_of(path)),
     )
 }
 
@@ -1658,7 +1667,6 @@ mod tests {
     /// same path; an id with a slash in it is still one segment of a path whose slashes are
     /// not encoded.
     #[test]
-    #[ignore = "finding 7 (2026-12-06): %2F in {path} is 404"]
     fn a_key_path_may_be_sent_encoded() {
         let s = server(true);
         let g = s.ask(
@@ -1678,7 +1686,7 @@ mod tests {
         // an id with a slash, in a path with plain slashes: one id
         let g = s.ask("GET", "/api/lineup/carrier/1/program/a%2Fb", &[], "");
         assert_eq!(g.code, 404);
-        assert!(g.body.contains("a/b"), "{}", g.body);
+        assert!(g.body.contains("/program/a%2Fb: "), "{}", g.body);
     }
 
     /// Finding 8: a reload, or a write, that changes nothing of the host is refused because
