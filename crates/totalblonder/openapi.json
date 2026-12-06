@@ -573,7 +573,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read; 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read: the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is. With it, a whole PUT is taken also while the lineup file was edited and not reloaded, or is missing: it replaces both the edit and the lineup that runs."
      }
     ],
     "requestBody": {
@@ -659,7 +659,7 @@
       }
      },
      "409": {
-      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk is not the lineup that runs), `no_lineup_file` (the single-file mode: read-only).",
+      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk was edited and not reloaded, or is missing: reload it, or PUT the whole lineup with If-Match the ETag of the lineup that runs, which the message gives), `no_lineup_file` (the single-file mode: read-only).",
       "content": {
        "application/json": {
         "schema": {
@@ -770,7 +770,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read; 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read: the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
      }
     ],
     "requestBody": {
@@ -856,7 +856,7 @@
       }
      },
      "409": {
-      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk is not the lineup that runs), `no_lineup_file` (the single-file mode: read-only).",
+      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk was edited and not reloaded, or is missing: reload it, or PUT the whole lineup with If-Match the ETag of the lineup that runs, which the message gives), `no_lineup_file` (the single-file mode: read-only).",
       "content": {
        "application/json": {
         "schema": {
@@ -1036,7 +1036,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read; 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read: the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
      }
     ],
     "requestBody": {
@@ -1116,7 +1116,7 @@
       }
      },
      "409": {
-      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk is not the lineup that runs), `no_lineup_file` (the single-file mode: read-only).",
+      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk was edited and not reloaded, or is missing: reload it, or PUT the whole lineup with If-Match the ETag of the lineup that runs, which the message gives), `no_lineup_file` (the single-file mode: read-only).",
       "content": {
        "application/json": {
         "schema": {
@@ -1227,7 +1227,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read; 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read: the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
      }
     ],
     "requestBody": {
@@ -1313,7 +1313,7 @@
       }
      },
      "409": {
-      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk is not the lineup that runs), `no_lineup_file` (the single-file mode: read-only).",
+      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk was edited and not reloaded, or is missing: reload it, or PUT the whole lineup with If-Match the ETag of the lineup that runs, which the message gives), `no_lineup_file` (the single-file mode: read-only).",
       "content": {
        "application/json": {
         "schema": {
@@ -1424,7 +1424,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read; 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read: the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
      }
     ],
     "requestBody": {
@@ -1504,7 +1504,7 @@
       }
      },
      "409": {
-      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk is not the lineup that runs), `no_lineup_file` (the single-file mode: read-only).",
+      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk was edited and not reloaded, or is missing: reload it, or PUT the whole lineup with If-Match the ETag of the lineup that runs, which the message gives), `no_lineup_file` (the single-file mode: read-only).",
       "content": {
        "application/json": {
         "schema": {
@@ -1615,7 +1615,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read; 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read: the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
      }
     ],
     "responses": {
@@ -1686,7 +1686,7 @@
       }
      },
      "409": {
-      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk is not the lineup that runs), `no_lineup_file` (the single-file mode: read-only).",
+      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk was edited and not reloaded, or is missing: reload it, or PUT the whole lineup with If-Match the ETag of the lineup that runs, which the message gives), `no_lineup_file` (the single-file mode: read-only).",
       "content": {
        "application/json": {
         "schema": {

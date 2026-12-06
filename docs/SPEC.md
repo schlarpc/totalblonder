@@ -5675,8 +5675,13 @@ A write is carried out by the server's main thread, one at a time, as every relo
 (§13.4). The API's thread hands it the change and waits for the answer.
 
 1. Read the lineup file on disk. If it is not the lineup the server runs (it was edited and
-   not reloaded), refuse: 409 `lineup_edited` (reload it first, or `PUT` the whole lineup).
-   An API write never carries a hand edit along unseen.
+   not reloaded, or it is missing), refuse: 409 `lineup_edited`, whose message gives both
+   ways on: reload it, or `PUT` the whole lineup with `If-Match` the ETag of the lineup that
+   runs. That one write is taken: it replaces the edit (or makes the missing file) and the
+   lineup that runs with what it sends, and the edit is gone knowingly, by a client that
+   names what it replaces. An API write never carries a hand edit along unseen. (Until
+   2026-12-06 the whole `PUT` the message offered was refused as well: the review's sixth
+   finding.)
 2. If the request has `If-Match`, it must be the lineup's ETag (below), else 412
    `precondition_failed`. Without `If-Match` the write applies to the lineup as it is.
 3. Make the new lineup: the lineup's JSON with the addressed part replaced, patched, added
@@ -5711,7 +5716,8 @@ and `?dry_run=true`, a bare `?dry_run`, `?dryrun=1` or `?DRY_RUN=1` applied the 
 review's first finding.) `/healthz` and `/guide.xml`, outside `/api`, do not look at their
 query: a monitor or a DVR may add one to defeat a cache, and they change nothing.
 
-**Concurrency.** The ETag of the lineup is a hash of the lineup file's bytes (the strong
+**Concurrency.** The ETag of the lineup is a hash of the lineup that runs, its text (the
+lineup file's bytes while nobody has edited it since the server read or wrote it; the strong
 `ETag` header of every `GET` under `/api/lineup` and of every write's answer). Two API
 writers are serialized by the main thread; one that sends `If-Match` with the ETag it read
 gets 412 when the other wrote first, and reads again. A person who edits the file and an API

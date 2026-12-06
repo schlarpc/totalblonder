@@ -2111,7 +2111,9 @@ id that is taken), 422 `id_mismatch` (the body's id is not the path's).
 `If-Match`; if someone changed the lineup in between, the answer is 412 and nothing is
 changed: read it again. If you edit the lineup file by hand, reload it before you use the
 API: until then every write is refused with 409 `lineup_edited`, so the API never carries
-your unreloaded edit along unseen.
+your unreloaded edit along unseen. To throw the edit away instead, `PUT` the whole lineup
+with `If-Match` set to the ETag of the lineup that runs (the 409's message gives it): that
+write replaces both. The ETag is always the running lineup's.
 
 **Several changes at once.** A move of a program to another carrier, or a new carrier with its
 programs and inputs, is one `PUT` of the whole lineup (JSON, or the file itself with

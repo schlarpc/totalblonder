@@ -948,9 +948,21 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
         );
     };
     let etag = source::etag(&running.text);
-    // 1. the file on disk must be the lineup that runs
-    if let Some(e) = edited(&file, &running.text) {
-        return e;
+    // 1. the file on disk must be the lineup that runs; or the request is a whole PUT that
+    // names the lineup that runs by its ETag, and replaces the edit (or the missing file)
+    // with the lineup it sends
+    let disk = match on_disk(&file) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    let names_running = req
+        .if_match
+        .as_deref()
+        .is_some_and(|m| m.split(',').any(|x| x.trim() == etag));
+    if disk.as_deref() != Some(running.text.as_str())
+        && !(req.path.is_empty() && req.method == Method::Put && names_running)
+    {
+        return edited(&file, disk.is_some(), &etag);
     }
     // 2. the precondition
     if let Some(m) = &req.if_match
@@ -990,7 +1002,7 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
     // (a lineup that is the one that runs is not written: the file keeps its bytes, the
     // ETag stays)
     let accepted = !req.dry
-        && new_text != running.text
+        && disk.as_deref() != Some(new_text.as_str())
         && matches!(
             report.result,
             Outcome::Applied | Outcome::Unchanged | Outcome::Started
@@ -1000,8 +1012,8 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
     let mut written = false;
     let mut problem = None;
     if accepted {
-        if let Some(e) = edited(&file, &running.text) {
-            problem = Some(("lineup_edited", e));
+        if on_disk(&file).ok() != Some(disk.clone()) {
+            problem = Some(("lineup_edited", edited(&file, true, &etag)));
         } else {
             match source::write_atomic(&file, &new_text) {
                 Ok(()) => written = true,
@@ -1124,28 +1136,38 @@ pub fn health(
     })
 }
 
-/// 409 `lineup_edited` when the lineup file on disk is not `running`.
-fn edited(file: &Path, running: &str) -> Option<Answer> {
+/// The lineup file on disk: its text, or `None` when it is missing. `Err`: it cannot be read
+/// (409 `lineup_edited`).
+fn on_disk(file: &Path) -> Result<Option<String>, Answer> {
     match std::fs::read_to_string(file) {
-        Ok(t) if t == running => None,
-        Ok(_) => Some(error(
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(error(
             "409 Conflict",
             "lineup_edited",
-            format!(
-                "{} was edited and is not the lineup that runs: reload it first (POST \
-                 /api/reload), or PUT the whole lineup",
-                file.display()
-            ),
-        )),
-        Err(e) => Some(error(
-            "409 Conflict",
-            "lineup_edited",
-            format!(
-                "{}: {e} (a reload makes it again from the seed)",
-                file.display()
-            ),
+            format!("{}: {e}", file.display()),
         )),
     }
+}
+
+/// 409 `lineup_edited`: the lineup file on disk is not the lineup that runs (`there`: it
+/// exists, else it is missing); `etag` is the running lineup's.
+fn edited(file: &Path, there: bool, etag: &str) -> Answer {
+    let what = if there {
+        "was edited and is not the lineup that runs: reload it (POST /api/reload) to take \
+         the edit"
+    } else {
+        "is missing: reload (POST /api/reload) to make it from the seed"
+    };
+    error(
+        "409 Conflict",
+        "lineup_edited",
+        format!(
+            "{} {what}, or PUT the whole lineup with If-Match: {etag} (the ETag of the lineup \
+             that runs) to replace it with what you send",
+            file.display()
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -2017,7 +2039,6 @@ mod tests {
     /// runs, and replaces both; without `If-Match`, or for a part, the write is 409
     /// `lineup_edited` and the message says how.
     #[test]
-    #[ignore = "finding 6 (2026-12-06): a whole PUT after a hand edit is refused"]
     fn a_whole_put_may_replace_a_hand_edit() {
         let s = server(true);
         let running = s.ask("GET", "/api/lineup", &[], "").etag.unwrap();
