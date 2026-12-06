@@ -1,0 +1,266 @@
+// The virtual tuner's page: the lineup from the server, one channel at a time decoded in a
+// worker (tb_player.wasm) and presented here. Audio is the master clock: an AudioWorklet
+// plays the PCM and counts the samples it has played, which with the PTS of the audio gives
+// the time being heard; each video frame is shown while that time is within its display
+// period (fields at field rate for interlaced frames: a bob deinterlacer driven by
+// top_field_first and repeat_first_field). With no audio the clock is the page's own,
+// started at the first frame. A jump of the timestamps (a discontinuity) re-anchors both.
+
+import { Renderer } from "./render.js";
+
+const TICKS = 90000;
+const $ = (id) => document.getElementById(id);
+
+class Player {
+  constructor(canvas, capture) {
+    this.renderer = new Renderer(canvas, capture);
+    this.ticks = 0;
+    this.worker = null;
+    this.audio = null;      // {ctx, node}
+    this.frames = [];       // decoded, in display order, waiting
+    this.reset();
+    this.stats = {};
+    this.dropped = 0;
+    this.shown = 0;
+    this.lastRate = 30000 / 1001;
+    requestAnimationFrame((t) => this.tick(t));
+  }
+
+  reset() {
+    this.frames = [];
+    this.anchor = null;     // {pts, sample}: the audio sample `sample` has PTS `pts`
+    this.queued = 0;        // audio samples sent to the worklet
+    this.played = null;     // {played, ctxTime}
+    this.videoClock = null; // {pts, wall}: without audio
+    this.lastAudioWall = 0;
+    this.nextPts = null;
+    this.current = null;
+    this.dropped = 0;
+    this.shown = 0;
+    this.reanchors = 0;
+  }
+
+  async start(url, program) {
+    this.stop();
+    this.reset();
+    if (!this.audio) {
+      const ctx = new AudioContext({ sampleRate: 48000, latencyHint: "playback" });
+      await ctx.audioWorklet.addModule("audio-worklet.js");
+      const node = new AudioWorkletNode(ctx, "tuner-output", { outputChannelCount: [2] });
+      node.connect(ctx.destination);
+      node.port.onmessage = (e) => {
+        if (e.data.type === "clock") {
+          this.played = { played: e.data.played, ctxTime: e.data.time, queued: e.data.queued, underruns: e.data.underruns };
+        }
+      };
+      this.audio = { ctx, node };
+    }
+    await this.audio.ctx.resume();
+    this.audio.node.port.postMessage({ type: "flush" });
+    this.worker = new Worker("worker.js");
+    this.worker.onmessage = (e) => this.message(e.data);
+    this.worker.postMessage({ type: "start", url, program: program || 0 });
+  }
+
+  stop() {
+    if (this.worker) {
+      this.worker.postMessage({ type: "stop" });
+      this.worker.terminate();
+      this.worker = null;
+    }
+  }
+
+  message(m) {
+    switch (m.type) {
+      case "frame":
+        this.frame(m);
+        break;
+      case "audio":
+        this.pcm(m);
+        break;
+      case "stats":
+        this.stats = m;
+        break;
+      case "error":
+        $("status").textContent = m.message;
+        break;
+      case "end":
+        $("status").textContent = "the stream ended";
+        break;
+    }
+  }
+
+  // display duration of a frame in 90 kHz ticks (H.262 6.3.10: repeat_first_field)
+  duration(f) {
+    const period = TICKS / f.rate;
+    if (!f.rff) return period;
+    if (f.progressiveSequence) return period * (f.tff ? 3 : 2);
+    return period * 1.5;
+  }
+
+  frame(f) {
+    this.lastRate = f.rate;
+    if (f.pts < 0) f.pts = this.nextPts ?? 0;
+    f.duration = this.duration(f);
+    this.nextPts = f.pts + f.duration;
+    this.frames.push(f);
+    this.worker?.postMessage({ type: "level", frames: this.frames.length });
+    // a player that cannot keep up keeps the newest
+    while (this.frames.length > 90) {
+      this.frames.shift();
+      this.dropped++;
+    }
+  }
+
+  pcm(m) {
+    const n = m.pcm.length / 2;
+    if (m.pts >= 0) {
+      if (this.anchor) {
+        const expected = this.anchor.pts + ((this.queued - this.anchor.sample) * TICKS) / m.rate;
+        const gap = m.pts - expected;
+        if (gap > 0.05 * TICKS && gap < 2 * TICKS) {
+          // audio missing: fill with silence to keep the clock
+          const fill = Math.round((gap * m.rate) / TICKS);
+          this.audio.node.port.postMessage({ type: "pcm", pcm: new Float32Array(fill * 2) });
+          this.queued += fill;
+        } else if (Math.abs(gap) >= 2 * TICKS) {
+          // a discontinuity: start the clock again from here
+          this.anchor = null;
+          this.reanchors++;
+          this.audio.node.port.postMessage({ type: "flush" });
+          this.queued = 0;
+          this.played = null;
+        }
+      }
+      if (!this.anchor) this.anchor = { pts: m.pts, sample: this.queued, rate: m.rate };
+    }
+    this.audio.node.port.postMessage({ type: "pcm", pcm: m.pcm }, [m.pcm.buffer]);
+    this.queued += n;
+    this.lastAudioWall = performance.now();
+  }
+
+  // the PTS being presented now, or null before anything can be shown
+  clock(now) {
+    const a = this.anchor, p = this.played;
+    const audioAlive = a && p && performance.now() - this.lastAudioWall < 1500;
+    if (audioAlive && p.played > a.sample) {
+      const ctx = this.audio.ctx;
+      const latency = (ctx.outputLatency || 0) + (ctx.baseLatency || 0);
+      const since = Math.max(0, ctx.currentTime - p.ctxTime);
+      const heard = p.played - a.sample + (since - latency) * a.rate;
+      this.videoClock = null;
+      return a.pts + (heard * TICKS) / a.rate;
+    }
+    if (audioAlive) return null; // audio is starting: wait for it
+    if (!this.frames.length && !this.current) return null;
+    if (!this.videoClock) {
+      const f = this.frames[0] || this.current;
+      this.videoClock = { pts: f.pts, wall: now };
+    }
+    return this.videoClock.pts + ((now - this.videoClock.wall) * TICKS) / 1000;
+  }
+
+  tick(now) {
+    requestAnimationFrame((t) => this.tick(t));
+    this.ticks++;
+    const t = this.clock(now);
+    if (t !== null) this.present(t);
+    this.showStats();
+  }
+
+  present(t) {
+    // a timestamp jump of the video against the clock: re-anchor
+    const head = this.frames[0];
+    if (head && Math.abs(head.pts - t) > 5 * TICKS && (!this.current || Math.abs(this.current.pts - t) > 5 * TICKS)) {
+      this.videoClock = { pts: head.pts, wall: performance.now() };
+      if (!this.anchor || performance.now() - this.lastAudioWall > 1500) t = head.pts;
+      else {
+        // the audio's clock rules; frames far from it are from before a jump
+        while (this.frames.length && this.frames[0].pts + this.frames[0].duration < t - 5 * TICKS) {
+          this.frames.shift();
+          this.dropped++;
+        }
+      }
+      this.reanchors++;
+    }
+    // frames whose time has passed are dropped, keeping the latest that has started
+    let pick = null;
+    while (this.frames.length && this.frames[0].pts <= t) {
+      if (pick) this.dropped++;
+      pick = this.frames.shift();
+    }
+    if (pick) {
+      this.worker?.postMessage({ type: "level", frames: this.frames.length });
+      if (this.current && pick !== this.current) this.shown++;
+      this.current = pick;
+      this.renderer.upload(pick);
+    }
+    const f = this.current;
+    if (!f) return;
+    let field = 0;
+    if (!f.progressiveFrame) {
+      // bob: the fields in their order, each for a field period; a repeated first field
+      // comes back third
+      const fieldTicks = TICKS / f.rate / 2;
+      const k = Math.max(0, Math.floor((t - f.pts) / fieldTicks));
+      const order = f.tff ? [1, 2, 1] : [2, 1, 2];
+      field = order[Math.min(k, f.rff ? 2 : 1)];
+    }
+    this.renderer.draw(field);
+  }
+
+  showStats() {
+    const s = this.stats;
+    const p = this.played || {};
+    const rate = this.anchor ? this.anchor.rate : 48000;
+    const rows = [
+      ["decode", s.decodeMsPerFrame ? `${s.decodeMsPerFrame.toFixed(2)} ms/frame` : "–"],
+      ["frames shown", this.shown],
+      ["frames dropped", this.dropped],
+      ["video buffer", `${this.frames.length} frames`],
+      ["audio buffer", p.queued !== undefined ? `${((p.queued / rate) * 1000).toFixed(0)} ms` : "–"],
+      ["audio underruns", p.underruns ?? 0],
+      ["continuity errors", s.ccErrors ?? 0],
+      ["transport errors", s.transportErrors ?? 0],
+      ["concealed macroblocks", s.concealed ?? 0],
+      ["video syntax errors", s.videoErrors ?? 0],
+      ["audio frames concealed", s.audioConcealed ?? 0],
+      ["re-anchors", this.reanchors],
+      ["received", s.bytes ? `${(s.bytes / 1e6).toFixed(1)} MB` : "–"],
+    ];
+    const f = this.current;
+    if (f) rows.unshift(["picture", `${f.width}x${f.height} ${f.progressiveSequence ? "p" : "i"} ${f.rate.toFixed(2)} Hz`]);
+    $("stats").innerHTML = rows.map(([k, v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join("");
+  }
+}
+
+async function lineup(player) {
+  const list = $("channels");
+  let channels = [];
+  try {
+    const r = await fetch("/api/channels", { cache: "no-store" });
+    channels = await r.json();
+  } catch (e) {
+    $("status").textContent = `no lineup: ${e}`;
+  }
+  list.innerHTML = "";
+  for (const c of channels) {
+    const b = document.createElement("button");
+    b.textContent = `${c.channel ?? `${c.carrier}/${c.program}`} ${c.name ?? ""}`;
+    b.onclick = () => {
+      $("status").textContent = `tuning ${b.textContent}`;
+      player.start(c.url);
+      for (const x of list.children) x.classList.toggle("on", x === b);
+    };
+    list.appendChild(b);
+  }
+}
+
+const q = new URLSearchParams(location.search);
+const player = new Player($("screen"), q.has("capture"));
+window.tunerPlayer = player;
+if (q.get("stream")) {
+  $("status").textContent = `click to play ${q.get("stream")}`;
+  document.body.addEventListener("click", () => player.start(q.get("stream"), Number(q.get("program") || 0)), { once: true });
+}
+lineup(player);

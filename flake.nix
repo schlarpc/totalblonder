@@ -47,6 +47,19 @@
         inherit pkgs;
         root = ./.;
       };
+      # The browser tuner's WebAssembly core (nix/wasm.nix), a repository of its own so that
+      # the server's package can carry the player (TB_PLAYER_DIR) without a cycle.
+      repoWasm = breakbulk.lib.mkRepository {
+        inherit pkgs;
+        root = self;
+        modules = [ ./nix/wasm.nix ];
+      };
+      # The player's files as the server serves them (crates/tb-player/web and the module).
+      player = pkgs.runCommand "totalblonder-player" { } ''
+        mkdir -p $out
+        cp ${./crates/tb-player/web}/* $out/
+        cp ${repoWasm.workspaces.default.target.wasm32-unknown-unknown.packages.tb-player}/lib/tb_player.wasm $out/
+      '';
       repo = breakbulk.lib.mkRepository {
         inherit pkgs;
         root = self;
@@ -54,7 +67,7 @@
           ./nix/rust.nix
           { checks = kernels.checks; }
         ];
-        specialArgs = { inherit kernels proofs eqam; };
+        specialArgs = { inherit kernels proofs eqam player; };
       };
       ws = repo.workspaces.default;
       gate = import ./nix/gate.nix {
@@ -87,6 +100,8 @@
       # Every sandbox-safe check: each product, each test binary's run (nextest), doctests,
       # clippy with warnings denied, rustfmt, and the kernel builds.
       checks.${system} = repo.flake.checks // gate.checks // verify.checks // tsverify.checks // {
+        # the virtual tuner's WebAssembly core builds (nix/wasm.nix)
+        inherit player;
         # docs/SPEC.md §13.4 carries the table of what a reload does with each key, as the
         # server classifies them (`reload::keys::KEYS`).
         reload-classes =
@@ -286,6 +301,8 @@
 
       packages.${system} = repo.flake.packages // {
         default = ws.packages.totalblonder;
+        # the virtual tuner's page, scripts and WebAssembly (served by [tuner], SPEC §13.6)
+        inherit player;
         # pokeword.bflt, the program of the modulator's program-table patch (nix/eqam.nix)
         pokeword = eqam.pokeword;
         kernels-device = kernels.deviceImage;

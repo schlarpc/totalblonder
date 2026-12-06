@@ -2109,6 +2109,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tb-player"
+version = "0.0.0"
+dependencies = [
+ "tb-ac3",
+ "tb-m2v-decode",
+ "tb-media",
+ "tb-tsin",
+]
+
+[[package]]
 name = "tb-pool"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Decoder bench</title>
+</head>
+<body>
+<pre id="out">bench.html?file=URL[&file=URL...]: decodes each transport stream in a worker as fast as it can (video and audio, no display) and reports frames per second.</pre>
+<script type="module">
+  const out = document.getElementById("out");
+  const files = new URLSearchParams(location.search).getAll("file");
+  window.benchResults = [];
+  for (const file of files) {
+    const r = await new Promise((resolve) => {
+      const w = new Worker("worker.js");
+      w.onmessage = (e) => {
+        if (e.data.type === "bench" || e.data.type === "error") {
+          w.terminate();
+          resolve(e.data);
+        }
+      };
+      w.postMessage({ type: "start", url: file, bench: true });
+    });
+    window.benchResults.push(r);
+    out.textContent += "\n" + JSON.stringify(r);
+  }
+  window.benchDone = true;
+</script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Virtual tuner</title>
+<style>
+  :root { color-scheme: dark; --bg: #111; --fg: #ddd; --dim: #888; --on: #3a6; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px system-ui, sans-serif; }
+  main { display: grid; grid-template-columns: 14rem 1fr 18rem; gap: 1rem; padding: 1rem; }
+  #channels { display: flex; flex-direction: column; gap: .25rem; }
+  #channels button { text-align: left; background: #222; color: var(--fg); border: 1px solid #333; padding: .4rem; cursor: pointer; }
+  #channels button.on { border-color: var(--on); }
+  #screen { width: 100%; aspect-ratio: 16 / 9; background: #000; object-fit: contain; }
+  #status { color: var(--dim); margin: .5rem 0; }
+  table { border-collapse: collapse; width: 100%; }
+  th { text-align: left; font-weight: normal; color: var(--dim); padding: .15rem .5rem .15rem 0; }
+  td { text-align: right; font-variant-numeric: tabular-nums; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <nav id="channels"></nav>
+  <section>
+    <canvas id="screen" width="720" height="480"></canvas>
+    <div id="status">Pick a channel.</div>
+  </section>
+  <aside><table id="stats"></table></aside>
+</main>
+<script type="module" src="player.js"></script>
+</body>
+</html>

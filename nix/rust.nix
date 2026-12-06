@@ -7,6 +7,7 @@
   kernels,
   proofs,
   eqam,
+  player,
   ...
 }:
 let
@@ -112,6 +113,8 @@ in
   packages.tb-decoder-client.env.TB_VA_DRIVERS = "${pkgs.mesa}/lib/dri";
   # The HLS input's HTTP client is built with the system's root certificates, and its tests
   # build it (against listeners on 127.0.0.1). The sandbox has no /etc/ssl.
+  # The virtual tuner's files ([tuner] player_dir by default; flake.nix builds them).
+  packages.totalblonder.env.TB_PLAYER_DIR = "${player}";
   packages.totalblonder.test.env.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
   # libav for tb-decode. The -sys crate's build script finds the libraries with pkg-config and
   # runs bindgen on their headers (bindgenHook: libclang and the C include paths). ffmpeg-headless
