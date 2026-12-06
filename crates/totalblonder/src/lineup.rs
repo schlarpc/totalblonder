@@ -2540,6 +2540,62 @@ mod tests {
         );
     }
 
+    /// Finding 12 of the review of 2026-12-06 (GUIDE §15.1's own example, `…/audio/1`, was
+    /// 404 when the track is inherited): `?resolved=1` on a part gives the value in force and
+    /// where it is set (the program, its carrier, `[defaults]`, or the loader's default); a
+    /// 404 of a key a program inherits says so and points to it.
+    #[test]
+    #[ignore = "finding 12 (2026-12-06): inherited values cannot be read"]
+    fn inherited_values_read_resolved() {
+        const INHERIT: &str = "[defaults]\nvideo = { max_kbps = 6000, weight = 2.0 }\n\
+             audio = [ { language = \"eng\" } ]\n\
+             [[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n\
+             video = { format = \"480i\" }\n\
+             [[carrier.program]]\nnumber = 1\nid = \"a\"\nshort_name = \"A\"\n\
+             virtual_channel = \"20.1\"\nsource_id = 1\nvideo = { weight = 3.0 }\n";
+        let s = server_with(Opts {
+            lineup: INHERIT,
+            ..OPTS
+        });
+        let p = "/api/lineup/carrier/1/program/a";
+        let g = s.ask("GET", &format!("{p}/audio/1"), &[], "");
+        assert_eq!(code_of(&g).0, 404);
+        assert!(
+            g.body.contains("inherited") && g.body.contains("?resolved=1"),
+            "{}",
+            g.body
+        );
+        let g = s.ask("GET", &format!("{p}/audio/1?resolved=1"), &[], "");
+        assert_eq!(g.code, 200, "{}", g.body);
+        assert_eq!(
+            g.json(),
+            serde_json::json!({ "value": { "language": "eng" }, "from": "defaults" })
+        );
+        let g = s.ask("GET", &format!("{p}/video/format?resolved=1"), &[], "");
+        assert_eq!(
+            g.json(),
+            serde_json::json!({ "value": "480i", "from": "carrier" })
+        );
+        let g = s.ask("GET", &format!("{p}/video?resolved=1"), &[], "");
+        assert_eq!(
+            g.json(),
+            serde_json::json!({
+                "value": { "format": "480i", "max_kbps": 6000, "weight": 3.0 },
+                "from": { "format": "carrier", "max_kbps": "defaults", "weight": "program" }
+            })
+        );
+        let g = s.ask("GET", &format!("{p}/video/preset?resolved=1"), &[], "");
+        assert_eq!(
+            g.json(),
+            serde_json::json!({ "value": null, "from": "default" })
+        );
+        let g = s.ask("GET", &format!("{p}/short_name?resolved=1"), &[], "");
+        assert_eq!(
+            g.json(),
+            serde_json::json!({ "value": "A", "from": "program" })
+        );
+    }
+
     /// Finding 1 of the review of 2026-12-06 (SPEC §13.5.3 "Dry run"): a dry run is asked
     /// for exactly one way, and a query the route does not know is refused, never ignored:
     /// `?dry_run=true`, a bare `?dry_run`, `?dry_run=yes`, `?dryrun=1` and `?DRY_RUN=1` all
