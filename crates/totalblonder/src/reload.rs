@@ -757,8 +757,16 @@ pub struct Reloader {
     /// The reload being applied replaces the supervisor at its last step: the running one
     /// is given nothing of the steps' plans, which are for the new one's settings.
     replacing: bool,
-    /// The host plans are loaded for (`None`: this one, read at each reload).
+    /// The host plans are loaded for (`None`: this one, read at each reload, but for its
+    /// cores: [`Reloader::start_cpus`]).
     pub host: Option<Host>,
+    /// The host's cores as counted when the server started (`Host::from_env`): what a reload
+    /// with no host given counts. The count a process sees changes under it (a control
+    /// group's `AllowedCPUs` set and cleared by systemd, an affinity), and what is derived
+    /// from it (`[tuning.decode] spare_cpu_cores`) is set up at start: read again at each
+    /// reload, a passing change of the count refused every reload ("spare CPU cores: the
+    /// decoder placement is set up at start"; the review of 2026-12-06).
+    start_cpus: usize,
     /// The experiment's file (`--experiment FILE`, GUIDE §13), read again at each reload.
     pub experiment: Option<std::path::PathBuf>,
     /// The parts beside the signal path, as a reload replaces them ([`beside`]; `None`: this
@@ -806,9 +814,19 @@ impl Reloader {
             status,
             stats,
             host: None,
+            start_cpus: Host::from_env().cpus,
             experiment: None,
             beside: None,
         }
+    }
+
+    /// The host a plan is loaded for: the one given, or this one as it is now with its cores
+    /// as counted at the start ([`Reloader::start_cpus`]).
+    fn host_now(&self) -> Host {
+        self.host.clone().unwrap_or_else(|| Host {
+            cpus: self.start_cpus,
+            ..Host::from_env()
+        })
     }
 
     /// The plan that runs.
@@ -962,7 +980,7 @@ impl Reloader {
         text: &str,
         ids: &mut crate::ids::IdAlloc,
     ) -> Result<Studied, String> {
-        let host = self.host.clone().unwrap_or_else(Host::from_env);
+        let host = self.host_now();
         let mut new = crate::config::load_with(text, &host).map_err(|e| e.to_string())?;
         {
             // (offline, synthetic inputs need no decoder worker)
@@ -1159,7 +1177,7 @@ impl Reloader {
             }
         };
         r.keys.clone_from(&direct.keys);
-        let host = self.host.clone().unwrap_or_else(Host::from_env);
+        let host = self.host_now();
         let load = |t: &str| crate::config::load_with(t, &host).map_err(|e| e.to_string());
         let between = match (
             toml::from_str::<toml::Table>(&self.text),

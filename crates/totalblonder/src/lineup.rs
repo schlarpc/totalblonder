@@ -1689,7 +1689,6 @@ mod tests {
     /// the server was started on all of them. (On a machine of fewer than 12 CPUs the default
     /// is 2 cores either way, and this passes without the fix.)
     #[test]
-    #[ignore = "finding 8 (2026-12-06): a CPU count that changed refuses every reload"]
     fn a_reload_does_not_read_the_host_s_cpus_again() {
         let s = server_with(Opts {
             host_env: true,

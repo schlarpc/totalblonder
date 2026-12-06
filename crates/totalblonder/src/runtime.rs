@@ -2325,7 +2325,8 @@ pub struct Reloads {
     /// Offline: reloads at stream times, each from its file (`--reload-at SECONDS FILE`).
     pub at: Vec<(Duration, PathBuf)>,
     /// The host the plan was loaded for (`None`: this one, `config::Host::from_env`, read
-    /// again at each reload, so a host that changed is a change of the plan).
+    /// again at each reload, so a host that changed is a change of the plan; its cores are
+    /// the count at the start, `reload::Reloader::start_cpus`).
     pub host: Option<crate::config::Host>,
     /// Each reload's report is added here as well (tests): the report of the call, and for
     /// a reload of several steps the report of its end.

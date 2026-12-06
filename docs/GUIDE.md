@@ -605,7 +605,8 @@ with:
   card (none with VA-API) and about 95 MiB of host memory; if the card runs short of memory,
   ready workers are given up before any input leaves the card. It changes by a reload. It
   has no effect with `inputs_per_worker` above 1.
-- `spare_cpu_cores` (a quarter of the host's cores, 2 at least): the cores kept idle. An input
+- `spare_cpu_cores` (a quarter of the host's cores as the server counted them at its start, 2
+  at least): the cores kept idle. An input
   moves to software decoding only while more cores than this are idle.
 
 **When the pool of ready workers is low.** The server makes ready workers one at a time, and

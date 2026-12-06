@@ -3820,7 +3820,13 @@ reloads at a stream time, for tests.
 
 1. Read the file. Load it (`config::load_with`: every check `--check` makes), and check the
    host as `--check --env` does, the ports this server already holds counted as its own, and
-   the state file's source ids. Any failure: *invalid*, with the located error.
+   the state file's source ids. Any failure: *invalid*, with the located error. The host is
+   read again (its GPU, `$STATE_DIRECTORY`), but for its count of cores: what is derived from
+   it (the default of `[tuning.decode] spare_cpu_cores`) is set up at start, so a reload
+   counts the cores the server started with (`Reloader::start_cpus`). (Until 2026-12-06 it
+   counted them again, and the count a process sees changes under it: on bagel a control
+   group whose `AllowedCPUs` systemd sets and clears at run time refused every reload while
+   it was narrowed, "spare CPU cores: the decoder placement is set up at start".)
 2. Diff it against the running file, key by key (`reload::changed_keys`: list elements matched
    by their `id`), each key with its class from the table below; and diff the plans
    (`reload::plan::plan`, one function from a plan diff to the actions).
