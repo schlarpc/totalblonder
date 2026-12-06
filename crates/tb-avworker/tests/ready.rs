@@ -172,11 +172,10 @@ fn a_ready_worker_whose_device_is_lost_is_discarded() {
     );
     assert!(!pids.contains(&d.worker_pid().unwrap()));
     let s = p.ready_stats();
-    assert_eq!(
-        (s.discarded_device_lost, s.handed_out, s.found_none),
-        (2, 0, 1),
-        "{s:?}"
-    );
+    // the two that were ready, and any the keeper made in their place before the decoder had
+    // looked at all it found (a loaded builder made one: 3)
+    assert!(s.discarded_device_lost >= 2, "{s:?}");
+    assert_eq!((s.handed_out, s.found_none), (0, 1), "{s:?}");
     assert!(!alive(pids[0]) && !alive(pids[1]));
 }
 
@@ -458,9 +457,16 @@ fn a_crash_loop_takes_ready_workers_no_faster_than_restarts() {
     let without = run(spawn(crashing()));
     let p = pool(crashing(), 6);
     let with = run(p.spawn("crashing").unwrap());
-    assert_eq!(with, without, "starts and exits before the circuit opened");
+    // Compared by exits, which the circuit counts and each start ends in: a worker that
+    // crashes before the decoder has seen it start is an exit without a Started event (on a
+    // loaded machine the run without the pool once counted 2 starts and 3 exits).
+    assert_eq!(with.1, without.1, "exits before the circuit opened");
+    assert!(
+        with.0 <= with.1 && without.0 <= without.1,
+        "{with:?} {without:?}"
+    );
     let s = p.ready_stats();
-    assert_eq!(s.handed_out + s.found_none, with.0 as u64, "{s:?}");
+    assert_eq!(s.handed_out + s.found_none, with.1 as u64, "{s:?}");
     assert_eq!(s.handed_out, 3, "{s:?}");
     // (each of those workers was ready before it crashed: no start failed)
     assert_eq!(p.starts_failing(), None);
