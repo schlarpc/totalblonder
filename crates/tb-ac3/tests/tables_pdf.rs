@@ -61,6 +61,37 @@ fn log_addition_table_7_14() {
 #[test]
 fn hearing_threshold_table_7_15() {
     check("hth48", &HEARING_THRESHOLD_48K);
+    check("hth44", &HEARING_THRESHOLD_44K);
+    check("hth32", &HEARING_THRESHOLD_32K);
+}
+
+#[test]
+fn default_coupling_band_structure_table_e2_12() {
+    let ours: Vec<u8> = DEFAULT_CPL_BAND_STRUCT
+        .iter()
+        .map(|&b| u8::from(b))
+        .collect();
+    check("defcplbndstrc", &ours);
+}
+
+#[test]
+fn frame_sizes_at_32_and_44_1_khz_tables_5_18_and_7_34() {
+    // The player frames 32 and 44.1 kHz streams with inspect::frame_length and checks crc1 at
+    // words_five_eighths; both must give the table's sizes for every frmsizecod.
+    let t = pdf();
+    for (fscod, words, words58) in [(2u8, "words32", "words58_32"), (1, "words44", "words58_44")] {
+        for code in 0..38u8 {
+            let head = [0x0B, 0x77, 0, 0, fscod << 6 | code, 8 << 3];
+            let len = tb_ac3::inspect::frame_length(&head).unwrap();
+            let w = (len.bytes / 2) as u32;
+            assert_eq!(f64::from(w), t[words][usize::from(code)], "{words}[{code}]");
+            assert_eq!(
+                f64::from(words_five_eighths(w)),
+                t[words58][usize::from(code)],
+                "{words58}[{code}]"
+            );
+        }
+    }
 }
 
 #[test]

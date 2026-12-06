@@ -112,6 +112,31 @@ pub const HEARING_THRESHOLD_48K: [i32; N_BANDS] = [
     0x0460, 0x0490, 0x04a0, 0x0460, 0x0440, 0x0440, 0x0520, 0x0800, 0x0840, 0x0840,
 ];
 
+/// Hearing threshold at fs = 44.1 kHz, `hth[1][band]` (A/52 Table 7.15, p.74).
+pub const HEARING_THRESHOLD_44K: [i32; N_BANDS] = [
+    0x04f0, 0x04f0, 0x0460, 0x0410, 0x03e0, 0x03d0, 0x03c0, 0x03b0, 0x03b0, 0x03a0, //
+    0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x0390, 0x0390, 0x0390, 0x0380, 0x0380, 0x0380, //
+    0x0370, 0x0370, 0x0360, 0x0360, 0x0350, 0x0350, 0x0340, 0x0340, 0x0320, 0x0310, //
+    0x0300, 0x02f0, 0x02f0, 0x02f0, 0x02f0, 0x0300, 0x0320, 0x0350, 0x0390, 0x03e0, //
+    0x0420, 0x0450, 0x04a0, 0x0490, 0x0460, 0x0440, 0x0480, 0x0630, 0x0840, 0x0840,
+];
+
+/// Hearing threshold at fs = 32 kHz, `hth[2][band]` (A/52 Table 7.15, p.74).
+pub const HEARING_THRESHOLD_32K: [i32; N_BANDS] = [
+    0x0580, 0x0580, 0x04b0, 0x0450, 0x0420, 0x03f0, 0x03e0, 0x03d0, 0x03c0, 0x03b0, //
+    0x03b0, 0x03b0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, //
+    0x0390, 0x0390, 0x0390, 0x0390, 0x0380, 0x0380, 0x0380, 0x0370, 0x0360, 0x0350, //
+    0x0340, 0x0330, 0x0320, 0x0310, 0x0300, 0x02f0, 0x02f0, 0x02f0, 0x0300, 0x0310, //
+    0x0330, 0x0350, 0x03c0, 0x0410, 0x0470, 0x04a0, 0x0460, 0x0440, 0x0450, 0x04e0,
+];
+
+/// `hth[fscod]` for fscod 0, 1, 2 (A/52 Table 7.15, p.74).
+pub const HEARING_THRESHOLD: [&[i32; N_BANDS]; 3] = [
+    &HEARING_THRESHOLD_48K,
+    &HEARING_THRESHOLD_44K,
+    &HEARING_THRESHOLD_32K,
+];
+
 /// Bit allocation pointer table, `baptab[address]` (A/52 Table 7.16, p.75).
 pub const BAP_TAB: [u8; 64] = [
     0, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, //
@@ -141,6 +166,13 @@ pub const BIT_RATES_KBPS: [u32; 19] = [
 /// (A/52 Table 5.18, p.51–52). At 48 kHz both codes of a pair give the same size.
 pub const WORDS_PER_FRAME_48K: [u32; 19] = [
     64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1152, 1280,
+];
+
+/// Default coupling banding structure of E-AC-3, `defcplbndstrc[sbnd]` for coupling sub-bands
+/// 0..18 (A/52 Table E2.12, p.180): 1 merges the sub-band into the band below it.
+pub const DEFAULT_CPL_BAND_STRUCT: [bool; 18] = [
+    false, false, false, false, false, false, false, false, true, false, true, true, false, true,
+    true, true, true, true,
 ];
 
 /// Words in the first 5/8 of the syncframe, `(framesize >> 1) + (framesize >> 3)`

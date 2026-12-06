@@ -106,10 +106,31 @@ emit("masktab", grid_table("Table 7.13 Bin Number to Band Number Table", 256))
 emit("latab", grid_table("Table 7.14 Log-Addition Table", 256))
 hth = two_group_table("Table 7.15 Hearing Threshold Table", 50, 3)
 emit("hth48", [h[0] for h in hth])
+emit("hth44", [h[1] for h in hth])
+emit("hth32", [h[2] for h in hth])
 emit("baptab", [b[0] for b in two_group_table("Table 7.16 Bit Allocation Pointer Table", 64, 1)])
 emit("window", grid_table("Table 7.33 Transform Window Sequence", 256))
 # Table 5.18, fs = 48 kHz column: words per syncframe for frmsizecod 0..37.
 emit("kbps", frame_size_table("Table 5.18 Frame Size Code Table", 0))
 emit("words48", frame_size_table("Table 5.18 Frame Size Code Table", 3))
+emit("words32", frame_size_table("Table 5.18 Frame Size Code Table", 1))
+emit("words44", frame_size_table("Table 5.18 Frame Size Code Table", 2))
 # Table 7.34, fs = 48 kHz column: words in the first 5/8 of the syncframe.
 emit("words58_48", frame_size_table("Table 7.34 5/8_frame Size Table", 3))
+emit("words58_32", frame_size_table("Table 7.34 5/8_frame Size Table", 1))
+emit("words58_44", frame_size_table("Table 7.34 5/8_frame Size Table", 2))
+
+
+def default_cpl_band_struct():
+    """Table E2.12: `sub-band value` rows; sub-band 0 has no value (it starts a band)."""
+    i = find("Table E2.12 Default Coupling Banding Structure") + 1
+    out = {0: 0}
+    while len(out) < 18:
+        toks = lines[i].split()
+        if len(toks) == 2 and all(t.isdigit() for t in toks):
+            out[int(toks[0])] = int(toks[1])
+        i += 1
+    return [out[k] for k in range(18)]
+
+
+emit("defcplbndstrc", default_cpl_band_struct())
