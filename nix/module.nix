@@ -451,13 +451,22 @@ in
         ProtectSystem = "strict";
         ProtectHome = true;
         PrivateTmp = true;
-        ProtectKernelTunables = true;
+        # A decoder worker that decodes on the card mounts a /proc of its own PID namespace
+        # (CUDA names its threads through /proc/self/task). The kernel refuses that mount in a
+        # user namespace when the /proc it can see has anything mounted over part of it
+        # ("VFS: Mount too revealing"), and these three options each mount over part of /proc
+        # (/proc/sys and the like, /proc/kmsg, /proc/sys/kernel/hostname). With them every
+        # worker ended before its Hello (nixark, 2026-12-04 to 12-06). The unit holds no
+        # capability, so it can write no sysctl, read no /proc/kmsg and set no hostname
+        # either way; the kernel log's syslog(2) stays shut by the filter below.
+        ProtectKernelTunables = !cfg.gpu;
         ProtectKernelModules = true;
-        ProtectKernelLogs = true;
+        ProtectKernelLogs = !cfg.gpu;
         ProtectControlGroups = true;
         ProtectClock = true;
-        ProtectHostname = true;
+        ProtectHostname = !cfg.gpu;
         ProtectProc = "invisible";
+        SystemCallFilter = lib.optionals cfg.gpu [ "~syslog" ];
         LockPersonality = true;
         RestrictSUIDSGID = true;
         RemoveIPC = true;

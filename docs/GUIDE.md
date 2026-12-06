@@ -575,6 +575,15 @@ namespaces. The worker also runs under Landlock, a seccomp filter that kills it 
 unexpected system call, and resource limits. Packets and frames cross through shared memory.
 If a worker crashes, it is restarted with back-off and the program falls back meanwhile.
 
+A worker that decodes on the card mounts a `/proc` of its own PID namespace (CUDA names its
+threads through `/proc/self/task`). The kernel allows that in a user namespace only when
+nothing is mounted over any part of the `/proc` the server sees. A systemd unit must therefore
+not use `ProtectKernelTunables`, `ProtectKernelLogs` or `ProtectHostname`; each of them mounts
+over part of `/proc`. With them, every worker ends before it starts ("the worker ended before
+its Hello"), and the kernel logs `VFS: Mount too revealing`. The NixOS module leaves the three
+off when the unit has the card, and shuts `syslog(2)` with a system-call filter instead. A
+container needs the same: a `/proc` with no hidden paths (podman `--security-opt unmask=ALL`).
+
 The H.264 encoder runs the same way: libx264 is only in `tb-encworker`, one process per H.264
 program, in the same sandbox. Pictures go to it and coded pictures come back through shared
 memory. If it crashes, the program shows its last picture for a moment (the pictures in the

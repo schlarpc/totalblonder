@@ -241,6 +241,12 @@
                 };
               };
             };
+            # no card: no decoder worker mounts a /proc, so the unit keeps the options that
+            # mount over parts of /proc
+            noGpu = eval {
+              gpu = false;
+              settings.tuning.gpu.kind = "ref";
+            };
             svc = c: c.systemd.services.totalblonder.serviceConfig;
             conf = c: c.environment.etc."totalblonder/config.toml".source;
             noControl = eval {
@@ -277,6 +283,9 @@
             ${check (lib.elem "/dev/kfd rw" (svc fromFile).DeviceAllow) "configFile: AMD nodes"}
             ${check (lib.elem 1936 fromFile.networking.firewall.allowedTCPPorts) "configFile: RTMP port"}
             ${check ((svc plain).TasksMax == 16384) "TasksMax: the bound of the largest plant"}
+            ${check (!(svc plain).ProtectKernelTunables && !(svc plain).ProtectKernelLogs && !(svc plain).ProtectHostname) "a card: nothing mounted over /proc, a decoder worker mounts its own"}
+            ${check (lib.elem "~syslog" (svc plain).SystemCallFilter) "a card: the syslog system call still shut"}
+            ${check ((svc noGpu).ProtectKernelTunables && (svc noGpu).ProtectKernelLogs && (svc noGpu).ProtectHostname) "no card: the /proc options kept"}
             grep -q 'tcp_ports = \[1935\]' ${conf open}
             grep -q 'file = "/var/lib/totalblonder/lineup.toml"' ${conf seeded}
             grep -q 'seed = "/nix/store/' ${conf seeded}
