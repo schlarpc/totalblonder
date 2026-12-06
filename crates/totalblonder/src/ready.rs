@@ -512,4 +512,107 @@ mod tests {
         assert_eq!(r.kept(), 0);
         assert_eq!(r.card_bytes(), 0);
     }
+
+    /// A decoder worker program that ends at once, before its `Hello`: as `tb-avworker` did
+    /// on nixark for two days when the unit's hardening kept its sandbox from mounting its
+    /// /proc (264df6e7).
+    fn ends_at_once(dir: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("ends-at-once");
+        std::fs::write(&p, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn pool_of(worker: &std::path::Path) -> Arc<DecoderPool> {
+        let c = tb_decoder_client::PoolConfig::best_effort(worker);
+        Arc::new(DecoderPool::new(c).unwrap())
+    }
+
+    /// The body of `GET /healthz` at `addr`.
+    fn healthz(addr: std::net::SocketAddr) -> String {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        write!(s, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        out.split_once("\r\n\r\n").unwrap().1.to_owned()
+    }
+
+    /// The control API of `ready`'s series and health, served on a free port.
+    fn api(ready: &Arc<ReadyWorkers>) -> (crate::control::Api, std::net::SocketAddr) {
+        let mut reg = Registry::default();
+        ready.register(&mut reg);
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let api = crate::control::Api::start(Arc::new(reg), Some(free));
+        let addr = api.addr().unwrap();
+        (api, addr)
+    }
+
+    /// Waits up to 20 s for `/healthz` at `addr` to satisfy `ok`, and returns it.
+    fn health_until(addr: std::net::SocketAddr, what: &str, ok: impl Fn(&str) -> bool) -> String {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let h = healthz(addr);
+            if ok(&h) {
+                return h;
+            }
+            assert!(Instant::now() < end, "{what}: /healthz says {h:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// `/healthz` is degraded while no decoder worker can be started ahead of its input
+    /// (SPEC §13.4, "Decoder workers made ahead"; GUIDE §10): on nixark every worker ended
+    /// before its `Hello` for two days and `/healthz` answered `ok` throughout. A pool that is
+    /// asked for no worker is not degraded.
+    #[test]
+    #[ignore = "finding: /healthz answers ok while every decoder worker start fails (SPEC §13.4)"]
+    fn healthz_is_degraded_while_no_worker_can_be_made_ahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = ReadyWorkers::new(1);
+        let (_api, addr) = api(&ready);
+        assert_eq!(healthz(addr), "ok\n");
+        ready.attach(&pool_of(&ends_at_once(dir.path())));
+        let h = health_until(addr, "never degraded", |h| h != "ok\n");
+        assert!(
+            h.starts_with("degraded: decoder workers: none could be started since ")
+                && h.contains("see the log"),
+            "{h}"
+        );
+        // a pool that wants no worker made ahead and has started none is not degraded
+        ready.set_configured(0);
+        ready.attach(&pool_of(&ends_at_once(dir.path())));
+        assert_eq!(healthz(addr), "ok\n");
+    }
+
+    /// The same for a worker started on demand, by a decoder that found none ready
+    /// (`ready_workers = 0`): its worker ends before it is ready, again and again.
+    #[test]
+    #[ignore = "finding: /healthz answers ok while every decoder worker start fails (SPEC §13.4)"]
+    fn healthz_is_degraded_while_no_worker_can_be_started_on_demand() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = ReadyWorkers::new(0);
+        let (_api, addr) = api(&ready);
+        let pool = pool_of(&ends_at_once(dir.path()));
+        ready.attach(&pool);
+        assert_eq!(healthz(addr), "ok\n");
+        let mut d = pool.spawn("in").unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        let h = loop {
+            assert!(!d.wait_ready(Duration::from_millis(50)), "a worker that ends was ready");
+            let h = healthz(addr);
+            if h != "ok\n" || Instant::now() >= end {
+                break h;
+            }
+        };
+        assert!(
+            h.starts_with("degraded: decoder workers: none could be started since "),
+            "{h}"
+        );
+    }
 }
