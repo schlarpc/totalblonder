@@ -721,6 +721,10 @@ mod tests {
     }
 
     fn bench(max_viewers: u16, player_dir: Option<PathBuf>) -> Bench {
+        bench_with_ring(max_viewers, player_dir, 256)
+    }
+
+    fn bench_with_ring(max_viewers: u16, player_dir: Option<PathBuf>, ring_packets: u32) -> Bench {
         let taps = Taps::default();
         let mut port = taps.port(CarrierId::new(1));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -741,7 +745,7 @@ mod tests {
         let plan = TunerPlan {
             bind: "127.0.0.1:0".parse().unwrap(),
             max_viewers,
-            ring_packets: 256,
+            ring_packets,
             player_dir,
         };
         let list: ChannelsFn = Arc::new(|| {
@@ -923,7 +927,11 @@ mod tests {
     /// other viewer goes on.
     #[test]
     fn a_slow_viewer_does_not_slow_the_others() {
-        let b = bench(2, None);
+        // The production ring (8192 packets, about half a second): with the bench's 256 the
+        // reading viewer, too, dropped packets when the test thread was descheduled for a few
+        // milliseconds on a loaded builder (nix flake check: 20 dropped). The stuck viewer fills
+        // any ring, since the bench feeds faster than real time.
+        let b = bench_with_ring(2, None, 8192);
         let (_, _, stuck) = get(b.addr, "/stream/1/1");
         // (a small receive window, so the socket's buffers hold little)
         rustix::net::sockopt::set_socket_recv_buffer_size(&stuck, 4096).unwrap();
