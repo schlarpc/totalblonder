@@ -966,20 +966,46 @@ fn audio_tracks(
     Ok(v)
 }
 
+/// Every program's source control, by service id: its force gauge and whether it has an
+/// input. The programs of the start, then each a reload adds (`Factory::make`); a program a
+/// reload takes off leaves it (its session's `on_gone`).
+#[derive(Clone, Default)]
+struct Sources(
+    Arc<std::sync::Mutex<std::collections::BTreeMap<String, (crate::metrics::Gauge, bool)>>>,
+);
+
+impl Sources {
+    fn put(&self, service: &str, force: crate::metrics::Gauge, has_input: bool) {
+        locked(&self.0).insert(service.to_owned(), (force, has_input));
+    }
+
+    fn forget(&self, service: &str) {
+        locked(&self.0).remove(service);
+    }
+
+    fn get(&self, service: &str) -> Option<(crate::metrics::Gauge, bool)> {
+        locked(&self.0).get(service).cloned()
+    }
+
+    fn all(&self) -> Vec<(String, crate::source::Force)> {
+        locked(&self.0)
+            .iter()
+            .map(|(s, (g, _))| (s.clone(), crate::source::Force::of(g.get())))
+            .collect()
+    }
+}
+
 /// `POST /api/program/<id>/source?force=standby|slate|auto` for every program (SPEC §9.5,
-/// §13.1): the operator forces a program down its fallback chain, the control to reach for
-/// when a channel's input is bad, and back to `auto`. The force is the program's
-/// (`SourceStats::force`), so a reload keeps it; a restart starts every program on `auto`
-/// (the force answers an incident; the file is what a restart runs). Shown in the metric
-/// `program_source_forced{service}` (0 none, 2 standby, 3 slate), in `/api/state` (member
-/// `forced`) and in `/healthz` (degraded while any program is forced: what airs is not what
-/// the file and the inputs say).
-fn register_source_control(plant: &Plant, live: &LiveMap, reg: &mut Registry) {
-    let mut all: Vec<(String, crate::metrics::Gauge)> = Vec::new();
-    // (each program of the start: its gauge and whether it has an input; a program a reload
-    // adds has no source control yet, SPEC §13.5.7)
-    let mut by_service: std::collections::HashMap<String, (crate::metrics::Gauge, bool)> =
-        std::collections::HashMap::new();
+/// §13.1), those a reload adds as well: the operator forces a program down its fallback
+/// chain, the control to reach for when a channel's input is bad, and back to `auto`. The
+/// force is the program's (`SourceStats::force`), so a reload keeps it; a restart starts
+/// every program on `auto` (the force answers an incident; the file is what a restart runs).
+/// Shown in the metric `program_source_forced{service}` (0 none, 2 standby, 3 slate), in
+/// `/api/state` (member `forced`) and in `/healthz` (degraded while any program is forced:
+/// what airs is not what the file and the inputs say). Answered in JSON: `{service, force,
+/// note}`, or `{error: {code, message}}`.
+fn register_source_control(plant: &Plant, live: &LiveMap, reg: &mut Registry) -> Sources {
+    let sources = Sources::default();
     for p in plant.carriers.iter().flat_map(|c| &c.programs) {
         let g = live
             .get(&p.id)
@@ -990,20 +1016,27 @@ fn register_source_control(plant: &Plant, live: &LiveMap, reg: &mut Registry) {
             vec![("service", p.service.clone())],
             Value::Gauge(g.clone()),
         );
-        by_service.insert(p.service.clone(), (g.clone(), live.contains_key(&p.id)));
-        all.push((p.service.clone(), g));
+        sources.put(&p.service, g, live.contains_key(&p.id));
     }
+    let src = sources.clone();
     reg.add_action(
         "/api/program/{id}/source",
         Arc::new(move |call: &crate::control::Call<'_>| {
-            let service = call.id.unwrap_or("");
-            let Some((gauge, has_input)) = by_service.get(service) else {
-                return (
-                    "404 Not Found",
+            let err = |status, code: &str, message: String| {
+                (
+                    status,
                     format!(
-                        "no program {service:?} of the start (a program a reload adds has no \
-                         source control yet)\n"
+                        "{}\n",
+                        serde_json::json!({ "error": { "code": code, "message": message } })
                     ),
+                )
+            };
+            let service = call.id.unwrap_or("");
+            let Some((gauge, has_input)) = src.get(service) else {
+                return err(
+                    "404 Not Found",
+                    "not_found",
+                    format!("no program {service:?} runs (its service id is the program's id)"),
                 );
             };
             let want = call
@@ -1012,9 +1045,10 @@ fn register_source_control(plant: &Plant, live: &LiveMap, reg: &mut Registry) {
                 .find_map(|kv| kv.strip_prefix("force="))
                 .and_then(crate::source::Force::parse);
             let Some(f) = want else {
-                return (
+                return err(
                     "400 Bad Request",
-                    "give force=standby, force=slate or force=auto\n".to_owned(),
+                    "bad_query",
+                    "give force=standby, force=slate or force=auto".to_owned(),
                 );
             };
             let before = crate::source::Force::of(gauge.get());
@@ -1027,7 +1061,7 @@ fn register_source_control(plant: &Plant, live: &LiveMap, reg: &mut Registry) {
             );
             ev.level(tracing::Level::WARN);
             ev.emit();
-            let note = if *has_input {
+            let note = if has_input {
                 "the program moves at its next GOP once its sources above are given up \
                  (about a second); back to auto, its live input returns once it has \
                  delivered for 3 s"
@@ -1036,40 +1070,41 @@ fn register_source_control(plant: &Plant, live: &LiveMap, reg: &mut Registry) {
             };
             (
                 "200 OK",
-                format!("{service}: source {}; {note}\n", f.name()),
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "service": service,
+                        "force": f.name(),
+                        "was": before.name(),
+                        "note": note,
+                    })
+                ),
             )
         }),
     );
-    let forced = Arc::new(all);
-    let f2 = forced.clone();
+    let s2 = sources.clone();
     reg.add_health(Arc::new(move || {
-        let on: Vec<String> = f2
-            .iter()
-            .filter_map(|(s, g)| match crate::source::Force::of(g.get()) {
-                crate::source::Force::Auto => None,
-                f => Some(format!("{s} {}", f.name())),
-            })
+        let on: Vec<String> = s2
+            .all()
+            .into_iter()
+            .filter(|(_, f)| *f != crate::source::Force::Auto)
+            .map(|(s, f)| format!("{s} {}", f.name()))
             .collect();
         (!on.is_empty()).then(|| format!("source forced by the operator: {}", on.join(", ")))
     }));
+    let s3 = sources.clone();
     reg.add_doc(
         "forced",
         Arc::new(move || {
             serde_json::Value::Object(
-                forced
-                    .iter()
-                    .map(|(s, g)| {
-                        (
-                            s.clone(),
-                            serde_json::Value::String(
-                                crate::source::Force::of(g.get()).name().to_owned(),
-                            ),
-                        )
-                    })
+                s3.all()
+                    .into_iter()
+                    .map(|(s, f)| (s, serde_json::Value::String(f.name().to_owned())))
                     .collect(),
             )
         }),
     );
+    sources
 }
 
 /// Each program's audio wiring from its inputs (before the tracks take their queues).
@@ -1097,11 +1132,13 @@ fn factory(
     (p0, delay): (u64, u64),
     series: Option<crate::control::SeriesGroup>,
     book: crate::pass::PassBook,
+    sources: Option<Sources>,
 ) -> Factory {
     Factory {
         p0,
         delay,
         book,
+        sources,
         carriers: plant
             .carriers
             .iter()
@@ -1346,6 +1383,8 @@ struct Factory {
     statmux: bool,
     /// Every opted-in program's passthrough link and series.
     book: crate::pass::PassBook,
+    /// Every program's source control (`None`: offline, none is served).
+    sources: Option<Sources>,
 }
 
 impl crate::reload::ProgramFactory for Factory {
@@ -1437,13 +1476,24 @@ impl crate::reload::ProgramFactory for Factory {
             (origin, self.delay),
         );
         series.extend(session_series(&session));
+        // (its source control, as a program of the start has: SPEC §9.5)
+        let force = entry.stats.force.clone();
+        series.push(crate::control::Series {
+            name: "program_source_forced",
+            labels: vec![("service", p.service.clone())],
+            value: Value::Gauge(force.clone()),
+        });
         let values: Vec<Value> = series.iter().map(|s| s.value.clone()).collect();
         let (g, book, id) = (self.series.clone(), self.book.clone(), p.id);
+        let (gone_src, service) = (self.sources.clone(), p.service.clone());
         session.on_gone = Some(Box::new(move || {
             if let Some(g) = g {
                 g.retire_values(&values);
             }
             book.forget(id);
+            if let Some(s) = gone_src {
+                s.forget(&service);
+            }
         }));
         let mux = carrier::program_config(p, self.pcr_ms, self.statmux);
         let tracks = p
@@ -1481,6 +1531,8 @@ impl crate::reload::ProgramFactory for Factory {
         let group = self.series.clone();
         let book = self.book.clone();
         let id = p.id;
+        let (sources, service) = (self.sources.clone(), p.service.clone());
+        let has_input = p.live.is_some() || p.standby.is_some();
         // (a program on a carrier in its start preamble starts so that its first access
         // unit may go at the preamble's end, DTS − D, SPEC §5.6: none is dropped as late)
         let first = (streams_from + p.buffer_delay() + HZ / 10).saturating_sub(self.delay);
@@ -1496,6 +1548,9 @@ impl crate::reload::ProgramFactory for Factory {
                 }
                 if pass.is_some() {
                     book.put(id, pass);
+                }
+                if let Some(s) = sources {
+                    s.put(&service, force, has_input);
                 }
             }),
         })
@@ -2713,6 +2768,7 @@ pub fn run_with(
                         (p0, delay),
                         None,
                         book.clone(),
+                        None,
                     ))),
                     services: None,
                     device: None,
@@ -2974,7 +3030,7 @@ pub fn run_with(
                 (&link, ahead),
             )?;
             let inputs = Arc::new(std::sync::Mutex::new(inputs));
-            register_source_control(&plant, &live, &mut reg);
+            let sources = register_source_control(&plant, &live, &mut reg);
             let mut sessions = hub_sessions(&plant, &built, &mut live, p0, delay);
             // (each program's series go with it when a reload takes it off, SPEC §13.4)
             let handle = reg.handle();
@@ -2988,9 +3044,11 @@ pub fn run_with(
                     reg.add(x.name, x.labels, x.value);
                 }
                 let (g, book, id) = (handle.clone(), book.clone(), s.plan.id);
+                let (src, service) = (sources.clone(), s.plan.service.clone());
                 s.on_gone = Some(Box::new(move || {
                     g.retire_values(&values);
                     book.forget(id);
+                    src.forget(&service);
                 }));
             }
             let mut hub_stats = video::HubStats::default();
@@ -3149,6 +3207,7 @@ pub fn run_with(
                         (p0, delay),
                         Some(handle.clone()),
                         book.clone(),
+                        Some(sources.clone()),
                     ))),
                     services: Some(services.clone()),
                     device: Some(supervision.clone()),

@@ -1571,3 +1571,64 @@ fn a_reload_s_input_takes_a_worker_made_ahead() {
     assert_eq!(series(a, "decoder_ready_workers_wanted"), Some(1));
     server.stop_and_check(&[]);
 }
+
+/// SPEC §9.5, finding 19 of the review of 2026-12-06: a program a reload adds has its source
+/// control from that reload on, answered in JSON as every program's is, and one a reload
+/// takes off has none (it was 404 for every program a reload added). The carriers are clean
+/// throughout.
+#[test]
+#[ignore = "a real-time server: run by hand, see the module documentation"]
+fn a_program_a_reload_adds_has_its_source_control() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let control = free_port();
+    let base = plant(
+        dir.path(),
+        &gpu,
+        &format!("[control]\nbind = \"{control}\"\n"),
+    );
+    let server = Server::start(dir.path(), &gpu, &base, control);
+    let (code, body) = http(control, "POST", "/api/program/a/source?force=auto").unwrap();
+    assert_eq!(code, 200, "{body}");
+    let j: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (j["service"].as_str(), j["force"].as_str()),
+        (Some("a"), Some("auto"))
+    );
+    let (code, _) = http(control, "POST", "/api/program/c/source?force=slate").unwrap();
+    assert_eq!(code, 404);
+    // a program added to carrier 1
+    let more = base.replace(
+        "[[carrier]]\nid = 2",
+        "[[carrier.program]]\nnumber = 2\nid = \"c\"\nshort_name = \"C\"\n\
+         virtual_channel = \"20.3\"\nsource_id = 3\n\
+         video = { format = \"480i\", max_kbps = 4000 }\naudio = [ { rate_kbps = 192 } ]\n\
+         [[carrier]]\nid = 2",
+    );
+    let r = server.reload(&more);
+    assert!(r.ok, "{}", r.text);
+    let (code, body) = http(control, "POST", "/api/program/c/source?force=slate").unwrap();
+    assert_eq!(code, 200, "{body}");
+    let j: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(j["force"], "slate", "{body}");
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            http(control, "GET", "/healthz").is_ok_and(|(_, b)| b.contains("c slate"))
+        }),
+        "the force is said by /healthz"
+    );
+    let (code, _) = http(control, "POST", "/api/program/c/source?force=auto").unwrap();
+    assert_eq!(code, 200);
+    // and taken off again: no source control
+    let r = server.reload(&base);
+    assert!(r.ok, "{}", r.text);
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            http(control, "POST", "/api/program/c/source?force=auto").is_ok_and(|(c, _)| c == 404)
+        }),
+        "a program taken off keeps a source control"
+    );
+    // (a program added or taken off steps the EITs of the programs that stay with no change:
+    // the known fault of tests/reload.rs a_program_added_steps_no_version_of_an_unchanged_table)
+    server.stop_and_check(&["S4 SECT-VERSION-NOOP"]);
+}

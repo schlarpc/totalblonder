@@ -1642,9 +1642,12 @@ fn program(
     if !seen.source_ids.insert(source_id) {
         return Err(sloc.err("this source_id is used twice"));
     }
-    let short_name = ShortName::new(p.short_name.get_ref()).map_err(|e| {
-        ploc.of("short_name", &p.short_name)
-            .err(format!("{e} (at most 7 characters)"))
+    let short_name = ShortName::new(p.short_name.get_ref()).map_err(|_| {
+        ploc.of("short_name", &p.short_name).err(format!(
+            "{:?}: 1 to 7 characters, no NUL (a character outside the Basic Multilingual \
+             Plane, such as an emoji, counts as two)",
+            p.short_name.get_ref()
+        ))
     })?;
     // inputs
     let live = p

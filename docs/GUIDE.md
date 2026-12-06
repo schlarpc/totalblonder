@@ -1863,7 +1863,8 @@ picture and sound together, and stays there whatever the input does. `force=auto
 decision back to the fallback chain: the live input returns once it has run cleanly for
 3 seconds. `/healthz` says `degraded` while any program is forced, `/api/state` lists each
 program's force (member `forced`), and the metric `program_source_forced` is 2 (standby) or
-3 (slate). A reload keeps the force; a restart does not (every program starts on `auto`):
+3 (slate). A program a reload added has it too. The answer is JSON (`{"service", "force", "was",
+"note"}`). A reload keeps the force; a restart does not (every program starts on `auto`):
 to keep a channel off its input for good, change its `live_input` in the file.
 
 **When a channel is bad, look here:**

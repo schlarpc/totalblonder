@@ -67,6 +67,9 @@ pub struct Request {
     pub body: Vec<u8>,
     /// The body is TOML (`Content-Type: application/toml`), for a whole lineup.
     pub toml: bool,
+    /// The body's type was not given (or is curl's default for `-d`): read as JSON, and an
+    /// error says so when it reads as something else.
+    pub guessed: bool,
     /// `If-Match`, if given.
     pub if_match: Option<String>,
     /// `?dry_run=1`: planned, nothing applied or written.
@@ -84,6 +87,8 @@ pub struct Answer {
     pub body: String,
     /// The lineup's ETag (`None`: not said).
     pub etag: Option<String>,
+    /// Where what a `POST` made is (`201 Created`).
+    pub location: Option<String>,
 }
 
 /// An error of the request itself: `{"error": {"code", "message"}}`.
@@ -96,6 +101,7 @@ fn error(status: &'static str, code: &str, message: impl Into<String>) -> Answer
             serde_json::json!({ "error": { "code": code, "message": message.into() } })
         ),
         etag: None,
+        location: None,
     }
 }
 
@@ -805,6 +811,52 @@ fn apply_element(
     Ok(())
 }
 
+/// Where `at` (a byte offset) is in a request's body, in words.
+fn body_place(text: &str, at: usize) -> String {
+    let before = &text[..at.min(text.len())];
+    let line = before.matches('\n').count() + 1;
+    let col = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
+    format!("line {line}, column {col} of the request body")
+}
+
+/// The request's body as JSON; else 400 `bad_body`, placed in the body, with a hint when it
+/// reads as something a person meant: TOML sent with no type, a word not quoted.
+fn body_json(req: &Request) -> Result<Json, Refusal> {
+    serde_json::from_slice(&req.body).map_err(|e| {
+        let text = String::from_utf8_lossy(&req.body);
+        let mut m = format!(
+            "not JSON (line {}, column {} of the request body): {}",
+            e.line(),
+            e.column(),
+            // (serde's own words, without its place, which is said above)
+            e.to_string()
+                .rsplit_once(" at line ")
+                .map_or(e.to_string(), |(m, _)| m.to_owned())
+        );
+        let t = text.trim();
+        if req.guessed
+            && t.parse::<DocumentMut>()
+                .is_ok_and(|d| !d.as_table().is_empty())
+        {
+            m.push_str(
+                ". It reads as TOML: a whole lineup in TOML is sent with -H 'Content-Type: \
+                 application/toml' to PUT /api/lineup; a part is JSON",
+            );
+        } else if !t.is_empty()
+            && !t.starts_with(['{', '[', '"'])
+            && t.parse::<f64>().is_err()
+            && !["true", "false", "null"].contains(&t)
+        {
+            m.push_str(&format!(
+                ". A JSON string is quoted: send \"{}\" (curl -d '\"{}\"')",
+                t.replace('"', "\\\""),
+                t.replace('\'', "'\\''")
+            ));
+        }
+        refuse("400 Bad Request", "bad_body", m)
+    })
+}
+
 /// A `null` left in a lineup (a PUT's body): not a TOML value.
 fn no_nulls(j: &Json) -> Result<(), Refusal> {
     match j {
@@ -822,13 +874,19 @@ fn no_nulls(j: &Json) -> Result<(), Refusal> {
 /// change ([`sync_table`]), so that what the request does not change keeps its text. A
 /// change that gives the lineup that runs gives `text` itself.
 fn changed(text: &str, req: &Request) -> Result<String, Refusal> {
-    let body = || -> Result<Json, Refusal> {
-        serde_json::from_slice(&req.body)
-            .map_err(|e| refuse("400 Bad Request", "bad_body", format!("not JSON: {e}")))
-    };
+    let body = || body_json(req);
     let path: Vec<&str> = req.path.iter().map(String::as_str).collect();
     if path.is_empty() && req.method == Method::Put && req.toml {
-        return String::from_utf8(req.body.clone()).map_err(|_| bad("not UTF-8".into()));
+        let t = String::from_utf8(req.body.clone()).map_err(|_| bad("not UTF-8".into()))?;
+        // (a body that is not TOML is the request's fault: 400, placed in the body)
+        if let Err(e) = t.parse::<DocumentMut>() {
+            return Err(bad(format!(
+                "not TOML ({}): {}",
+                body_place(&t, e.span().map_or(0, |s| s.start)),
+                e.message()
+            )));
+        }
+        return Ok(t);
     }
     let mut doc = parse(text)?;
     let now = json_of_table(doc.as_table());
@@ -909,6 +967,7 @@ pub fn read(now: &LineupNow, path: &[String], toml: bool) -> Answer {
             content_type: "application/toml",
             body: now.text.clone(),
             etag,
+            location: None,
         };
     }
     let doc = match json_of(&now.text) {
@@ -922,6 +981,7 @@ pub fn read(now: &LineupNow, path: &[String], toml: bool) -> Answer {
             content_type: "application/json",
             body: format!("{j}\n"),
             etag,
+            location: None,
         },
         Err(r) => error(r.status, r.code, r.message),
     }
@@ -1069,12 +1129,37 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
     {
         doc["error"] = j["error"].clone();
     }
+    // (a POST that made an element: 201, and where it is)
+    let mut location = None;
+    if req.method == Method::Post && written && status == "200 OK" {
+        status = "201 Created";
+        location = created(req, &new_text);
+    }
     Answer {
         status,
         content_type: "application/json",
         body: format!("{doc}\n"),
         etag: Some(source::etag(after)),
+        location,
     }
+}
+
+/// Where the element a `POST` appended is, in the lineup `text`: its id, else its place.
+fn created(req: &Request, text: &str) -> Option<String> {
+    let path: Vec<&str> = req.path.iter().map(String::as_str).collect();
+    let key = path.last()?;
+    let seg = match id_key(key) {
+        Some(k) => serde_json::from_slice::<Json>(&req.body)
+            .ok()?
+            .get(k)
+            .and_then(id_json)?,
+        None => get(&json_of(text).ok()?, &path)
+            .ok()?
+            .as_array()?
+            .len()
+            .to_string(),
+    };
+    Some(format!("/api/lineup/{}/{}", url_of(&path), url_of(&[&seg])))
 }
 
 /// Why `/healthz` is degraded by the configuration, asked each time: the files on disk are
@@ -1842,6 +1927,7 @@ mod tests {
                     path: Vec::new(),
                     body: j.to_string().into_bytes(),
                     toml: false,
+                    guessed: false,
                     if_match: None,
                     dry: false,
                 },
@@ -2072,7 +2158,6 @@ mod tests {
     /// not quoted, the message says how to send it; a TOML whole lineup that does not parse
     /// is 400, not a reload's 422; the loader's messages name no Rust type.
     #[test]
-    #[ignore = "finding 19 (2026-12-06): 415 bad_body, POST 200 without Location, bare hints"]
     fn the_api_answers_alike() {
         let s = server(true);
         let g = s.ask(
@@ -2092,7 +2177,8 @@ mod tests {
         let g = s.json("POST", "/api/lineup/input/rtmp", &i, &[]);
         assert!(g.code == 201 || g.code == 422, "{}", g.body);
         let p = serde_json::json!({ "number": 2, "id": "b", "short_name": "B",
-            "virtual_channel": "20.2", "source_id": 2 });
+            "virtual_channel": "20.2", "source_id": 2,
+            "video": { "format": "480i", "max_kbps": 4000 } });
         let g = s.json("POST", "/api/lineup/carrier/1/program", &p, &[]);
         if g.code == 201 {
             assert_eq!(

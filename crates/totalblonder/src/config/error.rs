@@ -237,8 +237,41 @@ pub(crate) fn parse_error(lines: &Lines, e: &toml::de::Error) -> ConfigError {
         set_in: None,
         at: place.as_ref().map(|p| narrow(p.0)),
         file: place.and_then(|p| p.1).map(String::into_boxed_str),
-        message: e.message().to_owned(),
+        message: plain(e.message()),
     }
+}
+
+/// A message of the deserializer in the file's words: what a value must be, never a Rust
+/// type (`expected u16` is "a whole number 0..=65535").
+pub(crate) fn plain(m: &str) -> String {
+    const WORDS: [(&str, &str); 14] = [
+        ("expected u8", "expected a whole number 0..=255"),
+        ("expected u16", "expected a whole number 0..=65535"),
+        ("expected u32", "expected a whole number 0..=4294967295"),
+        ("expected u64", "expected a whole number 0 or more"),
+        ("expected usize", "expected a whole number 0 or more"),
+        ("expected i8", "expected a whole number -128..=127"),
+        ("expected i16", "expected a whole number -32768..=32767"),
+        ("expected i32", "expected a whole number"),
+        ("expected i64", "expected a whole number"),
+        ("expected f32", "expected a number"),
+        ("expected f64", "expected a number"),
+        ("expected a sequence", "expected a list"),
+        ("expected a map", "expected a table"),
+        ("expected a boolean", "expected true or false"),
+    ];
+    let mut out = m.to_owned();
+    for (rust, words) in WORDS {
+        out = out.replace(rust, words);
+    }
+    // (`expected struct ProgramKeys`: a table)
+    if let Some(i) = out.find("expected struct ") {
+        let end = out[i..]
+            .find(|c: char| !c.is_alphanumeric() && c != ' ' && c != '_')
+            .map_or(out.len(), |e| i + e);
+        out.replace_range(i..end, "expected a table");
+    }
+    out
 }
 
 #[cfg(test)]

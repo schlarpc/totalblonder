@@ -335,6 +335,9 @@ pub const ROUTES: &[Route] = &[
     route_q("DELETE", "/api/lineup/{path}", WRITE),
 ];
 
+/// The `POST` actions that answer in JSON (the others answer text).
+const JSON_ACTIONS: &[&str] = &["/api/program/{id}/source"];
+
 /// Routes outside `/api` whose query is not looked at: a monitor or a DVR may add one to
 /// defeat a cache, and nothing they answer changes anything.
 const QUERY_IGNORED: &[&str] = &["/healthz", "/guide.xml"];
@@ -1008,7 +1011,15 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
                     query: &req.query,
                     id: segs.first().map(String::as_str),
                 });
-                answer(status, "text/plain", body)
+                answer(
+                    status,
+                    if JSON_ACTIONS.contains(&p) {
+                        "application/json"
+                    } else {
+                        "text/plain"
+                    },
+                    body,
+                )
             }
             None => not_found(),
         },
@@ -1033,6 +1044,9 @@ impl Registry {
             if let Some(e) = a.etag {
                 h.headers.push(("ETag", e));
             }
+            if let Some(l) = a.location {
+                h.headers.push(("Location", l));
+            }
             h
         };
         if method == Method::Get {
@@ -1055,8 +1069,10 @@ impl Registry {
         };
         // (no type, or curl's default for `-d`, is taken as JSON: the body is parsed as JSON
         // either way, and a form is never what this API takes)
-        let ctype = req.header("content-type").unwrap_or("application/json");
+        let given = req.header("content-type");
+        let ctype = given.unwrap_or("application/json");
         let toml = ctype.starts_with("application/toml");
+        let guessed = given.is_none() || ctype.starts_with("application/x-www-form-urlencoded");
         if !(toml
             || ctype.starts_with("application/json")
             || ctype.starts_with("application/merge-patch+json")
@@ -1065,14 +1081,17 @@ impl Registry {
         {
             return json_error(
                 "415 Unsupported Media Type",
-                "bad_body",
-                "application/json, application/merge-patch+json, or application/toml (a whole lineup)",
+                "unsupported_media_type",
+                &format!(
+                    "Content-Type {ctype}: application/json, application/merge-patch+json, or \
+                     application/toml (a whole lineup)"
+                ),
             );
         }
         if toml && !(method == Method::Put && path.is_empty()) {
             return json_error(
                 "415 Unsupported Media Type",
-                "bad_body",
+                "unsupported_media_type",
                 "TOML is taken for a whole lineup only (PUT /api/lineup); a part is JSON",
             );
         }
@@ -1081,6 +1100,7 @@ impl Registry {
             path,
             body: req.body.clone(),
             toml,
+            guessed,
             if_match: req.header("if-match").map(str::to_owned),
             dry: q.dry_run(),
         }) {

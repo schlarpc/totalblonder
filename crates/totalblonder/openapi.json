@@ -318,7 +318,7 @@
    "post": {
     "operationId": "forceSource",
     "summary": "Force a program's source",
-    "description": "SPEC \u00a79.5. Only programs of the start (a program a reload adds has none yet: 404).",
+    "description": "SPEC \u00a79.5. Every program that runs, those a reload adds among them (from the reload that adds them until the one that takes them off). Answered in JSON.",
     "parameters": [
      {
       "name": "id",
@@ -345,23 +345,53 @@
     ],
     "responses": {
      "200": {
-      "description": "What it does.",
+      "description": "The force is set.",
       "content": {
-       "text/plain": {
+       "application/json": {
         "schema": {
-         "type": "string"
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "service",
+          "force",
+          "was",
+          "note"
+         ],
+         "properties": {
+          "service": {
+           "type": "string",
+           "description": "The program's id (its service id)."
+          },
+          "force": {
+           "type": "string",
+           "enum": [
+            "auto",
+            "standby",
+            "slate"
+           ],
+           "description": "The force now."
+          },
+          "was": {
+           "type": "string",
+           "enum": [
+            "auto",
+            "standby",
+            "slate"
+           ],
+           "description": "The force before."
+          },
+          "note": {
+           "type": "string",
+           "description": "What happens on the air, in words."
+          }
+         }
         }
        }
       }
      },
      "400": {
-      "description": "No or a wrong `force`; or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
+      "description": "`bad_query`: no force, or not one of standby, slate, auto; or a query key the route does not take.",
       "content": {
-       "text/plain": {
-        "schema": {
-         "type": "string"
-        }
-       },
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Error"
@@ -370,11 +400,11 @@
       }
      },
      "404": {
-      "description": "No such program.",
+      "description": "`not_found`: no program with this id runs (those a reload adds have a source control from the reload that adds them).",
       "content": {
-       "text/plain": {
+       "application/json": {
         "schema": {
-         "type": "string"
+         "$ref": "#/components/schemas/Error"
         }
        }
       }
@@ -709,7 +739,7 @@
       }
      },
      "400": {
-      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`); or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
+      "description": "`bad_body`: the body is not JSON (or not TOML for a whole TOML PUT), placed by line and column of the request body, with a hint when it reads as TOML sent with no type or as a word not quoted; or not the shape the path takes. `bad_query`: a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "application/json": {
         "schema": {
@@ -784,7 +814,7 @@
       }
      },
      "415": {
-      "description": "A body of a type the request does not take (`bad_body`): JSON or a merge patch for a part, or TOML for the whole lineup. A body with no Content-Type, or curl's default for `-d` (application/x-www-form-urlencoded), is read as JSON.",
+      "description": "`unsupported_media_type`: the body's Content-Type is not application/json, application/merge-patch+json (or curl's default for -d, read as JSON), or application/toml for a whole PUT.",
       "content": {
        "application/json": {
         "schema": {
@@ -932,7 +962,7 @@
       }
      },
      "400": {
-      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`); or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
+      "description": "`bad_body`: the body is not JSON (or not TOML for a whole TOML PUT), placed by line and column of the request body, with a hint when it reads as TOML sent with no type or as a word not quoted; or not the shape the path takes. `bad_query`: a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "application/json": {
         "schema": {
@@ -1007,7 +1037,7 @@
       }
      },
      "415": {
-      "description": "A body of a type the request does not take (`bad_body`): JSON or a merge patch for a part, or TOML for the whole lineup. A body with no Content-Type, or curl's default for `-d` (application/x-www-form-urlencoded), is read as JSON.",
+      "description": "`unsupported_media_type`: the body's Content-Type is not application/json, application/merge-patch+json (or curl's default for -d, read as JSON), or application/toml for a whole PUT.",
       "content": {
        "application/json": {
         "schema": {
@@ -1238,7 +1268,7 @@
       }
      },
      "400": {
-      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`); or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
+      "description": "`bad_body`: the body is not JSON (or not TOML for a whole TOML PUT), placed by line and column of the request body, with a hint when it reads as TOML sent with no type or as a word not quoted; or not the shape the path takes. `bad_query`: a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "application/json": {
         "schema": {
@@ -1313,7 +1343,7 @@
       }
      },
      "415": {
-      "description": "A body of a type the request does not take (`bad_body`): JSON or a merge patch for a part, or TOML for the whole lineup. A body with no Content-Type, or curl's default for `-d` (application/x-www-form-urlencoded), is read as JSON.",
+      "description": "`unsupported_media_type`: the body's Content-Type is not application/json, application/merge-patch+json (or curl's default for -d, read as JSON), or application/toml for a whole PUT.",
       "content": {
        "application/json": {
         "schema": {
@@ -1461,7 +1491,7 @@
       }
      },
      "400": {
-      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`); or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
+      "description": "`bad_body`: the body is not JSON (or not TOML for a whole TOML PUT), placed by line and column of the request body, with a hint when it reads as TOML sent with no type or as a word not quoted; or not the shape the path takes. `bad_query`: a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "application/json": {
         "schema": {
@@ -1536,7 +1566,7 @@
       }
      },
      "415": {
-      "description": "A body of a type the request does not take (`bad_body`): JSON or a merge patch for a part, or TOML for the whole lineup. A body with no Content-Type, or curl's default for `-d` (application/x-www-form-urlencoded), is read as JSON.",
+      "description": "`unsupported_media_type`: the body's Content-Type is not application/json, application/merge-patch+json (or curl's default for -d, read as JSON), or application/toml for a whole PUT.",
       "content": {
        "application/json": {
         "schema": {
@@ -1659,6 +1689,30 @@
        }
       }
      },
+     "201": {
+      "description": "Applied, and the element made: the WriteResult, and Location naming it (`/api/lineup/\u2026/{id}`, or its place from 1 in a list without ids).",
+      "headers": {
+       "Location": {
+        "description": "The new element's path.",
+        "schema": {
+         "type": "string"
+        }
+       },
+       "ETag": {
+        "description": "The lineup's ETag after the write.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      }
+     },
      "202": {
       "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on.",
       "content": {
@@ -1678,7 +1732,7 @@
       }
      },
      "400": {
-      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`); or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
+      "description": "`bad_body`: the body is not JSON (or not TOML for a whole TOML PUT), placed by line and column of the request body, with a hint when it reads as TOML sent with no type or as a word not quoted; or not the shape the path takes. `bad_query`: a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "application/json": {
         "schema": {
@@ -1753,7 +1807,7 @@
       }
      },
      "415": {
-      "description": "A body of a type the request does not take (`bad_body`): JSON or a merge patch for a part, or TOML for the whole lineup. A body with no Content-Type, or curl's default for `-d` (application/x-www-form-urlencoded), is read as JSON.",
+      "description": "`unsupported_media_type`: the body's Content-Type is not application/json, application/merge-patch+json (or curl's default for -d, read as JSON), or application/toml for a whole PUT.",
       "content": {
        "application/json": {
         "schema": {
@@ -1886,7 +1940,7 @@
       }
      },
      "400": {
-      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`); or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
+      "description": "`bad_body`: the body is not JSON (or not TOML for a whole TOML PUT), placed by line and column of the request body, with a hint when it reads as TOML sent with no type or as a word not quoted; or not the shape the path takes. `bad_query`: a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "application/json": {
         "schema": {
@@ -1961,7 +2015,7 @@
       }
      },
      "415": {
-      "description": "A body of a type the request does not take (`bad_body`): JSON or a merge patch for a part, or TOML for the whole lineup. A body with no Content-Type, or curl's default for `-d` (application/x-www-form-urlencoded), is read as JSON.",
+      "description": "`unsupported_media_type`: the body's Content-Type is not application/json, application/merge-patch+json (or curl's default for -d, read as JSON), or application/toml for a whole PUT.",
       "content": {
        "application/json": {
         "schema": {
@@ -2048,7 +2102,7 @@
       "properties": {
        "code": {
         "type": "string",
-        "description": "A stable word: not_found, bad_body, bad_query, exists, id_mismatch, id_needed, not_a_table, not_a_list, method, lineup_edited, lineup_unreadable, lineup_not_written, no_lineup_file, precondition_failed, precondition_required, too_large, busy."
+        "description": "A stable word: not_found, bad_body, bad_query, exists, id_mismatch, id_needed, not_a_table, not_a_list, method, lineup_edited, lineup_unreadable, lineup_not_written, no_lineup_file, precondition_failed, precondition_required, too_large, unsupported_media_type, busy."
        },
        "message": {
         "type": "string",

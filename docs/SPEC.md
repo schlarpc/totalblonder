@@ -2562,7 +2562,10 @@ picture the input still sends). The force is shown in the metric
 the inputs and the file say). It belongs to the program, so a reload keeps it. A restart
 starts every program on `auto`: a force answers an incident, and what a restart runs is
 the file (a channel that must stay on its standby belongs in the file: its `live_input`).
-A program with no input shows the slate whatever the force.
+A program with no input shows the slate whatever the force. Every program that runs has it,
+one a reload adds from that reload on (`runtime::Sources`; until 2026-12-06 only the programs
+of the start had it, 404 for the others), and the answer is JSON: `{service, force, was,
+note}`, or `{error: {code, message}}` (404 `not_found`, 400 `bad_query`).
 
 **A reload changes a program's input [built 2026-12-01]** (§9.6, §13.4). When a reload gives a
 role (live or standby) another input, takes its input away, or changes the input's settings
@@ -5910,9 +5913,6 @@ which are checked as sent.
   API can now change the lineup. `file_dirs` and `[listen]` bound what a client can make
   the server read, write or listen on; an `[[input.hls]]` URL still makes the server fetch
   any address it reaches.
-- `POST /api/program/{id}/source` serves only the programs of the start: a program a reload
-  adds has no source control (found while routing it; its handler is made per program at
-  start).
 
 - *What the web UI's drafts need beyond this section* (2026-12-06), none built. Covered
   here: writing the configuration with a dry run first (§13.5.3), and the lineup as
@@ -5943,7 +5943,7 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | GET | `/api/config` | the plan that runs, explained (the host's keys read-only), with `reload` | 200 JSON |
 | GET | `/api/openapi.json` | the OpenAPI 3.1 document | 200 JSON |
 | POST | `/api/reload[?dry_run=1\|true]` | reload the host file and its lineup file | 200, 202, 409, 422, 500: the report |
-| POST | `/api/program/{id}/source?force=standby\|slate\|auto` | force a program's source (programs of the start) | 200, 400, 404 text |
+| POST | `/api/program/{id}/source?force=standby\|slate\|auto` | force a program's source (every program that runs) | 200, 400, 404 JSON |
 | POST | `/api/modulator/pause[?minutes=N]`, `/api/modulator/resume` | the supervisor stops and goes on | 200, 400, 404 text |
 | POST | `/api/gpu/calibrate` | time the kernels now (disturbs the output) | 200, 409, 500 text |
 | GET | `/guide.xml` | the guide as XMLTV | 200, 503 |
@@ -5956,16 +5956,23 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | POST | `/api/lineup/{path}` | append an element to a list of tables | write answers |
 | DELETE | `/api/lineup/{path}` | remove a key (its default) or an element | write answers |
 
-*Write answers*: 200 applied, unchanged or planned; 202 started; 409 refused, or `exists`,
+*Write answers*: 200 applied, unchanged or planned (201 with `Location` for a `POST` that made
+an element); 202 started; 409 refused, or `exists`,
 `lineup_edited`, `no_lineup_file`; 412 `precondition_failed`; 428 `precondition_required`; 422 invalid, `id_mismatch`,
 `id_needed`; 400 `bad_body`; 404 `not_found`; 405 `not_a_table`, `not_a_list`, `method`; 413;
-415; 500 failed or `lineup_not_written`; 503 `busy`; 400 `bad_query`. A reload's outcome is the body
+415 `unsupported_media_type`; 500 failed or `lineup_not_written`; 503 `busy`; 400
+`bad_query`; 201 a `POST` that made an element, with `Location`. A reload's outcome is the body
 `{report, etag, written}`; a request's own error is `{error: {code, message}}`. Every write
 takes `?dry_run=1` (or `true`) and `If-Match`; a query key a route does not take, or a value
 it does not have, is 400 `bad_query`. `GET /api/lineup` takes `format=json|toml`, a part
 `format=json` only. A body with no `Content-Type`, or curl's default for `-d`
 (`application/x-www-form-urlencoded`), is read as JSON (found in use: `curl -d` alone was
-refused 415). An error located in the lineup names the line of the lineup the request would
+refused 415). A body that is not JSON is 400 `bad_body` placed by line and column of the
+request body; one that reads as TOML sent with no type gets the hint to send `-H
+'Content-Type: application/toml'`, a word not quoted the hint to quote it. A whole lineup in
+TOML that does not parse is 400, the request's fault (it was a reload's 422). The loader's
+messages name no Rust type (`expected a whole number 0..=65535`, not `expected u16`), and a
+short name's limit is in characters. An error located in the lineup names the line of the lineup the request would
 make, which is not on disk when the write is refused.
 
 **Built as designed, with these findings.** The validator of §13.5.6 found two answers of the
