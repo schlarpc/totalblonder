@@ -79,7 +79,10 @@ use tb_sandbox::{Confinement, Layer};
 pub use frames::{AudioFrame, Decoded, DeviceFrame, Place, Surface, VideoFrame};
 /// The protocol crate: specs, exit classes, limits and policies used in this API.
 pub use tb_decoder_proto as proto;
-pub use warm::{AlwaysFree, CHECK_MS, Discard, MAX_READY, ReadyStats, RefillGate, TRICKLE_MS};
+pub use warm::{
+    AlwaysFree, CHECK_MS, Discard, FAILING_AFTER, MAX_READY, ReadyStats, RefillGate, StartsFailing,
+    TRICKLE_MS,
+};
 
 /// A sandbox that may be less than whole: **tests and development only**.
 #[derive(Debug, Clone)]
@@ -389,6 +392,17 @@ impl DecoderPool {
     /// The pool's ready workers: how many, how many wanted, and what became of the others.
     pub fn ready_stats(&self) -> ReadyStats {
         self.warm.stats()
+    }
+
+    /// Whether the pool's workers cannot be started: `Some` while the last
+    /// [`FAILING_AFTER`] starts or more failed, and none has ended well since (or the last
+    /// failed and its decoder does not try again). It counts every start of the pool: the
+    /// workers made ahead, and those a decoder that found none ready starts for itself. A
+    /// start ends well when its worker has said `Ready` with the confinement required; it
+    /// fails when the worker cannot be made, ends or is killed before it is ready, or is not
+    /// confined as required. A pool that has started nothing is not failing.
+    pub fn starts_failing(&self) -> Option<StartsFailing> {
+        self.warm.starts_failing()
     }
 
     /// The ready workers' process ids, oldest first (the next decoder takes the first): for
@@ -1901,6 +1915,8 @@ impl Decoder {
             Ok(run) => self.begin(run, now),
             Err(e) => {
                 tracing::error!(decoder = %self.name, error = %e, "worker could not be started");
+                self.warm
+                    .start_failed(&e.to_string(), matches!(e, StartError::Fatal(_)));
                 self.sup.started(now);
                 if matches!(e, StartError::Fatal(_)) {
                     self.sup.stop();
@@ -2121,12 +2137,14 @@ impl Decoder {
                     let reason =
                         format!("required confinement missing: {missing:?} (have: {conf})");
                     tracing::error!(decoder = %self.name, "{reason}");
+                    self.warm.start_failed(&reason, true);
                     self.sup.stop();
                     self.stopped = true;
                     kill(run, KillReason::Startup);
                     self.events.push(Event::Fatal { reason });
                     return Ok(());
                 }
+                self.warm.start_ok();
                 let weak = Layer::ALL.iter().any(|l| !conf.satisfied(*l));
                 if weak {
                     tracing::warn!(decoder = %self.name, generation = run.generation, confinement = %conf, "worker ready with REDUCED confinement");
@@ -2416,6 +2434,20 @@ impl Decoder {
         } else {
             classify(raw, run.killed, run.shutdown)
         };
+        // a worker that ends before it is ready is a start that failed (one the decoder
+        // ends itself, as it stops, is not)
+        if !run.ready && !run.shutdown {
+            let why = match exit.setup_failed {
+                Some((stage, errno)) => {
+                    format!("the worker's sandbox set-up failed ({stage:?}, errno {errno})")
+                }
+                None => format!(
+                    "the worker ended before its {} ({class:?})",
+                    if run.hello { "Ready" } else { "Hello" }
+                ),
+            };
+            self.warm.start_failed(&why, false);
+        }
         let generation = run.generation;
         // unregister and drop the worker's descriptors and mappings (frames the caller holds
         // keep their own mappings alive)

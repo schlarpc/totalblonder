@@ -17,7 +17,7 @@
    "get": {
     "operationId": "health",
     "summary": "Health",
-    "description": "`ok`, or `degraded: ` and why (an experiment, a reload refused, a lineup not on disk, a source forced, the supervisor paused). Always 200 while the server runs.",
+    "description": "`ok`, or `degraded: ` and why (an experiment, a reload refused, a lineup not on disk, a source forced, the supervisor paused, no decoder worker can be started). Always 200 while the server runs.",
     "responses": {
      "200": {
       "description": "`ok`, or `degraded: \u2026`.",

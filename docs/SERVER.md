@@ -234,6 +234,7 @@ device costs them. Its series:
 | `decoder_ready_refill_waiting` | 1 while the pool is low and a worker waits to open its device until the ticks have room (the log says so at WARN, every 30 s) |
 | `decoder_ready_refills_total` | workers made ready |
 | `decoder_ready_refill_failures_total` | workers that could not be made ready (the next is tried 1 to 32 s later) |
+| `decoder_workers_failing` | 1 while no decoder worker can be started: the last two starts or more failed, ahead or for a decoder that found none ready, and none has started since (`/healthz` is degraded and says why, SPEC §13.4); 0 otherwise |
 | `decoder_ready_handed_out_total` | workers given to a decoder |
 | `decoder_ready_found_none_total` | decoders that needed a worker and found none ready: they started one, as without a pool |
 | `decoder_ready_discarded_total{reason}` | ready workers not given to a decoder: `died` (ended while waiting), `no_answer` (no answer to the device check in 250 ms), `lost_device` (its device did not answer), `surplus` (more than wanted) |

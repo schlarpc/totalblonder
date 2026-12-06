@@ -412,7 +412,7 @@ fn echo(r: &Record<'_>) {
 }
 
 /// `2026-11-27T10:00:00.123456Z`.
-pub(crate) fn rfc3339(t: SystemTime) -> String {
+pub fn rfc3339(t: SystemTime) -> String {
     let d = t
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or(Duration::ZERO);

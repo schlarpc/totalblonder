@@ -8,7 +8,8 @@
 //! - `GET /api/openapi.json` → the OpenAPI document
 //!
 //! - `GET /healthz` → `ok`, or `degraded: ` and why (an experiment is set, the
-//!   configuration file's last reload was refused or invalid)
+//!   configuration file's last reload was refused or invalid, no decoder worker can be
+//!   started: `ready::ReadyWorkers::health`)
 //! - `GET /api/metrics` → Prometheus text (SPEC §11.3 names)
 //! - `GET /api/config` → the plan the server runs, every default and derived value with why,
 //!   secrets redacted (`config::explain`), and `reload`: its generation and the last

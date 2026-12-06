@@ -40,7 +40,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::io::Errno;
@@ -60,6 +60,71 @@ pub const TRICKLE_MS: u64 = 20_000;
 
 /// The most ready workers a pool keeps.
 pub const MAX_READY: usize = 64;
+
+/// Failed worker starts in a row from which a pool says that its workers cannot be started
+/// ([`crate::DecoderPool::starts_failing`]). One failure that the next start recovers from
+/// is not reported: the next start comes 1 s later from the keeper, 100 ms later (the first
+/// restart's backoff) from a decoder, so a start that cannot succeed is reported that much
+/// later. A failure after which nothing starts again (a decoder's fatal one) is reported at
+/// once.
+pub const FAILING_AFTER: u64 = 2;
+
+/// A pool's worker starts fail ([`crate::DecoderPool::starts_failing`]): every start since
+/// `since` failed, the last of them for `last_error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartsFailing {
+    /// When the first failure of the run came.
+    pub since: SystemTime,
+    /// Failed starts in a row.
+    pub failures: u64,
+    /// Why the last one failed.
+    pub last_error: String,
+}
+
+/// What a pool's worker starts have come to: those made ahead, and those a decoder makes
+/// for itself. A start ends well when its worker has said `Ready` (and, made ahead, has
+/// passed its first check) with the confinement required; it fails when the worker cannot
+/// be made, ends before it is ready, or is not confined as required.
+#[derive(Debug, Default)]
+pub(crate) struct Starts {
+    /// Failed starts since the last that ended well.
+    failures: u64,
+    /// When the first of them failed.
+    since: Option<SystemTime>,
+    last_error: String,
+    /// The last failure is not tried again by its starter.
+    last_final: bool,
+}
+
+impl Starts {
+    /// A start ended well: the run of failures, if any, is over.
+    pub(crate) fn ok(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A start failed for `why`, at `now`; `final_`: its starter does not try again.
+    pub(crate) fn failed(&mut self, why: &str, final_: bool, now: SystemTime) {
+        if self.failures == 0 {
+            self.since = Some(now);
+        }
+        self.failures += 1;
+        why.clone_into(&mut self.last_error);
+        self.last_final = final_;
+    }
+
+    /// The run of failures, once it counts ([`FAILING_AFTER`]).
+    pub(crate) fn failing(&self) -> Option<StartsFailing> {
+        let counts = self.failures >= FAILING_AFTER || (self.failures > 0 && self.last_final);
+        if !counts {
+            return None;
+        }
+        Some(StartsFailing {
+            since: self.since?,
+            failures: self.failures,
+            last_error: self.last_error.clone(),
+        })
+    }
+}
 
 /// Says when a worker may open its hardware device.
 ///
@@ -193,6 +258,8 @@ struct Shared {
     /// more workers than it has.
     stop_wait: AtomicBool,
     n: Counters,
+    /// The pool's starts, ahead and on demand.
+    starts: Mutex<Starts>,
 }
 
 /// The ready workers of a pool, and the thread that makes them. Dropped with the last copy
@@ -222,6 +289,7 @@ impl Warm {
                 wake: Condvar::new(),
                 stop_wait: AtomicBool::new(false),
                 n: Counters::default(),
+                starts: Mutex::default(),
             }),
             keeper: Mutex::new(None),
             makers: Mutex::default(),
@@ -301,6 +369,7 @@ impl Warm {
                         };
                         match make_ready(&shared, &name, &AlwaysFree) {
                             Ok(Some(r)) => {
+                                shared.start_ok();
                                 shared.n.refills.fetch_add(1, Ordering::Relaxed);
                                 fill.made.fetch_add(1, Ordering::Relaxed);
                                 let mut st =
@@ -309,6 +378,7 @@ impl Warm {
                             }
                             Ok(None) => break,
                             Err(e) => {
+                                shared.start_failed(&e, false);
                                 shared.n.refill_failures.fetch_add(1, Ordering::Relaxed);
                                 tracing::error!(worker = %name, error = %e, "a decoder worker could not be made ready ahead");
                                 break;
@@ -414,6 +484,22 @@ impl Warm {
         self.lock().ready.iter().map(|r| r.child.pid()).collect()
     }
 
+    /// A worker a decoder started for itself said `Ready` with the confinement required.
+    pub fn start_ok(&self) {
+        self.shared.start_ok();
+    }
+
+    /// A worker a decoder started for itself could not be made, ended before it was ready,
+    /// or is not confined as required; `final_`: the decoder does not try again.
+    pub fn start_failed(&self, why: &str, final_: bool) {
+        self.shared.start_failed(why, final_);
+    }
+
+    /// The pool's worker starts fail ([`FAILING_AFTER`]).
+    pub fn starts_failing(&self) -> Option<StartsFailing> {
+        self.shared.starts().failing()
+    }
+
     pub fn stats(&self) -> ReadyStats {
         let (ready, wanted) = {
             let st = self.lock();
@@ -458,6 +544,18 @@ impl Drop for Warm {
 }
 
 impl Shared {
+    fn starts(&self) -> std::sync::MutexGuard<'_, Starts> {
+        self.starts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start_ok(&self) {
+        self.starts().ok();
+    }
+
+    fn start_failed(&self, why: &str, final_: bool) {
+        self.starts().failed(why, final_, SystemTime::now());
+    }
+
     fn discarded(&self, why: Discard) {
         let gate = self
             .state
@@ -565,6 +663,7 @@ fn keeper(shared: &Shared) {
         match make_ready(shared, &name, &*gate) {
             Ok(Some(r)) => {
                 failures = 0;
+                shared.start_ok();
                 shared.n.refills.fetch_add(1, Ordering::Relaxed);
                 tracing::info!(worker = %r.name, confinement = %r.confinement, "decoder worker ready ahead of its input");
                 let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -578,6 +677,7 @@ fn keeper(shared: &Shared) {
             Ok(None) => {}
             Err(e) => {
                 failures = (failures + 1).min(6);
+                shared.start_failed(&e, false);
                 shared.n.refill_failures.fetch_add(1, Ordering::Relaxed);
                 shared
                     .state
@@ -763,5 +863,55 @@ fn check_within(r: &mut Ready, within: Duration) -> Result<(), Discard> {
         }
         _ if !matches!(r.child.try_wait(), Ok(None)) => Err(Discard::Died),
         _ => Err(Discard::NoAnswer),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both directions of the rule: a run of [`FAILING_AFTER`] failures counts, from the
+    /// time of its first, with its last error; one failure that the next start recovers
+    /// from does not; a start that ends well ends the run; a failure after which nothing is
+    /// tried again counts at once; no start at all is no failure.
+    #[test]
+    fn starts_fail_after_two_in_a_row_and_clear_on_the_next_good_one() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_000_000);
+        let t1 = t0 + Duration::from_secs(32);
+        let mut s = Starts::default();
+        assert_eq!(s.failing(), None, "no start: not failing");
+        s.ok();
+        assert_eq!(s.failing(), None);
+        // one failure, then a start that ends well: never reported
+        s.failed("the worker ended before its Hello", false, t0);
+        assert_eq!(s.failing(), None, "one failure is not reported");
+        s.ok();
+        assert_eq!(s.failing(), None);
+        // two in a row: reported, from the first
+        s.failed("the worker ended before its Hello", false, t0);
+        s.failed("no Hello in time", false, t1);
+        assert_eq!(
+            s.failing(),
+            Some(StartsFailing {
+                since: t0,
+                failures: 2,
+                last_error: "no Hello in time".into(),
+            })
+        );
+        s.failed("no Hello in time", false, t1 + Duration::from_secs(32));
+        assert_eq!(s.failing().map(|f| (f.since, f.failures)), Some((t0, 3)));
+        // the next start that ends well clears it, and a new run starts from its own first
+        s.ok();
+        assert_eq!(s.failing(), None);
+        s.failed("x", false, t1);
+        assert_eq!(s.failing(), None);
+        s.failed("y", false, t1 + Duration::from_secs(1));
+        assert_eq!(s.failing().map(|f| f.since), Some(t1));
+        // a failure after which its starter does not try again counts at once
+        s.ok();
+        s.failed("required confinement missing", true, t1);
+        assert_eq!(s.failing().map(|f| f.failures), Some(1));
+        s.ok();
+        assert_eq!(s.failing(), None);
     }
 }

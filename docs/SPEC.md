@@ -4667,6 +4667,29 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
      does not keep the card from its idle power: 3.6 W with nothing on the card, 12.7 W
      in the ten seconds after three contexts were made, 3.5 W half a minute later with
      the three idle.
+  9. *Starts that fail are said [built 2026-12-06]* (`warm::Starts`,
+     `DecoderPool::starts_failing`, `ready::ReadyWorkers::health`). On nixark every
+     worker ended before its `Hello` for two days (the unit's hardening kept the worker's
+     sandbox from mounting its /proc, 264df6e7) while `/healthz` said `ok`. The pool now
+     follows every start of a worker: those made ahead (the keeper's and the start's
+     fill) and those a decoder that found none ready starts for itself, so it holds with
+     `ready_workers = 0`. A start *ends well* when its worker has said `Ready` with the
+     confinement required (made ahead: and its device's first check answered); it
+     *fails* when the worker cannot be made, ends or is killed before it is ready, or
+     lacks a required layer. A worker that ends after it was ready (a crash, a kill by
+     the watchdog) is not a failed start, nor is one its decoder stops. **`/healthz` is
+     degraded while the last two starts or more failed and none has ended well since,
+     or the last failed and nothing tries again (a decoder's fatal failure)**:
+     `decoder workers: none could be started since 2026-12-04T21:00:00Z (5 starts
+     failed; the last: the worker ended before its Hello); see the log` (the error cut
+     at 160 characters). The next start that ends well clears it; the gauge
+     `decoder_workers_failing` is 1 meanwhile. One failure is not said: a worker's start
+     can fail once for a passing reason (a start-up that took longer than its time on a
+     loaded machine), and the next start comes soon, 1 s later from the keeper, 100 ms
+     (the first restart's backoff) from a decoder; a start that cannot succeed is said
+     that much later. A pool that has started nothing is not degraded. The pool's
+     record is the pool's: a pool made anew (settings changed by a restart) starts with
+     none.
 
   *The H.264 programs' pictures [changed 2026-12-03]* (`pictures`). An H.264 program has
   one picture in host memory (the slate is drawn into it, a converted picture is

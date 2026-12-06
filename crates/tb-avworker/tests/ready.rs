@@ -462,6 +462,110 @@ fn a_crash_loop_takes_ready_workers_no_faster_than_restarts() {
     let s = p.ready_stats();
     assert_eq!(s.handed_out + s.found_none, with.0 as u64, "{s:?}");
     assert_eq!(s.handed_out, 3, "{s:?}");
+    // (each of those workers was ready before it crashed: no start failed)
+    assert_eq!(p.starts_failing(), None);
+}
+
+/// A worker path that is first a program that ends at once (as `tb-avworker` did on nixark
+/// when its sandbox could not mount its /proc), and is then pointed at the real worker.
+struct Swap {
+    link: std::path::PathBuf,
+    dir: std::path::PathBuf,
+}
+
+impl Swap {
+    fn failing(name: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir(name);
+        let bad = dir.join("ends-at-once");
+        std::fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.join("worker");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&bad, &link).unwrap();
+        Swap { link, dir }
+    }
+
+    /// From now on the path is the real worker.
+    fn fix(&self) {
+        let tmp = self.dir.join("worker.new");
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(WORKER, &tmp).unwrap();
+        std::fs::rename(&tmp, &self.link).unwrap();
+    }
+}
+
+/// SPEC §13.4, "Decoder workers made ahead": the pool says that its workers cannot be
+/// started once two starts in a row failed, and stops saying so at the next start that
+/// ends well; one failure that the next start recovers from is never said.
+#[test]
+fn failing_starts_are_said_after_two_and_cleared_by_the_next_good_one() {
+    // two failures: said; the path fixed: the keeper's next worker clears it
+    let swap = Swap::failing("failing-starts");
+    let p = DecoderPool::new(config_at(&swap.link)).unwrap();
+    assert_eq!(p.starts_failing(), None, "nothing started yet");
+    p.set_ready_workers(1);
+    until(&p, "no failure", |s| s.refill_failures >= 2);
+    let f = p.starts_failing().expect("two starts failed");
+    assert!(f.failures >= 2, "{f:?}");
+    assert!(f.since <= std::time::SystemTime::now());
+    swap.fix();
+    until(&p, "the pool did not fill once fixed", |s| s.ready == 1);
+    assert_eq!(p.starts_failing(), None, "a start ended well");
+    drop(p);
+    // one failure, then the path fixed before the next start: never said
+    let swap = Swap::failing("one-failure");
+    let p = DecoderPool::new(config_at(&swap.link)).unwrap();
+    p.set_ready_workers(1);
+    until(&p, "no failure", |s| s.refill_failures >= 1);
+    swap.fix();
+    // (the keeper tries again 1 s after a failure)
+    let end = Instant::now() + Duration::from_secs(20);
+    while p.ready_stats().ready < 1 {
+        assert_eq!(p.starts_failing(), None, "one failure was said");
+        assert!(Instant::now() < end, "the pool did not fill");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(p.ready_stats().refill_failures, 1);
+    assert_eq!(p.starts_failing(), None);
+}
+
+/// The same for the workers a decoder starts for itself (`ready_workers = 0`): its worker
+/// ends before it is ready, again and again, and the pool says so; once the path is fixed,
+/// the decoder's next worker says `Ready` and the pool stops saying so.
+#[test]
+fn failing_starts_on_demand_are_said_and_cleared() {
+    let swap = Swap::failing("failing-on-demand");
+    let mut c = config_at(&swap.link);
+    // (no open circuit in the test's time)
+    c.restart = RestartPolicy {
+        initial_backoff_ms: 50,
+        max_backoff_ms: 200,
+        breaker_failures: 1_000,
+        ..RestartPolicy::default()
+    };
+    let p = DecoderPool::new(c).unwrap();
+    let mut d = p.spawn("in").unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while p.starts_failing().is_none() {
+        assert!(!d.wait_ready(Duration::from_millis(20)));
+        assert!(Instant::now() < end, "never said");
+    }
+    let f = p.starts_failing().unwrap();
+    assert!(f.last_error.contains("the worker"), "{f:?}");
+    swap.fix();
+    assert!(
+        d.wait_ready(Duration::from_secs(20)),
+        "the fixed worker is not ready"
+    );
+    assert_eq!(p.starts_failing(), None);
+    assert_eq!(p.ready_stats().found_none, 0, "(no pool kept: not counted)");
+}
+
+fn config_at(worker: &std::path::Path) -> tb_decoder_client::PoolConfig {
+    let mut c = config();
+    c.worker = worker.to_owned();
+    c
 }
 
 /// Under the strict policy a worker made ahead has every layer, as one started for its

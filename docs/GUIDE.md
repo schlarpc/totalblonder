@@ -1203,10 +1203,21 @@ read-only, with no authentication):
 
 | Path | What |
 |---|---|
-| `/healthz` | `ok`; `degraded: ` and why while an experiment is set (§13) |
+| `/healthz` | `ok`; `degraded: ` and why: while an experiment is set (§13), a program is forced, the modulator's supervisor is paused, the files on disk are not what runs, or no decoder worker can be started (below) |
 | `/api/metrics` | Prometheus text: per carrier, program, input, audio track and the modulator |
 | `/api/state` | JSON: `series`, the same values as the metrics; `passthrough`, each opted-in stream's mode and reasons (§12) |
 | `/api/config` | JSON: the plan the server runs, as `--check --explain` prints it (§3) |
+
+**When decoder workers cannot be started**, `/healthz` says `degraded: decoder workers:
+none could be started since <time> (<n> starts failed; the last: <error>); see the log`,
+and the gauge `decoder_workers_failing` is 1. That is said once two starts in a row have
+failed, whether the workers are made ahead (`ready_workers`) or started by an input that
+found none ready; one failure that the next start recovers from is not said. It clears at
+the next worker that starts. Look in the log for "a decoder worker could not be made ready
+ahead" and "worker could not be started": a worker that ends before its `Hello` usually
+means its sandbox cannot be set up (on nixark, the unit's hardening kept it from mounting
+its /proc; §5.1). An input without a worker is on its fallback chain, so nothing may look
+wrong on air until an input goes live.
 
 The gauge `state_persisted` is 1 when the server keeps table versions and source ids in a
 state file across restarts (`[state] file`, or `state.json` in `$STATE_DIRECTORY`), and 0

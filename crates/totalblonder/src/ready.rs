@@ -14,13 +14,14 @@
 //!   seconds would still have ended before its deadline had it been that much longer, and
 //!   otherwise holds the refill and says that it does. (At a start the workers are made
 //!   before the plant goes on air, `runtime::decoders_ahead`: the gate has no part in it.)
-//! - **The series** `decoder_ready_*` (SERVER §4).
+//! - **The series** `decoder_ready_*` and `decoder_workers_failing` (SERVER §4), and the
+//!   reason `/healthz` gives while no decoder worker can be started ([`ReadyWorkers::health`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tb_decoder_client::{DecoderPool, ReadyStats, RefillGate};
+use tb_decoder_client::{DecoderPool, ReadyStats, RefillGate, StartsFailing};
 
 use crate::control::{Registry, Value};
 
@@ -358,6 +359,22 @@ impl ReadyWorkers {
             .map_or_else(ReadyStats::default, |p| p.ready_stats())
     }
 
+    /// Whether the pool's workers cannot be started, ahead or on demand
+    /// ([`DecoderPool::starts_failing`]; `None` without a pool).
+    pub fn starts_failing(&self) -> Option<StartsFailing> {
+        self.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|p| p.starts_failing())
+    }
+
+    /// The reason `/healthz` gives while no decoder worker can be started: since when, how
+    /// many starts failed, and the last error, briefly.
+    pub fn health(&self) -> Option<String> {
+        self.starts_failing().map(|f| failing_reason(&f))
+    }
+
     /// One line for a reload's report: what the pool has for the `inputs` inputs the reload
     /// starts.
     pub fn report(&self, inputs: usize) -> String {
@@ -395,6 +412,14 @@ impl ReadyWorkers {
             let me = Arc::clone(self);
             Value::Probe(Arc::new(move || f(&me.stats())))
         };
+        let me = Arc::clone(self);
+        reg.add(
+            "decoder_workers_failing",
+            vec![],
+            Value::Probe(Arc::new(move || u64::from(me.starts_failing().is_some()))),
+        );
+        let me = Arc::clone(self);
+        reg.add_health(Arc::new(move || me.health()));
         reg.add("decoder_ready_workers", vec![], probe(|s| s.ready));
         reg.add("decoder_ready_workers_wanted", vec![], probe(|s| s.wanted));
         reg.add("decoder_ready_refill_waiting", vec![], probe(|s| s.waiting));
@@ -427,6 +452,33 @@ impl ReadyWorkers {
             );
         }
     }
+}
+
+/// The most characters of a start's error that `/healthz` repeats (the log has it whole).
+const REASON_CHARS: usize = 160;
+
+/// `/healthz`'s reason for `f`: `decoder workers: none could be started since
+/// 2026-12-04T21:00:00Z (3 starts failed; the last: the worker ended before its Hello); see
+/// the log`.
+fn failing_reason(f: &StartsFailing) -> String {
+    let at = tb_telemetry::layer::rfc3339(f.since);
+    // (to the second)
+    let at = at.split_once('.').map_or(at.clone(), |(s, _)| format!("{s}Z"));
+    let mut last: String = f
+        .last_error
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(REASON_CHARS)
+        .collect();
+    if f.last_error.chars().count() > REASON_CHARS {
+        last.push('…');
+    }
+    format!(
+        "decoder workers: none could be started since {at} ({} start{} failed; the last: \
+         {last}); see the log",
+        f.failures,
+        if f.failures == 1 { "" } else { "s" },
+    )
 }
 
 #[cfg(test)]
@@ -571,7 +623,6 @@ mod tests {
     /// before its `Hello` for two days and `/healthz` answered `ok` throughout. A pool that is
     /// asked for no worker is not degraded.
     #[test]
-    #[ignore = "finding: /healthz answers ok while every decoder worker start fails (SPEC §13.4)"]
     fn healthz_is_degraded_while_no_worker_can_be_made_ahead() {
         let dir = tempfile::tempdir().unwrap();
         let ready = ReadyWorkers::new(1);
@@ -579,21 +630,59 @@ mod tests {
         assert_eq!(healthz(addr), "ok\n");
         ready.attach(&pool_of(&ends_at_once(dir.path())));
         let h = health_until(addr, "never degraded", |h| h != "ok\n");
+        assert!(ready.stats().refill_failures >= 2, "{:?}", ready.stats());
+        assert_eq!(gauge(&ready, "decoder_workers_failing"), 1);
         assert!(
             h.starts_with("degraded: decoder workers: none could be started since ")
-                && h.contains("see the log"),
+                && h.contains("starts failed; the last: ")
+                && h.ends_with("); see the log\n"),
             "{h}"
         );
         // a pool that wants no worker made ahead and has started none is not degraded
         ready.set_configured(0);
         ready.attach(&pool_of(&ends_at_once(dir.path())));
         assert_eq!(healthz(addr), "ok\n");
+        assert_eq!(gauge(&ready, "decoder_workers_failing"), 0);
+    }
+
+    /// The value of the series `name` that `ready` registers.
+    fn gauge(ready: &Arc<ReadyWorkers>, name: &str) -> u64 {
+        let mut reg = Registry::default();
+        ready.register(&mut reg);
+        reg.samples()
+            .into_iter()
+            .find(|(s, _)| s.name == name)
+            .map(|(_, v)| v)
+            .unwrap()
+    }
+
+    /// The reason says since when, how many, and the last error on one line, cut short.
+    #[test]
+    fn the_reason_is_one_short_line() {
+        let f = StartsFailing {
+            since: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_418_000),
+            failures: 3,
+            last_error: "the worker ended before its Hello".into(),
+        };
+        assert_eq!(
+            failing_reason(&f),
+            "decoder workers: none could be started since 2026-12-04T21:00:00Z (3 starts \
+             failed; the last: the worker ended before its Hello); see the log"
+        );
+        let f = StartsFailing {
+            failures: 1,
+            last_error: format!("missing:\n{}", "x".repeat(400)),
+            ..f
+        };
+        let r = failing_reason(&f);
+        assert!(r.contains("(1 start failed; the last: missing: xxx"), "{r}");
+        assert!(r.ends_with("x…); see the log") && !r.contains('\n'), "{r}");
+        assert!(r.len() < 300, "{r}");
     }
 
     /// The same for a worker started on demand, by a decoder that found none ready
     /// (`ready_workers = 0`): its worker ends before it is ready, again and again.
     #[test]
-    #[ignore = "finding: /healthz answers ok while every decoder worker start fails (SPEC §13.4)"]
     fn healthz_is_degraded_while_no_worker_can_be_started_on_demand() {
         let dir = tempfile::tempdir().unwrap();
         let ready = ReadyWorkers::new(0);
@@ -601,6 +690,7 @@ mod tests {
         let pool = pool_of(&ends_at_once(dir.path()));
         ready.attach(&pool);
         assert_eq!(healthz(addr), "ok\n");
+        assert_eq!(gauge(&ready, "decoder_workers_failing"), 0);
         let mut d = pool.spawn("in").unwrap();
         let end = Instant::now() + Duration::from_secs(20);
         let h = loop {
@@ -611,8 +701,10 @@ mod tests {
             }
         };
         assert!(
-            h.starts_with("degraded: decoder workers: none could be started since "),
+            h.starts_with("degraded: decoder workers: none could be started since ")
+                && h.contains("the last: the worker"),
             "{h}"
         );
+        assert_eq!(gauge(&ready, "decoder_workers_failing"), 1);
     }
 }
