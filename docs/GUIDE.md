@@ -1303,6 +1303,19 @@ before it loses packets. A change of `[tuner]` needs a restart. The metrics are
 `tuner_viewers`, `tuner_refused_total`, and per program `tuner_packets_sent_total` and
 `tuner_packets_dropped_total`. SPEC §13.6 has the details.
 
+The page decodes the picture and the sound in the browser with the project's own decoders
+(WebAssembly, one thread), and shows what it sees: decode time per frame, frames dropped, the
+buffers, continuity errors and concealed macroblocks. The same video decoder is a command:
+
+```sh
+nix build .#tb-m2v-decode
+result/bin/tb-m2v-decode capture.ts out.y4m        # the first program's MPEG-2 video
+result/bin/tb-m2v-decode --program 3 capture.ts -   # to standard output
+result/bin/tb-m2v-decode clip.m2v out.y4m           # an elementary stream
+```
+
+`--show-concealment` tints the macroblocks it had to conceal, so damage in a capture shows.
+
 ## 11. NixOS
 
 The flake provides a NixOS module:

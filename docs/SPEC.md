@@ -6171,8 +6171,50 @@ being read; the listener answers more connections with 503 itself, without a thr
 `tuner_packets_sent_total{carrier,program}` and `tuner_packets_dropped_total{carrier,program}`
 (the streams of every viewer of the program summed; made at its first viewer).
 
+**The player** (`crates/tb-player`, built by `nix/wasm.nix`, the Nix package `player` and
+the server's `TB_PLAYER_DIR`). The page decodes the program itself, with this project's code
+compiled to WebAssembly: the transport stream is demultiplexed by `tb-tsin` (the server's
+own input demuxer), the video decoded by `tb-m2v-decode` (H.262 MP@ML and MP@HL: field
+pictures, 16x8, dual prime, an IEEE 1180 IDCT, concealment of lost slices; it reads the
+syntax with `tb-m2v-parse`, the parser the conformance verifier uses), the audio by
+`tb_ac3::player` (AC-3 and E-AC-3 substream 0, Lo/Ro by A/52 §7.8.2, line-mode DRC by
+§7.7.1.1). No libav anywhere: ffmpeg is only an oracle of the decoders' tests and of the gate.
+
+- A worker fetches `/stream/...` as a `ReadableStream`, writes it into the module's memory,
+  and posts frames and PCM to the page with their buffers transferred. It stops reading (the
+  socket holds the stream) while the page holds more than 45 frames.
+- **Audio is the master clock.** An AudioWorklet plays a ring of PCM from a cushion of 0.4 s
+  and counts the samples it plays; with the PTS of the PES packet each syncframe started in,
+  that is the PTS being heard (less the output latency). A gap in the audio up to 2 s is
+  filled with silence; a larger jump of its PTS re-anchors the clock. Without audio the
+  page's own clock runs from the first frame.
+- **Video by PTS.** A frame is shown while the clock is within its display period: one frame
+  period, or with `repeat_first_field` three fields (an interlaced sequence) or two or three
+  frame periods (a progressive one, by `top_field_first`; H.262 §6.3.10). A frame whose time
+  has passed is dropped (counted); a frame 5 s off the clock re-anchors the video.
+- **Display.** WebGL2: the three planes as R8 textures, Y'CbCr to R'G'B' by the stream's
+  `matrix_coefficients` (BT.709, or BT.601 for 5 and 6; without a colour description BT.601
+  up to 576 lines, BT.709 above), limited range. An interlaced frame is shown a field at a
+  time at field rate, in the order `top_field_first` gives (the first field a third time with
+  `repeat_first_field`), each field's lines interpolated (bob).
+- **Stats** on the page: decode time per frame, frames shown and dropped, the video and audio
+  buffers, audio underruns, continuity and transport errors, concealed macroblocks, syntax
+  errors, re-anchors.
+
+Decode speed, measured in Chromium 158 (headless, one thread, SIMD128; video and AC-3 decoded,
+nothing drawn; `bench.html`) on ffmpeg-made 10 s streams: 480i at 5 Mbit/s 860 frames/s,
+720p59.94 at 14 Mbit/s 406, 1080i at 16 Mbit/s 170. Natively (one core): 1174, 571 and 265.
+So one thread decodes the heaviest cable format at more than five times real time: the module
+is single-threaded. Threads would need WebAssembly atomics and a standard library rebuilt with
+them (`-Zbuild-std`, a nightly compiler), and SharedArrayBuffer, which the page's
+cross-origin isolation already allows. End to end: a local server (two programs from file
+inputs, transcoded on the card) played 30 s of each channel in headless Chromium with no
+underrun, no continuity error and no concealed macroblock; headless Chromium draws in software
+at under 50 frames a second, so its dropped-frame count says nothing about a desktop browser.
+
 **Not done, open.** The listener does not move by a reload. A viewer joins at the next PAT
-(every 90 ms, §7.2) and the player must wait for a key frame. `/api/channels` lists
+(every 90 ms, §7.2); the player skips pictures until an I-picture (`Stats::skipped`). The
+player was not measured in a desktop Chrome with a GPU (the measurements above are headless). `/api/channels` lists
 the plan's programs, which may run ahead of the wire for a moment while a reload adds or
 takes off a program; a stream of a program not yet on the wire waits (10 s at most) for its
 PAT entry. The server counts the tuner's threads (`max_viewers` + 33) in the tasks a plan
