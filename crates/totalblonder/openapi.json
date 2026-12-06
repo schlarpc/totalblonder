@@ -729,6 +729,51 @@
     "description": "Resume the modulator's supervisor."
    }
   },
+  "/api/modulator/writes/resume": {
+   "post": {
+    "operationId": "resumeModulatorWrites",
+    "summary": "Resume the modulator's halted writes",
+    "responses": {
+     "200": {
+      "description": "Resumed (the reconcile is tried again at once, within the write limits), or the writes were not halted (the text says so).",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`: a query key the route does not take, a key given twice, or a value it does not have (the message says what the route takes). Never ignored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "The supervisor is off.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "modulator"
+    ],
+    "description": "Resume the modulator supervisor's writes after a write the box did not take halted them (SPEC \u00a710.2 guard 5; why: GET /api/state `modulator_writes`). Not the pause's resume: POST /api/modulator/resume leaves a halt standing. Resumed, the supervisor writes again at once within its write limits, and halts again if that write does not read back."
+   }
+  },
   "/api/gpu/calibrate": {
    "post": {
     "operationId": "calibrateGpu",
@@ -7683,6 +7728,105 @@
         }
        }
       }
+     },
+     "modulator_writes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "halted",
+       "resume_asked"
+      ],
+      "properties": {
+       "halted": {
+        "type": [
+         "object",
+         "null"
+        ],
+        "additionalProperties": false,
+        "required": [
+         "reason",
+         "form",
+         "outcome",
+         "error",
+         "posts",
+         "mismatches",
+         "since_unix"
+        ],
+        "properties": {
+         "reason": {
+          "type": "string",
+          "enum": [
+           "write_failed",
+           "same_drift_returned"
+          ]
+         },
+         "form": {
+          "type": "string",
+          "enum": [
+           "statusedit",
+           "qamconfig"
+          ]
+         },
+         "outcome": {
+          "type": [
+           "string",
+           "null"
+          ],
+          "enum": [
+           "failed",
+           "aborted",
+           "verified",
+           null
+          ]
+         },
+         "error": {
+          "type": [
+           "string",
+           "null"
+          ]
+         },
+         "posts": {
+          "type": [
+           "integer",
+           "null"
+          ]
+         },
+         "mismatches": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "what",
+            "expected",
+            "observed"
+           ],
+           "properties": {
+            "what": {
+             "type": "string"
+            },
+            "expected": {
+             "type": "string"
+            },
+            "observed": {
+             "type": "string"
+            }
+           }
+          },
+          "description": "What the write meant and what the box read back (or, for same_drift_returned, the drift that kept coming back)."
+         },
+         "since_unix": {
+          "type": "integer"
+         }
+        },
+        "description": "Why the modulator supervisor's writes are halted; null while they are not (or no supervisor runs)."
+       },
+       "resume_asked": {
+        "type": "boolean",
+        "description": "A resume asked for and not yet taken by the supervisor's thread."
+       }
+      },
+      "description": "The modulator supervisor's writes (SPEC \u00a710.2): halted or not, and why. Resumed by POST /api/modulator/writes/resume."
      }
     },
     "additionalProperties": {

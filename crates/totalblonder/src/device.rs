@@ -460,7 +460,10 @@ impl DeviceDesired {
 /// writes nothing; apply mode writes the box back to the plan after `confirm_polls` polls,
 /// within the write limits, and stops writing at a write that does not read back).
 #[derive(Debug, Clone, Default)]
-pub struct Supervision(std::sync::Arc<std::sync::Mutex<(u64, Option<Job>)>>);
+pub struct Supervision {
+    job: std::sync::Arc<std::sync::Mutex<(u64, Option<Job>)>>,
+    writes: DeviceWrites,
+}
 
 /// A supervisor to run: what it is started with, and its desired state.
 type Job = (Supervised, DeviceDesired);
@@ -468,17 +471,28 @@ type Job = (Supervised, DeviceDesired);
 impl Supervision {
     /// The supervisor of the start (`None`: the modulator is off).
     pub fn new(job: Option<Job>) -> Self {
-        Supervision(std::sync::Arc::new(std::sync::Mutex::new((0, job))))
+        Supervision {
+            job: std::sync::Arc::new(std::sync::Mutex::new((0, job))),
+            writes: DeviceWrites::default(),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, (u64, Option<Job>)> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.job.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Replaces the supervisor whole (a reload; `None`: it stops and none is started).
+    /// Replaces the supervisor whole (a reload; `None`: it stops and none is started). A
+    /// halt of the old one's writes ends with it: the new one starts with none.
     pub fn replace(&self, job: Option<Job>) {
         let mut g = self.lock();
         *g = (g.0 + 1, job);
+        self.writes.publish(None);
+        self.writes.take_resume();
+    }
+
+    /// The running supervisor's writes: why they halted, and the operator's resume.
+    pub fn writes(&self) -> DeviceWrites {
+        self.writes.clone()
     }
 
     /// Its generation (one more per [`Supervision::replace`]) and the supervisor to run.
@@ -524,7 +538,17 @@ pub fn supervise(sup: &Supervision, gauges: &DeviceGauges, pause: &DevicePause, 
         let replaced = || sup.generation() != generation;
         match job {
             Some((setup, want)) => {
-                run_until(setup, &want, gauges.clone(), pause, clock, &replaced);
+                let writes = sup.writes();
+                run_until(
+                    setup,
+                    &want,
+                    gauges.clone(),
+                    pause,
+                    &writes,
+                    clock,
+                    &replaced,
+                );
+                writes.publish(None);
                 // (what the old supervisor measured is not the new one's)
                 gauges.clear();
                 if !replaced() {
@@ -537,6 +561,104 @@ pub fn supervise(sup: &Supervision, gauges: &DeviceGauges, pause: &DevicePause, 
                     std::thread::sleep(Duration::from_millis(200));
                 }
             }
+        }
+    }
+}
+
+/// The supervisor's writes as the control API sees them (SPEC §10.2 guard 5): why they are
+/// halted, as the supervisor's thread last published it, and a resume an operator asked for
+/// (`POST /api/modulator/writes/resume`), which the thread takes between two requests. A
+/// halt is not a pause ([`DevicePause`]): a pause stops reading and writing for a person at
+/// the box and ends by itself; a halt stops only writing, because the box did not take a
+/// write, and ends only when a person asks.
+#[derive(Debug, Clone, Default)]
+pub struct DeviceWrites(std::sync::Arc<std::sync::Mutex<WritesState>>);
+
+#[derive(Debug, Default)]
+struct WritesState {
+    /// Why writes are halted (the JSON of [`halt_view`]), `None` while they are not.
+    halted: Option<serde_json::Value>,
+    /// A resume asked for and not yet taken.
+    resume: bool,
+}
+
+impl DeviceWrites {
+    fn state(&self) -> std::sync::MutexGuard<'_, WritesState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Why writes are halted, while they are: `reason` (`write_failed`,
+    /// `same_drift_returned`), `form` (`statusedit`, `qamconfig`), `outcome`, `error`,
+    /// `posts`, `mismatches` (each `what`, `expected`, `observed`: the values the write
+    /// meant and the box read back, or the drift that kept returning) and `since_unix`.
+    pub fn halted(&self) -> Option<serde_json::Value> {
+        self.state().halted.clone()
+    }
+
+    /// Asks the supervisor's thread to resume its writes; `false` (and nothing asked) when
+    /// they are not halted.
+    pub fn resume(&self) -> bool {
+        let mut s = self.state();
+        s.resume = s.halted.is_some();
+        s.resume
+    }
+
+    /// Whether a resume was asked for (and not yet taken).
+    pub fn resume_asked(&self) -> bool {
+        self.state().resume
+    }
+
+    fn publish(&self, halted: Option<serde_json::Value>) {
+        self.state().halted = halted;
+    }
+
+    fn take_resume(&self) -> bool {
+        std::mem::take(&mut self.state().resume)
+    }
+}
+
+/// The JSON of a halt ([`DeviceWrites::halted`]), halted since `since_unix`.
+fn halt_view(h: &tb_eqam::supervisor::HaltReason, since_unix: i64) -> serde_json::Value {
+    use tb_eqam::supervisor::HaltReason;
+    use tb_eqam::write::{WriteError, WriteOutcome};
+    let items = |mm: &[tb_eqam::write::Mismatch]| -> Vec<serde_json::Value> {
+        mm.iter()
+            .map(|m| {
+                serde_json::json!({
+                    "what": m.what, "expected": m.expected, "observed": m.observed,
+                })
+            })
+            .collect()
+    };
+    match h {
+        HaltReason::SameDriftReturned { kind, drift } => serde_json::json!({
+            "reason": "same_drift_returned",
+            "form": kind.as_str(),
+            "outcome": null,
+            "error": "the same drift came back after every write: something else changes the box",
+            "posts": null,
+            "mismatches": items(drift),
+            "since_unix": since_unix,
+        }),
+        HaltReason::WriteFailed(r) => {
+            let (outcome, e) = match &r.outcome {
+                WriteOutcome::Failed(e) => ("failed", Some(e)),
+                WriteOutcome::Aborted(e) => ("aborted", Some(e)),
+                WriteOutcome::Verified | WriteOutcome::AlreadyInPlace => ("verified", None),
+            };
+            let mm = match e {
+                Some(WriteError::ReadBack(mm)) => items(mm),
+                _ => Vec::new(),
+            };
+            serde_json::json!({
+                "reason": "write_failed",
+                "form": r.kind.as_str(),
+                "outcome": outcome,
+                "error": e.map(ToString::to_string),
+                "posts": r.posts,
+                "mismatches": mm,
+                "since_unix": since_unix,
+            })
         }
     }
 }
@@ -633,7 +755,15 @@ pub fn run(
     pause: &DevicePause,
     clock: &dyn Clock,
 ) {
-    run_until(setup, want_desired, gauges, pause, clock, &|| false);
+    run_until(
+        setup,
+        want_desired,
+        gauges,
+        pause,
+        &DeviceWrites::default(),
+        clock,
+        &|| false,
+    );
 }
 
 /// [`run`], which also ends (and logs out) once `replaced` says the supervisor's settings
@@ -643,6 +773,7 @@ fn run_until(
     want_desired: &DeviceDesired,
     gauges: DeviceGauges,
     pause: &DevicePause,
+    writes: &DeviceWrites,
     clock: &dyn Clock,
     replaced: &dyn Fn() -> bool,
 ) {
@@ -807,8 +938,32 @@ fn run_until(
     };
     // the control API's pause, as the supervisor was last told it
     let mut paused: Option<Instant> = None;
+    // when the writes halted (Unix seconds), while they are
+    let mut halted_since: Option<i64> = None;
     while !clock.stopping() && !replaced() {
         let now = t0.elapsed();
+        // an operator's resume of halted writes (SPEC §10.2 guard 5): the reconcile is
+        // tried again at once, within the write limits
+        if writes.take_resume() && ctl.supervisor().halted().is_some() {
+            let why = format!("{:?}", ctl.supervisor().halted());
+            let acts = ctl.supervisor_mut().resume_writes();
+            gauges.alarms.set(log(acts));
+            tracing::warn!("device: writes resumed by the operator (they had halted: {why})");
+        }
+        match ctl.supervisor().halted() {
+            Some(h) => {
+                let since = *halted_since.get_or_insert_with(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64)
+                });
+                writes.publish(Some(halt_view(h, since)));
+            }
+            None => {
+                halted_since = None;
+                writes.publish(None);
+            }
+        }
         // (a reload's desired state: the programs each stream carries, SPEC §13.4)
         if let Some((g, d)) = want_desired.newer(seen) {
             seen = g;

@@ -2510,6 +2510,57 @@ fn register_device_pause(
             )
         })
     }));
+    // Halted writes (SPEC §10.2 guard 5): their own resume, not the pause's. A pause ends by
+    // itself and is asked for to work at the box; a halt means the box did not take a
+    // write, and ends only when a person who has read why asks.
+    let sup = supervision.clone();
+    reg.add_action(
+        "/api/modulator/writes/resume",
+        Arc::new(move |_: &crate::control::Call<'_>| {
+            if !sup.is_on() {
+                return off();
+            }
+            let w = sup.writes();
+            match w.halted() {
+                Some(h) if w.resume() => {
+                    tracing::warn!(halt = %h, "control: the modulator's writes resumed");
+                    (
+                        "200 OK",
+                        format!(
+                            "resumed: the supervisor writes again within its limits (it had \
+                             halted: {})\n",
+                            h["error"].as_str().unwrap_or("?")
+                        ),
+                    )
+                }
+                _ => (
+                    "200 OK",
+                    "the writes are not halted: nothing to resume\n".to_owned(),
+                ),
+            }
+        }),
+    );
+    let sup = supervision.clone();
+    reg.add_health(Arc::new(move || {
+        let h = sup.writes().halted().filter(|_| sup.is_on())?;
+        Some(format!(
+            "the modulator's writes are halted: {} {} (GET /api/state modulator_writes; POST \
+             /api/modulator/writes/resume)",
+            h["form"].as_str().unwrap_or("?"),
+            h["error"].as_str().unwrap_or("?"),
+        ))
+    }));
+    let sup = supervision.clone();
+    reg.add_doc(
+        "modulator_writes",
+        Arc::new(move || {
+            let w = sup.writes();
+            serde_json::json!({
+                "halted": w.halted().filter(|_| sup.is_on()),
+                "resume_asked": w.resume_asked(),
+            })
+        }),
+    );
 }
 
 /// The Unix time now, seconds.
@@ -4108,8 +4159,6 @@ mod tests {
     /// the supervisor writes again at once, within its write limits, and halts again when
     /// that write does not read back either.
     #[test]
-    #[ignore = "finding: halted writes can be neither seen nor resumed through the API, only \
-                by a restart (SPEC §10.2 guard 5); the fix removes this"]
     fn halted_writes_are_shown_and_resumed_through_the_api() {
         use crate::control::{HttpRequest, handle};
         let (base, lines, done) = static_box();

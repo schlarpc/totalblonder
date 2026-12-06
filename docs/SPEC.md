@@ -2820,12 +2820,30 @@ differs (`report_mode_writes_nothing_whatever_differs`).
 5. A write that fails after it has posted, that does not read back, or that aborts for a
    cause that will not clear by itself (an unexpected form, a refused request) halts every
    write: the alarm `WritesHalted` with the write's report, an error in the log (`device
-   write FAILED`), and no further write until the supervisor is started again (a restart of
-   the server, or a reload that replaces it). A write that aborts before posting for a
+   write FAILED`), and no further write until a person resumes the writes (`POST
+   /api/modulator/writes/resume`), or the supervisor is started again (a restart of the
+   server, or a reload that replaces it). A write that aborts before posting for a
    transient cause (no answer, logged out) raises `WriteAborted` and is tried again no
    sooner than guards 1 and 3 allow.
 6. If the same drift returns after three re-applies, the supervisor stops writing and raises
-   an alarm, because something else is changing the configuration.
+   an alarm, because something else is changing the configuration. This halt is resumed
+   the same way.
+
+**Halted writes, and their resume [built 2026-12-06].** While writes are halted,
+`/api/state`'s document `modulator_writes` says why: `halted` holds the `reason`
+(`write_failed`, `same_drift_returned`), the `form`, the write's `outcome` and `error`,
+the `posts` it made, each value it meant and the box read back (`mismatches`: `what`,
+`expected`, `observed`; for a returning drift, that drift), and `since_unix`; `/healthz`
+says degraded. `POST /api/modulator/writes/resume` lifts the halt: the supervisor's thread
+takes it between two requests, and the reconcile is tried again at once, within guards 1
+to 4 (the drift confirmed, the write limits counted from the failed write), so a write
+that again does not read back halts again. It is its own endpoint, not the pause's
+`POST /api/modulator/resume`, which leaves a halt standing: a pause is asked for to work at
+the box and ends by itself after its minutes, so a pause's end, or the resume an operator
+sends when done at the box, would otherwise re-arm writes against a box that has just
+refused one, with no one having read why. A halt is lifted only by a request that names
+it. A reload that replaces the supervisor drops the halt with it (the new one starts with
+none), as before (`runtime::tests::halted_writes_are_shown_and_resumed_through_the_api`).
 
 The loop sends nothing that §10.1.1 classes as host plumbing: the refusal list refuses every
 form but the two above, and a test drives two days of drift in every form and finds no other
@@ -3815,6 +3833,7 @@ GET   /api/statmux/{c}                   complexities, allocations, pending rate
 GET   /api/device                        desired vs observed modulator state, drift, last writes
 POST  /api/modulator/pause?minutes=30    stop polling and writes [built]
 POST  /api/modulator/resume              go on [built]
+POST  /api/modulator/writes/resume       lift a halt of the writes; retry at once [built]
 POST  /api/device/reconcile              run one comparison now; apply only if mode = "apply"
 GET   /api/probe                         last result per carrier
 POST  /api/probe/scan                    start a rotation now
@@ -6175,6 +6194,7 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | POST | `/api/reload[?dry_run=1\|true]` | reload the host file and its lineup file | 200, 202, 409, 422, 500: the report |
 | POST | `/api/program/{id}/source?force=standby\|slate\|auto` | force a program's source (every program that runs) | 200, 400, 404 JSON |
 | POST | `/api/modulator/pause[?minutes=N]`, `/api/modulator/resume` | the supervisor stops and goes on | 200, 400, 404 text |
+| POST | `/api/modulator/writes/resume` | halted writes go on (why: `/api/state` `modulator_writes`) | 200, 400, 404 text |
 | POST | `/api/gpu/calibrate` | time the kernels now (disturbs the output) | 200, 409, 500 text |
 | GET | `/guide.xml` | the guide as XMLTV | 200, 503 |
 | GET | `/api/live` | the plant now (§13.7): carriers, programs, inputs, the GPU, health, alarms | 200 + `ETag`, 304, 503 |

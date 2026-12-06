@@ -28,6 +28,10 @@
 //!   `POST /api/modulator/resume` → the modulator's supervisor stops polling and writing for
 //!   that long, so a person can use the box's web UI, or goes on (SPEC §10.1); `/healthz` says
 //!   degraded while it is paused
+//! - `POST /api/modulator/writes/resume` → the supervisor's writes, halted by a write the
+//!   box did not take (SPEC §10.2 guard 5), go on: the reconcile is tried again at once,
+//!   within the write limits. Not the pause's resume, which leaves a halt standing. Why
+//!   they halted is in `GET /api/state` (`modulator_writes`), and `/healthz` says degraded
 //! - `POST /api/gpu/calibrate` → times the transform kernel's thread blocks on the card now,
 //!   beside the running encoder, and keeps the choice in the state file for the next start
 //!   (SPEC §5.6). **It disturbs the output while it runs** (on the plant: muxes skipping about
@@ -329,6 +333,7 @@ pub const ROUTES: &[Route] = &[
         }],
     ),
     route("POST", "/api/modulator/resume"),
+    route("POST", "/api/modulator/writes/resume"),
     route("POST", "/api/gpu/calibrate"),
     // the operator's view (SPEC §13.7)
     route("GET", "/api/live"),

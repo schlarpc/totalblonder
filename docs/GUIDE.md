@@ -1106,12 +1106,30 @@ out of the box. SPEC §10.1 lists every setting the box exposes and which kind i
 - It reads the form, checks every field is the one it expects, posts every field, and reads
   the form and the status page back. A write that does not read back, or that fails after it
   has posted, stops every write of the supervisor with the alarm `WritesHalted` and an error
-  in the log (`device write FAILED`). It is not tried again until the supervisor starts again
-  (a restart of the server, or a reload of `[modulator]`).
+  in the log (`device write FAILED`). It is not tried again until you resume the writes (below),
+  or the supervisor starts again (a restart of the server, or a reload of `[modulator]`).
 - At most one reconcile in 10 minutes and three a day. A difference that comes back after
   three writes stops writes too: something else is changing the box.
 - Nothing is written while the box is not in MPTS mode, or before the admin page has shown
   Manual mode.
+
+**Halted writes.** `/healthz` says `degraded: the modulator's writes are halted …`. See why:
+
+```sh
+curl -s http://127.0.0.1:8090/api/state | jq .modulator_writes
+```
+
+`halted` gives the form (`statusedit` or `qamconfig`), the error, and each value the write
+meant (`expected`) beside what the box read back (`observed`). Find out what changed on the
+box (a person at its web UI, another server, a firmware fault), put it right, then resume:
+
+```sh
+curl -X POST http://127.0.0.1:8090/api/modulator/writes/resume
+```
+
+The supervisor writes again at once, within its limits (one write in 10 minutes, three a
+day), and halts again if the box still does not take the write. The pause's
+`/api/modulator/resume` does not lift a halt.
 
 Run `totalblonder --config my.toml --check --device` before you point a server in apply
 mode at a box. It reads the box (with the read-only account when there is one, and logs out),
