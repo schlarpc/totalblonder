@@ -287,7 +287,6 @@ mod tests {
     /// whole lineup's GET in JSON only (TOML at a route of its own); every request body with
     /// a schema; one error shape whose `code` is an enum holding every code the API sends.
     #[test]
-    #[ignore = "finding 17 (2026-12-06): the document is too loose for a generated client"]
     fn the_document_serves_a_generated_client() {
         let doc = doc();
         assert!(doc["servers"].as_array().is_some_and(|s| !s.is_empty()));

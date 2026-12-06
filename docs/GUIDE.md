@@ -2100,7 +2100,7 @@ as clients generated from the OpenAPI document do.
 ```sh
 API=http://127.0.0.1:8090
 curl $API/api/lineup                                   # the whole lineup, JSON
-curl $API/api/lineup?format=toml                       # the lineup file itself
+curl $API/api/lineup.toml                              # the lineup file itself
 curl $API/api/lineup/carrier/1/program/news            # one program
 curl $API/api/lineup/carrier/1/program/news/audio/1    # its first audio track, if it has its own
 curl "$API/api/lineup/carrier/1/program/news/audio/1?resolved=1"  # the one in force, and from where
@@ -2169,5 +2169,5 @@ writable here: an RTMP input added through the API needs its stream key in the h
 are module options (§11).
 
 **Back into the flake.** `totalblonder --config /etc/totalblonder/config.toml --lineup` (or
-`curl $API/api/lineup?format=toml`) prints the lineup file the server runs. Save it in your
+`curl $API/api/lineup.toml`) prints the lineup file the server runs. Save it in your
 flake and point `services.totalblonder.lineup.seed` at it (§11).

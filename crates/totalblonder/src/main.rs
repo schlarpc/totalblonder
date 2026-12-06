@@ -227,8 +227,7 @@ fn print_lineup(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
         Asked::Answer(status, body) => (status, body),
         Asked::Refused(why) => bail!("{}", refused(&why)),
         Asked::NoServer => {
-            let (status, body) =
-                control_request(&control_of(text)?, "GET /api/lineup?format=toml")?;
+            let (status, body) = control_request(&control_of(text)?, "GET /api/lineup.toml")?;
             (status, format!("{body}\n"))
         }
     };

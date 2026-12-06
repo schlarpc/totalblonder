@@ -195,7 +195,7 @@ in
         default = null;
         example = lib.literalExpression "./totalblonder-lineup.toml";
         description = ''
-          The lineup as a TOML file (what `--lineup` and `GET /api/lineup?format=toml` print),
+          The lineup as a TOML file (what `--lineup` and `GET /api/lineup.toml` print),
           used as it is, comments and all. Takes the place of `settings`.
         '';
       };

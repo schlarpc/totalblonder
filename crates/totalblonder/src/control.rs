@@ -239,8 +239,9 @@ pub type Action = Arc<dyn Fn(&Call<'_>) -> (&'static str, String) + Send + Sync>
 pub type LineupWrite =
     Arc<dyn Fn(crate::lineup::Request) -> Result<crate::lineup::Answer, String> + Send + Sync>;
 
-/// One route of the control API: a method and a path template, whose `{id}` is one segment
-/// and whose `{path}` is one or more, and the query parameters it takes.
+/// One route of the control API: a method and a path template, whose `{path}` is one or more
+/// segments and any other `{name}` (`{id}`, `{carrier}`) one, and the query parameters it
+/// takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
     /// The method.
@@ -283,6 +284,12 @@ const DRY_RUN: Param = Param {
     values: &["1", "true", "0", "false"],
 };
 const WRITE: &[Param] = &[DRY_RUN];
+/// `?format=json`: the one format of a JSON resource (the lineup file as TOML is
+/// `GET /api/lineup.toml`).
+const FORMAT_JSON: &[Param] = &[Param {
+    name: "format",
+    values: &["json"],
+}];
 
 /// Every route the control API serves, and nothing else: the dispatch goes through this
 /// table, a handler registered for a path not in it is refused ([`Registry::add_action`]),
@@ -315,16 +322,40 @@ pub const ROUTES: &[Route] = &[
     route("POST", "/api/modulator/resume"),
     route("POST", "/api/gpu/calibrate"),
     route("GET", "/guide.xml"),
-    route_q(
-        "GET",
-        "/api/lineup",
-        &[Param {
-            name: "format",
-            values: &["json", "toml"],
-        }],
-    ),
+    route_q("GET", "/api/lineup", FORMAT_JSON),
+    route("GET", "/api/lineup.toml"),
     route_q("PUT", "/api/lineup", WRITE),
     route_q("PATCH", "/api/lineup", WRITE),
+    // the carriers and their programs, typed (for a client generated from the document);
+    // the same resources as their key paths under `{path}`
+    route_q("GET", "/api/lineup/carrier", FORMAT_JSON),
+    route_q("POST", "/api/lineup/carrier", WRITE),
+    route_q("GET", "/api/lineup/carrier/{carrier}", FORMAT_JSON),
+    route_q("PUT", "/api/lineup/carrier/{carrier}", WRITE),
+    route_q("PATCH", "/api/lineup/carrier/{carrier}", WRITE),
+    route_q("DELETE", "/api/lineup/carrier/{carrier}", WRITE),
+    route_q("GET", "/api/lineup/carrier/{carrier}/program", FORMAT_JSON),
+    route_q("POST", "/api/lineup/carrier/{carrier}/program", WRITE),
+    route_q(
+        "GET",
+        "/api/lineup/carrier/{carrier}/program/{program}",
+        FORMAT_JSON,
+    ),
+    route_q(
+        "PUT",
+        "/api/lineup/carrier/{carrier}/program/{program}",
+        WRITE,
+    ),
+    route_q(
+        "PATCH",
+        "/api/lineup/carrier/{carrier}/program/{program}",
+        WRITE,
+    ),
+    route_q(
+        "DELETE",
+        "/api/lineup/carrier/{carrier}/program/{program}",
+        WRITE,
+    ),
     route_q(
         "GET",
         "/api/lineup/{path}",
@@ -414,7 +445,12 @@ impl Query {
                 return Err(bad(format!("?{raw}: {k} given twice")));
             }
             if !p.values.is_empty() && !p.values.contains(&v.as_str()) {
-                return Err(bad(format!("?{kv}: {k} is not {v:?}")));
+                let hint = if k == "format" && v == "toml" {
+                    " (the lineup file as TOML is GET /api/lineup.toml)"
+                } else {
+                    ""
+                };
+                return Err(bad(format!("?{kv}: {k} is not {v:?}{hint}")));
             }
             got.push((k, v));
         }
@@ -450,7 +486,7 @@ fn matches(template: &str, path: &str) -> Option<Vec<String>> {
                 got.extend(rest.iter().map(|s| decode(s)));
                 return Some(got);
             }
-            "{id}" => {
+            ph if ph.starts_with('{') && ph.ends_with('}') => {
                 let s = p.get(k).filter(|s| !s.is_empty())?;
                 got.push(decode(s));
             }
@@ -490,18 +526,33 @@ fn decode(s: &str) -> String {
 }
 
 /// The route of `method` and `path`, with its segments; or, when only the method is wrong,
-/// the methods its path takes.
+/// the methods its path takes. The first route of [`ROUTES`] that matches is taken (a typed
+/// route of the lineup before `{path}`); a route under `/api/lineup/` gives the whole key path
+/// as its segments.
 fn find_route(method: &str, path: &str) -> Result<(Route, Vec<String>), Vec<&'static str>> {
     let mut allow = Vec::new();
     for r in ROUTES {
         if let Some(segs) = matches(r.path, path) {
             if r.method == method {
+                let segs = if r.path.starts_with("/api/lineup/") {
+                    matches("/api/lineup/{path}", path).unwrap_or(segs)
+                } else {
+                    segs
+                };
                 return Ok((*r, segs));
             }
-            allow.push(r.method);
+            if !allow.contains(&r.method) {
+                allow.push(r.method);
+            }
         }
     }
     Err(allow)
+}
+
+/// The template of the route `method path` takes, if any (the tests check each answer against
+/// the document's operation of it).
+pub fn route_of(method: &str, path: &str) -> Option<&'static str> {
+    find_route(method, path).ok().map(|(r, _)| r.path)
 }
 
 /// A reason `/healthz` may give, asked each time: `Some(why)` while degraded.
@@ -668,7 +719,16 @@ impl Registry {
     pub(crate) fn reload(&self, dry: bool) -> (&'static str, String) {
         use crate::reload::Outcome;
         let Some(r) = &self.reload else {
-            return ("404 Not Found", "no reload\n".to_owned());
+            return (
+                "404 Not Found",
+                format!(
+                    "{}\n",
+                    serde_json::json!({ "error": {
+                        "code": "not_found",
+                        "message": "this server was not started from a configuration file: no reload",
+                    } })
+                ),
+            );
         };
         match r(dry) {
             Ok(rep) => (
@@ -683,7 +743,10 @@ impl Registry {
             ),
             Err(e) => (
                 "503 Service Unavailable",
-                format!("{}\n", serde_json::json!({ "error": e })),
+                format!(
+                    "{}\n",
+                    serde_json::json!({ "error": { "code": "busy", "message": e } })
+                ),
             ),
         }
     }
@@ -931,6 +994,7 @@ pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
     if method == "GET"
         && a.status == "200 OK"
         && (req.path == "/api/lineup"
+            || req.path == "/api/lineup.toml"
             || req.path.starts_with("/api/lineup/")
             || req.path == "/api/state"
             || req.path == "/api/config")
@@ -967,7 +1031,13 @@ pub fn tag_matches(list: &str, etag: &str) -> bool {
 }
 
 fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
-    let not_found = || answer("404 Not Found", "text/plain", "not found\n".to_owned());
+    let not_found = || {
+        json_error(
+            "404 Not Found",
+            "not_found",
+            &format!("{} {}: not found", req.method, req.path),
+        )
+    };
     let (r, segs) = match find_route(method, &req.path) {
         Ok(x) => x,
         Err(allow) if allow.is_empty() => return not_found(),
@@ -978,10 +1048,15 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
             if reg.pages_only {
                 return not_found();
             }
-            let mut a = answer(
+            let mut a = json_error(
                 "405 Method Not Allowed",
-                "text/plain",
-                format!("{} {}: {}\n", req.method, req.path, allow.join(", ")),
+                "method",
+                &format!(
+                    "{} {}: this path takes {}",
+                    req.method,
+                    req.path,
+                    allow.join(", ")
+                ),
             );
             a.headers.push(("Allow", allow.join(", ")));
             return a;
@@ -1037,7 +1112,10 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
                 },
             }
         }
-        (m, "/api/lineup" | "/api/lineup/{path}") => reg.lineup(req, m, segs, &q),
+        ("GET", "/api/lineup.toml") => reg.lineup_toml(),
+        (m, p) if p == "/api/lineup" || p.starts_with("/api/lineup/") => {
+            reg.lineup(req, m, segs, &q)
+        }
         ("GET", p) => match reg.pages.iter().find(|(a, _, _)| *a == p) {
             Some((_, ctype, page)) => match page() {
                 Some(body) => answer("200 OK", ctype, body),
@@ -1072,6 +1150,20 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
 }
 
 impl Registry {
+    /// `GET /api/lineup.toml`: the lineup file that runs, as it is.
+    fn lineup_toml(&self) -> HttpAnswer {
+        let Some(l) = &self.lineup else {
+            return json_error("404 Not Found", "not_found", "this server has no lineup");
+        };
+        let now = l.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let a = crate::lineup::read(&now, &[], true, false);
+        let mut h = answer(a.status, a.content_type, a.body);
+        if let Some(e) = a.etag {
+            h.headers.push(("ETag", e));
+        }
+        h
+    }
+
     /// A request under `/api/lineup` (SPEC §13.5): reads from the lineup that runs, writes
     /// through the server's main thread.
     fn lineup(&self, req: &HttpRequest, method: &str, path: Vec<String>, q: &Query) -> HttpAnswer {
@@ -1095,13 +1187,13 @@ impl Registry {
         };
         if method == Method::Get {
             let Some(l) = &self.lineup else {
-                return answer("404 Not Found", "text/plain", "not found\n".to_owned());
+                return json_error("404 Not Found", "not_found", "this server has no lineup");
             };
             let now = l.lock().unwrap_or_else(|e| e.into_inner()).clone();
             return to(crate::lineup::read(
                 &now,
                 &path,
-                q.get("format") == Some("toml"),
+                false,
                 matches!(q.get("resolved"), Some("1" | "true")),
             ));
         }

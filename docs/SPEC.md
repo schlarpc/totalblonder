@@ -5652,7 +5652,7 @@ finding.) An error names a path in the first form, an id's slash encoded.
 
 | Method | On | Does |
 |---|---|---|
-| `GET` | any path | the part as JSON; `GET /api/lineup?format=toml` the whole file as TOML; `?resolved=1` the value in force and where it is set |
+| `GET` | any path | the part as JSON; `GET /api/lineup.toml` the whole file as TOML; `?resolved=1` the value in force and where it is set |
 | `PUT` | a table, a value, an element | replaces it; an element that does not exist is added (its id is taken from the path, or must agree with it) |
 | `PATCH` | a table, an element | a JSON merge patch (RFC 7396): keys set, `null` removes a key (back to its default or inherited value); arrays are replaced whole |
 | `POST` | an array of tables | appends the element in the body; 409 `exists` when its id is taken |
@@ -5889,7 +5889,7 @@ or a host file with `[lineup] file` at a path the server's user may write, and a
 wanted. With no `[listen]` table the server checks no port (there is no firewall it knows
 of); without a control group limit it checks no task count.
 
-**Getting the API's changes back into the flake.** `GET /api/lineup?format=toml` (or
+**Getting the API's changes back into the flake.** `GET /api/lineup.toml` (or
 `totalblonder --config FILE --lineup`, which asks through the reload socket and works with
 the API off) prints the lineup file the server runs, comments and all. Save it in the flake
 (`hosts/nixark/totalblonder-lineup.toml`) and point `lineup.seed` at it: the flake then holds
@@ -5963,6 +5963,23 @@ server serves the file it was built with. Tests bind it to the code in both dire
   the code builds by hand (`serde_json::json!`, in `control.rs`, `config/explain.rs`,
   `reload.rs`) and the document cannot drift apart unseen.
 
+**For a client generated from it** (the review of 2026-12-06, its seventeenth finding; the
+UI reviewer's `openapi-typescript` client, redocly and spectral). The lineup's parts are
+components a client names: `Carrier`, `Program`, `Video`, `Audio`, `Captions`, `Defaults`,
+`Input` and each input kind, `Guide`, `Statmux`, `Overload`, `RatingSystem`,
+`ModulatorPlan`, `RfModule`, with the loader's `required` keys, enums and bounds (a
+program's `number` 1..=6, `short_name` at most 7 characters, the formats, the codecs) and
+the example's words; a merge patch of each is typed (`…Patch`: every key nullable, nothing
+required). The carriers and their programs have typed routes beside `{path}`
+(`/api/lineup/carrier[/{carrier}[/program[/{program}]]]`, in `control::ROUTES` before
+`{path}`, the same resources and handler). `GET /api/lineup` is JSON only, and the lineup
+file is `GET /api/lineup.toml` (`?format=toml` is gone: the 400 says where it is). There is
+one error shape, `{error: {code, message}}`, its `code` an enum that a test holds to every
+code the code sends (the dispatch's 404 and 405, and a reload's 503, were text or another
+shape); `servers`, `security: []`, tags, a description and a 4xx (431 at least) on every
+operation. redocly and spectral lint it clean, and the reviewer's client compiles against
+the types generated from it.
+
 **Why not generated from the code.** Generation (utoipa, schemars) needs a typed struct for
 every answer, and the answers of `/api/config`, `/api/state` and the reload's report are
 built by hand from the plan; the lineup's schema types hold `toml::Spanned` values and
@@ -6017,7 +6034,12 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | POST | `/api/modulator/pause[?minutes=N]`, `/api/modulator/resume` | the supervisor stops and goes on | 200, 400, 404 text |
 | POST | `/api/gpu/calibrate` | time the kernels now (disturbs the output) | 200, 409, 500 text |
 | GET | `/guide.xml` | the guide as XMLTV | 200, 503 |
-| GET | `/api/lineup[?format=toml]` | the whole lineup, JSON or the file | 200 + `ETag` |
+| GET | `/api/lineup` | the whole lineup, JSON | 200 + `ETag` |
+| GET | `/api/lineup.toml` | the lineup file as it is (TOML) | 200 + `ETag` |
+| GET, POST | `/api/lineup/carrier` | the carriers (`Carrier[]`); add one | 200; write answers |
+| GET, PUT, PATCH, DELETE | `/api/lineup/carrier/{carrier}` | one carrier (`Carrier`, `CarrierPatch`) | 200, 404; write answers |
+| GET, POST | `/api/lineup/carrier/{carrier}/program` | its programs (`Program[]`); add one | 200; write answers |
+| GET, PUT, PATCH, DELETE | `/api/lineup/carrier/{carrier}/program/{program}` | one program (`Program`, `ProgramPatch`) | 200, 404; write answers |
 | PUT | `/api/lineup` | replace the lineup (JSON, or TOML with `Content-Type: application/toml`) | write answers |
 | PATCH | `/api/lineup` | merge patch of the lineup | write answers |
 | GET | `/api/lineup/{path}` | a part: table, element, list or value | 200 + `ETag`, 404 |

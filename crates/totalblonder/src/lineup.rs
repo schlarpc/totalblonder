@@ -1931,13 +1931,9 @@ mod tests {
                     .find_map(|l| l.strip_prefix(&format!("{n}: ")).map(str::to_owned))
             };
             let path = target.split('?').next().unwrap();
-            let template = if path.starts_with("/api/reloads/") {
-                "/api/reloads/{id}"
-            } else if path == "/api/lineup" || !path.starts_with("/api/lineup/") {
-                path
-            } else {
-                "/api/lineup/{path}"
-            };
+            let template =
+                crate::control::route_of(if method == "HEAD" { "GET" } else { method }, path)
+                    .unwrap_or(path);
             let got = Got {
                 code: status[..3].parse().unwrap(),
                 ctype: header("Content-Type").unwrap_or_default(),
@@ -1982,7 +1978,7 @@ mod tests {
         let doc = g.json();
         assert_eq!(doc["carrier"][0]["program"][0]["short_name"], "A");
         assert_eq!(g.etag.as_deref(), Some(source::etag(LINEUP).as_str()));
-        let t = s.ask("GET", "/api/lineup?format=toml", &[], "");
+        let t = s.ask("GET", "/api/lineup.toml", &[], "");
         assert_eq!(
             (t.ctype.as_str(), t.body.as_str()),
             ("application/toml", LINEUP)
@@ -2011,11 +2007,7 @@ mod tests {
             );
         }
         // the credential is the host file's: nowhere in what the API reads
-        for p in [
-            "/api/lineup",
-            "/api/lineup?format=toml",
-            "/api/lineup/input",
-        ] {
+        for p in ["/api/lineup", "/api/lineup.toml", "/api/lineup/input"] {
             assert!(!s.ask("GET", p, &[], "").body.contains("sekrit"), "{p}");
         }
         let o = s.ask("GET", "/api/openapi.json", &[], "");
