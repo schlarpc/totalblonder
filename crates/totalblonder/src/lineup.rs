@@ -1791,6 +1791,7 @@ mod tests {
         std::mem::forget((hub_rx, audio_rx, car_rx));
         let c = &plant.carriers[0];
         let status = crate::reload::SharedStatus::default();
+        let stats = crate::reload::ReloadStats::default();
         let mut r = Reloader::new(
             read.text,
             plant.clone(),
@@ -1824,7 +1825,7 @@ mod tests {
                 table_joins: None,
                 ended: Vec::new(),
             },
-            crate::reload::ReloadStats::default(),
+            stats.clone(),
             status.clone(),
             1_800_000_000,
         );
@@ -1832,6 +1833,7 @@ mod tests {
             r.host = Some(crate::config::Host::default());
         }
         let mut reg = Registry::default();
+        stats.register(&mut reg);
         reg.set_lineup(r.lineup());
         reg.set_status(status.clone());
         {
@@ -2950,6 +2952,55 @@ mod tests {
             c["lineup"]["file"].is_string() && c["listen"].is_object(),
             "{c}"
         );
+    }
+
+    /// Finding 20 of the review of 2026-12-06 (seed drift): whether the seed's lineup is the
+    /// lineup file's is compared parsed (a comment is no difference), is a gauge
+    /// (`lineup_seed_differs`), and is said in a reload's report when the seed changed, not in
+    /// every report after.
+    #[test]
+    #[ignore = "finding 20 (2026-12-06): the seed is compared by bytes and said at every reload"]
+    fn a_seed_that_differs_is_a_gauge_and_said_once() {
+        let s = server_with(Opts {
+            seed: Some(LINEUP),
+            ..OPTS
+        });
+        let gauge = || {
+            s.ask("GET", "/api/metrics", &[], "")
+                .body
+                .lines()
+                .find_map(|l| l.strip_prefix("lineup_seed_differs ").map(str::to_owned))
+        };
+        let notes = |g: &Got| g.json()["notes"].to_string();
+        let r = s.ask("POST", "/api/reload", &[], "");
+        assert!(!notes(&r).contains("seed"), "{}", r.body);
+        assert_eq!(gauge().as_deref(), Some("0"));
+        // the lineup changed by the API: differs, said once (the seed is new to the reloads)
+        let w = s.json(
+            "PATCH",
+            "/api/lineup/carrier/1/program/a",
+            &serde_json::json!({ "short_name": "API" }),
+            &[],
+        );
+        assert_eq!(w.code, 200, "{}", w.body);
+        let r = s.ask("POST", "/api/reload", &[], "");
+        assert_eq!(gauge().as_deref(), Some("1"), "{}", r.body);
+        let r = s.ask("POST", "/api/reload", &[], "");
+        assert!(!notes(&r).contains("seed"), "routine: {}", r.body);
+        // the seed as the file is, but for a comment: no difference
+        std::fs::write(&s.seed, format!("# kept in the flake\n{}", s.file())).unwrap();
+        let r = s.ask("POST", "/api/reload", &[], "");
+        assert!(!notes(&r).contains("seed"), "{}", r.body);
+        assert_eq!(gauge().as_deref(), Some("0"));
+        // a new seed that differs: said in that reload's report
+        std::fs::write(&s.seed, LINEUP.replace("\"A\"", "\"SEED\"")).unwrap();
+        let r = s.ask("POST", "/api/reload", &[], "");
+        assert!(
+            notes(&r).contains("differs from the lineup in use"),
+            "{}",
+            r.body
+        );
+        assert_eq!(gauge().as_deref(), Some("1"));
     }
 
     /// Finding 1 of the review of 2026-12-06 (SPEC §13.5.3 "Dry run"): a dry run is asked
