@@ -2983,6 +2983,8 @@ pub fn run_with(
             let live_doc = crate::watch::Live::default();
             reg.set_operator(operator.clone());
             reg.set_live(live_doc.clone());
+            // The web UI's files (SPEC §13.8)
+            reg.set_ui(plant.ui_dir.clone());
             // An experiment is never for production: a gauge and /healthz say it is set, as
             // the plan that runs has it (a reload may start, change or end it)
             reg.add("experiment_active", vec![], {

@@ -167,6 +167,8 @@ pub struct Registry {
     live: Option<crate::watch::Live>,
     /// The modulator's supervisor as it last saw the box (`GET /api/modulator`).
     modulator: Option<crate::device::view::ModulatorView>,
+    /// The web UI's files (`/ui/`, SPEC §13.8).
+    ui: Option<std::path::PathBuf>,
 }
 
 /// Series added and retired while the server runs (an audio track a reload adds or takes
@@ -357,6 +359,11 @@ pub const ROUTES: &[Route] = &[
         }],
     ),
     route("GET", "/guide.xml"),
+    // the web UI (SPEC §13.8): its files, and `/` sent to it
+    route("GET", "/"),
+    route("GET", "/ui"),
+    route("GET", "/ui/"),
+    route("GET", "/ui/{path}"),
     route_q("GET", "/api/lineup", FORMAT_JSON),
     route("GET", "/api/lineup.toml"),
     route_q("PUT", "/api/lineup", WRITE),
@@ -416,7 +423,7 @@ const JSON_ACTIONS: &[&str] = &["/api/program/{id}/source"];
 
 /// Routes outside `/api` whose query is not looked at: a monitor or a DVR may add one to
 /// defeat a cache, and nothing they answer changes anything.
-const QUERY_IGNORED: &[&str] = &["/healthz", "/guide.xml"];
+const QUERY_IGNORED: &[&str] = &["/healthz", "/guide.xml", "/", "/ui", "/ui/", "/ui/{path}"];
 
 /// A request's query, checked against its route's parameters ([`Route::query`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -737,6 +744,11 @@ impl Registry {
     /// Sets the alarms and the event log (`/api/alarms`, `/api/events`).
     pub fn set_operator(&mut self, op: crate::alarms::Operator) {
         self.operator = Some(op);
+    }
+
+    /// Serves the web UI's files from `dir` under `/ui/` (`None`: `/ui/` answers 404).
+    pub fn set_ui(&mut self, dir: Option<std::path::PathBuf>) {
+        self.ui = dir;
     }
 
     /// Sets the modulator's view (`GET /api/modulator`).
@@ -1186,6 +1198,12 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
             ),
             None => not_found(),
         },
+        ("GET", "/" | "/ui") => {
+            let mut a = answer("308 Permanent Redirect", "text/plain", "/ui/\n".to_owned());
+            a.headers.push(("Location", "/ui/".to_owned()));
+            a
+        }
+        ("GET", "/ui/" | "/ui/{path}") => ui_file(reg.ui.as_deref(), &req.path),
         ("GET", "/api/modulator") => match reg.modulator.as_ref().and_then(|m| m.doc()) {
             Some(doc) => answer("200 OK", "application/json", format!("{doc}\n")),
             None => json_error(
@@ -1237,6 +1255,54 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
         },
         _ => not_found(),
     }
+}
+
+/// The most a file of the UI may be.
+const UI_FILE_LIMIT: u64 = 4 << 20;
+
+/// A file of the web UI (SPEC §13.8): `crate::files::find` under `/ui/`, text only (the UI is
+/// HTML, CSS and JavaScript), with headers that keep it to itself: no other origin's script,
+/// style, frame or connection (`Content-Security-Policy`), no type sniffing, no referrer, and
+/// revalidated at each load (`no-cache`), so a new build is seen at once.
+fn ui_file(dir: Option<&std::path::Path>, path: &str) -> HttpAnswer {
+    let Some(dir) = dir else {
+        return json_error(
+            "404 Not Found",
+            "not_found",
+            "the web UI is not installed: set [control] ui_dir (the Nix package sets it)",
+        );
+    };
+    let rel = path.strip_prefix("/ui").unwrap_or(path);
+    let mut a = match crate::files::find(dir, rel, UI_FILE_LIMIT) {
+        Ok((ctype, bytes)) => match String::from_utf8(bytes) {
+            Ok(body) => answer("200 OK", ctype, body),
+            Err(_) => json_error(
+                "404 Not Found",
+                "not_found",
+                &format!("{path}: not a text file"),
+            ),
+        },
+        Err(crate::files::Refused::Bad) => json_error(
+            "400 Bad Request",
+            "bad_request",
+            &format!("{path}: no empty, `.` or `..` segment, `\\`, NUL or `%` in a path"),
+        ),
+        Err(crate::files::Refused::NotFound) => {
+            json_error("404 Not Found", "not_found", &format!("{path}: not found"))
+        }
+    };
+    a.headers.extend([
+        (
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+             connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+                .to_owned(),
+        ),
+        ("X-Content-Type-Options", "nosniff".to_owned()),
+        ("Referrer-Policy", "no-referrer".to_owned()),
+        ("Cache-Control", "no-cache".to_owned()),
+    ]);
+    a
 }
 
 /// The alarms and the events (SPEC §13.7): `GET /api/alarms`, `POST /api/alarms/ack
@@ -2320,6 +2386,126 @@ mod tests {
             ask("GET", "/api/live", "", Some(&tag)).status,
             "304 Not Modified"
         );
+    }
+
+    /// The web UI's files (SPEC §13.8): `/` and `/ui` are sent to `/ui/`, which is
+    /// index.html; a file by its path, with its type and the headers that keep the page to
+    /// itself; no listing, no traversal, no link out, nothing but text; a query is not looked
+    /// at; with no directory, 404 in words. Every answer is the document's.
+    #[test]
+    fn the_ui_s_files() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("ui");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("index.html"), "<html>").unwrap();
+        std::fs::write(root.join("main.js"), "export {}").unwrap();
+        std::fs::write(root.join("blob.png"), [0xff, 0xfe, 0x00]).unwrap();
+        std::fs::write(d.path().join("secret"), "no").unwrap();
+        std::os::unix::fs::symlink(d.path().join("secret"), root.join("out")).unwrap();
+        let mut r = Registry::default();
+        r.set_ui(Some(root));
+        let get = |r: &Registry, path: &str, query: &str| {
+            let a = handle(
+                r,
+                &HttpRequest {
+                    method: "GET".into(),
+                    path: path.into(),
+                    query: query.into(),
+                    ..HttpRequest::default()
+                },
+            );
+            if let Some(t) = route_of("GET", path) {
+                crate::openapi_check::check_answer("GET", t, a.status, a.content_type, &a.body);
+            }
+            a
+        };
+        for p in ["/", "/ui"] {
+            let a = get(&r, p, "");
+            assert_eq!(a.status, "308 Permanent Redirect");
+            assert!(a.headers.contains(&("Location", "/ui/".to_owned())));
+        }
+        let a = get(&r, "/ui/", "v=2");
+        assert_eq!((a.status, a.body.as_str()), ("200 OK", "<html>"));
+        assert_eq!(a.content_type, "text/html; charset=utf-8");
+        for h in [
+            "Content-Security-Policy",
+            "X-Content-Type-Options",
+            "Cache-Control",
+        ] {
+            assert!(a.headers.iter().any(|(n, _)| *n == h), "{h}");
+        }
+        let csp = &a
+            .headers
+            .iter()
+            .find(|(n, _)| *n == "Content-Security-Policy")
+            .unwrap()
+            .1;
+        assert!(csp.contains("default-src 'self'") && csp.contains("frame-ancestors 'none'"));
+        assert_eq!(get(&r, "/ui/main.js", "").content_type, "text/javascript");
+        for bad in [
+            "/ui/sub",
+            "/ui/sub/",
+            "/ui/../secret",
+            "/ui/sub/../../secret",
+            "/ui/%2e%2e/secret",
+            "/ui/out",
+            "/ui//etc/passwd",
+            "/ui/nothing",
+            "/ui/blob.png",
+        ] {
+            let a = get(&r, bad, "");
+            assert!(
+                a.status.starts_with("404") || a.status.starts_with("400"),
+                "{bad}: {}",
+                a.status
+            );
+            assert_ne!(a.body, "no", "{bad}");
+        }
+        let a = get(&Registry::default(), "/ui/", "");
+        assert!(
+            a.status.starts_with("404") && a.body.contains("ui_dir"),
+            "{}",
+            a.body
+        );
+    }
+
+    /// Every path of the API the shipped UI's scripts name is a route of [`ROUTES`] (with its
+    /// `${…}` parts as a placeholder): the UI cannot call an endpoint that does not exist, and
+    /// a route renamed breaks this test, not the page.
+    #[test]
+    fn the_ui_calls_only_routes_that_exist() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let mut seen = 0;
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_none_or(|x| x != "js") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            for (i, _) in text.match_indices("/api/") {
+                let q = text[..i].chars().last().unwrap_or(' ');
+                if !matches!(q, '\'' | '`' | '"') {
+                    continue;
+                }
+                let rest = &text[i..];
+                let end = rest.find([q, '?', ' ']).unwrap_or(rest.len());
+                let mut path = String::new();
+                let mut it = rest[..end].split("${");
+                path.push_str(it.next().unwrap_or(""));
+                for part in it {
+                    path.push('x');
+                    path.push_str(part.split_once('}').map_or("", |(_, b)| b));
+                }
+                let path = path.trim_end_matches('/');
+                assert!(
+                    ROUTES.iter().any(|r| matches(r.path, path).is_some()),
+                    "{}: {path} is no route",
+                    p.display()
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen >= 10, "only {seen} paths found: the scan is broken");
     }
 
     /// `/healthz` says why the server is degraded (an experiment is set).

@@ -184,6 +184,8 @@ bind = "127.0.0.1:8090"       # /healthz, /api/metrics, /api/state, /api/config,
                               # (no authentication: whoever reaches it can reload)
 # guide_bind = "0.0.0.0:8091" # a listener of its own that serves GET /guide.xml (the guide as
                               # XMLTV, for a DVR such as Plex) and nothing else
+# ui_dir = "/path/to/ui"      # the web UI's files, served at /ui/ (default: the build's;
+                              # none: /ui/ answers 404)
 
 [tuner]                       # the virtual tuner: watch a channel in a browser (SPEC §13.6)
 enabled = false

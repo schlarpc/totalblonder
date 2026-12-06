@@ -587,60 +587,17 @@ fn watch(s: &mut TcpStream, mut ring: Consumer, sent: &Counter, dropped: &Counte
     why
 }
 
-/// The content type of a player file, by its extension.
-fn content_type(p: &Path) -> &'static str {
-    match p.extension().and_then(|e| e.to_str()) {
-        Some("html" | "htm") => "text/html; charset=utf-8",
-        Some("js" | "mjs") => "text/javascript",
-        Some("wasm") => "application/wasm",
-        Some("css") => "text/css",
-        Some("json" | "map") => "application/json",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("ico") => "image/x-icon",
-        Some("txt") => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    }
-}
-
-/// The player's file at request path `path` under `dir`: `/` is `index.html`. Only a regular
-/// file whose real path is under the directory's real path; a path with `..`, `.`, an empty
-/// segment, a backslash, a NUL or a `%` (no percent-decoding) is refused.
+/// The player's file at request path `path` under `dir` (`crate::files::find`: `/` is
+/// `index.html`, regular files under the directory only).
 fn player_file(dir: &Path, path: &str) -> Answer {
-    let not_found = || not_found(&format!("{path}: not found"));
-    let bad = || {
-        error(
+    match crate::files::find(dir, path, MAX_FILE) {
+        Ok((ctype, body)) => ("200 OK", ctype, body),
+        Err(crate::files::Refused::Bad) => error(
             "400 Bad Request",
             "bad_request",
             &format!("{path}: no empty, `.` or `..` segment, `\\`, NUL or `%` in a path"),
-        )
-    };
-    let Some(rel) = path.strip_prefix('/') else {
-        return bad();
-    };
-    let rel = if rel.is_empty() { "index.html" } else { rel };
-    if rel
-        .split('/')
-        .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains(['\\', '\0', '%']))
-    {
-        return bad();
-    }
-    let (Ok(root), Ok(file)) = (
-        std::fs::canonicalize(dir),
-        std::fs::canonicalize(dir.join(rel)),
-    ) else {
-        return not_found();
-    };
-    if !file.starts_with(&root) {
-        return not_found();
-    }
-    match std::fs::metadata(&file) {
-        Ok(m) if m.is_file() && m.len() <= MAX_FILE => {}
-        _ => return not_found(),
-    }
-    match std::fs::read(&file) {
-        Ok(body) => ("200 OK", content_type(&file), body),
-        Err(_) => not_found(),
+        ),
+        Err(crate::files::Refused::NotFound) => not_found(&format!("{path}: not found")),
     }
 }
 

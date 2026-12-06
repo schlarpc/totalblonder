@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Totalblonder Rack</title>
+<link rel="stylesheet" href="ui.css">
+<script type="module" src="main.js"></script>
+</head>
+<body>
+<div class="rack">
+  <header class="unit ctl">
+    <div class="brand"><span class="silk">Cable headend</span><b>Totalblonder</b><span class="model">Controller · control API</span></div>
+    <div class="readouts" aria-live="off">
+      <div class="ro"><span class="k">/healthz</span><span class="v" id="ro-health">—</span></div>
+      <div class="ro"><span class="k">config gen</span><span class="v" id="ro-gen">—</span></div>
+      <div class="ro"><span class="k">carriers</span><span class="v" id="ro-car">—</span></div>
+      <div class="ro"><span class="k">plant out</span><span class="v" id="ro-out">—</span></div>
+      <div class="ro"><span class="k">updated</span><span class="v" id="ro-t">—</span></div>
+    </div>
+    <button type="button" class="push alarm-btn" id="alarm-btn" title="Show the alarms and acknowledge every one shown"><span class="lamp" aria-hidden="true"></span><span id="alarm-btn-t">No alarms</span></button>
+    <ul class="health" id="health" aria-live="polite"></ul>
+    <p class="conn" id="conn" role="status" hidden></p>
+    <nav class="tabs" role="tablist" aria-label="Screens">
+      <button type="button" class="push" role="tab" id="tab-overview" aria-controls="overview" aria-selected="true">Plant</button>
+      <button type="button" class="push" role="tab" id="tab-lineup" aria-controls="lineup" aria-selected="false" tabindex="-1">Line-up &amp; modulator</button>
+    </nav>
+  </header>
+
+  <section class="screen" id="overview" role="tabpanel" aria-labelledby="tab-overview">
+    <div class="split">
+      <div class="unit">
+        <div class="unit-head"><h2>Encode</h2><span class="silk">GPU</span><span class="model" id="gpu-name">—</span></div>
+        <div class="gpu-rows">
+          <div class="gpu-row"><span class="lbl">Tick use</span><div class="ladder" id="lad-tick" role="meter" aria-label="Video ticks' use of the time" aria-valuemin="0" aria-valuemax="100"></div><span class="num" id="n-tick">—</span></div>
+          <div class="gpu-row"><span class="lbl">Reduced ticks</span><div class="ladder" id="lad-red" role="meter" aria-label="Ticks coded with reduced effort" aria-valuemin="0" aria-valuemax="100"></div><span class="num" id="n-red">—</span></div>
+          <div class="gpu-row"><span class="lbl">Decoder card</span><div class="ladder" id="lad-dec" role="meter" aria-label="Decoder card use" aria-valuemin="0" aria-valuemax="100"></div><span class="num" id="n-dec">—</span></div>
+        </div>
+        <p class="gpu-note" id="gpu-note">Tick use is the share of the time the video ticks take. The mark is where a tick is late (85 % of its period); the encoder then codes with less effort, then gives pictures up.</p>
+      </div>
+      <div class="unit">
+        <div class="unit-head"><h2>Alarms</h2><span class="silk" id="alarm-count">0 on the list</span>
+          <div class="alarm-tools"><button type="button" class="push" id="ack-all">Ack all</button></div></div>
+        <ul class="alarms" id="alarms" aria-live="polite"></ul>
+        <p class="quiet" id="alarms-none">No alarms. A new alarm flashes until you acknowledge it; one that clears before you do flashes slowly until you do.</p>
+        <p class="err" id="alarm-err" role="alert" hidden></p>
+      </div>
+    </div>
+    <div id="carriers" class="screen"></div>
+    <div class="unit">
+      <div class="unit-head"><h2>Inputs</h2><span class="silk">delivering in the last 2 s</span></div>
+      <ul class="inputs" id="inputs"></ul>
+    </div>
+    <div class="unit">
+      <div class="unit-head"><h2>Event log</h2><span class="silk">GET /api/events</span></div>
+      <ol class="log" id="log" reversed></ol>
+    </div>
+  </section>
+
+  <section class="screen" id="lineup" role="tabpanel" aria-labelledby="tab-lineup" hidden>
+    <div class="unit">
+      <div class="unit-head"><h2>Line-up</h2><span class="silk">[[carrier.program]]</span><span class="model" id="lineup-tag">—</span></div>
+      <p class="err" id="lineup-err" role="alert" hidden></p>
+      <div class="scroll" id="lineup-table" tabindex="0" aria-label="Line-up table (scrolls sideways)"></div>
+      <p class="dev-note">Edits wait under Pending until you check and apply them. Force changes the source on the air now; it is not part of the line-up file.</p>
+    </div>
+    <div class="apply-grid">
+      <div class="unit">
+        <div class="unit-head"><h2>Pending</h2><span class="silk" id="pend-count">0 changes</span></div>
+        <div id="pending"></div>
+        <div class="actions">
+          <button type="button" class="push is-primary" id="btn-check">Check (dry run)</button>
+          <button type="button" class="push" id="btn-apply" disabled>Apply</button>
+          <button type="button" class="push" id="btn-discard" disabled>Discard all</button>
+          <button type="button" class="push" id="btn-reread" title="GET /api/lineup again; the pending changes stay, to be checked again">Re-read line-up</button>
+        </div>
+      </div>
+      <div class="unit">
+        <div class="unit-head"><h2>Reload report</h2><span class="silk" id="report-via">PATCH /api/lineup</span></div>
+        <div id="report" aria-live="polite"></div>
+      </div>
+    </div>
+    <div class="unit">
+      <div class="unit-head"><h2>Modulator</h2><span class="silk">desired against observed</span><span class="model" id="dev-meta">—</span></div>
+      <div id="dev-off" class="quiet" hidden></div>
+      <div id="dev-on">
+        <div class="dev-ctl">
+          <div class="readouts">
+            <div class="ro"><span class="k">supervisor</span><span class="v" id="dev-sup">—</span></div>
+            <div class="ro"><span class="k">last read</span><span class="v" id="dev-age">—</span></div>
+            <div class="ro"><span class="k">drift</span><span class="v" id="dev-drift">—</span></div>
+            <div class="ro"><span class="k">writes</span><span class="v" id="dev-writes">—</span></div>
+            <div class="ro"><span class="k">level</span><span class="v" id="dev-level">—</span></div>
+            <div class="ro"><span class="k">temp</span><span class="v" id="dev-temp">—</span></div>
+          </div>
+          <div class="seg" role="group" aria-label="Supervisor mode (a line-up change)">
+            <button type="button" class="push" id="mode-report" aria-pressed="false">Report</button>
+            <button type="button" class="push" id="mode-apply" aria-pressed="false">Apply</button>
+          </div>
+          <button type="button" class="push" id="btn-pause">Pause 30 min</button>
+        </div>
+        <p class="err" id="dev-err" role="alert" hidden></p>
+        <p class="dev-note" id="dev-held"></p>
+        <div class="rfm-wrap" id="slots"></div>
+        <ul class="drift-list" id="drift"></ul>
+      </div>
+    </div>
+  </section>
+  <footer class="foot">
+    <span>totalblonder · control API · <a href="/api/openapi.json">OpenAPI</a> · <a href="#overview">Plant</a> | <a href="#lineup">Line-up &amp; modulator</a></span>
+    <span>No authentication: whoever reaches this address controls the headend.</span>
+  </footer>
+</div>
+</body>
+</html>

@@ -8,6 +8,7 @@
   proofs,
   eqam,
   player,
+  ui,
   ...
 }:
 let
@@ -115,6 +116,8 @@ in
   # build it (against listeners on 127.0.0.1). The sandbox has no /etc/ssl.
   # The virtual tuner's files ([tuner] player_dir by default; flake.nix builds them).
   packages.totalblonder.env.TB_PLAYER_DIR = "${player}";
+  # The web UI's files ([control] ui_dir by default; flake.nix copies them, SPEC §13.8).
+  packages.totalblonder.env.TB_UI_DIR = "${ui}";
   packages.totalblonder.test.env.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
   # libav for tb-decode. The -sys crate's build script finds the libraries with pkg-config and
   # runs bindgen on their headers (bindgenHook: libclang and the C include paths). ffmpeg-headless

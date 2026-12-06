@@ -5,6 +5,7 @@
 //! | [`config`] | The TOML file and its validation into a [`config::Plant`] |
 //! | [`check`] | `--check --env`: what a configuration needs of the host |
 //! | [`time`] | Process time: real, or virtual for offline runs |
+//! | [`files`] | Static files from a directory: the tuner's player, the web UI |
 //! | [`tuner`] | The virtual tuner: a program as it goes out on the cable, to a browser |
 //! | [`ids`] | Stable identities of programs, carriers and tracks |
 //! | [`audio`] | The audio thread: sample clock, loudness, AC-3 or E-AC-3 per track |
@@ -51,6 +52,7 @@ pub mod decode;
 pub mod devconv;
 pub mod device;
 pub mod encode;
+pub mod files;
 pub mod guide;
 pub mod hls_input;
 pub mod ids;

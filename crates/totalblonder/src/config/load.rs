@@ -473,6 +473,20 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         }
         None => None,
     };
+    // The web UI's files (SPEC §13.8): the file's, else the build's.
+    let ui_dir = match &f.control.ui_dir {
+        Some(d) => Some(PathBuf::from(d.get_ref())),
+        None => {
+            let d = option_env!("TB_UI_DIR").map(PathBuf::from);
+            cx.derived(
+                &lc.key("ui_dir"),
+                d.as_ref()
+                    .map_or("none".to_owned(), |d| d.display().to_string()),
+                "the build's (TB_UI_DIR); none: /ui/ answers 404",
+            );
+            d
+        }
+    };
     let tuner = tuner::plan(&mut cx, &root.key("tuner"), &f.tuner, [control, guide_api])?;
     let state = match &f.state.file {
         Some(s) => Some(PathBuf::from(s.get_ref())),
@@ -980,6 +994,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         input_clock_locked,
         control,
         guide_api,
+        ui_dir,
         tuner,
         state,
         device,

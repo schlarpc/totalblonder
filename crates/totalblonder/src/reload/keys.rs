@@ -196,6 +196,10 @@ pub const KEYS: &[KeyRule] = &[
     r("control.enabled", Beside),
     r("control.bind", Beside),
     r("control.guide_bind", Beside),
+    r(
+        "control.ui_dir",
+        Restart("the control API serves the UI's directory it was started with"),
+    ),
     r("state.file", Beside),
     // where the lineup is kept, and what the host allows it (SPEC §13.5.1): the reload that
     // changes them has read the lineup from the new place already, and checked it

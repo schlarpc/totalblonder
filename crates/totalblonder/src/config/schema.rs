@@ -118,6 +118,7 @@ pub(super) struct ControlKeys {
     pub enabled: O<bool>,
     pub bind: O<String>,
     pub guide_bind: O<String>,
+    pub ui_dir: O<String>,
 }
 
 /// `[tuner]`: the virtual tuner's listener (SPEC §13.6).

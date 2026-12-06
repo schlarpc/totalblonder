@@ -5201,6 +5201,233 @@
      "modulator"
     ]
    }
+  },
+  "/": {
+   "get": {
+    "operationId": "root",
+    "summary": "The root: to the web UI",
+    "description": "SPEC \u00a713.8: 308 to /ui/. The query is not looked at.",
+    "responses": {
+     "308": {
+      "description": "To /ui/.",
+      "headers": {
+       "Location": {
+        "description": "/ui/",
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found` (the guide's own listener).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "ui"
+    ]
+   }
+  },
+  "/ui": {
+   "get": {
+    "operationId": "uiNoSlash",
+    "summary": "/ui: to the web UI",
+    "description": "SPEC \u00a713.8: 308 to /ui/. The query is not looked at.",
+    "responses": {
+     "308": {
+      "description": "To /ui/.",
+      "headers": {
+       "Location": {
+        "description": "/ui/",
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found` (the guide's own listener).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "ui"
+    ]
+   }
+  },
+  "/ui/": {
+   "get": {
+    "operationId": "uiIndex",
+    "summary": "The web UI",
+    "description": "SPEC \u00a713.8: index.html of the UI's directory ([control] ui_dir, else the build's). The query is not looked at.",
+    "responses": {
+     "200": {
+      "description": "The file, by its extension's type (the UI is text: HTML, CSS, JavaScript). Content-Security-Policy keeps the page to this origin; X-Content-Type-Options nosniff; Cache-Control no-cache.",
+      "content": {
+       "text/html": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "text/javascript": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "text/css": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "image/svg+xml": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "application/json": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found`: the UI is not installed.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "ui"
+    ]
+   }
+  },
+  "/ui/{path}": {
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     },
+     "description": "A file of the UI's directory."
+    }
+   ],
+   "get": {
+    "operationId": "uiFile",
+    "summary": "A file of the web UI",
+    "description": "SPEC \u00a713.8: a regular text file under the UI's directory: no listing, no traversal, no symbolic link out, no percent-decoding. The query is not looked at.",
+    "responses": {
+     "200": {
+      "description": "The file, by its extension's type (the UI is text: HTML, CSS, JavaScript). Content-Security-Policy keeps the page to this origin; X-Content-Type-Options nosniff; Cache-Control no-cache.",
+      "content": {
+       "text/html": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "text/javascript": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "text/css": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "image/svg+xml": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "application/json": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_request`: an empty, `.` or `..` segment, `\\`, NUL or `%` in the path.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found`: no such file, not a text file, or the UI is not installed.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "ui"
+    ]
+   }
   }
  },
  "components": {
@@ -8556,6 +8783,10 @@
   {
    "name": "operator",
    "description": "The operator's view (SPEC \u00a713.7): the plant now, the alarms and the event log."
+  },
+  {
+   "name": "ui",
+   "description": "The operator's web UI (SPEC \u00a713.8): static files on this listener."
   }
  ]
 }

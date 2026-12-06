@@ -5449,6 +5449,7 @@ inherited keys are named under `defaults`.
 | `control.enabled` | beside |  |
 | `control.bind` | beside |  |
 | `control.guide_bind` | beside |  |
+| `control.ui_dir` | restart | the control API serves the UI's directory it was started with |
 | `state.file` | beside |  |
 | `lineup.*` | in place |  |
 | `listen.*` | in place |  |
@@ -5735,7 +5736,7 @@ resolved with its default and why, in `GET /api/config` (the explained plan, §1
 | `modulator.credentials_file` | read (the path) | a credential's place, host plumbing |
 | `modulator.enabled`, `modulator.url`, `modulator.program_table.*` | read | the box's address, and the firmware patch's upkeep: host plumbing |
 | `output.delay_ms`, `output.self_check`, `output.interface[]` (`address`, `modulator_port`, `multicast_ttl`) | read | interfaces and the output's time base: host |
-| `control.*` (`enabled`, `bind`, `guide_bind`) | read | listen addresses; an API that moves itself is a reload of the host file |
+| `control.*` (`enabled`, `bind`, `guide_bind`, `ui_dir`) | read | listen addresses; an API that moves itself is a reload of the host file |
 | `state.file` | read | host plumbing |
 | `tuner.*` (`enabled`, `bind`, `max_viewers`, `ring_packets`, `player_dir`) | read | a listen address and the host's player files: host (§13.6) |
 | `telemetry.*` (`enabled`, `logs_url`, `metrics_url`, `log_level`, `service_name`, `instance_name`, `resource`, `headers`) | read, `headers` redacted (§13.2) | telemetry endpoints and their credentials |
@@ -6067,6 +6068,7 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | GET | `/api/modulator` | the box's 16 slots, desired against observed, drift, mode, pause, held-back reasons (§13.7.1) | 200 + `ETag`, 404 |
 | POST | `/api/alarms/ack[?through=N]`, `/api/alarms/{key}/ack[?seq=N]` | acknowledge all, or one | 200, 404, 409 `changed` |
 | GET | `/api/events[?since=N]` | the event log after an id | 200 |
+| GET | `/`, `/ui`, `/ui/`, `/ui/{path}` | the web UI (§13.8): `/` and `/ui` 308 to `/ui/` | 200 text, 308, 400, 404 |
 | GET | `/api/lineup` | the whole lineup, JSON | 200 + `ETag` |
 | GET | `/api/lineup.toml` | the lineup file as it is (TOML) | 200 + `ETag` |
 | GET, POST | `/api/lineup/carrier` | the carriers (`Carrier[]`); add one | 200; write answers |
@@ -6384,6 +6386,77 @@ or resume is an event (`modulator write statusedit.cgi (stream table): written a
 **Not proven, open.** A condition shorter than the watcher's period (500 ms) may be missed;
 the event log is not a record of every switch (the metrics' counters are). Rates over 2 s lag
 the statmux by up to 2 s. An input that delivers bytes that do not decode counts as present.
+
+### 13.8 The web UI **[built 2026-12-06]**
+
+**What.** An operator's page, served by the control API itself under `/ui/` (`/` and `/ui`
+are 308 to it), same-origin with the API: two screens. *Plant*: the GPU's tick use, reduced
+ticks and decoder card as LED ladders; the alarms, each with its acknowledge (or reset, for a
+cleared one) and an Ack all that names the highest `seq` shown; per carrier its fill split by
+program (each program's produced rate in its color, audio and tables gray, null unlit), the
+pool, committed rate, audio and tables and null share; per program its source lamp, channel,
+name, format and step-down, the rate ladder with the statmux floor marked, the rate (gliding
+between polls), the grant and complexity; the inputs; the event log. *Line-up and modulator*:
+the programs from `GET /api/lineup` in an editable table (channel, name, carrier, format,
+ceiling, live and standby input; a key the program does not set shows what it inherits); an
+edit waits as a pending change; Check sends the pending changes as one JSON Patch with
+`?dry_run=1` and shows the report as the API gives it (result, changes with their classes and
+impact, errors placed by line, refusals, actions, waits, notes); Apply, enabled only after a
+Check of exactly these changes planned, sends the same patch with `If-Match` the ETag the
+table was read with, and follows a reload in steps through `Location` (`/api/reloads/{id}`)
+until it is no longer in flight; Discard; Re-read (the pending changes stay, to be checked
+again). The source force (`POST /api/program/{id}/source`) acts at once from the table: it is
+not part of the file. The modulator: the readouts of `GET /api/modulator`, its 16 slots by RF
+module, desired against observed, each in sync, drifting, held back or not read, the drift
+list, the mode (a pending change of `modulator_plan.mode`, as any edit) and pause or resume (at
+once).
+
+**How it is made** (`crates/totalblonder/ui/`). Plain HTML, CSS and JavaScript modules, no
+framework, no bundler, nothing built: `api.js` (requests, a poll kept with `If-None-Match`),
+`overview.js`, `lineup.js`, `modulator.js`, `main.js` (the tabs on the URL's hash, the header,
+the alarms, the events, the polling). It polls `GET /api/live` every 500 ms with one request at
+a time, reads `/api/events?since=` when `events_last` moves (and from 0 when
+`started_at_unix_ms` says the server restarted), and `GET /api/modulator` every 2 s while its
+screen is shown. An answer later than 3 s is said, and the values are shown as old. An error
+of the API is shown as the API states it (`code: message`, or the report). The look is the
+owner's choice (an equipment admin page: beveled gray panels with navy title bars, bordered
+tables, Verdana and Courier) with live meters in sunken wells; animation stops with
+`prefers-reduced-motion`. The line-up table scrolls in its own box; the page has no
+horizontal scroll down to a phone's width. Keyboard: every control is a button, a select or
+an input with a label; the tabs take the arrow keys; focus is shown.
+
+**Served** (`control::ui_file`, `files::find`, the tuner's rules, SPEC §13.6): regular files
+under the UI's directory only, no listing, no `..`, no percent-decoding, no symbolic link out,
+text only (a file that is not UTF-8 is 404); with `Content-Security-Policy: default-src
+'self'` and no inline script or style, `frame-ancestors 'none'`, `X-Content-Type-Options:
+nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-cache`, so a new build is
+seen at the next load. The directory is `[control] ui_dir`, else the build's `TB_UI_DIR` (the
+Nix package `ui`, which `nix/rust.nix` gives the server's build, as the tuner's player is
+given; a change of `ui_dir` needs a restart). A test holds the paths of the API the scripts
+name to `control::ROUTES` (`control::tests::the_ui_calls_only_routes_that_exist`), and the
+flake's check `ui-syntax` parses every module.
+
+**Access.** The UI adds no authentication: it reaches what the control API reaches, from
+wherever the API is bound (§13.1), and whoever reaches it controls the headend. On nixark the
+API is bound to 127.0.0.1:8090; the way in is an SSH tunnel (GUIDE §10).
+
+**Tested in a browser** (2026-12-06, Chrome on bagel, the server on the RX 7900 XTX from a
+host file and a lineup file with file inputs and a UDP input; the modulator's supervisor
+against a stand-in serving `tb-eqam`'s captured pages): an edit of a name and a ceiling,
+checked and applied (reload 1, generation 2, the lineup file changed by those two lines); a
+refused edit (a ceiling over the codec's limit: 422 with its line and column, Apply stays off);
+a stale `If-Match` (the lineup changed by `curl` after the Check: 412 as the API states it,
+the pending change kept; Re-read, Check, Apply applied it); a forced slate raised a major
+alarm, acknowledged from the page, cleared when set back to `auto`; the UDP input stopped
+(away, its program to the slate then standby, alarm) and fed again (delivering, back to live,
+the alarm cleared and waiting for a reset); the supervisor paused and resumed; no horizontal
+scroll at 390 px.
+
+**Not done, open.** No authentication (§13.5.7). The table edits the keys of the mockup only;
+the rest of the lineup is the API's (or the file's). Moving a program to a carrier where its
+number is taken gives it the first free number, said in the pending list. Several pages may
+edit at once: each sends `If-Match`, so the second is 412. The page was not tested with a
+screen reader.
 
 ## 14. Capacity estimates
 

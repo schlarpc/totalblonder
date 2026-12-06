@@ -232,6 +232,7 @@ pub fn json(plant: &Plant) -> Value {
         "state_file": plant.state.as_ref().map(|s| s.display().to_string()),
         "control": plant.control.map(|a| a.to_string()),
         "guide_api": plant.guide_api.map(|a| a.to_string()),
+        "ui_dir": plant.ui_dir.as_ref().map(|d| d.display().to_string()),
         "tuner": plant.tuner.as_ref().map(|t| json!({
             "bind": t.bind.to_string(),
             "max_viewers": t.max_viewers,

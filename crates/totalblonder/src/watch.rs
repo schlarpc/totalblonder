@@ -1080,7 +1080,8 @@ video = { format = "720p", max_kbps = 12000 }
         let off = Arc::new(AtomicBool::new(false));
         let o = off.clone();
         b.src.files = Some(Arc::new(move || {
-            o.load(Ordering::Relaxed).then(|| "the lineup file was edited".to_owned())
+            o.load(Ordering::Relaxed)
+                .then(|| "the lineup file was edited".to_owned())
         }));
         let op = Operator::default();
         let t0 = Instant::now();

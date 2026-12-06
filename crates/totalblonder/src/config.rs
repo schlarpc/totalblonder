@@ -1686,6 +1686,9 @@ pub struct Plant {
     pub control: Option<std::net::SocketAddr>,
     /// The guide's own listener (`[control] guide_bind`): `GET /guide.xml` only.
     pub guide_api: Option<std::net::SocketAddr>,
+    /// The web UI's files, served under `/ui/` on the control API (`[control] ui_dir`, else
+    /// the build's `TB_UI_DIR`; SPEC §13.8); `None`: `/ui/` answers 404.
+    pub ui_dir: Option<PathBuf>,
     /// The virtual tuner's listener (`[tuner]`, SPEC §13.6); `None`: off.
     pub tuner: Option<TunerPlan>,
     /// The state file: table versions and the source ids given out (`[state] file`, by
