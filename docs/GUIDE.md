@@ -150,6 +150,7 @@ picture with the channel's name. §4 adds inputs, sound and more programs.
 | `[statmux]` | Sharing a carrier's bit rate between its programs (§8) |
 | `[overload]` | Stepping a program down to a smaller format when the GPU falls behind (§8) |
 | `[control]` | The metrics and health API (§10) |
+| `[tuner]` | The virtual tuner: watch a channel in a browser (§10) |
 | `[state]` | The state file: table versions and the source ids given out, kept across restarts |
 | `[telemetry]` | OpenTelemetry export of logs and metrics (§10) |
 | `[modulator]`, `[modulator_plan]`, `[[modulator_plan.rf_module]]` | The modulator supervisor (§9.3) |
@@ -228,8 +229,8 @@ additions go with it:
 The configuration can be one file, as above, or two (SPEC §13.5):
 
 - **The host file** (the one `--config` names) says what the machine is and how it is reached:
-  `[output]`, `[control]`, `[state]`, `[telemetry]`, `[gpu]`, `[tuning.*]`, `[modulator]`,
-  `[input_secrets]`, `[listen]` and `[lineup]`. The server never writes it.
+  `[output]`, `[control]`, `[tuner]`, `[state]`, `[telemetry]`, `[gpu]`, `[tuning.*]`,
+  `[modulator]`, `[input_secrets]`, `[listen]` and `[lineup]`. The server never writes it.
 - **The lineup file** says what goes on the air: `[[carrier]]` and their programs,
   `[defaults]`, `[input]` and the inputs, `[guide]`, `[statmux]`, `[overload]`,
   `[[rating_system]]` and `[modulator_plan]`. The server writes it when the control API
@@ -1273,6 +1274,35 @@ instance_name = "plant1"    # default: the host's name
 Set `logs_url`, `metrics_url` or both. `[tuning.telemetry]` sets `metrics_interval_s` (10),
 `summary_interval_s` (10 when logs are exported, else never) and `timeout_s` (5).
 
+**Watching a channel in a browser (the virtual tuner).** The server can show any channel to
+a desktop browser, as it goes out on the cable. It is off by default. Turn it on with a
+listener of its own, in the host file (§3.1):
+
+```toml
+[tuner]
+enabled = true
+bind = "0.0.0.0:8092"   # default 127.0.0.1:8092
+max_viewers = 8         # streams at once; one more gets 503
+```
+
+Then open `http://<server>:8092/`. The page lists the channels; pick one. The browser
+decodes the picture and the sound itself. Anyone who reaches the address can watch every
+channel: there is no password.
+
+| Path | What |
+|---|---|
+| `/` | The player: its files from the directory the build names (`TB_PLAYER_DIR`), or from `player_dir`. Without either, `/` answers 404 |
+| `/api/channels` | JSON: each program on the air with its carrier, `program` number, `channel` (`20-1`), `name` and `url` |
+| `/stream/<carrier>/<program>` | The program as an MPEG transport stream. VLC and ffplay play it too: `vlc http://<server>:8092/stream/1/1` |
+
+The stream is the program's packets exactly as they go out on the cable (its PMT, video,
+audio and PSIP), with a PAT that lists this program alone. A viewer whose network is too
+slow loses packets (a glitch in the picture), and never slows the cable or the other
+viewers. `ring_packets` (8192, about half a second) is how far a viewer may fall behind
+before it loses packets. A change of `[tuner]` needs a restart. The metrics are
+`tuner_viewers`, `tuner_refused_total`, and per program `tuner_packets_sent_total` and
+`tuner_packets_dropped_total`. SPEC §13.6 has the details.
+
 ## 11. NixOS
 
 The flake provides a NixOS module:
@@ -1340,8 +1370,9 @@ The flake then holds what runs, and the next switch is a reload that changes not
   server keeps `state.json` and the lineup file there. Table versions, source ids and the
   lineup survive restarts and system updates.
 - **`tasksMax`** (the unit's `TasksMax=`) is 16384 unless you set it: about what the largest
-  plant the modulator takes needs. The server counts what a plan needs, and refuses a reload
-  that needs more than the unit allows (`--check --env` prints both numbers).
+  plant the modulator takes needs. The server counts what a plan needs (the virtual tuner's
+  threads among it, §10), and refuses a reload that needs more than the unit allows
+  (`--check --env` prints both numbers).
 - **`gpuVendor`** picks the GPU's device nodes the unit gets. `null`: AMD when
   `tuning.gpu.kind` is `"hip"`, else NVIDIA.
 - **A configuration change reloads.** The unit reads the checked file from
@@ -1359,8 +1390,9 @@ The flake then holds what runs, and the next switch is a reload that changes not
 The module runs the server as a confined systemd service with access to the GPU's device
 nodes, and sets `TB_AVWORKER` and `TB_ENCWORKER` (`encoderWorkerPackage`, `null` for a plant
 without H.264 programs). The control API is never opened in the firewall, as it has no
-authentication. `firewallInterfaces` names the interfaces the input ports are opened on: set
-it, so that they are not open toward the modulator's networks.
+authentication. `openFirewall` also opens the virtual tuner's port when the host file's
+`[tuner]` is on (§10). `firewallInterfaces` names the interfaces these ports are opened on:
+set it, so that they are not open toward the modulator's networks.
 
 ## 12. Passthrough
 
@@ -2071,6 +2103,7 @@ seconds.
 | Know what a reload will do, in which steps | `--reload --dry-run` |
 | Send logs and metrics somewhere else, or turn them on or off | `[telemetry]`, reload (nothing on air) |
 | Move the control API, or turn it on or off | `[control]`, reload (nothing on air) |
+| Turn the virtual tuner on or off, or change its settings | `[tuner]`, restart (a reload refuses it) |
 | Move the state file | `[state] file`, reload (nothing on air; the old file's content goes with it) |
 | Do several of these with a change that takes steps (a carrier's tsid and the control address in one file) | reload once: the control API, the state file and telemetry change at the first step, the supervisor at the last; `--reload` follows it to the end |
 | Point the supervisor at another box, or change its mode | `[modulator]` `url`, or `[modulator_plan]` `mode`, `--reload --dry-run`, read its modulator lines, reload |
@@ -2162,7 +2195,7 @@ A `PUT` of the whole lineup (JSON, or the file itself with `Content-Type: applic
 does the same. Separate requests would take the program off the air in between.
 
 **What the API cannot change.** The host file's keys: interfaces and addresses, the control
-API's own address, telemetry, the state file, the GPU, `[tuning]`, the modulator's address
+API's own address, the virtual tuner, telemetry, the state file, the GPU, `[tuning]`, the modulator's address
 and credentials. `GET /api/config` shows them. The inputs' credentials are never readable or
 writable here: an RTMP input added through the API needs its stream key in the host file's
 `[input_secrets]` first, and an input may listen only on a port of `[listen]`. On NixOS both

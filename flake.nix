@@ -213,6 +213,18 @@
                 srt = [ { id = "d"; bind = "0.0.0.0:9000"; } ];
               };
             };
+            # the virtual tuner on: its port opened, its threads counted
+            tuner = eval {
+              openFirewall = true;
+              tasksMax = null;
+              settings = {
+                tuning.gpu.kind = "ref";
+                tuner = {
+                  enabled = true;
+                  bind = "0.0.0.0:8093";
+                };
+              };
+            };
             svc = c: c.systemd.services.totalblonder.serviceConfig;
             conf = c: c.environment.etc."totalblonder/config.toml".source;
             noControl = eval {
@@ -244,6 +256,7 @@
             ${check (lib.elem 5004 open.networking.firewall.allowedUDPPorts) "TS/UDP port"}
             ${check (lib.elem 9000 open.networking.firewall.allowedUDPPorts) "SRT port"}
             ${check (!lib.elem 1935 plain.networking.firewall.allowedTCPPorts) "closed by default"}
+            ${check (lib.elem 8093 tuner.networking.firewall.allowedTCPPorts) "the virtual tuner's port"}
             grep -q 'credentials_file = "/run/credentials/totalblonder.service/eqam"' ${conf fromFile}
             ${check (lib.elem "/dev/kfd rw" (svc fromFile).DeviceAllow) "configFile: AMD nodes"}
             ${check (lib.elem 1936 fromFile.networking.firewall.allowedTCPPorts) "configFile: RTMP port"}

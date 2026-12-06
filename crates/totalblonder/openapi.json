@@ -5504,6 +5504,41 @@
         }
        }
       }
+     },
+     "tuner": {
+      "type": [
+       "object",
+       "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+       "bind",
+       "max_viewers",
+       "ring_packets",
+       "player_dir"
+      ],
+      "description": "`[tuner]` of the host file, the virtual tuner (SPEC \u00a713.6); null: off. Its listener is not the control API's and is not described here.",
+      "properties": {
+       "bind": {
+        "type": "string"
+       },
+       "max_viewers": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 256
+       },
+       "ring_packets": {
+        "type": "integer",
+        "minimum": 64,
+        "maximum": 1048576
+       },
+       "player_dir": {
+        "type": [
+         "string",
+         "null"
+        ]
+       }
+      }
      }
     }
    },

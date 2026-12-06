@@ -816,13 +816,16 @@ pub fn self_checker(
 }
 
 /// The real-time loop of a carrier: keep the pacer's queue filled until the clock stops,
-/// checking every packet on the way when `checker` is given.
+/// checking every packet on the way when `checker` is given, and showing it to the virtual
+/// tuner's viewers of the carrier through `tap`.
+#[allow(clippy::too_many_arguments, reason = "one mux thread's whole setup")]
 pub fn run_realtime(
     mut c: CarrierState,
     mut feeder: tb_output::pacer::Feeder,
     clock: &dyn Clock,
     mut gauges: CarrierGauges,
     mut checker: Option<tb_ts_verify::Checker>,
+    mut tap: Option<tb_output::tap::Port>,
     producers_stopped: &std::sync::atomic::AtomicBool,
     drained: &std::sync::atomic::AtomicBool,
 ) -> Option<CarrierState> {
@@ -860,9 +863,19 @@ pub fn run_realtime(
             return None;
         }
         c.wall(t, clock.unix_nanos_at(t));
-        match checker.as_mut() {
-            Some(k) => feeder.pump_tap(&mut c.mux, &mut |p| k.push(p)),
-            None => feeder.pump(&mut c.mux),
+        // The virtual tuner's viewers of this carrier (SPEC §13.6): taken in, let go, once a
+        // pump; each packet is copied to them without waiting or allocating.
+        let watched = tap.as_mut().is_some_and(tb_output::tap::Port::poll);
+        match (checker.as_mut(), tap.as_mut().filter(|_| watched)) {
+            (None, None) => feeder.pump(&mut c.mux),
+            (mut k, mut v) => feeder.pump_tap(&mut c.mux, &mut |p| {
+                if let Some(k) = k.as_mut() {
+                    k.push(p);
+                }
+                if let Some(v) = v.as_mut() {
+                    v.feed(p);
+                }
+            }),
         };
         if t >= last + HZ / 2 {
             gauges.update(&mut c);

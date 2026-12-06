@@ -3248,6 +3248,7 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | Clock | `clock_frequency_error_ppm`; `clock_synchronized`; `stt_utc_error_seconds` |
 | Device | `device_reachable`; `device_uptime_seconds`; `device_drift_items`; `device_writes_total{form}`; `device_refused_total{rule}`; `device_input_present{carrier}`; `device_bitrate_bps{carrier}`; `device_overflow_total{carrier}`; `device_timestamp_errors_total{carrier}`; `device_ts_sync_errors_total{carrier}`; `device_rf_locked{module}`; `device_seconds_since_table_reset` (how long the program table can have gone uncleared, §10.4); `device_table_patch_enabled`; `device_table_patch_in_place`; `device_table_patch_seconds_since_check`; `device_table_patch_seconds_since_write`; `device_table_patch_writes_total`; `device_table_patch_runs_total{result}` (`in_place`, `written`, `refused`, `failed`); `device_table_patch_trouble{reason}` (1 for the reason standing now); `device_temperature_decifahrenheit`; `device_alarms_active`; `device_alarms_total` |
 | Probe | `probe_reachable`; `probe_lock{carrier}`; `probe_ss{carrier}`; `probe_snq{carrier}`; `probe_seq{carrier}`; `probe_lineup_match{carrier}`; `probe_cc_errors_total{carrier}`; `probe_last_scan_age_seconds{carrier}` |
+| Virtual tuner (§13.6) **[built 2026-12-06]** | `tuner_viewers`; `tuner_refused_total` (over `max_viewers`); `tuner_packets_sent_total{carrier,program}`; `tuner_packets_dropped_total{carrier,program}` (a viewer's ring full) |
 | Process | CPU seconds per thread class; RSS; uptime |
 
 ## 12. Failure matrix
@@ -3680,7 +3681,8 @@ its reload generation and the last reload's report), `POST /api/reload` (§13.4)
 guide_bind` is a second listener that serves `GET /guide.xml` and answers 404 to everything
 else, so a DVR on the network can read the guide while the control API stays on loopback; a
 reload moves it or turns it off as it does the control API's (§13.4, class *beside*), and
-it may not be the control API's own address. **The API that exists is §13.5.8's table** (and the OpenAPI document). The list below is
+it may not be the control API's own address. `[tuner] bind` is the virtual tuner's own
+listener (§13.6), off by default, and outside the control API and its OpenAPI document. **The API that exists is §13.5.8's table** (and the OpenAPI document). The list below is
 **an old proposal, not the API**: nothing in it but the lines marked [built] is served, and
 its configuration endpoints are replaced by §13.5's. Kept as the record of what live state
 the web UI may need (§13.5.7), not as a reference.
@@ -3723,11 +3725,10 @@ the schema accepts, set or in a commented line, with its default; a test holds i
 table per channel: its identity, its inputs, its video and audio), `[defaults]`, the inputs
 (`[[input.rtmp]]`, `[[input.udp]]`, `[[input.srt]]`, `[[input.hls]]`, `[[input.file]]`, each
 with only its own keys), `[output]`, `[guide]`, `[gpu]`, `[statmux]`, `[overload]`,
-`[control]`, `[state]`, `[telemetry]`, `[modulator]` (how the box is reached and kept),
-`[modulator_plan]` (what it should hold, and the supervisor's mode), `[input_secrets]` (the
-inputs' credentials by input id: an RTMP stream key, an SRT passphrase), `[[rating_system]]`.
-Internal tuning,
-restated standards and values measured on one machine are under `[tuning.*]`, each with a
+`[control]`, `[tuner]` (§13.6), `[state]`, `[telemetry]`, `[modulator]` (how the box is
+reached and kept), `[modulator_plan]` (what it should hold, and the supervisor's mode),
+`[input_secrets]` (the inputs' credentials by input id: an RTMP stream key, an SRT
+passphrase), `[[rating_system]]`. Internal tuning, restated standards and values measured on one machine are under `[tuning.*]`, each with a
 default. A program inherits `video` (key by key), `audio` (whole), `standby_input`,
 `captions`, `passthrough` and `importance` from its carrier and from `[defaults]`; the
 nearest level that gives a key wins.
@@ -5428,6 +5429,7 @@ inherited keys are named under `defaults`.
 | `state.file` | beside |  |
 | `lineup.*` | in place |  |
 | `listen.*` | in place |  |
+| `tuner.*` | restart | the virtual tuner's listener is made at start |
 | `statmux.enabled` | restart | turning the statmux on or off changes every carrier's rate model |
 | `overload.enabled` | in place |  |
 | `overload.recover_s` | in place |  |
@@ -5712,6 +5714,7 @@ resolved with its default and why, in `GET /api/config` (the explained plan, §1
 | `output.delay_ms`, `output.self_check`, `output.interface[]` (`address`, `modulator_port`, `multicast_ttl`) | read | interfaces and the output's time base: host |
 | `control.*` (`enabled`, `bind`, `guide_bind`) | read | listen addresses; an API that moves itself is a reload of the host file |
 | `state.file` | read | host plumbing |
+| `tuner.*` (`enabled`, `bind`, `max_viewers`, `ring_packets`, `player_dir`) | read | a listen address and the host's player files: host (§13.6) |
 | `telemetry.*` (`enabled`, `logs_url`, `metrics_url`, `log_level`, `service_name`, `instance_name`, `resource`, `headers`) | read, `headers` redacted (§13.2) | telemetry endpoints and their credentials |
 | `gpu.index` | read | the machine |
 | `tuning.*` (every key) | read | restated standards and values measured on one machine: an engineering change, made and reviewed where the host's configuration is kept, not an operator's |
@@ -5873,7 +5876,8 @@ not known at evaluation, so nothing may be derived from it there:
 - *TasksMax.* It was derived from the carriers, inputs and programs. Now the server
   derives what a plan needs (`check::tasks_needed`, the same count: four, one per carrier
   and per interface, two per input a program uses, the decoder workers' limits, 16 per H.264
-  program, 128 for the driver and telemetry) and compares it with the limit of its own
+  program, the virtual tuner's `max_viewers` + 33 when it is on (§13.6), 128 for the driver
+  and telemetry) and compares it with the limit of its own
   control group (`pids.max`) at `--check --env` and at every reload: a plan that needs more
   is refused with both numbers. A start over the limit runs, with a warning (a server that
   is up degrades rather than refuses). The module's default is a fixed 16384, about
@@ -6073,6 +6077,106 @@ now described in the document's introduction). A mutation of each binding was ca
 route dropped from `ROUTES`, a key dropped from the document's `Lineup` schema. An RTMP input
 added through the API with no `[input_secrets]` entry is refused with that reason before its
 port is checked (the loader's order).
+
+### 13.6 The virtual tuner **[built 2026-12-06]**
+
+A desktop browser picks a channel of the headend and watches it live. The browser is sent
+the program's transport-stream packets as they go out on the cable, and decodes them itself
+(a WASM MPEG-2 and AC-3 decoder and a JavaScript player, served as static files). The server
+side is a listener of its own, `[tuner]`, off by default (`tuner.rs`; the tap is
+`tb_output::tap`).
+
+**Where the packets come from.** Each carrier's mux thread shows every packet it makes to its
+tap, beside the self-check (§11.2), after the mux and before the pacer
+(`Feeder::pump_tap`). The tap keeps one viewer per stream being watched: a PID filter and a
+ring of `ring_packets` packets that the viewer's own thread empties into its socket. What the
+mux thread does for the tap never waits and allocates nothing per packet:
+
+- The ring has one producer (the mux thread) and one consumer (the viewer's thread) and holds
+  its packets in atomic words, with no lock. A push reads the consumer's position, writes one
+  slot and publishes it, or counts a drop when the ring is full. Nothing in a push waits on
+  the reader. A viewer that never reads costs the mux thread one count per packet.
+- The ring and the filter are made on the viewer's thread when it connects. The mux thread
+  takes a new viewer from a bounded channel once per pump (`try_recv`) and lets go of one
+  whose reader has gone, or whose program has left the carrier, once per pump.
+- Tests pin both: a million pushes into a ring nobody reads, two threads that push and pop
+  with no packet torn, lost uncounted or repeated, and a counting allocator over 180,000
+  packets through a tap with two viewers, one of them with a full ring (`tests/tap_alloc.rs`:
+  no allocation). The end-to-end test runs a carrier of the example plant in real time, with
+  its tables, its pacer and the self-check, and a viewer over HTTP.
+
+**Which packets.** The filter follows the tables on the wire, as a receiver does (H.222.0
+§2.4.4): the program's PMT PID is the one the last PAT on the wire gives it, and its PCR PID
+and elementary streams are the ones its last PMT lists, each from the packet it arrives in. A
+section is followed only when it is whole, its CRC holds and `current_next_indicator` is 1. So
+a reload that moves the program's PIDs, or a PMT that changes (a codec switch, a track added,
+§7.8), is followed with nothing told to the tap, at the same packet as a TV follows it. The
+other way, from the carrier's plan, would have to be kept in step with each PMT change at the
+access unit where the mux makes it, and would trust the plan where the wire is what the
+viewer must decode.
+
+Kept: the PAT (rewritten, below), the PMT PID, the PCR PID, the elementary streams and the
+PSIP base PID 0x1FFB (the MGT, the CVCT, the STT and the RRT, A/65 §6.1, which cost nothing to
+keep and give the player the channel's names and the time). Left out: the other programs'
+PMTs and streams, the null packets, and the EIT and ETT PIDs (finding them needs the MGT; the
+player has `/api/channels`). Each kept PID's packets begin at a packet that starts a section
+or a PES packet (`payload_unit_start_indicator`); a packet with no payload (a PCR alone) goes
+at once. The stream begins with the PAT, and every packet but the PAT goes out byte for byte
+as it went out on the cable. A whole PAT without the program, after one that listed it, ends
+the stream (the program has left the carrier); so does the carrier's end.
+
+**The PAT is rewritten.** The tap sends a PAT that lists the program alone: the carrier's
+`transport_stream_id` and `version_number`, one section, its CRC made anew, and a continuity
+counter of its own on PID 0 (the tap makes these packets, so it counts them). Why: the stream
+carries one program, and its PAT should say so (H.222.0 §2.4.4.3: the PAT lists the programs
+of the stream). With the carrier's PAT, a player looks for the other programs, whose PMTs and
+streams never come: ffmpeg probes every program the PAT lists before it plays, and VLC offers
+them as programs to choose. With a single-program PAT, the URL plays in VLC or ffplay too. The
+cost is one table that is not the cable's byte for byte; the PMT, the streams and PSIP are.
+
+**The listener.** HTTP/1.1 on `[tuner] bind`, a thread of its own (not the control API's),
+and a thread per connection. No authentication: the bind address is the access control, as
+for the control API (§13.1). `[tuner]` is a host table (§13.5.1): the lineup cannot turn it
+on or move it. Its routes are not the control API's: they are not in `control::ROUTES` nor in
+the OpenAPI document (§13.5.6), which describes the control listener alone. It serves:
+
+| Request | Answer |
+|---|---|
+| `GET /stream/<carrier>/<program_number>` | The program as a chunked `video/mp2t` response, from its PAT on; every chunk is whole 188-byte packets. 404 for a program not on the air; 503 over `max_viewers` (counted in `tuner_refused_total`) or when the carrier's mux thread is not running |
+| `GET /api/channels` | JSON, one element per program of the plan that runs: `{"carrier": <id>, "program": <program_number>, "channel": "<major>-<minor>" or null, "name": <short name or null>, "url": "/stream/<carrier>/<program_number>"}`. The player is written against this shape: fields may be added, none changed |
+| `GET /…` | The player's files from `player_dir`: `/` is `index.html`; `text/html`, `text/javascript` (`.js`, `.mjs`), `application/wasm`, `text/css`, `application/json` and a few image types by extension. Only a regular file whose real path is under the directory's real path: no listing, no `..` or `.` segment, no percent-encoding (refused, 400), no symbolic link out (404). Without a directory, 404 with a line that says the player is not installed |
+
+Every response has `Cross-Origin-Opener-Policy: same-origin`,
+`Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy: same-origin`
+(the WASM decoder's shared memory needs a cross-origin isolated page), and `Connection:
+close`. `player_dir` is the build's `TB_PLAYER_DIR` (read at compile time, for the Nix
+package to set) unless the file names one.
+
+**A slow viewer.** The viewer's thread looks at its ring every 10 ms and writes what it holds
+as one chunk (at most 512 packets). Its socket's send buffer is 256 KiB, so a viewer that
+falls behind fills its ring soon and loses packets there (counted in
+`tuner_packets_dropped_total`), never in a queue another viewer or the mux shares. A viewer
+whose socket takes nothing for 10 s, or whose stream has had nothing for 10 s, is closed.
+The player sees a lost packet as a continuity error and resynchronizes at the next unit.
+
+**Settings.** `[tuner]`: `enabled` (false), `bind` (`127.0.0.1:8092`; refused when it is the
+control API's or the guide listener's address), `max_viewers` (8, 1 to 256), `ring_packets`
+(8192, 64 to 1,048,576: 8192 packets are about 0.6 s of a 19 Mbit/s program, 1.5 MiB),
+`player_dir`. Every key needs a restart (§13.4, class *restart*): the listener and the taps
+are made at start. With the tuner off, no carrier has a tap. The listener's threads are at
+most `max_viewers` + 33: the listener, the streams, 16 other requests being answered and 16
+being read; the listener answers more connections with 503 itself, without a thread.
+
+**Metrics** (§11.3): `tuner_viewers`, `tuner_refused_total`, and per carrier and program
+`tuner_packets_sent_total{carrier,program}` and `tuner_packets_dropped_total{carrier,program}`
+(the streams of every viewer of the program summed; made at its first viewer).
+
+**Not done, open.** The listener does not move by a reload. A viewer joins at the next PAT
+(every 90 ms, §7.2) and the player must wait for a key frame. `/api/channels` lists
+the plan's programs, which may run ahead of the wire for a moment while a reload adds or
+takes off a program; a stream of a program not yet on the wire waits (10 s at most) for its
+PAT entry. The server counts the tuner's threads (`max_viewers` + 33) in the tasks a plan
+needs (`check::tasks_needed`, §13.5.4), which it compares with the unit's `TasksMax`.
 
 ## 14. Capacity estimates
 

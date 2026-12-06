@@ -120,6 +120,7 @@ let
   # decoded on the GPU, every program H.264, 8 interfaces: 15,452). The server compares a
   # plan's need with the unit's limit at start and at every reload, and refuses one that
   # does not fit.
+  # (with the virtual tuner on, its threads too: at most 256 viewers + 33, within the bound)
   tasksDefault = 16384;
   # The GPU's device nodes: NVIDIA's (CUDA, NVDEC), or AMD's (HIP through /dev/kfd, VA-API and
   # HIP through the DRM render nodes).
@@ -145,6 +146,11 @@ let
       ];
     }
     .${vendor};
+  # The virtual tuner (docs/SPEC.md §13.6), a host table: its TCP port when it is on.
+  tuner = written.tuner or { };
+  tunerPorts = lib.optional (tuner.enabled or false) (
+    lib.toInt (lib.last (lib.splitString ":" (tuner.bind or "127.0.0.1:8092")))
+  );
 in
 {
   options.services.totalblonder = {
@@ -352,7 +358,8 @@ in
       default = false;
       description = ''
         Open the firewall for `inputPorts` (TCP for RTMP, UDP for UDP and SRT; HLS pulls and
-        needs none). The control API is never opened: it has no authentication.
+        needs none), and the virtual tuner's TCP port when the host file's `tuner.enabled`.
+        The control API is never opened: it has no authentication.
       '';
     };
     firewallInterfaces = lib.mkOption {
@@ -386,7 +393,7 @@ in
     networking.firewall = lib.mkIf cfg.openFirewall (
       let
         ports = {
-          allowedTCPPorts = cfg.inputPorts.tcp;
+          allowedTCPPorts = cfg.inputPorts.tcp ++ tunerPorts;
           allowedUDPPorts = cfg.inputPorts.udp;
         };
       in

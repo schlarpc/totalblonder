@@ -104,7 +104,9 @@ fn free_or_held(what: &str, addr: SocketAddr, tcp: bool, held: &[SocketAddr]) ->
 /// server's four, one per carrier and per interface, two per input a program uses (its socket
 /// and its decoder), each decoder worker's limit (64 decoding on the GPU, 8 in software) for
 /// each group of `inputs_per_worker` inputs and for the workers made ahead and the one being
-/// made, 16 per H.264 program (its encoder worker), and 128 for the GPU driver and telemetry.
+/// made, 16 per H.264 program (its encoder worker), the virtual tuner's when it is on
+/// (`max_viewers` + 33: its listener, a thread per stream, 16 other requests answered and 16
+/// being read, SPEC §13.6), and 128 for the GPU driver and telemetry.
 pub fn tasks_needed(plant: &Plant) -> u64 {
     let programs = || plant.carriers.iter().flat_map(|c| &c.programs);
     let users: u64 = programs()
@@ -127,6 +129,10 @@ pub fn tasks_needed(plant: &Plant) -> u64 {
         + 2 * users
         + workers * worker_tasks
         + 16 * h264
+        + plant
+            .tuner
+            .as_ref()
+            .map_or(0, |t| u64::from(t.max_viewers) + 33)
         + 128
 }
 
@@ -365,6 +371,15 @@ mod tests {
         let f = tasks(&p, Some(need - 1));
         assert!(!f.ok && f.what.contains("TasksMax"), "{f:?}");
         assert!(tasks(&p, None).ok);
+        // the virtual tuner's threads, when it is on (SPEC §13.6)
+        let mut t = p.clone();
+        t.tuner = Some(crate::config::TunerPlan {
+            bind: "127.0.0.1:8092".parse().unwrap(),
+            max_viewers: 8,
+            ring_packets: 8192,
+            player_dir: None,
+        });
+        assert_eq!(tasks_needed(&t), need + 8 + 33);
     }
 
     /// A missing file, a port in use and an address of no interface of this host are found;

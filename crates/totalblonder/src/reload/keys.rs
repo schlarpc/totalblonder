@@ -201,6 +201,11 @@ pub const KEYS: &[KeyRule] = &[
     // changes them has read the lineup from the new place already, and checked it
     r("lineup.*", InPlace),
     r("listen.*", InPlace),
+    // [tuner]
+    r(
+        "tuner.*",
+        Restart("the virtual tuner's listener is made at start"),
+    ),
     // [statmux], [overload]
     r("statmux.enabled", STATMUX),
     r("overload.enabled", InPlace),

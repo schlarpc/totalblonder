@@ -1162,6 +1162,7 @@ the SPEC section each implements; `docs/SERVER.md` describes how they run togeth
 | §10 modulator client and supervisor, the program-table patch | `tb-eqam` | `totalblonder::device` (HTTP/1.0; telnet and FTP for the patch, `device::unit_link`) |
 | §11 probe and self-checks | `tb-probe`, `tb-ts-verify` (independent of `tb-ts`/`tb-psip`/`tb-mux`) | CLI `tb-ts-verify`; the probe's adapter waits for the HDHomeRun |
 | §13 control API, configuration, persistence | config types | `totalblonder` binary (control API on std, JSON version file) |
+| §13.6 virtual tuner: a program's packets to a browser | `tb-output::tap` (the lock-free ring, the PID filter that follows the PAT and PMT on the wire) | `totalblonder::tuner` (its HTTP listener on std, a thread per viewer) |
 
 `tb-m2v-encoder` is driven by the video hub (`totalblonder::video`) through `tb-engine`, one
 session per program. libav never runs in the server process: the decoder is a sandboxed child

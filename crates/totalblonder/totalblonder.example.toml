@@ -185,6 +185,14 @@ bind = "127.0.0.1:8090"       # /healthz, /api/metrics, /api/state, /api/config,
 # guide_bind = "0.0.0.0:8091" # a listener of its own that serves GET /guide.xml (the guide as
                               # XMLTV, for a DVR such as Plex) and nothing else
 
+[tuner]                       # the virtual tuner: watch a channel in a browser (SPEC §13.6)
+enabled = false
+bind = "127.0.0.1:8092"       # GET /, /api/channels, /stream/<carrier>/<program> (no
+                              # authentication: whoever reaches it can watch every channel)
+max_viewers = 8               # streams at once; one more is answered 503
+ring_packets = 8192           # how far a viewer may fall behind (packets) before it loses some
+# player_dir = "/srv/player"  # the player's files (default: the build's; none: / answers 404)
+
 [state]
 # file = "/var/lib/totalblonder/state.json"   # table versions and the source ids given out
                               # (default: state.json in $STATE_DIRECTORY, which systemd sets; else none)

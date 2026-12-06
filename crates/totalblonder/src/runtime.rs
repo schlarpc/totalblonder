@@ -2104,6 +2104,15 @@ struct RtShared {
     mux_threads: Arc<std::sync::Mutex<Vec<std::thread::JoinHandle<Option<CarrierState>>>>>,
     drained: Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>>,
     tx_stats: Shared<(crate::ids::CarrierId, Arc<pacer::TxStats>, Arc<AtomicBool>)>,
+    /// The virtual tuner's taps on the carriers (SPEC §13.6), while `[tuner]` is on.
+    taps: Option<crate::tuner::Taps>,
+}
+
+impl RtShared {
+    /// A tap for carrier `id`'s mux thread, while the tuner is on.
+    fn tap(&self, id: crate::ids::CarrierId) -> Option<tb_output::tap::Port> {
+        self.taps.as_ref().map(|t| t.port(id))
+    }
 }
 
 impl RtShared {
@@ -2136,7 +2145,7 @@ fn spawn_mux(
     feeder: pacer::Feeder,
     (epoch, stop_out, producers_done): (Instant, &Arc<AtomicBool>, &Arc<AtomicBool>),
     gauges: Box<dyn FnOnce() -> CarrierGauges + Send>,
-    checker: Option<tb_ts_verify::Checker>,
+    (checker, tap): (Option<tb_ts_verify::Checker>, Option<tb_output::tap::Port>),
     (own, drained): (&Arc<AtomicBool>, &Arc<AtomicBool>),
     go: Option<std::sync::mpsc::Receiver<()>>,
     tsid: u16,
@@ -2148,7 +2157,7 @@ fn spawn_mux(
         let started = go.is_none_or(|g| g.recv().is_ok());
         let r = if started {
             let _ctx = tracing::info_span!("carrier", carrier = id.get(), tsid).entered();
-            carrier::run_realtime(c, feeder, &clock, gauges(), checker, &pd, &dr)
+            carrier::run_realtime(c, feeder, &clock, gauges(), checker, tap, &pd, &dr)
         } else {
             None
         };
@@ -2274,7 +2283,7 @@ impl crate::reload::CarrierFactory for RtCarriers {
             feeder,
             (self.epoch, &self.stop_out, &self.producers_done),
             gauges,
-            checker,
+            (checker, self.shared.tap(plan.id)),
             (&own, &drained),
             Some(go_rx),
             plan.lineup.tsid(),
@@ -2959,6 +2968,8 @@ pub fn run_with(
             // The plan that runs and its reloads' status (SPEC §13.4): `GET /api/config`,
             // `/healthz`, the metrics.
             let running = Arc::new(std::sync::Mutex::new(plant.clone()));
+            // (the virtual tuner lists the programs of the plan that runs)
+            let on_air = running.clone();
             // An experiment is never for production: a gauge and /healthz say it is set, as
             // the plan that runs has it (a reload may start, change or end it)
             reg.add("experiment_active", vec![], {
@@ -3179,7 +3190,10 @@ pub fn run_with(
             let producers_done = Arc::new(AtomicBool::new(false));
             // What the carriers a reload adds share with those of the start; each carrier's
             // flag, set when its mux thread has ended (a reload took it off).
-            let shared = RtShared::default();
+            let shared = RtShared {
+                taps: plant.tuner.is_some().then(crate::tuner::Taps::default),
+                ..RtShared::default()
+            };
             let flags: Vec<Arc<AtomicBool>> = plant
                 .carriers
                 .iter()
@@ -3319,13 +3333,14 @@ pub fn run_with(
                         .map_or(crate::config::DEFAULT_TS_RATE, |p| p.rate.bps());
                     carrier::self_checker(rate, tsid, StartTimes::of(&plant))
                 });
+                let tap = shared.tap(c.id);
                 let h = spawn_mux(
                     &crew,
                     c,
                     feeder,
                     (epoch, &stop_out, &producers_done),
                     Box::new(move || g),
-                    checker,
+                    (checker, tap),
                     (own, &drained2),
                     None,
                     tsid,
@@ -3390,6 +3405,15 @@ pub fn run_with(
             // found by the file's path, so it is there whatever `[control]` says.
             let api = crate::control::Api::start(reg.clone(), plant.control);
             let guide_api = crate::control::Api::start(guide_reg, plant.guide_api);
+            // The virtual tuner (SPEC §13.6): a listener of its own; an address that cannot
+            // be bound is a warning, as the control API's is.
+            if let (Some(t), Some(taps)) = (&plant.tuner, &shared.taps) {
+                let channels: crate::tuner::ChannelsFn =
+                    Arc::new(move || crate::tuner::channels(&locked(&on_air)));
+                if let Err(e) = crate::tuner::serve(t, taps.clone(), channels, handle.clone()) {
+                    tracing::warn!(addr = %t.bind, "virtual tuner not started: {e}");
+                }
+            }
             if let Some(path) = &reloads.path
                 && let Err(e) = crate::control::ReloadSocket::serve(path, reg.clone(), api.served())
             {
@@ -3767,5 +3791,168 @@ mod tests {
         let l = read_credentials(&both, true).unwrap();
         assert!(!format!("{l:?}").contains("secret") && !format!("{l:?}").contains("other"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The virtual tuner end to end (SPEC §13.6): a carrier of the example plant, its mux
+    /// thread (`carrier::run_realtime`) and its pacer in real time, its tables from the table
+    /// builder, the self-check on; a viewer over HTTP gets the program's single-program PAT
+    /// first, then its PMT and its own PIDs and no other's, whole packets; the self-check runs
+    /// beside the tap.
+    #[test]
+    fn the_tuner_serves_a_program_of_a_running_carrier() {
+        use std::io::{Read, Write};
+        let mut plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
+        plant.output.self_check = true;
+        let plan = plant.carriers[0].clone();
+        let epoch = Instant::now();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stc0 = 1_000 * HZ;
+        let (mut c, tx) = carrier_state(&plan, &plant, stc0).unwrap();
+        c.tables = Some(carrier_tables(&plan, &plant));
+        let start = c.mux.clock().slot_at_or_after(tb_ts::Stc(stc0 + HZ / 10));
+        let (feeder, ctx) = pacer::carrier_output(
+            *c.mux.clock(),
+            Framing::Udp,
+            plant.output.per,
+            Duration::from_millis(plant.output.lead_ms),
+            Box::new(tb_output::sink::NullSink),
+            start,
+        );
+        let mut targets = vec![TableTarget {
+            id: plan.id,
+            lineup: plan.lineup.clone(),
+            tx,
+            tables: c.tables.clone().unwrap(),
+            services: plan.programs.iter().map(|p| p.service.clone()).collect(),
+        }];
+        tables::rebuild(
+            &mut targets,
+            &plant.guide,
+            &plant.ratings,
+            plant.leap,
+            1_800_000_000,
+            None,
+            None,
+        );
+        let taps = crate::tuner::Taps::default();
+        let port = taps.port(plan.id);
+        let checker =
+            carrier::self_checker(plan.rate.bps(), plan.lineup.tsid(), StartTimes::of(&plant));
+        let group = crate::control::SeriesGroup::default();
+        let gauges = CarrierGauges::register_in(&group, &plan);
+        let (s1, s2) = (stop.clone(), stop.clone());
+        let mux = std::thread::spawn(move || {
+            let clock = RealClock::new(epoch, s1);
+            let (pd, dr) = (AtomicBool::new(false), AtomicBool::new(false));
+            carrier::run_realtime(
+                c,
+                feeder,
+                &clock,
+                gauges,
+                Some(checker),
+                Some(port),
+                &pd,
+                &dr,
+            )
+        });
+        let pacer = std::thread::spawn(move || {
+            pacer::run(vec![ctx], epoch, pacer_timing(false, 20), &s2);
+        });
+        let tuner = crate::config::TunerPlan {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_viewers: 2,
+            ring_packets: 8192,
+            player_dir: None,
+        };
+        let on_air = plant.clone();
+        let addr = crate::tuner::serve(
+            &tuner,
+            taps,
+            Arc::new(move || crate::tuner::channels(&on_air)),
+            group.clone(),
+        )
+        .unwrap();
+        let p = &plan.lineup.programs()[0];
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "GET /stream/{}/{} HTTP/1.1\r\n\r\n",
+            plan.id.get(),
+            p.number.get()
+        )
+        .unwrap();
+        // read for a second and a half of the carrier, then stop it
+        let mut raw = Vec::new();
+        let t = Instant::now();
+        let mut b = [0u8; 65536];
+        while t.elapsed() < Duration::from_millis(1500) {
+            match s.read(&mut b) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw.extend_from_slice(&b[..n]),
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(s);
+        let c = mux.join().unwrap();
+        pacer.join().unwrap();
+        assert!(c.is_some());
+        // the chunked body
+        let at = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert!(raw.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let mut body = Vec::new();
+        let mut rest = &raw[at..];
+        while let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") {
+            let n = usize::from_str_radix(std::str::from_utf8(&rest[..eol]).unwrap(), 16).unwrap();
+            if rest.len() < eol + 2 + n + 2 || n == 0 {
+                break;
+            }
+            assert_eq!(n % 188, 0, "a chunk of whole packets");
+            body.extend_from_slice(&rest[eol + 2..eol + 2 + n]);
+            rest = &rest[eol + 4 + n..];
+        }
+        let pids: Vec<u16> = body
+            .chunks(188)
+            .map(|q| {
+                assert_eq!(q[0], 0x47);
+                u16::from_be_bytes([q[1] & 0x1F, q[2]])
+            })
+            .collect();
+        assert!(pids.len() > 10, "{} packets", pids.len());
+        assert_eq!(pids[0], 0, "it begins with the PAT");
+        // the PAT lists this program alone, with its PMT PID
+        let pmt = p.pmt_pid.pid().get();
+        let n = p.number.get();
+        assert_eq!(body[6] & 0x0F, 0, "section_length 13");
+        assert_eq!(body[7], 13);
+        assert_eq!(
+            &body[13..17],
+            &[(n >> 8) as u8, n as u8, 0xE0 | (pmt >> 8) as u8, pmt as u8]
+        );
+        assert!(pids.contains(&pmt), "its PMT");
+        let mut own = vec![
+            0,
+            pmt,
+            tb_output::tap::PSIP_BASE_PID,
+            p.video.pid.pid().get(),
+        ];
+        own.extend(p.audio.iter().map(|a| a.pid.pid().get()));
+        let others: Vec<u16> = pids.iter().copied().filter(|q| !own.contains(q)).collect();
+        assert!(others.is_empty(), "not its PIDs: {others:?}");
+        let labels = [
+            ("carrier", plan.id.get().to_string()),
+            ("program", n.to_string()),
+        ];
+        let sent = group
+            .series()
+            .into_iter()
+            .find(|s| {
+                s.name == "tuner_packets_sent_total"
+                    && labels
+                        .iter()
+                        .all(|(k, v)| s.labels.iter().any(|(a, b)| a == k && b == v))
+            })
+            .and_then(|s| s.value.get());
+        assert!(sent.is_some_and(|v| v > 10), "{sent:?}");
     }
 }

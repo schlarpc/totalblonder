@@ -1686,6 +1686,8 @@ pub struct Plant {
     pub control: Option<std::net::SocketAddr>,
     /// The guide's own listener (`[control] guide_bind`): `GET /guide.xml` only.
     pub guide_api: Option<std::net::SocketAddr>,
+    /// The virtual tuner's listener (`[tuner]`, SPEC §13.6); `None`: off.
+    pub tuner: Option<TunerPlan>,
     /// The state file: table versions and the source ids given out (`[state] file`, by
     /// default in the state directory); `None`: nothing is kept across restarts.
     pub state: Option<PathBuf>,
@@ -1718,6 +1720,22 @@ pub struct Plant {
     pub warnings: Vec<String>,
     /// Every value the file did not give: the defaults taken and the values derived.
     pub notes: Vec<Note>,
+}
+
+/// The virtual tuner (`[tuner]`, SPEC §13.6): a listener that serves each program of the
+/// carriers to a browser as it goes out on the cable, with the player's files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunerPlan {
+    /// Its address (`bind`).
+    pub bind: std::net::SocketAddr,
+    /// The most streams served at once; one more is refused with 503 (`max_viewers`).
+    pub max_viewers: u16,
+    /// Each stream's ring, in packets: what a viewer may fall behind by before its packets
+    /// are dropped (`ring_packets`).
+    pub ring_packets: u32,
+    /// The player's files (`player_dir`, else the build's `TB_PLAYER_DIR`); `None`: the
+    /// page answers 404.
+    pub player_dir: Option<PathBuf>,
 }
 
 /// How the new stream of a video switch starts (the experiment's `switch_gap`).

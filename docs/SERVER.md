@@ -128,11 +128,12 @@ thread's tracks, the PMT switches, the overload governor.
 | video hub | 1 | the device (GPU waits) | `Engine` (CUDA or reference adapter), sessions, frame providers, the H.264 encoder workers' handles (never blocks on them in real time) |
 | audio | 1 | nothing | per-track `tb-audio` pipelines and `tb-ac3` encoders (AC-3 or E-AC-3) |
 | tables | 1 | nothing | lineups, version state |
-| mux | 1 per carrier | nothing (1 ms sleep) | `Mux`, the carrier's queue, its gauges, the self-check (`tb-ts-verify` on every packet, SPEC §11.2) |
+| mux | 1 per carrier | nothing (1 ms sleep) | `Mux`, the carrier's queue, its gauges, the self-check (`tb-ts-verify` on every packet, SPEC §11.2), the virtual tuner's tap (each viewer's PID filter and the producing half of its ring; never waits, SPEC §13.6) |
 | pacer | 1 per interface | the deadline of the next datagram | sockets |
 | ingest | 1 per input | the socket | the protocol session |
 | device | 1 | the modulator (30 s a request at most); 200 ms waits while the modulator is off | the supervisor's controller and its session; a reload replaces the supervisor whole |
 | control | 1 (2 for a moment at a reload of `[control]`; 0 when off) | the listener, 200 ms at a time | reads atomics only; a reload request waits for the main thread's report; retired by a reload, it answers the request it has and ends |
+| tuner, tuner-conn | 0 when `[tuner]` is off; else 1, and 1 per connection (at most `max_viewers` streams, 16 others answered and 16 being read) | the listener; a viewer's socket (10 ms polls of its ring; a write waits 10 ms at a time, 10 s at most) | the virtual tuner (SPEC §13.6): a stream's thread empties its ring into its socket; the mux thread never waits for it |
 | reload-socket | 1 | its Unix socket | `totalblonder --reload`'s way in: one word (`reload`, `dry-run`, or `config` to follow a reload in steps), the same answers as the API's |
 | main | 1 | 100 ms sleeps | signals, the crew's watch, the reload transaction (`reload::Reloader`) |
 | summaries | 1 | 100 ms sleeps | the interval events; waits while their interval is "never" |

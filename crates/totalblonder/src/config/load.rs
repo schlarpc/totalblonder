@@ -24,6 +24,8 @@ use super::error::{Lines, Loc, parse_error};
 use super::schema::{self, AudioKeys, CaptionsKeys, File, Inherit, O, S, VideoKeys};
 use super::*;
 
+mod tuner;
+
 /// What the loader keeps while it goes: notes for the explained plan, warnings.
 struct Cx {
     notes: Vec<Note>,
@@ -471,6 +473,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         }
         None => None,
     };
+    let tuner = tuner::plan(&mut cx, &root.key("tuner"), &f.tuner, [control, guide_api])?;
     let state = match &f.state.file {
         Some(s) => Some(PathBuf::from(s.get_ref())),
         None => {
@@ -977,6 +980,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         input_clock_locked,
         control,
         guide_api,
+        tuner,
         state,
         device,
         schedule,

@@ -41,6 +41,7 @@ pub(super) struct File {
     pub input: InputKeys,
     pub rating_system: Vec<S<super::RatingSystemFile>>,
     pub tuning: TuningKeys,
+    pub tuner: TunerKeys,
     // (no `experiment`: experiments are in a file of their own, `--experiment FILE`, GUIDE
     // §13, so a production file cannot carry one)
 }
@@ -117,6 +118,17 @@ pub(super) struct ControlKeys {
     pub enabled: O<bool>,
     pub bind: O<String>,
     pub guide_bind: O<String>,
+}
+
+/// `[tuner]`: the virtual tuner's listener (SPEC §13.6).
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct TunerKeys {
+    pub enabled: O<bool>,
+    pub bind: O<String>,
+    pub max_viewers: O<u16>,
+    pub ring_packets: O<u32>,
+    pub player_dir: O<String>,
 }
 
 /// `[state]`.
