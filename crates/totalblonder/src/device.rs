@@ -949,20 +949,10 @@ fn run_until(
             let acts = ctl.supervisor_mut().resume_writes();
             gauges.alarms.set(log(acts));
             tracing::warn!("device: writes resumed by the operator (they had halted: {why})");
-        }
-        match ctl.supervisor().halted() {
-            Some(h) => {
-                let since = *halted_since.get_or_insert_with(|| {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs() as i64)
-                });
-                writes.publish(Some(halt_view(h, since)));
-            }
-            None => {
-                halted_since = None;
-                writes.publish(None);
-            }
+            gauges.view.note(
+                crate::alarms::Level::Info,
+                "modulator writes resumed by the operator".to_owned(),
+            );
         }
         // (a reload's desired state: the programs each stream carries, SPEC §13.4)
         if let Some((g, d)) = want_desired.newer(seen) {
@@ -1064,11 +1054,31 @@ fn run_until(
             ctl.supervisor().metrics().samples(ctl.client().refused()),
             &assigned,
         );
+        // why the writes are halted, as the control API shows it (`/api/state`'s
+        // `modulator_writes`, `/api/modulator`'s `halted`)
+        match ctl.supervisor().halted() {
+            Some(h) => {
+                let since = *halted_since.get_or_insert_with(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64)
+                });
+                writes.publish(Some(halt_view(h, since)));
+            }
+            None => {
+                halted_since = None;
+                writes.publish(None);
+            }
+        }
         gauges.view.set(Some(view::snapshot(
             ctl.supervisor(),
             &want_desired.get().1,
             &base,
             pause.until(),
+            view::Writes {
+                halted: writes.halted(),
+                resume_asked: writes.resume_asked(),
+            },
             t0.elapsed(),
         )));
         if let Some(d) = wait {

@@ -771,7 +771,7 @@
     "tags": [
      "modulator"
     ],
-    "description": "Resume the modulator supervisor's writes after a write the box did not take halted them (SPEC \u00a710.2 guard 5; why: GET /api/state `modulator_writes`). Not the pause's resume: POST /api/modulator/resume leaves a halt standing. Resumed, the supervisor writes again at once within its write limits, and halts again if that write does not read back."
+    "description": "Resume the modulator supervisor's writes after a write the box did not take halted them (SPEC \u00a710.2 guard 5; why: GET /api/modulator `halted`, GET /api/state `modulator_writes`). Not the pause's resume: POST /api/modulator/resume leaves a halt standing. Resumed, the supervisor writes again at once within its write limits, and halts again if that write does not read back."
    }
   },
   "/api/gpu/calibrate": {
@@ -5386,7 +5386,7 @@
    "get": {
     "operationId": "modulator",
     "summary": "The modulator: desired against observed",
-    "description": "SPEC \u00a713.7.1: each of the box's 16 slots as the plan wants it and as its status page showed it, the drift, the mode, a pause and its time left, why a write is held back, whether the box answers. Made by the supervisor's thread after each step.",
+    "description": "SPEC \u00a713.7.1: each of the box's 16 slots as the plan wants it and as its status page showed it, the drift, the mode, a pause and its time left, why a write is held back, why the writes are halted, whether the box answers. Made by the supervisor's thread after each step.",
     "parameters": [
      {
       "name": "If-None-Match",
@@ -7738,95 +7738,22 @@
       ],
       "properties": {
        "halted": {
-        "type": [
-         "object",
-         "null"
-        ],
-        "additionalProperties": false,
-        "required": [
-         "reason",
-         "form",
-         "outcome",
-         "error",
-         "posts",
-         "mismatches",
-         "since_unix"
-        ],
-        "properties": {
-         "reason": {
-          "type": "string",
-          "enum": [
-           "write_failed",
-           "same_drift_returned"
-          ]
+        "oneOf": [
+         {
+          "$ref": "#/components/schemas/ModulatorHalt"
          },
-         "form": {
-          "type": "string",
-          "enum": [
-           "statusedit",
-           "qamconfig"
-          ]
-         },
-         "outcome": {
-          "type": [
-           "string",
-           "null"
-          ],
-          "enum": [
-           "failed",
-           "aborted",
-           "verified",
-           null
-          ]
-         },
-         "error": {
-          "type": [
-           "string",
-           "null"
-          ]
-         },
-         "posts": {
-          "type": [
-           "integer",
-           "null"
-          ]
-         },
-         "mismatches": {
-          "type": "array",
-          "items": {
-           "type": "object",
-           "additionalProperties": false,
-           "required": [
-            "what",
-            "expected",
-            "observed"
-           ],
-           "properties": {
-            "what": {
-             "type": "string"
-            },
-            "expected": {
-             "type": "string"
-            },
-            "observed": {
-             "type": "string"
-            }
-           }
-          },
-          "description": "What the write meant and what the box read back (or, for same_drift_returned, the drift that kept coming back)."
-         },
-         "since_unix": {
-          "type": "integer"
+         {
+          "type": "null"
          }
-        },
-        "description": "Why the modulator supervisor's writes are halted; null while they are not (or no supervisor runs)."
+        ],
+        "description": "Why the writes are halted; null while they are not (or no supervisor runs)."
        },
        "resume_asked": {
         "type": "boolean",
         "description": "A resume asked for and not yet taken by the supervisor's thread."
        }
       },
-      "description": "The modulator supervisor's writes (SPEC \u00a710.2): halted or not, and why. Resumed by POST /api/modulator/writes/resume."
+      "description": "The modulator supervisor's writes (SPEC \u00a710.2): halted or not, and why (also in GET /api/modulator). Resumed by POST /api/modulator/writes/resume."
      }
     },
     "additionalProperties": {
@@ -8726,33 +8653,26 @@
       "description": "Its carrier's RF channel by the plan."
      },
      "desired": {
-      "oneOf": [
-       {
-        "type": "null"
-       },
-       {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-         "name",
-         "url",
-         "on"
-        ],
-        "properties": {
-         "name": {
-          "type": "string"
-         },
-         "url": {
-          "type": "string",
-          "description": "Empty: the slot is to be empty."
-         },
-         "on": {
-          "type": "boolean"
-         }
-        }
-       }
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "name",
+       "url",
+       "on"
       ],
-      "description": "What the plan wants of the slot."
+      "properties": {
+       "name": {
+        "type": "string"
+       },
+       "url": {
+        "type": "string",
+        "description": "Empty: the slot is to be empty."
+       },
+       "on": {
+        "type": "boolean"
+       }
+      },
+      "description": "What the plan wants of the slot (every slot: one no carrier is sent to is empty, name and URL empty)."
      },
      "observed": {
       "oneOf": [
@@ -8814,7 +8734,7 @@
        "held",
        "not_read"
       ],
-      "description": "drift: it differs and is being corrected (apply mode); held: it differs and the write is held back (paused, report mode, writes stopped, or the supervisor's reason in held_back); not_read: the status page was not read yet."
+      "description": "drift: it differs and is being corrected (apply mode); held: it differs and the write is held back (paused, report mode, or writes halted: the box's held_back); not_read: the status page was not read yet."
      },
      "drift": {
       "type": "array",
@@ -8855,6 +8775,7 @@
      "paused",
      "paused_left_s",
      "halted",
+     "resume_asked",
      "held_back",
      "writes",
      "drift",
@@ -8897,34 +8818,26 @@
       ]
      },
      "halted": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/ModulatorHalt"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Why the writes are halted, as /api/state's modulator_writes.halted; null while they are not."
+     },
+     "resume_asked": {
+      "type": "boolean",
+      "description": "A resume of halted writes asked for (POST /api/modulator/writes/resume) and not yet taken by the supervisor's thread."
+     },
+     "held_back": {
       "type": [
        "string",
        "null"
       ],
-      "description": "Why writes are stopped, if they are."
-     },
-     "held_back": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-       "stream_table",
-       "rf_plan"
-      ],
-      "properties": {
-       "stream_table": {
-        "type": [
-         "string",
-         "null"
-        ]
-       },
-       "rf_plan": {
-        "type": [
-         "string",
-         "null"
-        ]
-       }
-      },
-      "description": "Why a drift of each form is not written now, if it is not."
+      "description": "Why a drift is not written now (paused, report mode, writes halted), if it is not; the same for the stream table and the RF plan."
      },
      "writes": {
       "type": "object",
@@ -9037,6 +8950,87 @@
      }
     },
     "description": "The modulator's supervisor's view of the box (SPEC \u00a713.7.1)."
+   },
+   "ModulatorHalt": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "reason",
+     "form",
+     "outcome",
+     "error",
+     "posts",
+     "mismatches",
+     "since_unix"
+    ],
+    "properties": {
+     "reason": {
+      "type": "string",
+      "enum": [
+       "write_failed",
+       "same_drift_returned"
+      ]
+     },
+     "form": {
+      "type": "string",
+      "enum": [
+       "statusedit",
+       "qamconfig"
+      ]
+     },
+     "outcome": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "failed",
+       "aborted",
+       "verified",
+       null
+      ]
+     },
+     "error": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "posts": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "mismatches": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "what",
+        "expected",
+        "observed"
+       ],
+       "properties": {
+        "what": {
+         "type": "string"
+        },
+        "expected": {
+         "type": "string"
+        },
+        "observed": {
+         "type": "string"
+        }
+       }
+      },
+      "description": "What the write meant and what the box read back (or, for same_drift_returned, the drift that kept coming back)."
+     },
+     "since_unix": {
+      "type": "integer"
+     }
+    },
+    "description": "Why the modulator supervisor's writes are halted (SPEC \u00a710.2 guard 5): what the write meant against what the box read back."
    }
   },
   "responses": {

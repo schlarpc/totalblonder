@@ -2834,7 +2834,8 @@ differs (`report_mode_writes_nothing_whatever_differs`).
 (`write_failed`, `same_drift_returned`), the `form`, the write's `outcome` and `error`,
 the `posts` it made, each value it meant and the box read back (`mismatches`: `what`,
 `expected`, `observed`; for a returning drift, that drift), and `since_unix`; `/healthz`
-says degraded. `POST /api/modulator/writes/resume` lifts the halt: the supervisor's thread
+says degraded, the halt in words. `GET /api/modulator` gives the same `halted`, and the web UI
+shows it with its resume (§13.7.1, §13.8). `POST /api/modulator/writes/resume` lifts the halt: the supervisor's thread
 takes it between two requests, and the reconcile is tried again at once, within guards 1
 to 4 (the drift confirmed, the write limits counted from the failed write), so a write
 that again does not read back halts again. It is its own endpoint, not the pause's
@@ -6586,27 +6587,33 @@ before; an alarm's change is also a log line.
 
 `GET /api/modulator` (`device/view.rs`, the `Modulator` schema; 404 while no supervisor runs).
 The supervisor's thread makes it after each step from the supervisor's public state
-(`tb_eqam::supervisor::Supervisor::last_status`, `drift`, `held_back`, `halted`,
-`alarms_active`, `config`, `metrics`) and the plan's desired state, and keeps it in a slot the
+(`tb_eqam::supervisor::Supervisor::last_status`, `drift`, `halted`, `alarms_active`,
+`config`, `metrics`), the halt as `/api/state` shows it (`device::DeviceWrites`, §10.2) and
+the plan's desired state, and keeps it in a slot the
 control API and the watcher read (`device::view::ModulatorView`); neither reaches into the
 supervisor, and it never waits for them. For each of the 16 slots: its RF channel by the plan,
-what the plan wants (name, URL, carrier on), what the status page showed (name, URL, carrier
+what the plan wants (name, URL, carrier on; every slot, one no carrier is sent to empty), what the status page showed (name, URL, carrier
 on, RF channel, input, average bit rate), its drift items, and a state: `in_sync`, `drift`
 (it differs, by its stream table's items or the RF plan's about its carrier, and apply mode
-corrects it after `confirm_polls` polls), `held` (it differs and the write of a form it
-differs in is held back: paused, report mode, writes stopped, or the supervisor's reason) or
-`not_read`. For the box: the mode, whether it answers and how old the last read is, a pause
-and its time left, why each form's write is held back, the writes since the supervisor
+corrects it after `confirm_polls` polls), `held` (it differs and its write is held back:
+paused, report mode, or writes halted; nothing else holds a write back, since every slot and
+the RF plan are the plan's, §10.2) or `not_read`. For the box: the mode, whether it answers
+and how old the last read is, a pause and its time left, why a drift's write is held back
+(`held_back`), why the writes are halted (`halted`, the object of `/api/state`'s
+`modulator_writes.halted`: the form, the error, each value the write meant against what the
+box read back) and whether a resume is asked (`resume_asked`), the writes since the supervisor
 started, the drift, the supervisor's own alarms, level, temperature, uptime, the RF modules
 and their lock.
 
 Its conditions (§13.7): `modulator:paused` (minor) while paused; `modulator:drift` (minor)
 while any drift stands, its detail what happens to it next; `modulator:unreachable`,
 `modulator:rf{n}` (a module not locked), `modulator:input{slot}` (no input seen on a slot the
-plan feeds) and `modulator:halted` (writes stopped), all major; any other alarm the supervisor
-keeps, minor under its own name. Each write to the box (`Action::WriteLogged`) and each pause
-or resume is an event (`modulator write statusedit.cgi (stream table): written and read back
-(slot 3 url = …)`).
+plan feeds) and `modulator:halted` (writes halted, its detail the halt in words,
+`device::view::halt_text`, as `/healthz` says it), all major; any other alarm the supervisor
+keeps, minor, with a title and detail in words (§13.7's rule: no name of the code in
+operator copy). Each write to the box (`Action::WriteLogged`) and each pause
+or resume, and a resume of halted writes, is an event (`modulator write statusedit.cgi
+(stream table): written and read back (slot 3 url = …)`).
 
 **Not proven, open.** A condition shorter than the watcher's period (500 ms) may be missed;
 the event log is not a record of every switch (the metrics' counters are). Rates over 2 s lag
@@ -6650,7 +6657,10 @@ not part of the file. The modulator: its mode (or paused, or unreachable), the d
 is drift, the last read's age when it is late; its 16 slots in one table by RF module, the plan
 against the box, each marked only when it drifts (being corrected, or the write held back) or
 was not read; the RF settings that differ, folded; the mode (a pending change of `modulator_plan.mode`, as any edit) and pause or resume (at
-once).
+once). Halted writes (§10.2 guard 5) are shown only while they stand: when and why, a table of
+each value the write meant against what the box read back, and a Resume writes button
+(`POST /api/modulator/writes/resume`, disabled while a resume is asked and not yet taken); the
+mode readout says "writes halted".
 
 **How it is made** (`crates/totalblonder/ui/`). Plain HTML, CSS and JavaScript modules, no
 framework, no bundler, nothing built: `api.js` (requests, a poll kept with `If-None-Match`),

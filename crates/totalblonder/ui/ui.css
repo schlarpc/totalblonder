@@ -189,6 +189,9 @@ table.lineup { border-collapse: collapse; width: 100%; min-width: 960px; font-si
 .seg { display: inline-flex; gap: 0; }
 @keyframes flash3 { 50% { background: var(--face); } }
 .drift-list { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 4px; }
+.dev-halt { margin: 0 0 8px; display: grid; gap: 6px; justify-items: start; }
+.dev-halt .err { margin: 0; justify-self: stretch; }
+.dev-halt .slots-t td.is-diff { background: var(--bad-bg); }
 .drift-list li { font: 12px var(--f-num); padding: 4px 6px; border: 1px solid var(--ink); background: var(--chg); overflow-wrap: anywhere; }
 
 

@@ -1,14 +1,16 @@
 // The modulator (SPEC §13.7.1, GET /api/modulator): its 16 slots desired against observed,
 // the drift, the mode (a line-up change: modulator_plan.mode, staged with the edits), pause and
-// resume (POST /api/modulator/pause, /resume: at once).
+// resume (POST /api/modulator/pause, /resume: at once), and halted writes: why, what the write
+// meant against what the box read back, and their resume (POST /api/modulator/writes/resume).
 
 import { call, Polled } from './api.js';
-import { esc, mbps, duration } from './fmt.js';
+import { esc, mbps, duration, clock } from './fmt.js';
 import { stageMode, stagedMode } from './lineup.js';
 
 const $ = (id) => document.getElementById(id);
 const dev = new Polled('/api/modulator');
 let lastDrift = ''; // (compared as made: a <details> opened by a person stays open)
+const FORM = { statusedit: 'stream table', qamconfig: 'RF plan' };
 
 export async function poll() {
   const a = await dev.poll();
@@ -37,8 +39,9 @@ const STATE = { in_sync: '', drift: 'drift: being corrected', held: 'drift: writ
 function draw(d) {
   if (!d) return;
   const sup = $('dev-sup');
-  sup.textContent = !d.reachable ? 'unreachable' : d.paused ? `paused ${duration(d.paused_left_s)}` : d.mode;
-  sup.className = `v ${!d.reachable ? 'is-bad' : d.paused ? 'is-warn' : ''}`;
+  sup.textContent = !d.reachable ? 'unreachable' : d.paused ? `paused ${duration(d.paused_left_s)}` : d.halted ? `${d.mode}, writes halted` : d.mode;
+  sup.className = `v ${!d.reachable || d.halted ? 'is-bad' : d.paused ? 'is-warn' : ''}`;
+  drawHalt(d.halted, d.resume_asked);
   $('dev-drift-ro').hidden = d.drift.length === 0;
   $('dev-drift').textContent = `${d.drift.length} item${d.drift.length === 1 ? '' : 's'}`;
   // (the last read's age only when it is late: the status page is read every 30 s)
@@ -56,18 +59,16 @@ function draw(d) {
   const pb = $('btn-pause');
   pb.textContent = d.paused ? 'Resume' : 'Pause 30 min';
   pb.classList.toggle('is-on', d.paused);
-  const held = [];
-  if (d.halted) held.push(`Writes stopped: ${d.halted}`);
-  if (d.drift.length && d.held_back.stream_table) held.push(`Stream table not written: ${d.held_back.stream_table}`);
-  if (d.drift.length && d.held_back.rf_plan) held.push(`RF plan not written: ${d.held_back.rf_plan}`);
-  $('dev-held').hidden = held.length === 0;
-  $('dev-held').textContent = held.join(' · ');
+  // (a halt says itself above)
+  const held = d.drift.length && d.held_back && !d.halted ? `Drift not written: ${d.held_back}` : '';
+  $('dev-held').hidden = !held;
+  $('dev-held').textContent = held;
   const rows = d.rf_modules.map((m) => {
     const slots = d.slots.filter((s) => Math.ceil(s.slot / 4) === m.module);
     const lock = m.locked === false ? ' <span class="tag bad">not locked</span>' : '';
     return `<tbody><tr class="mod"><th colspan="6" scope="rowgroup">RF module ${m.module}${lock}</th></tr>${slots.map((s) => {
       const say = (x) => `${x.name || x.url ? `${x.name} ${url(x.url)}`.trim() : 'empty'}${x.on ? '' : ' (carrier off)'}`;
-      const des = s.desired ? say(s.desired) : '—';
+      const des = say(s.desired);
       const obs = s.observed ? say(s.observed) : '';
       const input = !s.observed ? '' : s.observed.input === 'present' ? `${mbps(s.observed.bitrate_bps)} Mbit/s` : s.observed.input === 'absent' ? 'absent' : '';
       const why = s.drift.map((x) => `${x.what}: the box has ${x.observed || 'nothing'}, the plan says ${x.expected || 'nothing'}`).join('\n');
@@ -83,7 +84,39 @@ function draw(d) {
   if (lastDrift !== folded) { lastDrift = folded; $('drift').innerHTML = folded; }
 }
 
+const nothing = (v) => v || 'nothing';
+
+// Halted writes: what the write was and why it stopped, each value the box did not take (the
+// plan's against what it read back), and the resume.
+function drawHalt(h, asked) {
+  $('dev-halt').hidden = !h;
+  if (!h) return;
+  const form = FORM[h.form] ?? h.form;
+  const why = h.reason === 'same_drift_returned'
+    ? `the ${form} drifted back after every write: something else changes the box`
+    : h.outcome === 'aborted'
+      ? `the ${form} write was stopped before it was sent: ${h.error ?? ''}`
+      : h.mismatches.length
+        ? `the box did not take the ${form} write`
+        : `the ${form} write failed after it was sent: ${h.error ?? ''}`;
+  $('dev-halt-why').textContent = `Writes halted at ${clock(h.since_unix * 1000)}: ${why}. Nothing is written to the box until they are resumed.`;
+  const rows = h.mismatches.map((m) => `<tr><td>${esc(m.what)}</td><td>${esc(nothing(m.expected))}</td><td class="is-diff">${esc(nothing(m.observed))}</td></tr>`).join('');
+  const html = !rows ? '' : `<thead><tr><th scope="col">Setting</th><th scope="col">Plan</th><th scope="col">${h.reason === 'same_drift_returned' ? 'Box' : 'Box read back'}</th></tr></thead><tbody>${rows}</tbody>`;
+  if ($('dev-halt-t').innerHTML !== html) $('dev-halt-t').innerHTML = html;
+  $('dev-halt-t').hidden = !rows;
+  $('btn-resume-writes').disabled = !!asked;
+}
+
 export function bind(redrawPending) {
+  $('btn-resume-writes').addEventListener('click', async () => {
+    const b = $('btn-resume-writes');
+    b.disabled = true;
+    const a = await call('POST', '/api/modulator/writes/resume');
+    showErr(a.ok ? null : `Resume writes: ${a.error}`);
+    dev.tag = null;
+    await poll();
+    b.disabled = !!dev.body?.resume_asked;
+  });
   for (const m of ['report', 'apply']) {
     $(`mode-${m}`).addEventListener('click', () => {
       stageMode(m);

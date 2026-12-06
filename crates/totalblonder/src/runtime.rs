@@ -2527,9 +2527,9 @@ fn register_device_pause(
                     (
                         "200 OK",
                         format!(
-                            "resumed: the supervisor writes again within its limits (it had \
+                            "resumed: the supervisor writes again within its limits (they had \
                              halted: {})\n",
-                            h["error"].as_str().unwrap_or("?")
+                            crate::device::view::halt_text(&h)
                         ),
                     )
                 }
@@ -2544,10 +2544,8 @@ fn register_device_pause(
     reg.add_health(Arc::new(move || {
         let h = sup.writes().halted().filter(|_| sup.is_on())?;
         Some(format!(
-            "the modulator's writes are halted: {} {} (GET /api/state modulator_writes; POST \
-             /api/modulator/writes/resume)",
-            h["form"].as_str().unwrap_or("?"),
-            h["error"].as_str().unwrap_or("?"),
+            "the modulator's writes are halted: {}",
+            crate::device::view::halt_text(&h)
         ))
     }));
     let sup = supervision.clone();

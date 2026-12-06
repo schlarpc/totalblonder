@@ -1113,7 +1113,10 @@ out of the box. SPEC §10.1 lists every setting the box exposes and which kind i
 - Nothing is written while the box is not in MPTS mode, or before the admin page has shown
   Manual mode.
 
-**Halted writes.** `/healthz` says `degraded: the modulator's writes are halted …`. See why:
+**Halted writes.** `/healthz` says `degraded: the modulator's writes are halted: …`, and the
+web UI raises the major alarm "Modulator writes halted". The UI's Modulator panel (under
+Line-up & modulator) shows why, each value the write meant beside what the box read back, and
+a **Resume writes** button. From a shell, see why:
 
 ```sh
 curl -s http://127.0.0.1:8090/api/state | jq .modulator_writes
@@ -1370,7 +1373,8 @@ carrier's fill and programs, the inputs and the event log, live; *Line-up & modu
 the lineup (each edit waits under Changes: Check is a dry run with the reload's report, Apply
 applies exactly what was checked, with `If-Match`, so a lineup changed meanwhile is refused
 with 412 and Re-read takes it up), forces a program's source at once, and shows the
-modulator's 16 slots, desired against observed, with pause and resume. It has no
+modulator's 16 slots, desired against observed, with pause and resume, and, when the box did
+not take a write, why the writes halted and a Resume writes button (§9.3). It has no
 authentication: it reaches exactly what the control API reaches (a page of another site in
 the same browser cannot use it to change anything: the API refuses a write a browser marks as
 from another site, 403 `cross_origin`), from wherever `[control]

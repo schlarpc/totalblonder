@@ -1,7 +1,8 @@
 //! The modulator as the control API shows it (SPEC §13.7.1, `GET /api/modulator`): what the
 //! plan wants of each of the box's 16 slots against what its status page showed, the drift,
-//! the mode, a pause and its time left, why a write is held back, whether the box answers;
-//! the supervisor's conditions for the alarms; its writes for the event log.
+//! the mode, a pause and its time left, why a write is held back, why the writes are halted,
+//! whether the box answers; the supervisor's conditions for the alarms; its writes for the
+//! event log.
 //!
 //! The supervisor's thread makes a [`Snapshot`] after each step ([`publish`]) from the
 //! supervisor's public state alone (`tb_eqam::supervisor::Supervisor`'s accessors and the
@@ -101,6 +102,64 @@ pub fn write_line(w: &tb_eqam::write::WriteReport) -> (Level, String) {
     (level, text)
 }
 
+/// The supervisor's writes as the control API shows them (`crate::device::DeviceWrites`):
+/// why they are halted (the JSON of `/api/state`'s `modulator_writes.halted`), and a resume
+/// asked for and not yet taken.
+#[derive(Debug, Clone, Default)]
+pub struct Writes {
+    /// Why the writes are halted, while they are.
+    pub halted: Option<Json>,
+    /// A resume asked for (`POST /api/modulator/writes/resume`) and not yet taken.
+    pub resume_asked: bool,
+}
+
+/// A form's name for a person (`form` of a halt: `statusedit`, `qamconfig`).
+fn form_name(form: &str) -> &'static str {
+    match form {
+        "qamconfig" => "RF plan",
+        _ => "stream table",
+    }
+}
+
+/// A halt in plain words (`modulator_writes.halted`): what was written, what went wrong, and
+/// the first value the box did not take. For `/healthz` and the alarm.
+pub fn halt_text(h: &Json) -> String {
+    let form = form_name(h["form"].as_str().unwrap_or(""));
+    let mm = h["mismatches"].as_array().map_or(&[][..], |v| &v[..]);
+    let mut t = match (h["reason"].as_str(), h["outcome"].as_str()) {
+        (Some("same_drift_returned"), _) => {
+            format!("the {form} drifted back after every write: something else changes the box")
+        }
+        (_, Some("aborted")) => format!(
+            "the {form} write was stopped before it was sent: {}",
+            h["error"].as_str().unwrap_or("no reason given")
+        ),
+        _ if !mm.is_empty() => format!(
+            "the box did not take the {form} write: {} value{} read back differ{}",
+            mm.len(),
+            if mm.len() == 1 { "" } else { "s" },
+            if mm.len() == 1 { "s" } else { "" }
+        ),
+        _ => format!(
+            "the {form} write failed after it was sent: {}",
+            h["error"].as_str().unwrap_or("no reason given")
+        ),
+    };
+    if let Some(m) = mm.first() {
+        let v = |k: &str| match m[k].as_str() {
+            None | Some("") => "nothing".to_owned(),
+            Some(x) => x.to_owned(),
+        };
+        t += &format!(
+            " ({}: the plan says {}, the box has {})",
+            m["what"].as_str().unwrap_or("?"),
+            v("expected"),
+            v("observed")
+        );
+    }
+    t
+}
+
 /// The slot's drift items' prefix in `Mismatch::what` (`slot 3 url`).
 fn slot_prefix(s: Slot) -> String {
     format!("slot {} ", s.get())
@@ -113,6 +172,7 @@ pub fn snapshot(
     desired: &DesiredState,
     base: &str,
     paused: Option<Instant>,
+    writes: Writes,
     now: Duration,
 ) -> Snapshot {
     let cfg = sup.config();
@@ -127,16 +187,13 @@ pub fn snapshot(
     };
     // why a drift is not being written now, if it is not (the same for both forms: every
     // slot and the RF plan are the plan's, SPEC §10.2)
-    let held = |_: WriteKind| -> Option<String> {
-        if let Some(l) = left {
-            return Some(format!("the supervisor is paused ({l} s left)"));
-        }
-        if cfg.mode == ReconcileMode::Report {
-            return Some("report mode: drift is reported, never written".into());
-        }
-        if let Some(h) = sup.halted() {
-            return Some(format!("writes are stopped: {h:?}"));
-        }
+    let held: Option<String> = if let Some(l) = left {
+        Some(format!("the supervisor is paused ({l} s left)"))
+    } else if cfg.mode == ReconcileMode::Report {
+        Some("report mode: drift is reported, never written".into())
+    } else if sup.halted().is_some() {
+        Some("writes are halted until someone resumes them".into())
+    } else {
         None
     };
     let status = sup.last_status();
@@ -144,16 +201,16 @@ pub fn snapshot(
         .map(|s| {
             let row = status.and_then(|(p, _)| p.rows.iter().find(|r| r.slot == s));
             // (its stream table's items, and the RF plan's about its carrier)
-            let mine: Vec<&(WriteKind, tb_eqam::write::Mismatch)> = drift
+            let items: Vec<&tb_eqam::write::Mismatch> = drift
                 .iter()
-                .filter(|(_, d)| d.what.starts_with(&slot_prefix(s)))
+                .map(|(_, d)| d)
+                .filter(|d| d.what.starts_with(&slot_prefix(s)))
                 .collect();
-            let items: Vec<&tb_eqam::write::Mismatch> = mine.iter().map(|(_, d)| d).collect();
             let state = if row.is_none() {
                 "not_read"
             } else if items.is_empty() {
                 "in_sync"
-            } else if mine.iter().any(|(k, _)| held(*k).is_some()) {
+            } else if held.is_some() {
                 "held"
             } else {
                 "drift"
@@ -209,11 +266,9 @@ pub fn snapshot(
         "read_age_s": status.map(|(_, at)| now.saturating_sub(*at).as_secs()),
         "paused": left.is_some(),
         "paused_left_s": left,
-        "halted": sup.halted().map(|h| format!("{h:?}")),
-        "held_back": {
-            "stream_table": held(WriteKind::StreamTable),
-            "rf_plan": held(WriteKind::RfPlan),
-        },
+        "halted": writes.halted,
+        "resume_asked": writes.resume_asked,
+        "held_back": held,
         "writes": {
             "stream_table": m.writes_total.get(&WriteKind::StreamTable).copied().unwrap_or(0),
             "rf_plan": m.writes_total.get(&WriteKind::RfPlan).copied().unwrap_or(0),
@@ -248,8 +303,7 @@ pub fn snapshot(
         );
     }
     if !drift.is_empty() {
-        let k = drift[0].0;
-        let next = held(k).unwrap_or_else(|| {
+        let next = held.clone().unwrap_or_else(|| {
             format!(
                 "apply writes it once it is seen on {} polls in a row",
                 cfg.confirm_polls
@@ -293,8 +347,14 @@ pub fn snapshot(
             AlarmKey::WritesHalted => c(
                 "modulator:halted".into(),
                 Severity::Major,
-                "Modulator writes stopped".into(),
-                sup.halted().map(|h| format!("{h:?}")).unwrap_or_default(),
+                "Modulator writes halted".into(),
+                format!(
+                    "{}; nothing is written to the box until someone resumes the writes",
+                    writes
+                        .halted
+                        .as_ref()
+                        .map_or_else(|| "a write did not go through".to_owned(), halt_text)
+                ),
             ),
             other => c(
                 format!("modulator:{other:?}").to_lowercase(),
@@ -328,7 +388,14 @@ mod tests {
         let mut cfg = d.supervisor.clone();
         cfg.mode = ReconcileMode::Apply;
         let mut sup = Supervisor::new(cfg, d.desired.clone(), Duration::ZERO);
-        let snap = snapshot(&sup, &d.desired, "http://box", None, Duration::ZERO);
+        let snap = snapshot(
+            &sup,
+            &d.desired,
+            "http://box",
+            None,
+            Writes::default(),
+            Duration::ZERO,
+        );
         let slots = snap.doc["slots"].as_array().unwrap();
         assert_eq!(slots.len(), 16);
         assert!(slots.iter().all(|s| s["state"] == "not_read"));
@@ -338,7 +405,14 @@ mod tests {
             Duration::from_secs(1),
             ClientEvent::Observed(Box::new(Observation::Status(page))),
         );
-        let snap = snapshot(&sup, &d.desired, "http://box", None, Duration::from_secs(3));
+        let snap = snapshot(
+            &sup,
+            &d.desired,
+            "http://box",
+            None,
+            Writes::default(),
+            Duration::from_secs(3),
+        );
         let doc = &snap.doc;
         crate::openapi_check::check_answer(
             "GET",
@@ -371,6 +445,7 @@ mod tests {
             &d.desired,
             "http://box",
             Some(until),
+            Writes::default(),
             Duration::from_secs(3),
         );
         assert_eq!(snap.doc["paused"], true);
@@ -383,12 +458,63 @@ mod tests {
             .filter(|s| s["state"] == "held")
             .count();
         assert_eq!(held, drifted.len());
-        assert!(
-            snap.doc["held_back"]["stream_table"]
-                .as_str()
-                .unwrap()
-                .contains("paused")
+        assert!(snap.doc["held_back"].as_str().unwrap().contains("paused"));
+    }
+
+    /// Halted writes: `/api/modulator` gives the halt as `/api/state` does, and the alarm
+    /// says in words what the box did not take (no enum's name), both ways: no halt, no
+    /// alarm and no `halted`.
+    #[test]
+    fn halted_writes_are_shown_in_words() {
+        let h = json!({
+            "reason": "write_failed", "form": "statusedit", "outcome": "failed",
+            "error": "read-back differs in 1 values", "posts": 1,
+            "mismatches": [{"what": "slot 1 url", "expected": "UDP://239.10.0.1:5000",
+                            "observed": ""}],
+            "since_unix": 1_700_000_000,
+        });
+        assert_eq!(
+            halt_text(&h),
+            "the box did not take the stream table write: 1 value read back differs \
+             (slot 1 url: the plan says UDP://239.10.0.1:5000, the box has nothing)"
         );
+        let back = json!({
+            "reason": "same_drift_returned", "form": "qamconfig", "outcome": null,
+            "error": "x", "posts": null, "mismatches": [], "since_unix": 0,
+        });
+        assert_eq!(
+            halt_text(&back),
+            "the RF plan drifted back after every write: something else changes the box"
+        );
+        let d = crate::config::load(&crate::config::tests::example_with_modulator())
+            .unwrap()
+            .device
+            .unwrap();
+        let sup = Supervisor::new(d.supervisor.clone(), d.desired.clone(), Duration::ZERO);
+        let w = Writes {
+            halted: Some(h.clone()),
+            resume_asked: true,
+        };
+        let snap = snapshot(&sup, &d.desired, "http://box", None, w, Duration::ZERO);
+        assert_eq!(snap.doc["halted"], h);
+        assert_eq!(snap.doc["resume_asked"], true);
+        crate::openapi_check::check_answer(
+            "GET",
+            "/api/modulator",
+            "200 OK",
+            "application/json",
+            &snap.doc.to_string(),
+        );
+        let snap = snapshot(
+            &sup,
+            &d.desired,
+            "http://box",
+            None,
+            Writes::default(),
+            Duration::ZERO,
+        );
+        assert!(snap.doc["halted"].is_null());
+        assert!(!snap.conditions.iter().any(|c| c.key == "modulator:halted"));
     }
 
     /// A write's line says what was written and how it went.
