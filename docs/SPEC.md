@@ -5716,6 +5716,15 @@ and `?dry_run=true`, a bare `?dry_run`, `?dryrun=1` or `?DRY_RUN=1` applied the 
 review's first finding.) `/healthz` and `/guide.xml`, outside `/api`, do not look at their
 query: a monitor or a DVR may add one to defeat a cache, and they change nothing.
 
+**Conditional requests** (RFC 9110 §13). `If-Match` and `If-None-Match` compare weakly:
+`"x"`, `W/"x"` and a bare `x` name the same tag (a write's body gives `etag` bare, the `ETag`
+header quoted; either is taken back). A 412 says that the lineup changed and carries the
+current `ETag`. `GET /api/lineup`, its parts, `/api/state` and `/api/config` have an `ETag`
+(the lineup's under `/api/lineup`, else a hash of the body) and answer 304 with no body to an
+`If-None-Match` that names it. Every `GET` route also takes `HEAD`: the same head, no body.
+(Until 2026-12-06 `If-Match` took the exact quoted tag only and the body's `etag` held the
+quotes, there was no `HEAD` and no 304: the review's fifteenth finding.)
+
 **Concurrency.** The ETag of the lineup is a hash of the lineup that runs, its text (the
 lineup file's bytes while nobody has edited it since the server read or wrote it; the strong
 `ETag` header of every `GET` under `/api/lineup` and of every write's answer). Two API

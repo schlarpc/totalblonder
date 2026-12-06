@@ -901,11 +901,62 @@ fn read_request(s: &mut impl Read) -> Result<HttpRequest, HttpAnswer> {
 
 /// The answer to `req` (the dispatch: [`ROUTES`] and the registry's handlers).
 pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
+    // (HEAD is a GET route's head: its body is not sent, `respond`)
+    let method = if req.method == "HEAD" {
+        "GET"
+    } else {
+        req.method.as_str()
+    };
+    let mut a = dispatch(reg, req, method);
+    // a GET of the lineup, the state or the plan: its ETag, and 304 for `If-None-Match`
+    // (RFC 9110 §13.1.2)
+    if method == "GET"
+        && a.status == "200 OK"
+        && (req.path == "/api/lineup"
+            || req.path.starts_with("/api/lineup/")
+            || req.path == "/api/state"
+            || req.path == "/api/config")
+    {
+        let tag = match a.headers.iter().find(|(n, _)| *n == "ETag") {
+            Some((_, t)) => t.clone(),
+            None => {
+                let t = crate::config::source::etag(&a.body);
+                a.headers.push(("ETag", t.clone()));
+                t
+            }
+        };
+        if req
+            .header("if-none-match")
+            .is_some_and(|m| m.trim() == "*" || tag_matches(m, &tag))
+        {
+            a.status = "304 Not Modified";
+            a.body.clear();
+        }
+    }
+    a
+}
+
+/// Whether the entity tags of an `If-Match` or `If-None-Match` list name `etag` (a quoted
+/// strong tag), compared weakly (RFC 9110 §8.8.3.2): `W/"x"` and a bare `x`, which clients
+/// send for the body's `etag`, name `"x"`.
+pub fn tag_matches(list: &str, etag: &str) -> bool {
+    list.split(',').any(|t| {
+        let t = t.trim();
+        let t = t.strip_prefix("W/").unwrap_or(t);
+        let t = t.trim_matches('"');
+        !t.is_empty() && etag.trim_matches('"') == t
+    })
+}
+
+fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
     let not_found = || answer("404 Not Found", "text/plain", "not found\n".to_owned());
-    let (r, segs) = match find_route(&req.method, &req.path) {
+    let (r, segs) = match find_route(method, &req.path) {
         Ok(x) => x,
         Err(allow) if allow.is_empty() => return not_found(),
-        Err(allow) => {
+        Err(mut allow) => {
+            if allow.contains(&"GET") {
+                allow.push("HEAD");
+            }
             if reg.pages_only {
                 return not_found();
             }
@@ -939,7 +990,7 @@ pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
             let (status, body) = reg.reload(q.dry_run());
             answer(status, "application/json", body)
         }
-        (_, "/api/lineup" | "/api/lineup/{path}") => reg.lineup(req, segs, &q),
+        (m, "/api/lineup" | "/api/lineup/{path}") => reg.lineup(req, m, segs, &q),
         ("GET", p) => match reg.pages.iter().find(|(a, _, _)| *a == p) {
             Some((_, ctype, page)) => match page() {
                 Some(body) => answer("200 OK", ctype, body),
@@ -968,9 +1019,9 @@ pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
 impl Registry {
     /// A request under `/api/lineup` (SPEC §13.5): reads from the lineup that runs, writes
     /// through the server's main thread.
-    fn lineup(&self, req: &HttpRequest, path: Vec<String>, q: &Query) -> HttpAnswer {
+    fn lineup(&self, req: &HttpRequest, method: &str, path: Vec<String>, q: &Query) -> HttpAnswer {
         use crate::lineup::{Method, Request};
-        let Some(method) = Method::parse(&req.method) else {
+        let Some(method) = Method::parse(method) else {
             return json_error(
                 "405 Method Not Allowed",
                 "method",
@@ -1042,9 +1093,9 @@ impl Registry {
 fn respond(mut s: TcpStream, reg: &Registry) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
-    let a = match read_request(&mut s) {
-        Ok(req) => handle(reg, &req),
-        Err(a) => a,
+    let (a, head_only) = match read_request(&mut s) {
+        Ok(req) => (handle(reg, &req), req.method == "HEAD"),
+        Err(a) => (a, false),
     };
     let mut head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
@@ -1057,7 +1108,9 @@ fn respond(mut s: TcpStream, reg: &Registry) {
     }
     head.push_str("Connection: close\r\n\r\n");
     let _ = s.write_all(head.as_bytes());
-    let _ = s.write_all(a.body.as_bytes());
+    if !head_only {
+        let _ = s.write_all(a.body.as_bytes());
+    }
 }
 
 /// How often a listener's thread looks at its flag while nobody connects.

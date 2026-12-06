@@ -121,6 +121,10 @@ pub fn check_answer(method: &str, template: &str, status: &str, content_type: &s
         responses.get(code).is_some(),
         "{method} {template}: status {code} is not in the document"
     );
+    // (no body: a 304, a HEAD)
+    if code == "304" || body.is_empty() && responses[code].get("content").is_none() {
+        return;
+    }
     let content = &responses[code]["content"];
     let key = content
         .as_object()

@@ -2107,9 +2107,11 @@ report has the error, with its line in the lineup). A request that is wrong in i
 answered `{"error": {"code": …, "message": …}}`: 404 `not_found`, 409 `exists` (a POST of an
 id that is taken), 422 `id_mismatch` (the body's id is not the path's).
 
-**Two people at once.** Every `GET` under `/api/lineup` has an `ETag`. Send it back as
-`If-Match`; if someone changed the lineup in between, the answer is 412 and nothing is
-changed: read it again. If you edit the lineup file by hand, reload it before you use the
+**Two people at once.** Every `GET` under `/api/lineup` has an `ETag` (a write's answer has
+it too, as `etag`, without the quotes; either form works). Send it back as `If-Match`; if
+someone changed the lineup in between, the answer is 412, nothing is changed, and the answer's
+`ETag` is the lineup's now: read it again. `If-None-Match` with the tag you have answers 304
+while nothing changed, and `HEAD` gives the head of any `GET`. If you edit the lineup file by hand, reload it before you use the
 API: until then every write is refused with 409 `lineup_edited`, so the API never carries
 your unreloaded edit along unseen. To throw the edit away instead, `PUT` the whole lineup
 with `If-Match` set to the ETag of the lineup that runs (the 409's message gives it): that

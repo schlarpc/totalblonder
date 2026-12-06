@@ -3,7 +3,7 @@
  "info": {
   "title": "totalblonder control API",
   "version": "1",
-  "description": "The control API of a totalblonder server (SPEC \u00a713.1, \u00a713.5). Plain HTTP/1.1, no authentication: the bind address (`[control] bind`, default 127.0.0.1:8090) is the access control. One request per connection; a request's head is at most 8 KiB (else 431) and its body at most 1 MiB (else 413). A path that is no route is 404 (`not found`, text); a route asked with a method it does not take is 405 with `Allow`. A query is checked against the route's parameters: a key the route does not take, a key given twice, or a value a parameter does not have is 400 `bad_query`, never ignored (`/healthz` and `/guide.xml` are the exceptions: their query is not looked at).\n\n**The lineup** (`/api/lineup`) is what goes on the air: carriers, programs, inputs, defaults, the guide, statmux and overload settings, the modulator plan. Its JSON is the lineup file's TOML in another encoding; a path is a key path. A write is a reload (SPEC \u00a713.4) of the host file and the new lineup: it is answered with the reload's report and written to the lineup file only when the reload is accepted. Host plumbing (interfaces, listen addresses, telemetry, the GPU, tuning) is read-only, in GET /api/config; credentials are never readable or writable here."
+  "description": "The control API of a totalblonder server (SPEC \u00a713.1, \u00a713.5). Plain HTTP/1.1, no authentication: the bind address (`[control] bind`, default 127.0.0.1:8090) is the access control. One request per connection; a request's head is at most 8 KiB (else 431) and its body at most 1 MiB (else 413). A path that is no route is 404 (`not found`, text); a route asked with a method it does not take is 405 with `Allow`. Every GET route also takes HEAD (the same head, no body). A query is checked against the route's parameters: a key the route does not take, a key given twice, or a value a parameter does not have is 400 `bad_query`, never ignored (`/healthz` and `/guide.xml` are the exceptions: their query is not looked at).\n\n**The lineup** (`/api/lineup`) is what goes on the air: carriers, programs, inputs, defaults, the guide, statmux and overload settings, the modulator plan. Its JSON is the lineup file's TOML in another encoding; a path is a key path. A write is a reload (SPEC \u00a713.4) of the host file and the new lineup: it is answered with the reload's report and written to the lineup file only when the reload is accepted. Host plumbing (interfaces, listen addresses, telemetry, the GPU, tuning) is read-only, in GET /api/config; credentials are never readable or writable here."
  },
  "paths": {
   "/healthz": {
@@ -66,6 +66,25 @@
          "$ref": "#/components/schemas/State"
         }
        }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "304": {
+      "description": "Not modified: the If-None-Match tag is current. No body.",
+      "headers": {
+       "ETag": {
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
+        "schema": {
+         "type": "string"
+        }
+       }
       }
      },
      "400": {
@@ -78,7 +97,18 @@
        }
       }
      }
-    }
+    },
+    "parameters": [
+     {
+      "name": "If-None-Match",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "An ETag this client has: 304 with no body when it is still the current one (weak comparison: `W/\"x\"`, `\"x\"` and `x` alike; `*` matches)."
+     }
+    ]
    }
   },
   "/api/config": {
@@ -93,6 +123,25 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Config"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "304": {
+      "description": "Not modified: the If-None-Match tag is current. No body.",
+      "headers": {
+       "ETag": {
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
+        "schema": {
+         "type": "string"
         }
        }
       }
@@ -117,7 +166,18 @@
        }
       }
      }
-    }
+    },
+    "parameters": [
+     {
+      "name": "If-None-Match",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "An ETag this client has: 304 with no body when it is still the current one (weak comparison: `W/\"x\"`, `\"x\"` and `x` alike; `*` matches)."
+     }
+    ]
    }
   },
   "/api/openapi.json": {
@@ -509,6 +569,15 @@
        ]
       },
       "description": "`toml`: the lineup file as it is, comments and all (the export to the flake, SPEC \u00a713.5.4). Any other value is 400 `bad_query`."
+     },
+     {
+      "name": "If-None-Match",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "An ETag this client has: 304 with no body when it is still the current one (weak comparison: `W/\"x\"`, `\"x\"` and `x` alike; `*` matches)."
      }
     ],
     "responses": {
@@ -516,7 +585,7 @@
       "description": "The lineup.",
       "headers": {
        "ETag": {
-        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
         "schema": {
          "type": "string"
         }
@@ -529,6 +598,17 @@
         }
        },
        "application/toml": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "304": {
+      "description": "Not modified: the If-None-Match tag is current. No body.",
+      "headers": {
+       "ETag": {
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
         "schema": {
          "type": "string"
         }
@@ -573,7 +653,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read: the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is. With it, a whole PUT is taken also while the lineup file was edited and not reloaded, or is missing: it replaces both the edit and the lineup that runs."
+      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is. With it, a whole PUT is taken also while the lineup file was edited and not reloaded, or is missing: it replaces both the edit and the lineup that runs."
      }
     ],
     "requestBody": {
@@ -676,11 +756,19 @@
       }
      },
      "412": {
-      "description": "If-Match is not the lineup's ETag (`precondition_failed`): read it again.",
+      "description": "`precondition_failed`: the lineup changed since the If-Match tag was read; nothing was changed. The ETag header has the current tag: GET it again and make the change on it.",
       "content": {
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The ETag of the lineup that runs now.",
+        "schema": {
+         "type": "string"
         }
        }
       }
@@ -770,7 +858,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read: the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
      }
     ],
     "requestBody": {
@@ -873,11 +961,19 @@
       }
      },
      "412": {
-      "description": "If-Match is not the lineup's ETag (`precondition_failed`): read it again.",
+      "description": "`precondition_failed`: the lineup changed since the If-Match tag was read; nothing was changed. The ETag header has the current tag: GET it again and make the change on it.",
       "content": {
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The ETag of the lineup that runs now.",
+        "schema": {
+         "type": "string"
         }
        }
       }
@@ -962,7 +1058,7 @@
       "description": "The part: an object (a table, an element), an array, or a value; its schema is the Lineup schema's at that path.",
       "headers": {
        "ETag": {
-        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
         "schema": {
          "type": "string"
         }
@@ -971,6 +1067,17 @@
       "content": {
        "application/json": {
         "schema": {}
+       }
+      }
+     },
+     "304": {
+      "description": "Not modified: the If-None-Match tag is current. No body.",
+      "headers": {
+       "ETag": {
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
+        "schema": {
+         "type": "string"
+        }
        }
       }
      },
@@ -1007,6 +1114,15 @@
        ]
       },
       "description": "A part is JSON only; `toml` is the whole lineup's (`GET /api/lineup?format=toml`), and is 400 here."
+     },
+     {
+      "name": "If-None-Match",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "An ETag this client has: 304 with no body when it is still the current one (weak comparison: `W/\"x\"`, `\"x\"` and `x` alike; `*` matches)."
      }
     ]
    },
@@ -1036,7 +1152,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read: the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
      }
     ],
     "requestBody": {
@@ -1133,11 +1249,19 @@
       }
      },
      "412": {
-      "description": "If-Match is not the lineup's ETag (`precondition_failed`): read it again.",
+      "description": "`precondition_failed`: the lineup changed since the If-Match tag was read; nothing was changed. The ETag header has the current tag: GET it again and make the change on it.",
       "content": {
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The ETag of the lineup that runs now.",
+        "schema": {
+         "type": "string"
         }
        }
       }
@@ -1227,7 +1351,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read: the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
      }
     ],
     "requestBody": {
@@ -1330,11 +1454,19 @@
       }
      },
      "412": {
-      "description": "If-Match is not the lineup's ETag (`precondition_failed`): read it again.",
+      "description": "`precondition_failed`: the lineup changed since the If-Match tag was read; nothing was changed. The ETag header has the current tag: GET it again and make the change on it.",
       "content": {
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The ETag of the lineup that runs now.",
+        "schema": {
+         "type": "string"
         }
        }
       }
@@ -1424,7 +1556,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read: the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
      }
     ],
     "requestBody": {
@@ -1521,11 +1653,19 @@
       }
      },
      "412": {
-      "description": "If-Match is not the lineup's ETag (`precondition_failed`): read it again.",
+      "description": "`precondition_failed`: the lineup changed since the If-Match tag was read; nothing was changed. The ETag header has the current tag: GET it again and make the change on it.",
       "content": {
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The ETag of the lineup that runs now.",
+        "schema": {
+         "type": "string"
         }
        }
       }
@@ -1615,7 +1755,7 @@
       "schema": {
        "type": "string"
       },
-      "description": "The ETag the client read: the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+      "description": "The ETag the client read, compared weakly (RFC 9110 \u00a78.8.3.2: `\"x\"`, `W/\"x\"` and a bare `x`, as the body's `etag` gives it, alike; `*` is any): the ETag of the lineup that runs (a hash of its text), which is the lineup file's while nobody has edited it. 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
      }
     ],
     "responses": {
@@ -1703,11 +1843,19 @@
       }
      },
      "412": {
-      "description": "If-Match is not the lineup's ETag (`precondition_failed`): read it again.",
+      "description": "`precondition_failed`: the lineup changed since the If-Match tag was read; nothing was changed. The ETag header has the current tag: GET it again and make the change on it.",
       "content": {
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The ETag of the lineup that runs now.",
+        "schema": {
+         "type": "string"
         }
        }
       }
@@ -1932,7 +2080,7 @@
      },
      "etag": {
       "type": "string",
-      "description": "The lineup's ETag after the write (unchanged when nothing was applied)."
+      "description": "The lineup's ETag after the write (unchanged when nothing was applied or written), without HTTP's quotes: the ETag header has it quoted. Either form is taken as If-Match."
      },
      "written": {
       "type": "boolean",

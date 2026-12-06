@@ -958,7 +958,7 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
     let names_running = req
         .if_match
         .as_deref()
-        .is_some_and(|m| m.split(',').any(|x| x.trim() == etag));
+        .is_some_and(|m| crate::control::tag_matches(m, &etag));
     if disk.as_deref() != Some(running.text.as_str())
         && !(req.path.is_empty() && req.method == Method::Put && names_running)
     {
@@ -967,13 +967,18 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
     // 2. the precondition
     if let Some(m) = &req.if_match
         && m.trim() != "*"
-        && !m.split(',').any(|x| x.trim() == etag)
+        && !crate::control::tag_matches(m, &etag)
     {
-        return error(
+        let mut e = error(
             "412 Precondition Failed",
             "precondition_failed",
-            format!("If-Match {m}: the lineup is {etag} now; read it again"),
+            format!(
+                "the lineup changed since If-Match {m} was read: it is {etag} now (the ETag \
+                 header). Nothing was changed: GET it again and make your change on it"
+            ),
         );
+        e.etag = Some(etag);
+        return e;
     }
     // 3. the new lineup
     let new_text = match changed(&running.text, req) {
@@ -1040,7 +1045,7 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
     let after = if accepted { &new_text } else { &running.text };
     let mut doc = serde_json::json!({
         "report": report.json(),
-        "etag": source::etag(after),
+        "etag": source::etag(after).trim_matches('"'),
         "written": written,
     });
     if let Some((_, e)) = problem
@@ -1520,7 +1525,7 @@ mod tests {
             f.contains("video = { format = \"480i\", max_kbps = 4000 }"),
             "{f}"
         );
-        assert_eq!(j["etag"].as_str(), Some(source::etag(&f).as_str()));
+        assert_eq!(j["etag"].as_str(), Some(source::etag(&f).trim_matches('"')));
         assert_eq!(
             s.ask("GET", "/api/lineup", &[], "").etag.as_deref(),
             Some(source::etag(&f).as_str())
@@ -1878,7 +1883,6 @@ mod tests {
     /// lineup, `/api/state` and `/api/config`; a write's body names the ETag without HTTP's
     /// quotes.
     #[test]
-    #[ignore = "finding 15 (2026-12-06): If-Match is exact only, no HEAD, no If-None-Match"]
     fn conditional_requests_are_http_s() {
         let s = server(true);
         let g = s.ask("GET", "/api/lineup", &[], "");
@@ -2094,7 +2098,7 @@ mod tests {
             w.body
         );
         assert_eq!(w.etag.as_deref(), Some(etag.as_str()));
-        assert_eq!(w.json()["etag"].as_str(), Some(etag.as_str()));
+        assert_eq!(w.json()["etag"].as_str(), Some(etag.trim_matches('"')));
         assert_eq!(s.file(), LINEUP);
         let part = "/api/lineup/carrier/1/program/a";
         let g = s.ask("GET", part, &[], "");
