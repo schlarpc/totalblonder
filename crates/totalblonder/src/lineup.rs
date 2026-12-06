@@ -169,14 +169,43 @@ fn json_of_value(v: &Value) -> Json {
 
 // ------------------------------------------------------------------------------- JSON to TOML
 
-/// A JSON value as an inline TOML value. `null` is not a TOML value.
-fn value_of(j: &Json) -> Result<Value, String> {
+/// The place of `key` among the keys of the table at `at` (a schema path, its lists'
+/// elements `[]`: `carrier[].program[]`) by the loader's schema; a key the schema does not
+/// have comes after every key it has.
+fn rank(at: &str, key: &str) -> usize {
+    let full = if at.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{at}.{key}")
+    };
+    crate::config::schema_order()
+        .iter()
+        .position(|k| *k == full)
+        .unwrap_or(usize::MAX)
+}
+
+/// The schema path of `key` under `at`.
+fn under(at: &str, key: &str) -> String {
+    if at.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{at}.{key}")
+    }
+}
+
+/// The members of `o` in the schema's order (those it does not have after, by name).
+fn ranked<'a>(at: &str, o: &'a Map<String, Json>) -> Vec<(&'a String, &'a Json)> {
+    let mut v: Vec<_> = o.iter().collect();
+    v.sort_by_key(|(k, _)| rank(at, k));
+    v
+}
+
+/// A JSON value as an inline TOML value at the schema path `at`. `null` is not a TOML value.
+fn value_of(at: &str, j: &Json) -> Result<Value, String> {
     Ok(match j {
         Json::Null => {
             return Err(
-                "null is not a TOML value: leave the key out (in a PATCH, null \
-                        removes it)"
-                    .into(),
+                "null is not a TOML value: leave the key out (in a PATCH, null removes it)".into(),
             );
         }
         Json::Bool(b) => Value::from(*b),
@@ -189,65 +218,278 @@ fn value_of(j: &Json) -> Result<Value, String> {
         Json::Array(a) => {
             let mut arr = toml_edit::Array::new();
             for x in a {
-                arr.push(value_of(x)?);
+                arr.push(value_of(&format!("{at}[]"), x)?);
             }
             Value::Array(arr)
         }
-        Json::Object(o) => {
-            let mut t = InlineTable::new();
-            for (k, v) in o {
-                t.insert(k, value_of(v)?);
-            }
-            Value::InlineTable(t)
-        }
+        Json::Object(o) => Value::InlineTable(new_inline(at, o)?),
     })
 }
 
-/// A JSON value as a TOML item: an object is a table, an array of objects an array of tables
-/// (so the file reads as a person would write it), anything else a value.
-fn item_of(j: &Json) -> Result<Item, String> {
-    Ok(match j {
-        Json::Object(o) => Item::Table(table_of(o)?),
-        Json::Array(a) if !a.is_empty() && a.iter().all(Json::is_object) => {
-            let mut t = ArrayOfTables::new();
-            for x in a {
-                if let Json::Object(o) = x {
-                    t.push(table_of(o)?);
-                }
-            }
-            Item::ArrayOfTables(t)
-        }
-        _ => Item::Value(value_of(j)?),
-    })
-}
-
-fn table_of(o: &Map<String, Json>) -> Result<Table, String> {
-    let mut t = Table::new();
-    for (k, v) in o {
-        t.insert(k, item_of(v)?);
+fn new_inline(at: &str, o: &Map<String, Json>) -> Result<InlineTable, String> {
+    let mut t = InlineTable::new();
+    for (k, v) in ranked(at, o) {
+        t.insert(k, value_of(&under(at, k), v)?);
     }
     Ok(t)
 }
 
-/// An inline table or an array of inline tables as a table or an array of tables, so that a
-/// path goes into it.
-fn normalize(i: &mut Item) {
-    let it = std::mem::take(i);
-    *i = match it {
-        Item::Value(Value::InlineTable(t)) => Item::Table(t.into_table()),
-        Item::Value(Value::Array(a))
-            if !a.is_empty() && a.iter().all(|v| matches!(v, Value::InlineTable(_))) =>
-        {
-            let mut out = ArrayOfTables::new();
-            for v in a {
-                if let Value::InlineTable(t) = v {
-                    out.push(t.into_table());
+/// A JSON value as a new TOML item at the schema path `at`: an object is a table (inline
+/// when `inline`), an array of objects an array of tables (so the file reads as a person
+/// would write it), anything else a value; keys in the schema's order.
+fn new_item(at: &str, j: &Json, inline: bool) -> Result<Item, String> {
+    Ok(match j {
+        Json::Object(o) if !inline => Item::Table(new_table(at, o)?),
+        Json::Array(a) if !inline && !a.is_empty() && a.iter().all(Json::is_object) => {
+            let mut t = ArrayOfTables::new();
+            for x in a {
+                if let Json::Object(o) = x {
+                    t.push(new_table(&format!("{at}[]"), o)?);
                 }
             }
-            Item::ArrayOfTables(out)
+            Item::ArrayOfTables(t)
         }
-        other => other,
-    };
+        _ => Item::Value(value_of(at, j)?),
+    })
+}
+
+fn new_table(at: &str, o: &Map<String, Json>) -> Result<Table, String> {
+    let mut t = Table::new();
+    for (k, v) in ranked(at, o) {
+        t.insert(k, new_item(&under(at, k), v, false)?);
+    }
+    // (a table of tables only has no header of its own: `[input]` above `[[input.rtmp]]`)
+    let implicit = t
+        .iter()
+        .all(|(_, i)| matches!(i, Item::Table(_) | Item::ArrayOfTables(_)));
+    t.set_implicit(implicit);
+    Ok(t)
+}
+
+// ------------------------------------------------------------------- the least change of a file
+
+/// Makes the table `t` (at the schema path `at`) hold `want`, by the least change (SPEC
+/// §13.5.5): a key that is as wanted is not touched, with its comments and layout; a value
+/// that changes keeps its own decoration (its comment); a table, an inline table and an
+/// array of tables are made so in place; a key no longer wanted goes; a new key goes where
+/// the schema has it among its neighbors, indented as they are.
+fn sync_table(t: &mut Table, at: &str, want: &Map<String, Json>) -> Result<(), String> {
+    let gone: Vec<String> = t
+        .iter()
+        .map(|(k, _)| k.to_owned())
+        .filter(|k| !want.contains_key(k))
+        .collect();
+    for k in gone {
+        t.remove(&k);
+    }
+    for (k, w) in ranked(at, want) {
+        let here = under(at, k);
+        match t.get_mut(k) {
+            Some(item) => {
+                if json_of_item(item) != *w {
+                    sync_item(item, &here, k, w)?;
+                }
+            }
+            None => {
+                let inline = t.iter().any(|(_, i)| {
+                    matches!(i.as_value(), Some(Value::InlineTable(_)))
+                        || i.as_array()
+                            .is_some_and(|a| a.iter().any(|v| v.is_inline_table()))
+                });
+                let item = new_item(&here, w, inline)?;
+                insert_ranked(t, at, k, item);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inserts `item` as `key` into `t` after the last key that the schema has before it (or
+/// first), indented as the value next to it.
+fn insert_ranked(t: &mut Table, at: &str, key: &str, item: Item) {
+    let r = rank(at, key);
+    let keys: Vec<String> = t.iter().map(|(k, _)| k.to_owned()).collect();
+    let at_ix = keys
+        .iter()
+        .rposition(|x| rank(at, x) <= r)
+        .map_or(0, |i| i + 1);
+    // the indentation of the nearest key-value line
+    let indent = keys
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| t.get(k).is_some_and(Item::is_value))
+        .min_by_key(|(i, _)| i.abs_diff(at_ix.saturating_sub(1)))
+        .and_then(|(_, k)| t.key(k))
+        .and_then(|k| k.leaf_decor().prefix().and_then(|p| p.as_str()))
+        .map(|p| p.rsplit('\n').next().unwrap_or("").to_owned())
+        .filter(|p| p.chars().all(|c| c == ' ' || c == '\t'))
+        .unwrap_or_default();
+    let mut new_key = toml_edit::Key::new(key);
+    if item.is_value() && !indent.is_empty() {
+        new_key.leaf_decor_mut().set_prefix(indent);
+    }
+    let mut rest = Vec::new();
+    for k in &keys[at_ix..] {
+        if let Some(e) = t.remove_entry(k) {
+            rest.push(e);
+        }
+    }
+    t.insert_formatted(&new_key, item);
+    for (k, i) in rest {
+        t.insert_formatted(&k, i);
+    }
+}
+
+fn sync_item(item: &mut Item, at: &str, key: &str, w: &Json) -> Result<(), String> {
+    match (item, w) {
+        (Item::Table(t), Json::Object(o)) => sync_table(t, at, o),
+        (Item::ArrayOfTables(a), Json::Array(ws))
+            if !ws.is_empty() && ws.iter().all(Json::is_object) =>
+        {
+            sync_tables(a, at, key, ws)
+        }
+        (Item::Value(v), w) => sync_value(v, at, w),
+        (item, w) => {
+            *item = new_item(at, w, false)?;
+            Ok(())
+        }
+    }
+}
+
+/// Makes the value `v` hold `w`, keeping its decoration; an inline table and an array are
+/// made so element by element.
+fn sync_value(v: &mut Value, at: &str, w: &Json) -> Result<(), String> {
+    match (v, w) {
+        (Value::InlineTable(t), Json::Object(o)) => sync_inline(t, at, o),
+        (Value::Array(a), Json::Array(ws)) => {
+            let el = format!("{at}[]");
+            while a.len() > ws.len() {
+                a.remove(a.len() - 1);
+            }
+            for (i, x) in ws.iter().enumerate() {
+                match a.get_mut(i) {
+                    Some(old) if json_of_value(old) == *x => {}
+                    Some(old) => sync_value(old, &el, x)?,
+                    None => a.push(value_of(&el, x)?),
+                }
+            }
+            Ok(())
+        }
+        (v, w) => {
+            let d = v.decor().clone();
+            *v = value_of(at, w)?;
+            *v.decor_mut() = d;
+            Ok(())
+        }
+    }
+}
+
+fn sync_inline(t: &mut InlineTable, at: &str, want: &Map<String, Json>) -> Result<(), String> {
+    let gone: Vec<String> = t
+        .iter()
+        .map(|(k, _)| k.to_owned())
+        .filter(|k| !want.contains_key(k))
+        .collect();
+    for k in gone {
+        t.remove(&k);
+    }
+    for (k, w) in ranked(at, want) {
+        let here = under(at, k);
+        match t.get_mut(k) {
+            Some(v) if json_of_value(v) == *w => {}
+            Some(v) => sync_value(v, &here, w)?,
+            None => {
+                // after the last key the schema has before it
+                let r = rank(at, k);
+                let keys: Vec<String> = t.iter().map(|(k, _)| k.to_owned()).collect();
+                let ix = keys
+                    .iter()
+                    .rposition(|x| rank(at, x) <= r)
+                    .map_or(0, |i| i + 1);
+                let mut rest = Vec::new();
+                for x in &keys[ix..] {
+                    if let Some(e) = t.remove_entry(x) {
+                        rest.push(e);
+                    }
+                }
+                t.insert(k, value_of(&here, w)?);
+                for (x, v) in rest {
+                    t.insert_formatted(&x, v);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Makes the array of tables `a` (the list `key` at `at`) hold the elements `ws`: an
+/// element that is there (by its id, else by its place) is made so in place, a new one is
+/// added. When the elements that stay change their order, they are laid out in the new one.
+fn sync_tables(a: &mut ArrayOfTables, at: &str, key: &str, ws: &[Json]) -> Result<(), String> {
+    let el = format!("{at}[]");
+    let idk = id_key(key);
+    let mut old: Vec<Option<Table>> = std::mem::take(a).into_iter().map(Some).collect();
+    let id_of = |t: &Table, k: &str| t.get(k).and_then(Item::as_value).and_then(id_text);
+    // each element wanted, by its id; one whose id is new takes the element at its place
+    // whose id is no longer wanted (a rename keeps its layout); else by place
+    let wanted: Vec<Option<String>> = ws
+        .iter()
+        .map(|w| idk.and_then(|k| w.get(k)).and_then(id_json))
+        .collect();
+    let by_id: Vec<Option<usize>> = wanted
+        .iter()
+        .map(|want| {
+            let k = idk?;
+            old.iter()
+                .position(|t| want.is_some() && t.as_ref().and_then(|t| id_of(t, k)) == *want)
+        })
+        .collect();
+    let mut out = ArrayOfTables::new();
+    let (mut last, mut moved) = (None, false);
+    for (i, w) in ws.iter().enumerate() {
+        let Json::Object(o) = w else {
+            continue;
+        };
+        let found = match idk {
+            Some(k) => by_id[i].or_else(|| {
+                old.get(i)
+                    .and_then(Option::as_ref)
+                    .filter(|t| !wanted.contains(&id_of(t, k)) && !by_id.contains(&Some(i)))
+                    .map(|_| i)
+            }),
+            None => old.get(i).and_then(Option::as_ref).map(|_| i),
+        };
+        let t = match found.and_then(|n| old.get_mut(n).and_then(Option::take).map(|t| (n, t))) {
+            Some((n, mut t)) => {
+                moved |= last.is_some_and(|l| n < l);
+                last = Some(n);
+                sync_table(&mut t, &el, o)?;
+                t
+            }
+            None => new_table(&el, o)?,
+        };
+        out.push(t);
+    }
+    if moved {
+        for t in out.iter_mut() {
+            unplace(t);
+        }
+    }
+    *a = out;
+    Ok(())
+}
+
+/// A table and the tables under it with no place in the file: laid out where the document
+/// has them.
+fn unplace(t: &mut Table) {
+    t.set_position(None);
+    for (_, i) in t.iter_mut() {
+        match i {
+            Item::Table(s) => unplace(s),
+            Item::ArrayOfTables(a) => a.iter_mut().for_each(unplace),
+            _ => {}
+        }
+    }
 }
 
 // --------------------------------------------------------------------------------- the paths
@@ -285,16 +527,21 @@ fn not_found(path: &[&str]) -> Refusal {
     )
 }
 
-/// The element of the array `key` that `seg` names: its index.
-fn element(key: &str, a: &ArrayOfTables, seg: &str) -> Option<usize> {
+/// The text of a JSON value as a path segment names it (`1`, `news`).
+fn id_json(j: &Json) -> Option<String> {
+    match j {
+        Json::String(s) => Some(s.clone()),
+        Json::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// The element of the list `key` (its elements `a`) that `seg` names: its index.
+fn element(key: &str, a: &[Json], seg: &str) -> Option<usize> {
     match id_key(key) {
-        Some(k) => a.iter().position(|t| {
-            t.get(k)
-                .and_then(Item::as_value)
-                .and_then(id_text)
-                .as_deref()
-                == Some(seg)
-        }),
+        Some(k) => a
+            .iter()
+            .position(|e| e.get(k).and_then(id_json).as_deref() == Some(seg)),
         None => seg
             .parse::<usize>()
             .ok()
@@ -303,36 +550,26 @@ fn element(key: &str, a: &ArrayOfTables, seg: &str) -> Option<usize> {
     }
 }
 
+/// Whether `j` is a list of tables (an empty list may become one).
+fn is_list(j: &Json) -> bool {
+    matches!(j, Json::Array(a) if a.iter().all(Json::is_object))
+}
+
 /// The JSON at `path` of the lineup `doc` (GET).
 pub fn get(doc: &Json, path: &[&str]) -> Result<Json, Refusal> {
     let mut at = doc;
     let mut key = "";
-    let mut i = 0;
-    while i < path.len() {
-        let seg = path[i];
-        match at {
+    for seg in path {
+        at = match at {
             Json::Object(o) => {
-                at = o.get(seg).ok_or_else(|| not_found(path))?;
                 key = seg;
+                o.get(*seg).ok_or_else(|| not_found(path))?
             }
-            Json::Array(a) if a.iter().all(Json::is_object) => {
-                let found = match id_key(key) {
-                    Some(k) => a.iter().find(|e| match &e[k] {
-                        Json::String(s) => s == seg,
-                        Json::Number(n) => n.to_string() == seg,
-                        _ => false,
-                    }),
-                    None => seg
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|n| n.checked_sub(1))
-                        .and_then(|n| a.get(n)),
-                };
-                at = found.ok_or_else(|| not_found(path))?;
-            }
+            Json::Array(a) if is_list(at) => element(key, a, seg)
+                .and_then(|n| a.get(n))
+                .ok_or_else(|| not_found(path))?,
             _ => return Err(not_found(path)),
-        }
-        i += 1;
+        };
     }
     Ok(at.clone())
 }
@@ -346,41 +583,24 @@ enum Op {
     Delete,
 }
 
-/// Applies a JSON merge patch (RFC 7396) to `t`.
-fn merge(t: &mut Table, patch: &Map<String, Json>) -> Result<(), String> {
-    for (k, v) in patch {
-        match v {
-            Json::Null => {
+/// Applies the JSON merge patch (RFC 7396) `patch` to `target`.
+fn merge_patch(target: &mut Json, patch: &Json) {
+    let Json::Object(p) = patch else {
+        target.clone_from(patch);
+        return;
+    };
+    if !target.is_object() {
+        *target = Json::Object(Map::new());
+    }
+    if let Json::Object(t) = target {
+        for (k, v) in p {
+            if v.is_null() {
                 t.remove(k);
-            }
-            Json::Object(o) => {
-                let sub = t.entry(k).or_insert_with(|| Item::Table(Table::new()));
-                normalize(sub);
-                match sub {
-                    Item::Table(st) => merge(st, o)?,
-                    other => *other = Item::Table(table_of(&strip_nulls(o))?),
-                }
-            }
-            _ => {
-                t.insert(k, item_of(v)?);
+            } else {
+                merge_patch(t.entry(k.clone()).or_insert(Json::Null), v);
             }
         }
     }
-    Ok(())
-}
-
-/// An object with its `null` members left out (a merge patch's new parts).
-fn strip_nulls(o: &Map<String, Json>) -> Map<String, Json> {
-    o.iter()
-        .filter(|(_, v)| !v.is_null())
-        .map(|(k, v)| {
-            let v = match v {
-                Json::Object(x) => Json::Object(strip_nulls(x)),
-                v => v.clone(),
-            };
-            (k.clone(), v)
-        })
-        .collect()
 }
 
 /// The element `body` with its id agreeing with `seg`, the id the path names.
@@ -392,12 +612,7 @@ fn with_id(
     let Some(k) = id_key(key) else {
         return Ok(body);
     };
-    let named = match body.get(k) {
-        None => None,
-        Some(Json::String(s)) => Some(s.clone()),
-        Some(Json::Number(n)) => Some(n.to_string()),
-        Some(_) => Some(String::new()),
-    };
+    let named = body.get(k).map(|v| id_json(v).unwrap_or_default());
     match named {
         Some(n) if n == seg => Ok(body),
         Some(n) => Err(refuse(
@@ -431,123 +646,99 @@ fn bad(e: String) -> Refusal {
     refuse("400 Bad Request", "bad_body", e)
 }
 
-/// Applies `op` at `path` (from the lineup's root table `t`).
-fn apply(t: &mut Table, path: &[&str], full: &[&str], op: &Op) -> Result<(), Refusal> {
-    let (k, rest) = match path {
-        [] => return Err(not_found(full)),
-        [k, rest @ ..] => (*k, rest),
+/// Applies `op` at `path` of the lineup's JSON `at` (`full`: the whole path, for errors).
+fn apply(at: &mut Json, path: &[&str], full: &[&str], op: &Op) -> Result<(), Refusal> {
+    let (Some((k, rest)), Json::Object(t)) = (path.split_first(), at) else {
+        return Err(not_found(full));
     };
     if rest.is_empty() {
         return apply_key(t, k, full, op);
     }
-    if !t.contains_key(k) {
+    if !t.contains_key(*k) {
         // (a list's element, or anything to delete, must be there; a table on the way to a
         // key that is written is made)
         if matches!(op, Op::Delete) || id_key(k).is_some() {
             return Err(not_found(full));
         }
-        t.insert(k, Item::Table(Table::new()));
+        t.insert((*k).to_owned(), Json::Object(Map::new()));
     }
-    let Some(item) = t.get_mut(k) else {
+    let Some(item) = t.get_mut(*k) else {
         return Err(not_found(full));
     };
-    normalize(item);
     match item {
-        Item::Table(sub) => apply(sub, rest, full, op),
-        Item::ArrayOfTables(a) => {
+        Json::Object(_) => apply(item, rest, full, op),
+        Json::Array(a) if a.iter().all(Json::is_object) => {
             let (seg, rest2) = (rest[0], &rest[1..]);
-            let at = element(k, a, seg);
+            let n = element(k, a, seg);
             if rest2.is_empty() {
-                return apply_element(k, a, at, seg, full, op);
+                return apply_element(k, a, n, seg, full, op);
             }
-            let Some(n) = at else {
-                return Err(not_found(full));
-            };
-            let Some(e) = a.get_mut(n) else {
-                return Err(not_found(full));
-            };
-            apply(e, rest2, full, op)
+            match n.and_then(|n| a.get_mut(n)) {
+                Some(e) => apply(e, rest2, full, op),
+                None => Err(not_found(full)),
+            }
         }
         _ => Err(refuse(
             "404 Not Found",
             "not_found",
             format!(
                 "/api/lineup/{}: {k} is a value, not a table: address {k} itself",
-                full.join("/")
+                url_of(full)
             ),
         )),
     }
 }
 
 /// `op` on the key `k` of the table `t`.
-fn apply_key(t: &mut Table, k: &str, full: &[&str], op: &Op) -> Result<(), Refusal> {
+fn apply_key(t: &mut Map<String, Json>, k: &str, full: &[&str], op: &Op) -> Result<(), Refusal> {
     match op {
         Op::Put(v) => {
-            t.insert(k, item_of(v).map_err(bad)?);
+            t.insert(k.to_owned(), v.clone());
         }
-        Op::Patch(v) => match v {
-            Json::Object(o) => {
-                let sub = t.entry(k).or_insert_with(|| Item::Table(Table::new()));
-                normalize(sub);
-                match sub {
-                    Item::Table(st) => merge(st, o).map_err(bad)?,
-                    _ => {
-                        return Err(refuse(
-                            "405 Method Not Allowed",
-                            "not_a_table",
-                            format!("{k} is not a table: PUT it"),
-                        ));
-                    }
-                }
+        Op::Patch(v) => {
+            if !v.is_object() {
+                return Err(bad("a merge patch: a JSON object".into()));
             }
-            _ => return Err(bad("a merge patch: a JSON object".into())),
-        },
+            let sub = t.entry(k.to_owned()).or_insert(Json::Object(Map::new()));
+            if !sub.is_object() {
+                return Err(refuse(
+                    "405 Method Not Allowed",
+                    "not_a_table",
+                    format!("{k} is not a table: PUT it"),
+                ));
+            }
+            merge_patch(sub, v);
+        }
         Op::Post(v) => {
             let body = object(v, "the element")?;
-            let item = t
-                .entry(k)
-                .or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new()));
-            normalize(item);
-            match item {
-                Item::ArrayOfTables(a) => {
-                    if let Some(idk) = id_key(k) {
-                        let id = match body.get(idk) {
-                            Some(Json::String(s)) => s.clone(),
-                            Some(Json::Number(n)) => n.to_string(),
-                            _ => {
-                                return Err(refuse(
-                                    "422 Unprocessable Entity",
-                                    "id_needed",
-                                    format!("a new element of {k} needs its {idk}"),
-                                ));
-                            }
-                        };
-                        if element(k, a, &id).is_some() {
-                            return Err(refuse(
-                                "409 Conflict",
-                                "exists",
-                                format!(
-                                    "{k} {id} exists: PUT /api/lineup/{}/{id} replaces it",
-                                    full.join("/")
-                                ),
-                            ));
-                        }
-                    }
-                    a.push(table_of(&body).map_err(bad)?);
-                }
-                Item::Value(Value::Array(a)) if a.is_empty() => {
-                    let mut out = ArrayOfTables::new();
-                    out.push(table_of(&body).map_err(bad)?);
-                    *item = Item::ArrayOfTables(out);
-                }
-                _ => {
+            let list = t.entry(k.to_owned()).or_insert(Json::Array(Vec::new()));
+            let Json::Array(a) = list else {
+                return Err(not_a_list(k));
+            };
+            if !a.iter().all(Json::is_object) {
+                return Err(not_a_list(k));
+            }
+            if let Some(idk) = id_key(k) {
+                let Some(id) = body.get(idk).and_then(id_json) else {
                     return Err(refuse(
-                        "405 Method Not Allowed",
-                        "not_a_list",
-                        format!("{k} is not a list of tables: PUT it"),
+                        "422 Unprocessable Entity",
+                        "id_needed",
+                        format!("a new element of {k} needs its {idk}"),
+                    ));
+                };
+                if element(k, a, &id).is_some() {
+                    return Err(refuse(
+                        "409 Conflict",
+                        "exists",
+                        format!(
+                            "{k} {id} exists: PUT /api/lineup/{}/{} replaces it",
+                            url_of(full),
+                            url_of(&[&id])
+                        ),
                     ));
                 }
             }
+            a.push(Json::Object(body));
         }
         Op::Delete => {
             if t.remove(k).is_none() {
@@ -558,10 +749,18 @@ fn apply_key(t: &mut Table, k: &str, full: &[&str], op: &Op) -> Result<(), Refus
     Ok(())
 }
 
-/// `op` on the element `seg` (found at `at`) of the array of tables `a`, whose key is `k`.
+fn not_a_list(k: &str) -> Refusal {
+    refuse(
+        "405 Method Not Allowed",
+        "not_a_list",
+        format!("{k} is not a list of tables: PUT it"),
+    )
+}
+
+/// `op` on the element `seg` (found at `at`) of the list `a`, whose key is `k`.
 fn apply_element(
     k: &str,
-    a: &mut ArrayOfTables,
+    a: &mut Vec<Json>,
     at: Option<usize>,
     seg: &str,
     full: &[&str],
@@ -569,16 +768,11 @@ fn apply_element(
 ) -> Result<(), Refusal> {
     match (op, at) {
         (Op::Put(v), at) => {
-            let body = with_id(k, object(v, "the element")?, seg)?;
-            let t = table_of(&body).map_err(bad)?;
-            match at {
-                Some(n) => {
-                    if let Some(e) = a.get_mut(n) {
-                        *e = t;
-                    }
-                }
+            let body = Json::Object(with_id(k, object(v, "the element")?, seg)?);
+            match at.and_then(|n| a.get_mut(n)) {
+                Some(e) => *e = body,
                 // (an element by id that is not there is added; one by place must be)
-                None if id_key(k).is_some() => a.push(t),
+                None if id_key(k).is_some() => a.push(body),
                 None => return Err(not_found(full)),
             }
         }
@@ -587,10 +781,10 @@ fn apply_element(
             if let Some(idk) = id_key(k)
                 && o.contains_key(idk)
             {
-                with_id(k, o.clone(), seg)?;
+                with_id(k, o, seg)?;
             }
             if let Some(e) = a.get_mut(n) {
-                merge(e, &o).map_err(bad)?;
+                merge_patch(e, v);
             }
         }
         (Op::Delete, Some(n)) => {
@@ -602,7 +796,7 @@ fn apply_element(
                 "not_a_list",
                 format!(
                     "POST to the list /api/lineup/{}",
-                    full[..full.len() - 1].join("/")
+                    url_of(&full[..full.len() - 1])
                 ),
             ));
         }
@@ -611,48 +805,81 @@ fn apply_element(
     Ok(())
 }
 
-/// The lineup text `text` with `req` made on it.
+/// A `null` left in a lineup (a PUT's body): not a TOML value.
+fn no_nulls(j: &Json) -> Result<(), Refusal> {
+    match j {
+        Json::Null => Err(bad(
+            "null is not a TOML value: leave the key out (in a PATCH, null removes it)".into(),
+        )),
+        Json::Array(a) => a.iter().try_for_each(no_nulls),
+        Json::Object(o) => o.values().try_for_each(no_nulls),
+        _ => Ok(()),
+    }
+}
+
+/// The lineup text `text` with `req` made on it: a whole TOML body as it is; a JSON change
+/// made on the lineup's JSON, and the file then made to hold the result by the least
+/// change ([`sync_table`]), so that what the request does not change keeps its text. A
+/// change that gives the lineup that runs gives `text` itself.
 fn changed(text: &str, req: &Request) -> Result<String, Refusal> {
     let body = || -> Result<Json, Refusal> {
         serde_json::from_slice(&req.body)
             .map_err(|e| refuse("400 Bad Request", "bad_body", format!("not JSON: {e}")))
     };
     let path: Vec<&str> = req.path.iter().map(String::as_str).collect();
-    if path.is_empty() {
-        return match req.method {
-            Method::Put if req.toml => {
-                String::from_utf8(req.body.clone()).map_err(|_| bad("not UTF-8".into()))
-            }
-            Method::Put => {
-                let o = object(&body()?, "a whole lineup")?;
-                Ok(DocumentMut::from(table_of(&o).map_err(bad)?).to_string())
-            }
-            Method::Patch => {
-                let o = object(&body()?, "a merge patch")?;
-                let mut doc = parse(text)?;
-                merge(doc.as_table_mut(), &o).map_err(bad)?;
-                Ok(doc.to_string())
-            }
-            _ => Err(refuse(
+    if path.is_empty() && req.method == Method::Put && req.toml {
+        return String::from_utf8(req.body.clone()).map_err(|_| bad("not UTF-8".into()));
+    }
+    let mut doc = parse(text)?;
+    let now = json_of_table(doc.as_table());
+    let mut new = now.clone();
+    match (path.is_empty(), req.method) {
+        (true, Method::Put) => new = Json::Object(object(&body()?, "a whole lineup")?),
+        (true, Method::Patch) => {
+            let p = body()?;
+            object(&p, "a merge patch")?;
+            merge_patch(&mut new, &p);
+        }
+        (true, m) => {
+            return Err(refuse(
                 "405 Method Not Allowed",
                 "method",
                 format!(
                     "{} /api/lineup: GET, PUT or PATCH the whole lineup",
-                    req.method.name()
+                    m.name()
                 ),
-            )),
-        };
+            ));
+        }
+        (false, m) => {
+            let op = match m {
+                Method::Get => return Ok(text.to_owned()),
+                Method::Put => Op::Put(body()?),
+                Method::Patch => Op::Patch(body()?),
+                Method::Post => Op::Post(body()?),
+                Method::Delete => Op::Delete,
+            };
+            apply(&mut new, &path, &path, &op)?;
+        }
     }
-    let op = match req.method {
-        Method::Get => return Ok(text.to_owned()),
-        Method::Put => Op::Put(body()?),
-        Method::Patch => Op::Patch(body()?),
-        Method::Post => Op::Post(body()?),
-        Method::Delete => Op::Delete,
+    if new == now {
+        return Ok(text.to_owned());
+    }
+    no_nulls(&new)?;
+    let Json::Object(want) = &new else {
+        return Err(bad("a whole lineup: a JSON object".into()));
     };
-    let mut doc = parse(text)?;
-    apply(doc.as_table_mut(), &path, &path, &op)?;
-    Ok(doc.to_string())
+    sync_table(doc.as_table_mut(), "", want).map_err(bad)?;
+    let out = doc.to_string();
+    // (the least change must read as the lineup asked for; if it ever does not, the file is
+    // written from the JSON, its layout lost, rather than wrong)
+    if json_of(&out).ok().as_ref() != Some(&new) {
+        tracing::warn!(
+            "lineup: the file's least change does not read as the lineup asked for; written \
+             whole from it"
+        );
+        return Ok(DocumentMut::from(new_table("", want).map_err(bad)?).to_string());
+    }
+    Ok(out)
 }
 
 fn parse(text: &str) -> Result<DocumentMut, Refusal> {
@@ -760,7 +987,10 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
     } else {
         reloader.write_read(read, &label, now)
     };
+    // (a lineup that is the one that runs is not written: the file keeps its bytes, the
+    // ETag stays)
     let accepted = !req.dry
+        && new_text != running.text
         && matches!(
             report.result,
             Outcome::Applied | Outcome::Unchanged | Outcome::Started
@@ -1418,10 +1648,10 @@ mod tests {
     #[test]
     fn json_and_toml_are_one_model() {
         let j = serde_json::json!({ "a": 1, "b": 1.5, "c": [ { "x": 1 } ], "d": [1, 2], "e": { "f": true } });
-        let t = DocumentMut::from(table_of(j.as_object().unwrap()).unwrap()).to_string();
+        let t = DocumentMut::from(new_table("", j.as_object().unwrap()).unwrap()).to_string();
         assert_eq!(json_of(&t).unwrap(), j);
         assert!(t.contains("[[c]]") && t.contains("[e]"), "{t}");
-        assert!(value_of(&Json::Null).is_err());
+        assert!(value_of("", &Json::Null).is_err());
         let s = server(true);
         let g = s.json(
             "PATCH",
@@ -1430,6 +1660,102 @@ mod tests {
             &[],
         );
         assert_eq!(g.code, 200, "{}", g.body);
+    }
+
+    /// Every value of `j` with its path.
+    fn leaves(j: &Json, at: Vec<String>, out: &mut Vec<(Vec<String>, Json)>) {
+        match j {
+            Json::Object(o) => {
+                for (k, v) in o {
+                    let mut p = at.clone();
+                    p.push(k.clone());
+                    leaves(v, p, out);
+                }
+            }
+            Json::Array(a) if !a.is_empty() && a.iter().all(Json::is_object) => {
+                for (i, v) in a.iter().enumerate() {
+                    let mut p = at.clone();
+                    p.push(i.to_string());
+                    leaves(v, p, out);
+                }
+            }
+            v => out.push((at, v.clone())),
+        }
+    }
+
+    fn at_mut<'a>(j: &'a mut Json, p: &[String]) -> &'a mut Json {
+        p.iter().fold(j, |j, s| match j {
+            Json::Array(a) => &mut a[s.parse::<usize>().unwrap()],
+            j => &mut j[s.as_str()],
+        })
+    }
+
+    /// The least change of a file (SPEC §13.5.5), on the example's whole lineup: each value
+    /// changed alone, by a whole JSON PUT, reads back as asked and changes one line of the
+    /// file; a value removed and one added read back as asked; the programs of a carrier in
+    /// another order read back in it; the lineup PUT as it is gives the file itself.
+    #[test]
+    fn the_least_change_of_the_example_reads_as_asked() {
+        let text = source::lineup_of(crate::config::tests::EXAMPLE);
+        let now = json_of(&text).unwrap();
+        let put = |j: &Json| {
+            changed(
+                &text,
+                &Request {
+                    method: Method::Put,
+                    path: Vec::new(),
+                    body: j.to_string().into_bytes(),
+                    toml: false,
+                    if_match: None,
+                    dry: false,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(put(&now), text);
+        let mut all = Vec::new();
+        leaves(&now, Vec::new(), &mut all);
+        assert!(all.len() > 40, "{}", all.len());
+        for (p, v) in &all {
+            let mut want = now.clone();
+            *at_mut(&mut want, p) = match v {
+                Json::String(s) => format!("{s}x").into(),
+                Json::Bool(b) => (!b).into(),
+                Json::Number(n) if n.is_f64() => (n.as_f64().unwrap() + 0.5).into(),
+                Json::Number(n) => (n.as_i64().unwrap() + 100).into(),
+                Json::Array(a) if a.is_empty() => serde_json::json!([1]),
+                Json::Array(_) => serde_json::json!([]),
+                _ => continue,
+            };
+            let out = put(&want);
+            assert_eq!(json_of(&out).unwrap(), want, "{p:?}");
+            let differ = text
+                .lines()
+                .zip(out.lines())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert!(
+                differ == 1 && text.lines().count() == out.lines().count(),
+                "{p:?}: {differ} lines\n{out}"
+            );
+            // removed
+            let mut gone = now.clone();
+            let (last, up) = p.split_last().unwrap();
+            if let Json::Object(o) = at_mut(&mut gone, up) {
+                o.remove(last);
+            }
+            assert_eq!(json_of(&put(&gone)).unwrap(), gone, "{p:?} removed");
+        }
+        // a key added
+        let mut more = now.clone();
+        more["carrier"][0]["program"][0]["long_name"] = "Added".into();
+        assert_eq!(json_of(&put(&more)).unwrap(), more);
+        // the programs of the first carrier the other way round
+        let mut turned = now.clone();
+        if let Json::Array(a) = &mut turned["carrier"][0]["program"] {
+            a.reverse();
+        }
+        assert_eq!(json_of(&put(&turned)).unwrap(), turned);
     }
 
     fn code_of(g: &Got) -> (u16, Option<String>) {
@@ -1552,7 +1878,6 @@ mod tests {
     /// the whole lineup PUT back as GET gave it, a part PUT back, an empty merge patch. The
     /// file keeps its bytes (and its comments), the ETag stays, `written` is false.
     #[test]
-    #[ignore = "finding 3 (2026-12-06): a write that changes nothing rewrites the file"]
     fn a_write_that_changes_nothing_writes_nothing() {
         let s = server(true);
         let g = s.ask("GET", "/api/lineup", &[], "");
@@ -1618,7 +1943,6 @@ mod tests {
     /// stays); a new key goes in its place by the schema's order, indented as its
     /// neighbors; an inline table stays inline.
     #[test]
-    #[ignore = "finding 4 (2026-12-06): a JSON PUT of the lineup rewrites the whole file"]
     fn a_json_write_keeps_the_file_s_layout() {
         let s = server_with(Opts {
             lineup: LAYOUT,

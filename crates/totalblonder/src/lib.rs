@@ -68,7 +68,6 @@ pub mod ready;
 pub mod reload;
 pub mod runtime;
 pub mod schedule;
-#[cfg(test)]
 mod schema_keys;
 pub mod slate;
 pub mod source;

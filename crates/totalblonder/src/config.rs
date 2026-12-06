@@ -33,6 +33,13 @@ pub(crate) fn typed_keys() -> std::collections::BTreeMap<String, &'static str> {
     crate::schema_keys::typed_keys::<schema::File>()
 }
 
+/// Every key path of the file's schema in the order its types declare them
+/// (`schema_keys::ordered_keys`): where the control API puts a key it adds (SPEC §13.5.5).
+pub fn schema_order() -> &'static [String] {
+    static ORDER: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    ORDER.get_or_init(crate::schema_keys::ordered_keys::<schema::File>)
+}
+
 /// An error of no particular place; the loader places it (an experiment's rules use it).
 fn rule(s: impl Into<String>) -> ConfigError {
     ConfigError::bare(s)

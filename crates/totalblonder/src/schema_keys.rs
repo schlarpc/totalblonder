@@ -1,13 +1,16 @@
-//! Test support: every key a `Deserialize` type accepts, by walking the type with a
-//! deserializer that answers every struct with all of its fields and every list with one
-//! element. Used to check that the example configuration lists every key
-//! (`config::tests::the_example_lists_every_key_with_its_default`).
+//! Every key a `Deserialize` type accepts, by walking the type with a deserializer that
+//! answers every struct with all of its fields and every list with one element. Used to
+//! check that the example configuration lists every key
+//! (`config::tests::the_example_lists_every_key_with_its_default`) and the OpenAPI document's
+//! `Lineup` schema, and by the control API to place a key it adds where the schema has it
+//! ([`ordered_keys`]).
 //!
 //! Paths are dotted; an element of a list adds `[]` (`carrier[].program[].audio[].kbps`).
-#![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 
 use serde::Deserializer;
 use serde::de::{self, DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor};
@@ -18,6 +21,7 @@ type Error = de::value::Error;
 const SPANNED: &str = "$__serde_spanned_private_Spanned";
 
 /// Every key path `T` accepts.
+#[cfg(test)]
 pub fn keys<T: serde::de::DeserializeOwned>() -> BTreeSet<String> {
     // (a list's element is not a key: `typed_keys` has it, for the element's type)
     typed_keys::<T>()
@@ -29,17 +33,47 @@ pub fn keys<T: serde::de::DeserializeOwned>() -> BTreeSet<String> {
 /// Every key path `T` accepts, with its value's JSON type: `boolean`, `integer`, `number`,
 /// `string`, `array`, `object`, or `any` (an untagged enum); and each list's element, as
 /// `key[]`.
+#[cfg(test)]
 pub fn typed_keys<T: serde::de::DeserializeOwned>() -> BTreeMap<String, &'static str> {
-    let out = RefCell::new(BTreeMap::new());
-    T::deserialize(Rec {
-        path: String::new(),
-        out: &out,
-    })
-    .expect("the schema walks");
-    out.into_inner()
+    walk::<T>().types.into_inner()
 }
 
-type Out = RefCell<BTreeMap<String, &'static str>>;
+/// Every key path `T` accepts, in the order its types declare them (a struct's fields in
+/// their order, each followed by what is under it); each list's element as `key[]`.
+pub fn ordered_keys<T: serde::de::DeserializeOwned>() -> Vec<String> {
+    walk::<T>().order.into_inner()
+}
+
+fn walk<T: serde::de::DeserializeOwned>() -> Out {
+    let out = Out::default();
+    // (the walk answers every field, so it fails only for a type the file schema does not
+    // have: what it found until then is kept)
+    let _ = T::deserialize(Rec {
+        path: String::new(),
+        out: &out,
+    });
+    out
+}
+
+/// What a walk finds.
+#[derive(Default)]
+struct Out {
+    types: RefCell<BTreeMap<String, &'static str>>,
+    order: RefCell<Vec<String>>,
+}
+
+impl Out {
+    fn set(&self, path: &str, t: &'static str, replace: bool) {
+        let mut types = self.types.borrow_mut();
+        if replace || !types.contains_key(path) {
+            types.insert(path.to_owned(), t);
+        }
+        let mut order = self.order.borrow_mut();
+        if !order.iter().any(|k| k == path) {
+            order.push(path.to_owned());
+        }
+    }
+}
 
 struct Rec<'a> {
     path: String,
@@ -50,7 +84,7 @@ impl Rec<'_> {
     /// Records this path's type.
     fn ty(&self, t: &'static str) {
         if !self.path.is_empty() {
-            self.out.borrow_mut().insert(self.path.clone(), t);
+            self.out.set(&self.path, t, true);
         }
     }
 
@@ -179,7 +213,7 @@ impl<'de> Deserializer<'de> for Rec<'_> {
         }
         self.ty("object");
         for f in fields {
-            self.out.borrow_mut().entry(self.at(f)).or_insert("any");
+            self.out.set(&self.at(f), "any", false);
         }
         v.visit_map(Fields {
             rec: self,

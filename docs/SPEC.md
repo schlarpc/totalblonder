@@ -5679,8 +5679,9 @@ A write is carried out by the server's main thread, one at a time, as every relo
    An API write never carries a hand edit along unseen.
 2. If the request has `If-Match`, it must be the lineup's ETag (below), else 412
    `precondition_failed`. Without `If-Match` the write applies to the lineup as it is.
-3. Make the new lineup: the parsed file (`toml_edit`) with the addressed part replaced,
-   patched, added or removed. A body that is not JSON (or TOML for the whole document), a
+3. Make the new lineup: the lineup's JSON with the addressed part replaced, patched, added
+   or removed, and the parsed file (`toml_edit`) made to hold it by the least change
+   (§13.5.5). A body that is not JSON (or TOML for the whole document), a
    path into nothing, an id that disagrees with its path: 400 or 404 or 422 with an error
    object, nothing applied.
 4. Run the reload transaction on the host text and the new lineup text, exactly as a reload
@@ -5807,10 +5808,27 @@ http://127.0.0.1:8090/api/lineup`, which is a reload with its report.
 The server writes the file as a whole each time: a temporary file in the same directory
 (`.lineup.toml.<pid>.tmp`, mode 0600, the unit's `UMask` gives the same), the text written
 and `fsync`ed, `rename` over the file, and the directory `fsync`ed, so a crash leaves the
-old file or the new one, never a part. Comments and layout survive: the server edits the
-parsed file (`toml_edit`) and replaces only the part a request names, so a person's comments
-elsewhere in the file stay where they were; comments inside a part that is replaced whole
-are gone with it (a `PATCH` keeps those of the keys it does not name). A seed is copied the
+old file or the new one, never a part. **Comments and layout survive.** A JSON write is made
+on the lineup's JSON (the part replaced, patched, added or removed), and the parsed file
+(`toml_edit`) is then made to hold the result by the least change (`lineup::sync_table`): a
+key whose value is as wanted is not touched, with its comments, its place and its layout; a
+value that changes keeps its own decoration (the comment after it on its line); a table, an
+inline table and an array of tables are changed in place, and an inline table stays
+inline; an element of a list is matched by its id (else its place; an element whose id is
+new takes the place of one whose id is no longer wanted, so a rename keeps its layout); a
+key no longer wanted goes, with the comment above it; a new key goes after the last key the
+schema has before it (`config::schema_order`, the loader's own types walked), indented as
+the key-value line next to it, and a new table is inline when its neighbors are. So a whole
+JSON `PUT` that changes one value changes one line, as a `PATCH` of that value does. Only
+elements of a list put in another order lose their places in the file (they are laid out in
+the new order). The result is read back and must be the lineup asked for; if it ever is
+not, the file is written from the JSON, its layout lost, with a warning in the log. A write
+whose lineup is the one that runs (the lineup `PUT` back as `GET` gave it, a part `PUT`
+back, an empty merge patch) writes nothing: the reload says `unchanged`, `written` is
+false and the ETag stays. A whole TOML `PUT` is the file, byte for byte. (Until 2026-12-06 a
+whole JSON `PUT` or a merge patch of the root wrote the file anew from the JSON, comments
+gone, keys sorted, inline tables made tables, and a write that changed nothing rewrote the
+file and moved the ETag: the review's third and fourth findings.) A seed is copied the
 same way. If the rename fails after the transaction applied, the server runs a lineup that
 is not on disk: the answer is 500 with the report, and `/healthz` is degraded until a reload
 or a write succeeds.
