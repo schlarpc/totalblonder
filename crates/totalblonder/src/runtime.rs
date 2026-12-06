@@ -976,6 +976,10 @@ fn audio_tracks(
 /// the file and the inputs say).
 fn register_source_control(plant: &Plant, live: &LiveMap, reg: &mut Registry) {
     let mut all: Vec<(String, crate::metrics::Gauge)> = Vec::new();
+    // (each program of the start: its gauge and whether it has an input; a program a reload
+    // adds has no source control yet, SPEC §13.5.7)
+    let mut by_service: std::collections::HashMap<String, (crate::metrics::Gauge, bool)> =
+        std::collections::HashMap::new();
     for p in plant.carriers.iter().flat_map(|c| &c.programs) {
         let g = live
             .get(&p.id)
@@ -986,49 +990,56 @@ fn register_source_control(plant: &Plant, live: &LiveMap, reg: &mut Registry) {
             vec![("service", p.service.clone())],
             Value::Gauge(g.clone()),
         );
-        let has_input = live.contains_key(&p.id);
-        let (service, gauge) = (p.service.clone(), g.clone());
-        // (one path per program, made once at start: programs are not added by a reload)
-        let path: &'static str =
-            Box::leak(format!("/api/program/{}/source", p.service).into_boxed_str());
-        reg.add_action(
-            path,
-            Arc::new(move |query: &str| {
-                let want = query
-                    .split('&')
-                    .find_map(|kv| kv.strip_prefix("force="))
-                    .and_then(crate::source::Force::parse);
-                let Some(f) = want else {
-                    return (
-                        "400 Bad Request",
-                        "give force=standby, force=slate or force=auto\n".to_owned(),
-                    );
-                };
-                let before = crate::source::Force::of(gauge.get());
-                gauge.set(f.code());
-                let ev = tb_telemetry::wide!(
-                    "source.force",
-                    service = service.as_str(),
-                    from = before.name(),
-                    to = f.name()
-                );
-                ev.level(tracing::Level::WARN);
-                ev.emit();
-                let note = if has_input {
-                    "the program moves at its next GOP once its sources above are given up \
-                     (about a second); back to auto, its live input returns once it has \
-                     delivered for 3 s"
-                } else {
-                    "the program has no input: it shows the slate whatever the force"
-                };
-                (
-                    "200 OK",
-                    format!("{service}: source {}; {note}\n", f.name()),
-                )
-            }),
-        );
+        by_service.insert(p.service.clone(), (g.clone(), live.contains_key(&p.id)));
         all.push((p.service.clone(), g));
     }
+    reg.add_action(
+        "/api/program/{id}/source",
+        Arc::new(move |call: &crate::control::Call<'_>| {
+            let service = call.id.unwrap_or("");
+            let Some((gauge, has_input)) = by_service.get(service) else {
+                return (
+                    "404 Not Found",
+                    format!(
+                        "no program {service:?} of the start (a program a reload adds has no \
+                         source control yet)\n"
+                    ),
+                );
+            };
+            let want = call
+                .query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("force="))
+                .and_then(crate::source::Force::parse);
+            let Some(f) = want else {
+                return (
+                    "400 Bad Request",
+                    "give force=standby, force=slate or force=auto\n".to_owned(),
+                );
+            };
+            let before = crate::source::Force::of(gauge.get());
+            gauge.set(f.code());
+            let ev = tb_telemetry::wide!(
+                "source.force",
+                service = service,
+                from = before.name(),
+                to = f.name()
+            );
+            ev.level(tracing::Level::WARN);
+            ev.emit();
+            let note = if *has_input {
+                "the program moves at its next GOP once its sources above are given up \
+                 (about a second); back to auto, its live input returns once it has \
+                 delivered for 3 s"
+            } else {
+                "the program has no input: it shows the slate whatever the force"
+            };
+            (
+                "200 OK",
+                format!("{service}: source {}; {note}\n", f.name()),
+            )
+        }),
+    );
     let forced = Arc::new(all);
     let f2 = forced.clone();
     reg.add_health(Arc::new(move || {
@@ -1953,23 +1964,25 @@ fn register_calibrate(
     let (plant, state, busy) = (plant.clone(), state.clone(), busy.clone());
     reg.add_action(
         "/api/gpu/calibrate",
-        Arc::new(move |_: &str| match calibrate(&plant, &state, &busy) {
-            None => (
-                "409 Conflict",
-                "a timing of the transform kernel is running\n".to_owned(),
-            ),
-            Some(h) => match h.join() {
-                Ok(Ok(text)) => ("200 OK", text),
-                Ok(Err(e)) => (
-                    "500 Internal Server Error",
-                    format!("{CALIBRATE_WARNING}\n{e}\n"),
+        Arc::new(
+            move |_: &crate::control::Call<'_>| match calibrate(&plant, &state, &busy) {
+                None => (
+                    "409 Conflict",
+                    "a timing of the transform kernel is running\n".to_owned(),
                 ),
-                Err(_) => (
-                    "500 Internal Server Error",
-                    "the timing's thread panicked\n".to_owned(),
-                ),
+                Some(h) => match h.join() {
+                    Ok(Ok(text)) => ("200 OK", text),
+                    Ok(Err(e)) => (
+                        "500 Internal Server Error",
+                        format!("{CALIBRATE_WARNING}\n{e}\n"),
+                    ),
+                    Err(_) => (
+                        "500 Internal Server Error",
+                        "the timing's thread panicked\n".to_owned(),
+                    ),
+                },
             },
-        }),
+        ),
     );
 }
 
@@ -2327,6 +2340,12 @@ pub struct Reloads {
 /// What the main thread's reload hands the control API: a request, answered with the report.
 type ReloadRequest = (std::sync::mpsc::SyncSender<crate::reload::Report>, bool);
 
+/// What the main thread hands the control API for a write of the lineup (SPEC §13.5.3).
+type LineupRequest = (
+    std::sync::mpsc::SyncSender<crate::lineup::Answer>,
+    crate::lineup::Request,
+);
+
 /// Every program's importance as its decoder threads read it, by service id.
 fn priorities(plant: &Plant) -> std::collections::HashMap<String, crate::decode::Priority> {
     plant
@@ -2376,11 +2395,12 @@ fn register_device_pause(
     let (p, sup) = (pause.clone(), supervision.clone());
     reg.add_action(
         "/api/modulator/pause",
-        Arc::new(move |query: &str| {
+        Arc::new(move |call: &crate::control::Call<'_>| {
             if !sup.is_on() {
                 return off();
             }
-            let minutes = query
+            let minutes = call
+                .query
                 .split('&')
                 .find_map(|kv| kv.strip_prefix("minutes="))
                 .map_or(Ok(30), str::parse::<u64>);
@@ -2400,7 +2420,7 @@ fn register_device_pause(
     let (p, sup) = (pause.clone(), supervision.clone());
     reg.add_action(
         "/api/modulator/resume",
-        Arc::new(move |_: &str| {
+        Arc::new(move |_: &crate::control::Call<'_>| {
             if !sup.is_on() {
                 return off();
             }
@@ -3168,6 +3188,21 @@ pub fn run_with(
                 rx.recv_timeout(Duration::from_secs(60))
                     .map_err(|_| "the reload did not answer".to_owned())
             }));
+            // Writes of the lineup through the control API (SPEC §13.5.3): made by this
+            // thread, one at a time with the reloads.
+            let (lineup_tx, lineup_rx) = std::sync::mpsc::sync_channel::<LineupRequest>(4);
+            reg.set_lineup_write(Arc::new(move |req| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                lineup_tx
+                    .try_send((tx, req))
+                    .map_err(|_| "writes of the lineup are already waiting".to_owned())?;
+                rx.recv_timeout(Duration::from_secs(60))
+                    .map_err(|_| "the write did not answer".to_owned())
+            }));
+            reg.add_health({
+                let l = reloader.lineup();
+                Arc::new(move || l.lock().unwrap_or_else(|e| e.into_inner()).unsaved.clone())
+            });
 
             // Pacers: one per interface, plus one for carriers on none.
             let mut groups: Vec<Vec<pacer::CarrierTx>> = (0..=plant.output.interfaces.len())
@@ -3362,6 +3397,10 @@ pub fn run_with(
                 fallen = crew.fallen();
                 if fallen.is_some() {
                     break;
+                }
+                if let Ok((tx, req)) = lineup_rx.try_recv() {
+                    let _ = tx.try_send(crate::lineup::write(&mut reloader, &req, unix_now()));
+                    continue;
                 }
                 let asked: Option<ReloadRequest> = reload_rx.try_recv().ok();
                 if asked.is_some() || hup.swap(false, std::sync::atomic::Ordering::Relaxed) {

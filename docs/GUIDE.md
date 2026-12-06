@@ -24,7 +24,7 @@ It lists every key with its default. The design behind each feature is in [`SPEC
 12. [Passthrough](#12-passthrough)
 13. [Experiments (not for production)](#13-experiments-not-for-production)
 14. [Operator cheat sheet](#14-operator-cheat-sheet)
-15. [Reloading the configuration](#15-reloading-the-configuration)
+15. [Reloading the configuration](#15-reloading-the-configuration); [the lineup through the control API](#151-changing-the-lineup-through-the-control-api)
 
 ## 1. What you need
 
@@ -2022,3 +2022,71 @@ seconds.
 | Do several of these with a change that takes steps (a carrier's tsid and the control address in one file) | reload once: the control API, the state file and telemetry change at the first step, the supervisor at the last; `--reload` follows it to the end |
 | Point the supervisor at another box, or change its mode | `[modulator]` `url`, or `[modulator_plan]` `mode`, `--reload --dry-run`, read its modulator lines, reload |
 | Know what runs | `GET /api/config`: the plan, its generation, the last reload, whether one is in flight |
+
+### 15.1 Changing the lineup through the control API
+
+When the host file names a lineup file (§3.1), the control API reads and changes the lineup:
+the carriers, programs, inputs, defaults, the guide's settings, the statmux and overload
+settings, and `[modulator_plan]`. Each change is a reload, exactly as if you had edited the
+lineup file and run `--reload`: the same checks, the same report, the same refusals. The
+server writes the lineup file only when the reload is accepted. Without a lineup file the
+API reads the lineup and refuses every change (`no_lineup_file`).
+
+The full reference is the OpenAPI document, `GET /api/openapi.json`, and SPEC §13.5.8.
+
+**Addresses are key paths.** A part of the lineup is addressed by its keys, as in the file,
+`/`-separated. After a list of tables, the next segment picks one element: a carrier by its
+`id`, a program by its `id`, an input by its `id`, a rating system by its `name`, anything
+else by its place, from 1. The JSON is the file's TOML, key for key.
+
+```sh
+API=http://127.0.0.1:8090
+curl $API/api/lineup                                   # the whole lineup, JSON
+curl $API/api/lineup?format=toml                       # the lineup file itself
+curl $API/api/lineup/carrier/1/program/news            # one program
+curl $API/api/lineup/carrier/1/program/news/audio/1    # its first audio track
+
+# change a name (a merge patch: keys you give are set, null removes one)
+curl -X PATCH -d '{"short_name": "NEWS2"}' $API/api/lineup/carrier/1/program/news
+
+# what it would do, without doing it
+curl -X PATCH -d '{"video": {"format": "1080i"}}' "$API/api/lineup/carrier/1/program/news?dry_run=1"
+
+# add a program, replace one, take one off
+curl -X POST -d @program.json $API/api/lineup/carrier/1/program
+curl -X PUT  -d @program.json $API/api/lineup/carrier/1/program/sports
+curl -X DELETE $API/api/lineup/carrier/1/program/sports
+
+# one value
+curl -X PUT -d true $API/api/lineup/statmux/enabled
+```
+
+The answer is the reload's report with two more members: `etag`, the lineup's new ETag, and
+`written`, whether the file was written. The status is the reload's: 200 applied (or
+unchanged, or planned for a dry run), 202 started (the server makes it in steps: follow
+`GET /api/config`), 409 refused (the report says which key needs a restart), 422 invalid (the
+report has the error, with its line in the lineup). A request that is wrong in itself is
+answered `{"error": {"code": …, "message": …}}`: 404 `not_found`, 409 `exists` (a POST of an
+id that is taken), 422 `id_mismatch` (the body's id is not the path's).
+
+**Two people at once.** Every `GET` under `/api/lineup` has an `ETag`. Send it back as
+`If-Match`; if someone changed the lineup in between, the answer is 412 and nothing is
+changed: read it again. If you edit the lineup file by hand, reload it before you use the
+API: until then every write is refused with 409 `lineup_edited`, so the API never carries
+your unreloaded edit along unseen.
+
+**Several changes at once.** A move of a program to another carrier, or a new carrier with its
+programs and inputs, is one `PUT` of the whole lineup (JSON, or the file itself with
+`Content-Type: application/toml`). Separate requests would take the program off the air in
+between.
+
+**What the API cannot change.** The host file's keys: interfaces and addresses, the control
+API's own address, telemetry, the state file, the GPU, `[tuning]`, the modulator's address
+and credentials. `GET /api/config` shows them. The inputs' credentials are never readable or
+writable here: an RTMP input added through the API needs its stream key in the host file's
+`[input_secrets]` first, and an input may listen only on a port of `[listen]`. On NixOS both
+are module options (§11).
+
+**Back into the flake.** `totalblonder --config /etc/totalblonder/config.toml --lineup` (or
+`curl $API/api/lineup?format=toml`) prints the lineup file the server runs. Save it in your
+flake and point `services.totalblonder.lineup.seed` at it (§11).

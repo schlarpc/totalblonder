@@ -53,10 +53,13 @@ pub mod ids;
 pub mod ingest;
 pub mod inputs;
 mod iso639;
+pub mod lineup;
 pub mod live;
 pub mod memory;
 pub mod metrics;
 pub mod on_air;
+#[cfg(test)]
+mod openapi_check;
 pub mod overload;
 pub mod pass;
 pub mod pictures;

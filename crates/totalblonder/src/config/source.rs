@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 use super::ConfigError;
 use super::error::LINEUP_MARK;
 
+/// The mark line's start, between the host file's text and the lineup file's.
+pub const MARK: &str = LINEUP_MARK;
+
 /// The top-level tables of the lineup: what goes on the air.
 pub const LINEUP_TABLES: [&str; 8] = [
     "carrier",

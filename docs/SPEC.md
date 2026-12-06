@@ -3667,7 +3667,8 @@ who is refused is told so and why; `--reload` then asks nowhere else (a server t
 refuses has its API off, so there is no address to try) and fails. A user whose reload
 turns the API off is answered for that reload and refused when it asks how the reload
 went on: the outcome is in the log. `sudo totalblonder --config FILE --reload` works in
-every case. **Built:** `GET /healthz`, `GET /api/metrics`, `GET /api/state`
+every case. **Built:** the lineup through the API and the OpenAPI document (§13.5; its §13.5.8 is the
+list of endpoints), `GET /healthz`, `GET /api/metrics`, `GET /api/state`
 and `GET /api/config` (the plan the server runs, as `--check --explain` prints it, §13.2, with
 its reload generation and the last reload's report), `POST /api/reload` (§13.4),
 `POST /api/program/<id>/source?force=standby|slate|auto` (§9.5),
@@ -3676,9 +3677,7 @@ its reload generation and the last reload's report), `POST /api/reload` (§13.4)
 guide_bind` is a second listener that serves `GET /guide.xml` and answers 404 to everything
 else, so a DVR on the network can read the guide while the control API stays on loopback; a
 reload moves it or turns it off as it does the control API's (§13.4, class *beside*), and
-it may not be the control API's own address. **Designed 2026-12-06:** the lineup through the
-API, `/api/lineup/…` read and written, and the OpenAPI document `GET /api/openapi.json`,
-which is the reference of every endpoint (§13.5). **Proposed:** the endpoints of the list
+it may not be the control API's own address. **Proposed:** the endpoints of the list
 below that §13.5 does not cover (live state per carrier, program, statmux, device and probe,
 and the guide's events); the configuration endpoints of the list are replaced by §13.5's.
 
@@ -5476,7 +5475,7 @@ inherited keys are named under `defaults`.
 | `tuning.modulator.*` | modulator |  |
 <!-- end generated -->
 
-### 13.5 The control surface: the lineup through the API **[designed 2026-12-06]**
+### 13.5 The control surface: the lineup through the API **[built 2026-12-06]**
 
 **Goal.** Everything of the configuration that shapes what goes on the air is readable and
 changeable through the control API: the carriers, their programs (identity, inputs, video,
@@ -5525,8 +5524,10 @@ allows breaking the format; no aliases):
   `credentials_file`, `[modulator.program_table]`. What the box should hold and how the
   supervisor makes it so moves to a new lineup table, **`[modulator_plan]`**: `mode`,
   `owner`, `clear_slots`, `write_rf_plan`, `level_dbmv`, `[[modulator_plan.rf_module]]`. The
-  supervisor runs when `[modulator] enabled`; without a `[modulator_plan]` table it runs with
-  the plan's defaults (report mode).
+  supervisor runs when `[modulator] enabled`; it then needs `level_dbmv` and the four RF
+  modules of `[modulator_plan]`, as it needed them in `[modulator]` (corrected while
+  building: the design said it would run without the table, on defaults; the box's level and
+  RF plan have none).
 - An input's secret (`[[input.rtmp]] key`, `[[input.srt]] passphrase`) moves to the host
   file's **`[input_secrets]`**, by input id: `[input_secrets] studio = "…"` is the stream
   key of the RTMP input `studio`, or the passphrase of the SRT input `studio`. An RTMP input
@@ -5818,6 +5819,49 @@ which are checked as sent.
 - `POST /api/program/{id}/source` serves only the programs of the start: a program a reload
   adds has no source control (found while routing it; its handler is made per program at
   start).
+
+#### 13.5.8 Endpoint reference
+
+The OpenAPI document (`GET /api/openapi.json`, `crates/totalblonder/openapi.json`) is the
+reference; this is its index. Every route is in `control::ROUTES`, and nothing else is served.
+
+| Method | Path | What | Answers |
+|---|---|---|---|
+| GET | `/healthz` | `ok`, or `degraded: ` and why | 200 text |
+| GET | `/api/metrics` | Prometheus text | 200 |
+| GET | `/api/state` | every series as values, and the parts' documents | 200 JSON |
+| GET | `/api/config` | the plan that runs, explained (the host's keys read-only), with `reload` | 200 JSON |
+| GET | `/api/openapi.json` | the OpenAPI 3.1 document | 200 JSON |
+| POST | `/api/reload[?dry_run=1]` | reload the host file and its lineup file | 200, 202, 409, 422, 500: the report |
+| POST | `/api/program/{id}/source?force=standby\|slate\|auto` | force a program's source (programs of the start) | 200, 400, 404 text |
+| POST | `/api/modulator/pause[?minutes=N]`, `/api/modulator/resume` | the supervisor stops and goes on | 200, 400, 404 text |
+| POST | `/api/gpu/calibrate` | time the kernels now (disturbs the output) | 200, 409, 500 text |
+| GET | `/guide.xml` | the guide as XMLTV | 200, 503 |
+| GET | `/api/lineup[?format=toml]` | the whole lineup, JSON or the file | 200 + `ETag` |
+| PUT | `/api/lineup` | replace the lineup (JSON, or TOML with `Content-Type: application/toml`) | write answers |
+| PATCH | `/api/lineup` | merge patch of the lineup | write answers |
+| GET | `/api/lineup/{path}` | a part: table, element, list or value | 200 + `ETag`, 404 |
+| PUT | `/api/lineup/{path}` | replace a part; add an element named by id | write answers |
+| PATCH | `/api/lineup/{path}` | merge patch of a table or an element | write answers |
+| POST | `/api/lineup/{path}` | append an element to a list of tables | write answers |
+| DELETE | `/api/lineup/{path}` | remove a key (its default) or an element | write answers |
+
+*Write answers*: 200 applied, unchanged or planned; 202 started; 409 refused, or `exists`,
+`lineup_edited`, `no_lineup_file`; 412 `precondition_failed`; 422 invalid, `id_mismatch`,
+`id_needed`; 400 `bad_body`; 404 `not_found`; 405 `not_a_table`, `not_a_list`, `method`; 413;
+415; 500 failed or `lineup_not_written`; 503 `busy`. A reload's outcome is the body
+`{report, etag, written}`; a request's own error is `{error: {code, message}}`. Every write
+takes `?dry_run=1` and `If-Match`. A body with no `Content-Type`, or curl's default for `-d`
+(`application/x-www-form-urlencoded`), is read as JSON (found in use: `curl -d` alone was
+refused 415). An error located in the lineup names the line of the lineup the request would
+make, which is not on disk when the write is refused.
+
+**Built as designed, with these findings.** The validator of §13.5.6 found two answers of the
+first document missing (415, and the dispatch's own 405 for a method a route does not take,
+now described in the document's introduction). A mutation of each binding was caught: a
+route dropped from `ROUTES`, a key dropped from the document's `Lineup` schema. An RTMP input
+added through the API with no `[input_secrets]` entry is refused with that reason before its
+port is checked (the loader's order).
 
 ## 14. Capacity estimates
 

@@ -1,0 +1,2549 @@
+{
+ "openapi": "3.1.0",
+ "info": {
+  "title": "totalblonder control API",
+  "version": "1",
+  "description": "The control API of a totalblonder server (SPEC \u00a713.1, \u00a713.5). Plain HTTP/1.1, no authentication: the bind address (`[control] bind`, default 127.0.0.1:8090) is the access control. One request per connection; a request's head is at most 8 KiB (else 431) and its body at most 1 MiB (else 413). A path that is no route is 404 (`not found`, text); a route asked with a method it does not take is 405 with `Allow`.\n\n**The lineup** (`/api/lineup`) is what goes on the air: carriers, programs, inputs, defaults, the guide, statmux and overload settings, the modulator plan. Its JSON is the lineup file's TOML in another encoding; a path is a key path. A write is a reload (SPEC \u00a713.4) of the host file and the new lineup: it is answered with the reload's report and written to the lineup file only when the reload is accepted. Host plumbing (interfaces, listen addresses, telemetry, the GPU, tuning) is read-only, in GET /api/config; credentials are never readable or writable here."
+ },
+ "paths": {
+  "/healthz": {
+   "get": {
+    "operationId": "health",
+    "summary": "Health",
+    "description": "`ok`, or `degraded: ` and why (an experiment, a reload refused, a lineup not on disk, a source forced, the supervisor paused). Always 200 while the server runs.",
+    "responses": {
+     "200": {
+      "description": "`ok`, or `degraded: \u2026`.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/metrics": {
+   "get": {
+    "operationId": "metrics",
+    "summary": "Prometheus metrics",
+    "responses": {
+     "200": {
+      "description": "Prometheus text exposition 0.0.4 (SPEC \u00a711.3 names the series).",
+      "content": {
+       "text/plain; version=0.0.4": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/state": {
+   "get": {
+    "operationId": "state",
+    "summary": "Every series, and the documents of the parts",
+    "responses": {
+     "200": {
+      "description": "The series as values, and one member per document a part adds.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/State"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/config": {
+   "get": {
+    "operationId": "config",
+    "summary": "The plan the server runs, explained",
+    "description": "The resolved plan: every default and derived value with why, each carrier's budget, secrets redacted (SPEC \u00a713.2), and `reload`: the generation and the last reload's report. Read-only: the host's keys are only here.",
+    "responses": {
+     "200": {
+      "description": "The plan.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Config"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No plan set (not in a running server).",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/openapi.json": {
+   "get": {
+    "operationId": "openapi",
+    "summary": "This document",
+    "responses": {
+     "200": {
+      "description": "The OpenAPI 3.1 document of the control API.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/reload": {
+   "post": {
+    "operationId": "reload",
+    "summary": "Reload the configuration files",
+    "description": "Reads the host file and its lineup file again (SPEC \u00a713.4), as SIGHUP does.",
+    "parameters": [
+     {
+      "name": "dry_run",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "1"
+       ]
+      },
+      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Applied, unchanged, or planned (dry run).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Report"
+        }
+       }
+      }
+     },
+     "202": {
+      "description": "Started: in steps.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Report"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Refused: a key needs a restart.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Report"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Invalid.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Report"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "Failed.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Report"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "The main thread did not take it.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Unavailable"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No reload in this server.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/program/{id}/source": {
+   "post": {
+    "operationId": "forceSource",
+    "summary": "Force a program's source",
+    "description": "SPEC \u00a79.5. Only programs of the start (a program a reload adds has none yet: 404).",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "The program's id."
+     },
+     {
+      "name": "force",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "standby",
+        "slate",
+        "auto"
+       ]
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "What it does.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "No or a wrong `force`.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such program.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/modulator/pause": {
+   "post": {
+    "operationId": "pauseModulator",
+    "summary": "Pause the modulator's supervisor",
+    "parameters": [
+     {
+      "name": "minutes",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1440,
+       "default": 30
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Paused.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "A wrong `minutes`.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "The supervisor is off.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/modulator/resume": {
+   "post": {
+    "operationId": "resumeModulator",
+    "summary": "Resume the modulator's supervisor",
+    "responses": {
+     "200": {
+      "description": "Resumed.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "The supervisor is off.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/gpu/calibrate": {
+   "post": {
+    "operationId": "calibrateGpu",
+    "summary": "Time the transform kernel now (disturbs the output)",
+    "responses": {
+     "200": {
+      "description": "The choice, kept for the next start (begins with the warning).",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "A timing runs.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The timing failed.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/guide.xml": {
+   "get": {
+    "operationId": "guide",
+    "summary": "The guide as XMLTV",
+    "responses": {
+     "200": {
+      "description": "XMLTV.",
+      "content": {
+       "application/xml": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "No guide built yet.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/lineup": {
+   "get": {
+    "operationId": "getLineup",
+    "summary": "The whole lineup",
+    "parameters": [
+     {
+      "name": "format",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "json",
+        "toml"
+       ]
+      },
+      "description": "`toml`: the lineup file as it is, comments and all (the export to the flake, SPEC \u00a713.5.4)."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The lineup.",
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Lineup"
+        }
+       },
+       "application/toml": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "put": {
+    "operationId": "putLineup",
+    "summary": "Replace the whole lineup",
+    "parameters": [
+     {
+      "name": "dry_run",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "1"
+       ]
+      },
+      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "The ETag the client read; 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Lineup"
+       }
+      },
+      "application/toml": {
+       "schema": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Applied, unchanged, or (dry run) planned.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "202": {
+      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "The path names nothing in the lineup (`not_found`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "405": {
+      "description": "The method does not apply to what the path names (`not_a_table`, `not_a_list`, `method`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk is not the lineup that runs), `no_lineup_file` (the single-file mode: read-only).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/WriteResult"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "412": {
+      "description": "If-Match is not the lineup's ETag (`precondition_failed`): read it again.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "413": {
+      "description": "The body is over 1 MiB (`too_large`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "415": {
+      "description": "A body of a type the request does not take (`bad_body`): JSON or a merge patch for a part, or TOML for the whole lineup. A body with no Content-Type, or curl's default for `-d` (application/x-www-form-urlencoded), is read as JSON.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Invalid: the loader or a host check refuses the new lineup (a WriteResult whose report has the located error), or the body's id disagrees with the path (`id_mismatch`) or a new element has none (`id_needed`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/WriteResult"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "Failed: the reload failed (a WriteResult), or it applied and the file could not be written (`lineup_not_written`, in `error`; /healthz is degraded).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "The server's main thread did not take the write (`busy`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "patch": {
+    "operationId": "patchLineup",
+    "summary": "A merge patch of the whole lineup",
+    "parameters": [
+     {
+      "name": "dry_run",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "1"
+       ]
+      },
+      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "The ETag the client read; 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/merge-patch+json": {
+       "schema": {
+        "type": "object"
+       }
+      },
+      "application/json": {
+       "schema": {
+        "type": "object"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Applied, unchanged, or (dry run) planned.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "202": {
+      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "The path names nothing in the lineup (`not_found`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "405": {
+      "description": "The method does not apply to what the path names (`not_a_table`, `not_a_list`, `method`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk is not the lineup that runs), `no_lineup_file` (the single-file mode: read-only).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/WriteResult"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "412": {
+      "description": "If-Match is not the lineup's ETag (`precondition_failed`): read it again.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "413": {
+      "description": "The body is over 1 MiB (`too_large`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "415": {
+      "description": "A body of a type the request does not take (`bad_body`): JSON or a merge patch for a part, or TOML for the whole lineup. A body with no Content-Type, or curl's default for `-d` (application/x-www-form-urlencoded), is read as JSON.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Invalid: the loader or a host check refuses the new lineup (a WriteResult whose report has the located error), or the body's id disagrees with the path (`id_mismatch`) or a new element has none (`id_needed`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/WriteResult"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "Failed: the reload failed (a WriteResult), or it applied and the file could not be written (`lineup_not_written`, in `error`; /healthz is degraded).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "The server's main thread did not take the write (`busy`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/lineup/{path}": {
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     },
+     "description": "A key path of the lineup, `/`-separated (`carrier/1/program/news/video`). After an array of tables, a segment selects one element: by `id` (carrier, program, each input kind), by `name` (rating_system), else by its place from 1 (`audio/2`, `rf_module/1`). Slashes inside it are part of the path."
+    }
+   ],
+   "get": {
+    "operationId": "getLineupPart",
+    "summary": "A part of the lineup",
+    "responses": {
+     "200": {
+      "description": "The part: an object (a table, an element), an array, or a value; its schema is the Lineup schema's at that path.",
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      }
+     },
+     "404": {
+      "description": "Nothing there (`not_found`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "put": {
+    "operationId": "putLineupPart",
+    "summary": "Replace a part (add an element named by id)",
+    "parameters": [
+     {
+      "name": "dry_run",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "1"
+       ]
+      },
+      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "The ETag the client read; 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+     }
+    ],
+    "requestBody": {
+     "description": "The part's new JSON: its schema is the Lineup schema's at that path.",
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {}
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Applied, unchanged, or (dry run) planned.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "202": {
+      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "The path names nothing in the lineup (`not_found`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "405": {
+      "description": "The method does not apply to what the path names (`not_a_table`, `not_a_list`, `method`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk is not the lineup that runs), `no_lineup_file` (the single-file mode: read-only).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/WriteResult"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "412": {
+      "description": "If-Match is not the lineup's ETag (`precondition_failed`): read it again.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "413": {
+      "description": "The body is over 1 MiB (`too_large`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "415": {
+      "description": "A body of a type the request does not take (`bad_body`): JSON or a merge patch for a part, or TOML for the whole lineup. A body with no Content-Type, or curl's default for `-d` (application/x-www-form-urlencoded), is read as JSON.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Invalid: the loader or a host check refuses the new lineup (a WriteResult whose report has the located error), or the body's id disagrees with the path (`id_mismatch`) or a new element has none (`id_needed`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/WriteResult"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "Failed: the reload failed (a WriteResult), or it applied and the file could not be written (`lineup_not_written`, in `error`; /healthz is degraded).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "The server's main thread did not take the write (`busy`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "patch": {
+    "operationId": "patchLineupPart",
+    "summary": "A merge patch (RFC 7396) of a table or an element",
+    "parameters": [
+     {
+      "name": "dry_run",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "1"
+       ]
+      },
+      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "The ETag the client read; 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/merge-patch+json": {
+       "schema": {
+        "type": "object"
+       }
+      },
+      "application/json": {
+       "schema": {
+        "type": "object"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Applied, unchanged, or (dry run) planned.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "202": {
+      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "The path names nothing in the lineup (`not_found`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "405": {
+      "description": "The method does not apply to what the path names (`not_a_table`, `not_a_list`, `method`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk is not the lineup that runs), `no_lineup_file` (the single-file mode: read-only).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/WriteResult"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "412": {
+      "description": "If-Match is not the lineup's ETag (`precondition_failed`): read it again.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "413": {
+      "description": "The body is over 1 MiB (`too_large`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "415": {
+      "description": "A body of a type the request does not take (`bad_body`): JSON or a merge patch for a part, or TOML for the whole lineup. A body with no Content-Type, or curl's default for `-d` (application/x-www-form-urlencoded), is read as JSON.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Invalid: the loader or a host check refuses the new lineup (a WriteResult whose report has the located error), or the body's id disagrees with the path (`id_mismatch`) or a new element has none (`id_needed`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/WriteResult"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "Failed: the reload failed (a WriteResult), or it applied and the file could not be written (`lineup_not_written`, in `error`; /healthz is degraded).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "The server's main thread did not take the write (`busy`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "operationId": "addLineupElement",
+    "summary": "Append an element to a list of tables",
+    "parameters": [
+     {
+      "name": "dry_run",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "1"
+       ]
+      },
+      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "The ETag the client read; 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+     }
+    ],
+    "requestBody": {
+     "description": "The element: an object, with its id where the list is by id.",
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {}
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Applied, unchanged, or (dry run) planned.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "202": {
+      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "The path names nothing in the lineup (`not_found`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "405": {
+      "description": "The method does not apply to what the path names (`not_a_table`, `not_a_list`, `method`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk is not the lineup that runs), `no_lineup_file` (the single-file mode: read-only).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/WriteResult"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "412": {
+      "description": "If-Match is not the lineup's ETag (`precondition_failed`): read it again.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "413": {
+      "description": "The body is over 1 MiB (`too_large`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "415": {
+      "description": "A body of a type the request does not take (`bad_body`): JSON or a merge patch for a part, or TOML for the whole lineup. A body with no Content-Type, or curl's default for `-d` (application/x-www-form-urlencoded), is read as JSON.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Invalid: the loader or a host check refuses the new lineup (a WriteResult whose report has the located error), or the body's id disagrees with the path (`id_mismatch`) or a new element has none (`id_needed`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/WriteResult"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "Failed: the reload failed (a WriteResult), or it applied and the file could not be written (`lineup_not_written`, in `error`; /healthz is degraded).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "The server's main thread did not take the write (`busy`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "operationId": "deleteLineupPart",
+    "summary": "Remove a key (back to its default) or an element",
+    "parameters": [
+     {
+      "name": "dry_run",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "1"
+       ]
+      },
+      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+     },
+     {
+      "name": "If-Match",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "The ETag the client read; 412 when the lineup is another now. Without it, the write applies to the lineup as it is."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Applied, unchanged, or (dry run) planned.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "202": {
+      "description": "Started: the reload is made in steps (SPEC \u00a713.4); GET /api/config says how it goes on.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The lineup's ETag: a hash of the lineup file's bytes.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "The path names nothing in the lineup (`not_found`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "405": {
+      "description": "The method does not apply to what the path names (`not_a_table`, `not_a_list`, `method`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk is not the lineup that runs), `no_lineup_file` (the single-file mode: read-only).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/WriteResult"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "412": {
+      "description": "If-Match is not the lineup's ETag (`precondition_failed`): read it again.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "413": {
+      "description": "The body is over 1 MiB (`too_large`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "415": {
+      "description": "A body of a type the request does not take (`bad_body`): JSON or a merge patch for a part, or TOML for the whole lineup. A body with no Content-Type, or curl's default for `-d` (application/x-www-form-urlencoded), is read as JSON.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Invalid: the loader or a host check refuses the new lineup (a WriteResult whose report has the located error), or the body's id disagrees with the path (`id_mismatch`) or a new element has none (`id_needed`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/WriteResult"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "Failed: the reload failed (a WriteResult), or it applied and the file could not be written (`lineup_not_written`, in `error`; /healthz is degraded).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/WriteResult"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "The server's main thread did not take the write (`busy`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "components": {
+  "schemas": {
+   "Error": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "error"
+    ],
+    "properties": {
+     "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "code",
+       "message"
+      ],
+      "properties": {
+       "code": {
+        "type": "string",
+        "description": "A stable word: not_found, bad_body, exists, id_mismatch, id_needed, not_a_table, not_a_list, method, lineup_edited, lineup_unreadable, lineup_not_written, no_lineup_file, precondition_failed, too_large, busy."
+       },
+       "message": {
+        "type": "string",
+        "description": "What is wrong and what to do, in words."
+       }
+      }
+     }
+    }
+   },
+   "Unavailable": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "error"
+    ],
+    "properties": {
+     "error": {
+      "type": "string"
+     }
+    }
+   },
+   "Report": {
+    "type": "object",
+    "additionalProperties": false,
+    "description": "A reload's report (SPEC \u00a713.4).",
+    "required": [
+     "result",
+     "generation",
+     "at_unix",
+     "keys",
+     "actions",
+     "pending",
+     "waiting",
+     "steps",
+     "notes",
+     "refused",
+     "error"
+    ],
+    "properties": {
+     "result": {
+      "type": "string",
+      "enum": [
+       "applied",
+       "unchanged",
+       "refused",
+       "invalid",
+       "failed",
+       "planned",
+       "started"
+      ]
+     },
+     "generation": {
+      "type": "integer",
+      "description": "The configuration's generation after it."
+     },
+     "at_unix": {
+      "type": "integer"
+     },
+     "keys": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "The keys that changed, each `key (class)`."
+     },
+     "actions": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "What was applied (would be, for a dry run)."
+     },
+     "pending": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Steps still to do."
+     },
+     "waiting": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "What the next step waits for."
+     },
+     "steps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "done",
+       "of"
+      ],
+      "properties": {
+       "done": {
+        "type": "integer"
+       },
+       "of": {
+        "type": "integer"
+       }
+      }
+     },
+     "notes": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "refused": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "What needs a restart, and why."
+     },
+     "error": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "Why it is invalid or failed."
+     }
+    }
+   },
+   "WriteResult": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "report",
+     "etag",
+     "written"
+    ],
+    "description": "The answer of a write under /api/lineup (SPEC \u00a713.5.3).",
+    "properties": {
+     "report": {
+      "$ref": "#/components/schemas/Report"
+     },
+     "etag": {
+      "type": "string",
+      "description": "The lineup's ETag after the write (unchanged when nothing was applied)."
+     },
+     "written": {
+      "type": "boolean",
+      "description": "Whether the lineup file was written."
+     },
+     "error": {
+      "type": "object",
+      "description": "Set when the reload applied and the file was not written (`lineup_edited`, `lineup_not_written`)."
+     }
+    }
+   },
+   "State": {
+    "type": "object",
+    "required": [
+     "series"
+    ],
+    "properties": {
+     "series": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "name",
+        "labels",
+        "value"
+       ],
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "labels": {
+         "type": "object",
+         "additionalProperties": {
+          "type": "string"
+         }
+        },
+        "value": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    },
+    "additionalProperties": {
+     "description": "A document a part of the server adds (`passthrough`, `forced`)."
+    }
+   },
+   "Config": {
+    "type": "object",
+    "description": "The plan, explained (`config::explain`). Its members follow the plan's structure, which changes with the server; the members below are always there.",
+    "required": [
+     "output",
+     "carriers",
+     "inputs",
+     "warnings",
+     "defaults_and_derived"
+    ],
+    "properties": {
+     "output": {
+      "type": "object"
+     },
+     "carriers": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      }
+     },
+     "inputs": {
+      "type": "array"
+     },
+     "warnings": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "defaults_and_derived": {
+      "type": "array"
+     },
+     "reload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "generation",
+       "loaded_at_unix",
+       "in_flight",
+       "last"
+      ],
+      "properties": {
+       "generation": {
+        "type": "integer"
+       },
+       "loaded_at_unix": {
+        "type": "integer"
+       },
+       "in_flight": {
+        "type": "boolean"
+       },
+       "last": {
+        "oneOf": [
+         {
+          "$ref": "#/components/schemas/Report"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       }
+      }
+     }
+    }
+   },
+   "Lineup": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "carrier": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+        "audio": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+           "codec": {
+            "type": "string"
+           },
+           "input_track": {
+            "type": "integer"
+           },
+           "label": {
+            "type": "string"
+           },
+           "language": {
+            "type": "string"
+           },
+           "layout": {
+            "type": "string"
+           },
+           "passthrough": {
+            "type": "boolean"
+           },
+           "rate_kbps": {
+            "type": "integer"
+           },
+           "trusted_dialnorm": {
+            "type": "array",
+            "items": {
+             "type": "integer"
+            }
+           }
+          }
+         }
+        },
+        "captions": {
+         "type": "object",
+         "additionalProperties": false,
+         "properties": {
+          "file": {
+           "type": "string"
+          },
+          "from": {
+           "type": "string"
+          },
+          "language": {
+           "type": "string"
+          }
+         }
+        },
+        "destination": {
+         "type": "string"
+        },
+        "id": {
+         "type": "integer"
+        },
+        "importance": {
+         "type": "integer"
+        },
+        "interface_address": {
+         "type": "string"
+        },
+        "passthrough": {
+         "type": "boolean"
+        },
+        "program": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+           "audio": {
+            "type": "array",
+            "items": {
+             "type": "object",
+             "additionalProperties": false,
+             "properties": {
+              "codec": {
+               "type": "string"
+              },
+              "input_track": {
+               "type": "integer"
+              },
+              "label": {
+               "type": "string"
+              },
+              "language": {
+               "type": "string"
+              },
+              "layout": {
+               "type": "string"
+              },
+              "passthrough": {
+               "type": "boolean"
+              },
+              "rate_kbps": {
+               "type": "integer"
+              },
+              "trusted_dialnorm": {
+               "type": "array",
+               "items": {
+                "type": "integer"
+               }
+              }
+             }
+            }
+           },
+           "captions": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+             "file": {
+              "type": "string"
+             },
+             "from": {
+              "type": "string"
+             },
+             "language": {
+              "type": "string"
+             }
+            }
+           },
+           "id": {
+            "type": "string"
+           },
+           "importance": {
+            "type": "integer"
+           },
+           "live_input": {
+            "type": "string"
+           },
+           "long_name": {
+            "type": "string"
+           },
+           "number": {
+            "type": "integer"
+           },
+           "passthrough": {
+            "type": "boolean"
+           },
+           "service_type": {
+            "type": "string"
+           },
+           "short_name": {
+            "type": "string"
+           },
+           "source_id": {
+            "type": "integer"
+           },
+           "standby_input": {
+            "type": "string"
+           },
+           "video": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+             "aspect": {
+              "type": "string"
+             },
+             "codec": {
+              "type": "string"
+             },
+             "film": {
+              "type": "boolean"
+             },
+             "format": {
+              "type": "string"
+             },
+             "ladder": {
+              "type": "array",
+              "items": {
+               "type": "string"
+              }
+             },
+             "max_kbps": {
+              "type": "integer"
+             },
+             "min_kbps": {
+              "type": "integer"
+             },
+             "passthrough": {
+              "type": "boolean"
+             },
+             "preset": {
+              "type": "string"
+             },
+             "raster": {
+              "type": "string"
+             },
+             "threads": {
+              "type": "integer"
+             },
+             "vbv_delay": {
+              "type": "string"
+             },
+             "weight": {
+              "type": "number"
+             }
+            }
+           },
+           "virtual_channel": {
+            "type": "string"
+           }
+          }
+         },
+         "description": "The carrier's programs (TV channels), by `id`. GUIDE \u00a74."
+        },
+        "standby_input": {
+         "type": "string"
+        },
+        "tsid": {
+         "type": "integer"
+        },
+        "video": {
+         "type": "object",
+         "additionalProperties": false,
+         "properties": {
+          "aspect": {
+           "type": "string"
+          },
+          "codec": {
+           "type": "string"
+          },
+          "film": {
+           "type": "boolean"
+          },
+          "format": {
+           "type": "string"
+          },
+          "ladder": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "max_kbps": {
+           "type": "integer"
+          },
+          "min_kbps": {
+           "type": "integer"
+          },
+          "passthrough": {
+           "type": "boolean"
+          },
+          "preset": {
+           "type": "string"
+          },
+          "raster": {
+           "type": "string"
+          },
+          "threads": {
+           "type": "integer"
+          },
+          "vbv_delay": {
+           "type": "string"
+          },
+          "weight": {
+           "type": "number"
+          }
+         }
+        }
+       },
+       "description": "The carriers, by `id` (the modulator's input slot, 1 to 16). GUIDE \u00a74."
+      },
+      "description": "The carriers, by `id` (the modulator's input slot, 1 to 16). GUIDE \u00a74."
+     },
+     "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "audio": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "additionalProperties": false,
+         "properties": {
+          "codec": {
+           "type": "string"
+          },
+          "input_track": {
+           "type": "integer"
+          },
+          "label": {
+           "type": "string"
+          },
+          "language": {
+           "type": "string"
+          },
+          "layout": {
+           "type": "string"
+          },
+          "passthrough": {
+           "type": "boolean"
+          },
+          "rate_kbps": {
+           "type": "integer"
+          },
+          "trusted_dialnorm": {
+           "type": "array",
+           "items": {
+            "type": "integer"
+           }
+          }
+         }
+        }
+       },
+       "captions": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "file": {
+          "type": "string"
+         },
+         "from": {
+          "type": "string"
+         },
+         "language": {
+          "type": "string"
+         }
+        }
+       },
+       "importance": {
+        "type": "integer"
+       },
+       "passthrough": {
+        "type": "boolean"
+       },
+       "standby_input": {
+        "type": "string"
+       },
+       "video": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "aspect": {
+          "type": "string"
+         },
+         "codec": {
+          "type": "string"
+         },
+         "film": {
+          "type": "boolean"
+         },
+         "format": {
+          "type": "string"
+         },
+         "ladder": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "max_kbps": {
+          "type": "integer"
+         },
+         "min_kbps": {
+          "type": "integer"
+         },
+         "passthrough": {
+          "type": "boolean"
+         },
+         "preset": {
+          "type": "string"
+         },
+         "raster": {
+          "type": "string"
+         },
+         "threads": {
+          "type": "integer"
+         },
+         "vbv_delay": {
+          "type": "string"
+         },
+         "weight": {
+          "type": "number"
+         }
+        }
+       }
+      },
+      "description": "What every program inherits, key by key (`video`, `captions`) or whole (`audio`), unless its carrier or itself gives the key. GUIDE \u00a73."
+     },
+     "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "clock": {
+        "type": "string"
+       },
+       "decode": {
+        "type": "string"
+       },
+       "file": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "additionalProperties": false,
+         "properties": {
+          "id": {
+           "type": "string"
+          },
+          "path": {
+           "type": "string"
+          }
+         }
+        }
+       },
+       "hls": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "additionalProperties": false,
+         "properties": {
+          "id": {
+           "type": "string"
+          },
+          "max_variant_kbps": {
+           "type": "integer"
+          },
+          "url": {
+           "type": "string"
+          }
+         }
+        }
+       },
+       "rtmp": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "additionalProperties": false,
+         "properties": {
+          "app": {
+           "type": "string"
+          },
+          "bind": {
+           "type": "string"
+          },
+          "id": {
+           "type": "string"
+          }
+         }
+        }
+       },
+       "srt": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "additionalProperties": false,
+         "properties": {
+          "bind": {
+           "type": "string"
+          },
+          "buffer_ms": {
+           "type": "integer"
+          },
+          "id": {
+           "type": "string"
+          }
+         }
+        }
+       },
+       "udp": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "additionalProperties": false,
+         "properties": {
+          "bind": {
+           "type": "string"
+          },
+          "id": {
+           "type": "string"
+          },
+          "sender": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      },
+      "description": "The inputs, one list per kind, each element by `id`; `decode` and `clock` for all. GUIDE \u00a75. An input's credential is never here: the host file's `[input_secrets]`."
+     },
+     "guide": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "daylight_saving": {
+        "type": "string"
+       },
+       "length_h": {
+        "type": "integer"
+       },
+       "schedule_file": {
+        "type": "string"
+       }
+      },
+      "description": "The program guide's settings. GUIDE \u00a77."
+     },
+     "statmux": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "enabled": {
+        "type": "boolean"
+       }
+      },
+      "description": "Sharing each carrier's rate between its programs. GUIDE \u00a78."
+     },
+     "overload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "enabled": {
+        "type": "boolean"
+       },
+       "ladder_1440": {
+        "type": "boolean"
+       },
+       "recover_s": {
+        "type": "number"
+       }
+      },
+      "description": "Stepping programs down when the GPU falls behind. GUIDE \u00a78."
+     },
+     "rating_system": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+        "dimension": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+           "graduated": {
+            "type": "boolean"
+           },
+           "name": {
+            "type": "string"
+           },
+           "values": {
+            "type": "array",
+            "items": {
+             "type": "object",
+             "additionalProperties": false,
+             "properties": {
+              "abbrev": {
+               "type": "string"
+              },
+              "text": {
+               "type": "string"
+              }
+             }
+            }
+           }
+          }
+         }
+        },
+        "name": {
+         "type": "string"
+        },
+        "region": {
+         "type": "integer"
+        }
+       },
+       "description": "Rating systems of the plant's own, by `name`. GUIDE \u00a77.3."
+      },
+      "description": "Rating systems of the plant's own, by `name`. GUIDE \u00a77.3."
+     },
+     "modulator_plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "clear_slots": {
+        "type": "array",
+        "items": {
+         "type": "integer"
+        }
+       },
+       "level_dbmv": {
+        "type": "integer"
+       },
+       "mode": {
+        "type": "string"
+       },
+       "owner": {
+        "type": "string"
+       },
+       "rf_module": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "additionalProperties": false,
+         "properties": {
+          "carriers_on": {
+           "type": "array",
+           "items": {
+            "type": "boolean"
+           }
+          },
+          "channel_plan": {
+           "type": "string"
+          },
+          "first_rf_channel": {
+           "type": "integer"
+          },
+          "modulation": {
+           "type": "string"
+          }
+         }
+        }
+       },
+       "write_rf_plan": {
+        "type": "boolean"
+       }
+      },
+      "description": "What the modulator should hold and how its supervisor makes it so. GUIDE \u00a79.3."
+     }
+    },
+    "description": "The lineup: the lineup file's tables, as JSON (one model, two encodings; SPEC \u00a713.5.2). Each key means what it means in the file (GUIDE, and crates/totalblonder/totalblonder.example.toml, which lists every key with its default). The loader checks every value; a write the loader refuses is answered 422 with its located error."
+   }
+  }
+ }
+}

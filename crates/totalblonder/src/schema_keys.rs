@@ -7,7 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserializer;
 use serde::de::{self, DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor};
@@ -19,7 +19,18 @@ const SPANNED: &str = "$__serde_spanned_private_Spanned";
 
 /// Every key path `T` accepts.
 pub fn keys<T: serde::de::DeserializeOwned>() -> BTreeSet<String> {
-    let out = RefCell::new(BTreeSet::new());
+    // (a list's element is not a key: `typed_keys` has it, for the element's type)
+    typed_keys::<T>()
+        .into_keys()
+        .filter(|k| !k.ends_with("[]"))
+        .collect()
+}
+
+/// Every key path `T` accepts, with its value's JSON type: `boolean`, `integer`, `number`,
+/// `string`, `array`, `object`, or `any` (an untagged enum); and each list's element, as
+/// `key[]`.
+pub fn typed_keys<T: serde::de::DeserializeOwned>() -> BTreeMap<String, &'static str> {
+    let out = RefCell::new(BTreeMap::new());
     T::deserialize(Rec {
         path: String::new(),
         out: &out,
@@ -28,12 +39,21 @@ pub fn keys<T: serde::de::DeserializeOwned>() -> BTreeSet<String> {
     out.into_inner()
 }
 
+type Out = RefCell<BTreeMap<String, &'static str>>;
+
 struct Rec<'a> {
     path: String,
-    out: &'a RefCell<BTreeSet<String>>,
+    out: &'a Out,
 }
 
 impl Rec<'_> {
+    /// Records this path's type.
+    fn ty(&self, t: &'static str) {
+        if !self.path.is_empty() {
+            self.out.borrow_mut().insert(self.path.clone(), t);
+        }
+    }
+
     fn at(&self, key: &str) -> String {
         if self.path.is_empty() {
             key.to_owned()
@@ -54,8 +74,11 @@ impl Rec<'_> {
 }
 
 macro_rules! leaf {
-    ($($f:ident => $v:ident($($x:expr)?)),* $(,)?) => {
-        $(fn $f<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Error> { v.$v($($x)?) })*
+    ($($f:ident => $v:ident($($x:expr)?): $t:literal),* $(,)?) => {
+        $(fn $f<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
+            self.ty($t);
+            v.$v($($x)?)
+        })*
     };
 }
 
@@ -63,30 +86,32 @@ impl<'de> Deserializer<'de> for Rec<'_> {
     type Error = Error;
 
     leaf! {
-        deserialize_bool => visit_bool(false),
-        deserialize_i8 => visit_i8(0),
-        deserialize_i16 => visit_i16(0),
-        deserialize_i32 => visit_i32(0),
-        deserialize_i64 => visit_i64(0),
-        deserialize_u8 => visit_u8(0),
-        deserialize_u16 => visit_u16(0),
-        deserialize_u32 => visit_u32(0),
-        deserialize_u64 => visit_u64(0),
-        deserialize_f32 => visit_f32(0.0),
-        deserialize_f64 => visit_f64(0.0),
-        deserialize_char => visit_char('x'),
-        deserialize_bytes => visit_bytes(b""),
-        deserialize_byte_buf => visit_bytes(b""),
-        deserialize_unit => visit_unit(),
-        deserialize_ignored_any => visit_unit(),
+        deserialize_bool => visit_bool(false): "boolean",
+        deserialize_i8 => visit_i8(0): "integer",
+        deserialize_i16 => visit_i16(0): "integer",
+        deserialize_i32 => visit_i32(0): "integer",
+        deserialize_i64 => visit_i64(0): "integer",
+        deserialize_u8 => visit_u8(0): "integer",
+        deserialize_u16 => visit_u16(0): "integer",
+        deserialize_u32 => visit_u32(0): "integer",
+        deserialize_u64 => visit_u64(0): "integer",
+        deserialize_f32 => visit_f32(0.0): "number",
+        deserialize_f64 => visit_f64(0.0): "number",
+        deserialize_char => visit_char('x'): "string",
+        deserialize_bytes => visit_bytes(b""): "string",
+        deserialize_byte_buf => visit_bytes(b""): "string",
+        deserialize_unit => visit_unit(): "any",
+        deserialize_ignored_any => visit_unit(): "any",
         // untagged enums: the first variant that takes a number (`dialnorm = 24`)
-        deserialize_any => visit_u64(0),
+        deserialize_any => visit_u64(0): "any",
     }
 
     fn deserialize_str<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
+        self.ty("string");
         v.visit_str(self.text())
     }
     fn deserialize_string<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
+        self.ty("string");
         v.visit_str(self.text())
     }
     fn deserialize_identifier<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
@@ -110,6 +135,7 @@ impl<'de> Deserializer<'de> for Rec<'_> {
         v.visit_newtype_struct(self)
     }
     fn deserialize_seq<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
+        self.ty("array");
         v.visit_seq(Elements {
             path: format!("{}[]", self.path),
             out: self.out,
@@ -117,6 +143,7 @@ impl<'de> Deserializer<'de> for Rec<'_> {
         })
     }
     fn deserialize_tuple<V: Visitor<'de>>(self, len: usize, v: V) -> Result<V::Value, Error> {
+        self.ty("array");
         v.visit_seq(Elements {
             path: format!("{}[]", self.path),
             out: self.out,
@@ -133,6 +160,7 @@ impl<'de> Deserializer<'de> for Rec<'_> {
     }
     fn deserialize_map<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
         // a table of free keys (`[telemetry.headers]`): the table is the key
+        self.ty("object");
         v.visit_map(Fields {
             rec: self,
             fields: &[],
@@ -149,8 +177,9 @@ impl<'de> Deserializer<'de> for Rec<'_> {
             // start, end and the value: the value is at this path
             return v.visit_map(Spanned { rec: self, at: 0 });
         }
+        self.ty("object");
         for f in fields {
-            self.out.borrow_mut().insert(self.at(f));
+            self.out.borrow_mut().entry(self.at(f)).or_insert("any");
         }
         v.visit_map(Fields {
             rec: self,
@@ -170,7 +199,7 @@ impl<'de> Deserializer<'de> for Rec<'_> {
 
 struct Elements<'a> {
     path: String,
-    out: &'a RefCell<BTreeSet<String>>,
+    out: &'a Out,
     left: usize,
 }
 

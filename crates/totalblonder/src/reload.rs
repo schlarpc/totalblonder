@@ -688,13 +688,27 @@ pub struct LineupNow {
     pub file: Option<std::path::PathBuf>,
     /// Its text.
     pub text: String,
+    /// The host file's text it runs with (the whole file in the single-file mode).
+    pub host: String,
+    /// Set when the control API applied a lineup and could not write it to the file: why
+    /// (`/healthz` is degraded until a reload or a write succeeds).
+    pub unsaved: Option<String>,
 }
 
 impl LineupNow {
     /// The lineup of a configuration's joined text (`config::source::join`).
     pub fn of(joined: &str) -> Self {
         let (file, text) = crate::config::source::split(joined);
-        LineupNow { file, text }
+        let host = match joined.find(crate::config::source::MARK) {
+            Some(i) if file.is_some() => joined[..i].to_owned(),
+            _ => joined.to_owned(),
+        };
+        LineupNow {
+            file,
+            text,
+            host,
+            unsaved: None,
+        }
     }
 }
 

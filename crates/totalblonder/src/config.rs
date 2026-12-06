@@ -26,6 +26,13 @@ pub mod source;
 pub use error::ConfigError;
 pub use load::{default_rate, load_with, max_rate};
 
+/// Every key of the file's schema with its JSON type (`schema_keys::typed_keys`), for the
+/// OpenAPI document's test (SPEC §13.5.6).
+#[cfg(test)]
+pub(crate) fn typed_keys() -> std::collections::BTreeMap<String, &'static str> {
+    crate::schema_keys::typed_keys::<schema::File>()
+}
+
 /// An error of no particular place; the loader places it (an experiment's rules use it).
 fn rule(s: impl Into<String>) -> ConfigError {
     ConfigError::bare(s)

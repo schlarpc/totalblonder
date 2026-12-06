@@ -1,6 +1,11 @@
-//! The control API (SPEC §13.1), first part: health and metrics over plain HTTP/1.1 on a
-//! configured address (the bind address is the access control). Read-only but for one
-//! request, the reload.
+//! The control API (SPEC §13.1, §13.5): plain HTTP/1.1 on a configured address (the bind
+//! address is the access control). Every route is in [`ROUTES`], which a test holds to the
+//! OpenAPI document ([`OPENAPI`], `GET /api/openapi.json`, the reference of the API).
+//!
+//! - `GET /api/lineup[/{path}]` and `PUT`, `PATCH`, `POST`, `DELETE` under it: the lineup
+//!   read and changed (SPEC §13.5; `crate::lineup`): a write is a reload made by the main
+//!   thread, written to the lineup file when it is accepted
+//! - `GET /api/openapi.json` → the OpenAPI document
 //!
 //! - `GET /healthz` → `ok`, or `degraded: ` and why (an experiment is set, the
 //!   configuration file's last reload was refused or invalid)
@@ -26,8 +31,8 @@
 //!   `{name, labels, value}`, and one member per document a part of the server adds
 //!   ([`Registry::add_doc`]; `passthrough`). (Until 2026-11-30 the whole answer was that array.)
 //!
-//! Deliberately small: one thread, one request per connection, a 2 s read timeout, requests
-//! over 8 KiB refused. Nothing it reads can affect the stream: it only reads atomics. A reload
+//! Deliberately small: one thread, one request per connection, a 2 s read timeout, a head
+//! over 8 KiB or a body over 1 MiB refused. Nothing it reads can affect the stream: it only reads atomics. A reload
 //! is carried out by the server's main thread; this thread waits for its report.
 //!
 //! The listener itself changes by a reload (`[control]`, SPEC §13.4, class *beside*;
@@ -138,8 +143,10 @@ pub struct Registry {
     health: Vec<Health>,
     /// `POST /api/reload` ([`Registry::set_reload`]).
     reload: Option<Reload>,
-    /// Other `POST` requests, by path ([`Registry::add_action`]).
+    /// Other `POST` requests, by route ([`Registry::add_action`]).
     actions: Vec<(&'static str, Action)>,
+    /// Writes under `/api/lineup` ([`Registry::set_lineup_write`]).
+    lineup_write: Option<LineupWrite>,
     /// Other `GET` requests, by path, with their content type ([`Registry::add_page`]).
     pages: Vec<(&'static str, &'static str, Page)>,
     /// Serves its pages and nothing else ([`Registry::pages_only`]).
@@ -207,8 +214,135 @@ impl Value {
     }
 }
 
-/// A `POST` request's handler: given the query string, the status line and the body.
-pub type Action = Arc<dyn Fn(&str) -> (&'static str, String) + Send + Sync>;
+/// What a `POST` request's handler is given: the query string, and the path's `{id}` where
+/// its route has one.
+#[derive(Debug, Clone, Copy)]
+pub struct Call<'a> {
+    /// The query string (after `?`), or empty.
+    pub query: &'a str,
+    /// The path's `{id}` (`/api/program/{id}/source`).
+    pub id: Option<&'a str>,
+}
+
+/// A `POST` request's handler: given the call, the status line and the body.
+pub type Action = Arc<dyn Fn(&Call<'_>) -> (&'static str, String) + Send + Sync>;
+
+/// A write under `/api/lineup` (SPEC §13.5.3), carried out by the server's main thread: its
+/// answer, or why none came.
+pub type LineupWrite =
+    Arc<dyn Fn(crate::lineup::Request) -> Result<crate::lineup::Answer, String> + Send + Sync>;
+
+/// One route of the control API: a method and a path template, whose `{id}` is one segment
+/// and whose `{path}` is one or more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    /// The method.
+    pub method: &'static str,
+    /// The path template.
+    pub path: &'static str,
+}
+
+const fn route(method: &'static str, path: &'static str) -> Route {
+    Route { method, path }
+}
+
+/// Every route the control API serves, and nothing else: the dispatch goes through this
+/// table, a handler registered for a path not in it is refused ([`Registry::add_action`]),
+/// and a test holds it to the OpenAPI document's operations (SPEC §13.5.6).
+pub const ROUTES: &[Route] = &[
+    route("GET", "/healthz"),
+    route("GET", "/api/metrics"),
+    route("GET", "/api/state"),
+    route("GET", "/api/config"),
+    route("GET", "/api/openapi.json"),
+    route("POST", "/api/reload"),
+    route("POST", "/api/program/{id}/source"),
+    route("POST", "/api/modulator/pause"),
+    route("POST", "/api/modulator/resume"),
+    route("POST", "/api/gpu/calibrate"),
+    route("GET", "/guide.xml"),
+    route("GET", "/api/lineup"),
+    route("PUT", "/api/lineup"),
+    route("PATCH", "/api/lineup"),
+    route("GET", "/api/lineup/{path}"),
+    route("PUT", "/api/lineup/{path}"),
+    route("PATCH", "/api/lineup/{path}"),
+    route("POST", "/api/lineup/{path}"),
+    route("DELETE", "/api/lineup/{path}"),
+];
+
+/// The OpenAPI document of the control API (SPEC §13.5.6), as served.
+pub const OPENAPI: &str = include_str!("../openapi.json");
+
+/// The segments a path template matches in `path`: `Some` with the `{id}` or `{path}`
+/// segments, `None` when it does not match.
+fn matches(template: &str, path: &str) -> Option<Vec<String>> {
+    let t: Vec<&str> = template.split('/').collect();
+    let p: Vec<&str> = path.split('/').collect();
+    let mut got = Vec::new();
+    for (k, seg) in t.iter().enumerate() {
+        match *seg {
+            "{path}" => {
+                let rest = p.get(k..)?;
+                if rest.is_empty() || rest.iter().any(|s| s.is_empty()) {
+                    return None;
+                }
+                got.extend(rest.iter().map(|s| decode(s)));
+                return Some(got);
+            }
+            "{id}" => {
+                let s = p.get(k).filter(|s| !s.is_empty())?;
+                got.push(decode(s));
+            }
+            lit => {
+                if p.get(k) != Some(&lit) {
+                    return None;
+                }
+            }
+        }
+    }
+    (t.len() == p.len()).then_some(got)
+}
+
+/// A path segment with its `%XX` escapes decoded.
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (
+            b[i],
+            b.get(i + 1).copied().and_then(hex),
+            b.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The route of `method` and `path`, with its segments; or, when only the method is wrong,
+/// the methods its path takes.
+fn find_route(method: &str, path: &str) -> Result<(Route, Vec<String>), Vec<&'static str>> {
+    let mut allow = Vec::new();
+    for r in ROUTES {
+        if let Some(segs) = matches(r.path, path) {
+            if r.method == method {
+                return Ok((*r, segs));
+            }
+            allow.push(r.method);
+        }
+    }
+    Err(allow)
+}
 
 /// A reason `/healthz` may give, asked each time: `Some(why)` while degraded.
 pub type Health = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -329,9 +463,24 @@ impl Registry {
         self.health.push(h);
     }
 
-    /// Handles `POST path` with `a`.
+    /// Handles `POST path` with `a`. `path` is a route's template ([`ROUTES`]); a path that
+    /// is not one is refused, with an error in the log (and a panic in a debug build): the
+    /// API serves no route its OpenAPI document does not have.
     pub fn add_action(&mut self, path: &'static str, a: Action) {
+        if !ROUTES.contains(&route("POST", path)) {
+            tracing::error!(
+                path,
+                "control API: no such route; the handler is not served"
+            );
+            debug_assert!(false, "POST {path} is not in control::ROUTES");
+            return;
+        }
         self.actions.push((path, a));
+    }
+
+    /// Sets what a write under `/api/lineup` does (SPEC §13.5.3).
+    pub fn set_lineup_write(&mut self, w: LineupWrite) {
+        self.lineup_write = Some(w);
     }
 
     /// Sets what `POST /api/reload` does.
@@ -397,8 +546,14 @@ impl Registry {
         }
     }
 
-    /// Serves `page` at `GET path` (a query is not part of the path) as `content_type`.
+    /// Serves `page` at `GET path` (a query is not part of the path) as `content_type`. As
+    /// [`Registry::add_action`], `path` must be a route of [`ROUTES`].
     pub fn add_page(&mut self, path: &'static str, content_type: &'static str, page: Page) {
+        if !ROUTES.contains(&route("GET", path)) {
+            tracing::error!(path, "control API: no such route; the page is not served");
+            debug_assert!(false, "GET {path} is not in control::ROUTES");
+            return;
+        }
         self.pages.push((path, content_type, page));
     }
 
@@ -469,81 +624,293 @@ impl Registry {
     }
 }
 
+/// The most a request's head may be.
+const HEAD_LIMIT: usize = 8 * 1024;
+/// The most a request's body may be.
+const BODY_LIMIT: usize = 1024 * 1024;
+
+/// A request as the control API reads it.
+#[derive(Debug, Clone, Default)]
+pub struct HttpRequest {
+    /// The method.
+    pub method: String,
+    /// The path, without the query.
+    pub path: String,
+    /// The query string, or empty.
+    pub query: String,
+    /// The headers, names lower-case.
+    pub headers: Vec<(String, String)>,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn query_has(&self, kv: &str) -> bool {
+        self.query.split('&').any(|x| x == kv)
+    }
+}
+
+/// An answer: status line, content type, extra headers, body.
+#[derive(Debug, Clone)]
+pub struct HttpAnswer {
+    /// `200 OK`, ….
+    pub status: &'static str,
+    /// The body's type.
+    pub content_type: &'static str,
+    /// More headers (`ETag`, `Allow`).
+    pub headers: Vec<(&'static str, String)>,
+    /// The body.
+    pub body: String,
+}
+
+fn answer(status: &'static str, content_type: &'static str, body: String) -> HttpAnswer {
+    HttpAnswer {
+        status,
+        content_type,
+        headers: Vec::new(),
+        body,
+    }
+}
+
+/// An error answer of the API's JSON form, `{"error": {"code", "message"}}`.
+fn json_error(status: &'static str, code: &str, message: &str) -> HttpAnswer {
+    answer(
+        status,
+        "application/json",
+        format!(
+            "{}\n",
+            serde_json::json!({ "error": { "code": code, "message": message } })
+        ),
+    )
+}
+
+/// Reads one request from `s`: the head (at most [`HEAD_LIMIT`]), then a body of
+/// `Content-Length` (at most [`BODY_LIMIT`]). `Err`: the answer to give instead.
+fn read_request(s: &mut impl Read) -> Result<HttpRequest, HttpAnswer> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        if buf.len() > HEAD_LIMIT {
+            return Err(json_error(
+                "431 Request Header Fields Too Large",
+                "too_large",
+                "the request's head is over 8 KiB",
+            ));
+        }
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => break buf.len(),
+            Ok(k) => buf.extend_from_slice(&chunk[..k]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end.min(buf.len())]).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or("").split_whitespace();
+    let (method, target) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    let mut req = HttpRequest {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        query: query.to_owned(),
+        headers,
+        body: buf.get(head_end..).unwrap_or(&[]).to_vec(),
+    };
+    let len: usize = match req.header("content-length").map(str::parse) {
+        None => 0,
+        Some(Ok(n)) => n,
+        Some(Err(_)) => {
+            return Err(json_error(
+                "400 Bad Request",
+                "bad_request",
+                "Content-Length is not a number",
+            ));
+        }
+    };
+    if len > BODY_LIMIT {
+        return Err(json_error(
+            "413 Content Too Large",
+            "too_large",
+            "the body is over 1 MiB",
+        ));
+    }
+    while req.body.len() < len {
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => req.body.extend_from_slice(&chunk[..k]),
+        }
+    }
+    req.body.truncate(len);
+    Ok(req)
+}
+
+/// The answer to `req` (the dispatch: [`ROUTES`] and the registry's handlers).
+pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
+    let not_found = || answer("404 Not Found", "text/plain", "not found\n".to_owned());
+    let (r, segs) = match find_route(&req.method, &req.path) {
+        Ok(x) => x,
+        Err(allow) if allow.is_empty() => return not_found(),
+        Err(allow) => {
+            if reg.pages_only {
+                return not_found();
+            }
+            let mut a = answer(
+                "405 Method Not Allowed",
+                "text/plain",
+                format!("{} {}: {}\n", req.method, req.path, allow.join(", ")),
+            );
+            a.headers.push(("Allow", allow.join(", ")));
+            return a;
+        }
+    };
+    // the guide's own listener: its pages, nothing else
+    if reg.pages_only && !(r.method == "GET" && reg.pages.iter().any(|(p, _, _)| *p == r.path)) {
+        return not_found();
+    }
+    match (r.method, r.path) {
+        ("GET", "/healthz") => answer("200 OK", "text/plain", reg.health()),
+        ("GET", "/api/metrics") => answer("200 OK", "text/plain; version=0.0.4", reg.prometheus()),
+        ("GET", "/api/state") => answer("200 OK", "application/json", reg.json()),
+        ("GET", "/api/config") => match &reg.config {
+            Some(d) => answer("200 OK", "application/json", d().to_string()),
+            None => not_found(),
+        },
+        ("GET", "/api/openapi.json") => answer("200 OK", "application/json", OPENAPI.to_owned()),
+        ("POST", "/api/reload") => {
+            let (status, body) = reg.reload(req.query_has("dry_run=1"));
+            answer(status, "application/json", body)
+        }
+        (_, "/api/lineup" | "/api/lineup/{path}") => reg.lineup(req, segs),
+        ("GET", p) => match reg.pages.iter().find(|(a, _, _)| *a == p) {
+            Some((_, ctype, page)) => match page() {
+                Some(body) => answer("200 OK", ctype, body),
+                None => answer(
+                    "503 Service Unavailable",
+                    "text/plain",
+                    "not ready yet\n".to_owned(),
+                ),
+            },
+            None => not_found(),
+        },
+        ("POST", p) => match reg.actions.iter().find(|(a, _)| *a == p) {
+            Some((_, a)) => {
+                let (status, body) = a(&Call {
+                    query: &req.query,
+                    id: segs.first().map(String::as_str),
+                });
+                answer(status, "text/plain", body)
+            }
+            None => not_found(),
+        },
+        _ => not_found(),
+    }
+}
+
+impl Registry {
+    /// A request under `/api/lineup` (SPEC §13.5): reads from the lineup that runs, writes
+    /// through the server's main thread.
+    fn lineup(&self, req: &HttpRequest, path: Vec<String>) -> HttpAnswer {
+        use crate::lineup::{Method, Request};
+        let Some(method) = Method::parse(&req.method) else {
+            return json_error(
+                "405 Method Not Allowed",
+                "method",
+                "GET, PUT, PATCH, POST or DELETE",
+            );
+        };
+        let to = |a: crate::lineup::Answer| {
+            let mut h = answer(a.status, a.content_type, a.body);
+            if let Some(e) = a.etag {
+                h.headers.push(("ETag", e));
+            }
+            h
+        };
+        if method == Method::Get {
+            let Some(l) = &self.lineup else {
+                return answer("404 Not Found", "text/plain", "not found\n".to_owned());
+            };
+            let now = l.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            return to(crate::lineup::read(
+                &now,
+                &path,
+                req.query_has("format=toml"),
+            ));
+        }
+        let Some(w) = &self.lineup_write else {
+            return json_error(
+                "409 Conflict",
+                "no_lineup_file",
+                "this server takes no writes of its lineup",
+            );
+        };
+        // (no type, or curl's default for `-d`, is taken as JSON: the body is parsed as JSON
+        // either way, and a form is never what this API takes)
+        let ctype = req.header("content-type").unwrap_or("application/json");
+        let toml = ctype.starts_with("application/toml");
+        if !(toml
+            || ctype.starts_with("application/json")
+            || ctype.starts_with("application/merge-patch+json")
+            || ctype.starts_with("application/x-www-form-urlencoded"))
+            && !(method == Method::Delete && req.body.is_empty())
+        {
+            return json_error(
+                "415 Unsupported Media Type",
+                "bad_body",
+                "application/json, application/merge-patch+json, or application/toml (a whole lineup)",
+            );
+        }
+        if toml && !(method == Method::Put && path.is_empty()) {
+            return json_error(
+                "415 Unsupported Media Type",
+                "bad_body",
+                "TOML is taken for a whole lineup only (PUT /api/lineup); a part is JSON",
+            );
+        }
+        match w(Request {
+            method,
+            path,
+            body: req.body.clone(),
+            toml,
+            if_match: req.header("if-match").map(str::to_owned),
+            dry: req.query_has("dry_run=1"),
+        }) {
+            Ok(a) => to(a),
+            Err(e) => json_error("503 Service Unavailable", "busy", &e),
+        }
+    }
+}
+
 fn respond(mut s: TcpStream, reg: &Registry) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
-    let mut buf = [0u8; 8192];
-    let mut n = 0;
-    while n < buf.len() {
-        match s.read(&mut buf[n..]) {
-            Ok(0) | Err(_) => break,
-            Ok(k) => {
-                n += k;
-                if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-        }
-    }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let mut parts = req.split_whitespace();
-    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    let not_found = || ("404 Not Found", "text/plain", "not found\n".to_owned());
-    let (status, ctype, body) = match (method, path) {
-        _ if reg.pages_only && method != "GET" => not_found(),
-        ("GET", "/healthz" | "/api/metrics" | "/api/state" | "/api/config") if reg.pages_only => {
-            not_found()
-        }
-        ("GET", "/healthz") => ("200 OK", "text/plain", reg.health()),
-        ("GET", "/api/metrics") => ("200 OK", "text/plain; version=0.0.4", reg.prometheus()),
-        ("GET", "/api/state") => ("200 OK", "application/json", reg.json()),
-        ("GET", "/api/config") => match &reg.config {
-            Some(d) => ("200 OK", "application/json", d().to_string()),
-            None => ("404 Not Found", "text/plain", "not found\n".to_owned()),
-        },
-        ("GET", p) => {
-            let p = p.split_once('?').map_or(p, |(p, _)| p);
-            match reg.pages.iter().find(|(a, _, _)| *a == p) {
-                Some((_, ctype, page)) => match page() {
-                    Some(body) => ("200 OK", *ctype, body),
-                    None => (
-                        "503 Service Unavailable",
-                        "text/plain",
-                        "not ready yet\n".to_owned(),
-                    ),
-                },
-                None => ("404 Not Found", "text/plain", "not found\n".to_owned()),
-            }
-        }
-        ("POST", "/api/reload") => {
-            let (status, body) = reg.reload(false);
-            (status, "application/json", body)
-        }
-        ("POST", "/api/reload?dry_run=1") => {
-            let (status, body) = reg.reload(true);
-            (status, "application/json", body)
-        }
-        ("POST", p) => {
-            let (p, query) = p.split_once('?').unwrap_or((p, ""));
-            match reg.actions.iter().find(|(a, _)| *a == p) {
-                Some((_, a)) => {
-                    let (status, body) = a(query);
-                    (status, "text/plain", body)
-                }
-                None => ("404 Not Found", "text/plain", "not found\n".to_owned()),
-            }
-        }
-        _ => (
-            "405 Method Not Allowed",
-            "text/plain",
-            "GET or POST\n".to_owned(),
-        ),
+    let a = match read_request(&mut s) {
+        Ok(req) => handle(reg, &req),
+        Err(a) => a,
     };
-    let _ = write!(
-        s,
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+    let mut head = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+        a.status,
+        a.content_type,
+        a.body.len()
     );
+    for (n, v) in &a.headers {
+        head.push_str(&format!("{n}: {v}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    let _ = s.write_all(head.as_bytes());
+    let _ = s.write_all(a.body.as_bytes());
 }
 
 /// How often a listener's thread looks at its flag while nobody connects.
@@ -881,13 +1248,12 @@ mod tests {
             "application/xml",
             Arc::new(|| Some("<tv/>".into())),
         );
-        r.add_page("/later", "text/plain", Arc::new(|| None));
         let reg = Arc::new(r);
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let r2 = reg.clone();
         std::thread::spawn(move || {
-            for s in l.incoming().flatten().take(6) {
+            for s in l.incoming().flatten().take(5) {
                 respond(s, &r2);
             }
         });
@@ -896,7 +1262,6 @@ mod tests {
             ("/api/state", 200, "\"value\":5"),
             ("/api/config", 200, "\"carriers\""),
             ("/guide.xml?x=1", 200, "application/xml\r\n"),
-            ("/later", 503, "not ready"),
             ("/nothing", 404, "not found"),
         ] {
             let mut s = TcpStream::connect(addr).unwrap();
@@ -905,7 +1270,35 @@ mod tests {
             s.read_to_string(&mut out).unwrap();
             assert!(out.starts_with(&format!("HTTP/1.1 {status}")), "{out}");
             assert!(out.contains(want), "{out}");
+            // (each answer of a route is the OpenAPI document's, SPEC §13.5.6)
+            let route = path.split('?').next().unwrap_or("");
+            if ROUTES.iter().any(|r| r.method == "GET" && r.path == route) {
+                let (head, body) = out.split_once("\r\n\r\n").unwrap();
+                let ctype = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Type: "))
+                    .unwrap();
+                let st = &head.lines().next().unwrap()["HTTP/1.1 ".len()..];
+                crate::openapi_check::check_answer("GET", route, st, ctype, body);
+            }
         }
+    }
+
+    /// A page with nothing to serve yet is 503.
+    #[test]
+    fn a_page_not_ready_is_503() {
+        let mut r = Registry::pages_only();
+        r.add_page("/guide.xml", "application/xml", Arc::new(|| None));
+        let req = HttpRequest {
+            method: "GET".into(),
+            path: "/guide.xml".into(),
+            ..HttpRequest::default()
+        };
+        let a = handle(&r, &req);
+        assert_eq!(
+            (a.status, a.body.as_str()),
+            ("503 Service Unavailable", "not ready yet\n")
+        );
     }
 
     /// A registry of pages only answers its pages and nothing else.
@@ -979,9 +1372,9 @@ mod tests {
         let f = flag.clone();
         r.add_action(
             "/api/modulator/pause",
-            Arc::new(move |q: &str| {
+            Arc::new(move |c: &Call<'_>| {
                 f.store(true, std::sync::atomic::Ordering::Relaxed);
-                ("200 OK", format!("got {q}\n"))
+                ("200 OK", format!("got {}\n", c.query))
             }),
         );
         let g = flag.clone();
