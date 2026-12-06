@@ -5624,13 +5624,29 @@ finding.) An error names a path in the first form, an id's slash encoded.
 | `POST` | an array of tables | appends the element in the body; 409 `exists` when its id is taken |
 | `DELETE` | a key, an element | removes it |
 | `PUT` | `/api/lineup` | replaces the whole lineup (JSON, or TOML with `Content-Type: application/toml`) |
+| `PATCH` | `/api/lineup` | a merge patch of the whole lineup; or, with `Content-Type: application/json-patch+json`, a JSON Patch (RFC 6902) over the key paths: several changes, one reload |
 
 What the key paths are is the schema's: the OpenAPI document's `Lineup` schema lists every
 key, and a test holds it to the loader's schema (§13.5.6). A path the schema does not have
 is 404 on `GET`, and a write that names an unknown key is refused by the loader (422, with
-its located error). A program is moved to another carrier by one `PUT /api/lineup` (the
-reload makes it a move, §13.4 *member*); a `DELETE` and a `POST` would take it off the air
-in between.
+its located error). A program is moved to another carrier by one JSON Patch, `[{"op":
+"move", "from": "/carrier/1/program/news", "path": "/carrier/2/program/news"}]`, or one `PUT
+/api/lineup` (the reload makes it a move, §13.4 *member*); a `DELETE` and a `POST` would take
+it off the air in between, and a `PUT` of the program under the other carrier is invalid
+("this program id is used twice"), its report then giving that JSON Patch.
+
+**A JSON Patch** (`PATCH /api/lineup`, `application/json-patch+json`; `lineup::patch_op`) is
+the way to make several changes of parts in one transaction without sending the whole
+lineup. Its paths are JSON Pointers whose segments are the URL's: an element of a list by
+its id, else its place from 1, `-` after a list its end. `add` sets a key, adds an element by
+its id (409 `exists` when it is there), inserts one at a place or appends at `-`; `remove`,
+`replace` (it must be there), `move` and `copy` (from `from`), and `test` (409 `test_failed`
+when the value differs). The operations are made in order on the lineup's JSON, then on the
+file by the least change (§13.5.5), and the result is one reload, with the dry run,
+`If-Match` and the guard of what goes off the air as any write; an operation that cannot be
+made applies nothing, and its error names it (`op 2 (test)`). Only the whole lineup takes a
+JSON Patch (a part is 415). (Added for the review of 2026-12-06, its ninth finding: a move
+took a whole `PUT`, built from a whole `GET`.)
 
 **Every key of the schema, and where it is.** "Lineup" means readable and writable under
 `/api/lineup` at its key path, with every verb of the table above. "Read" means readable only,

@@ -882,7 +882,7 @@
    },
    "patch": {
     "operationId": "patchLineup",
-    "summary": "A merge patch of the whole lineup",
+    "summary": "A merge patch, or a JSON Patch, of the whole lineup",
     "parameters": [
      {
       "name": "dry_run",
@@ -920,6 +920,11 @@
       "application/json": {
        "schema": {
         "type": "object"
+       }
+      },
+      "application/json-patch+json": {
+       "schema": {
+        "$ref": "#/components/schemas/JsonPatch"
        }
       }
      }
@@ -992,7 +997,7 @@
       }
      },
      "409": {
-      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk was edited and not reloaded, or is missing: reload it, or PUT the whole lineup with If-Match the ETag of the lineup that runs, which the message gives), `no_lineup_file` (the single-file mode: read-only).",
+      "description": "Refused by the reload (a key needs a restart: a WriteResult whose report says why), or the request conflicts: `exists` (POST of an id that is taken), `lineup_edited` (the file on disk was edited and not reloaded, or is missing: reload it, or PUT the whole lineup with If-Match the ETag of the lineup that runs, which the message gives), `no_lineup_file` (the single-file mode: read-only). `test_failed`: a JSON Patch `test` failed (nothing applied).",
       "content": {
        "application/json": {
         "schema": {
@@ -1101,7 +1106,8 @@
        }
       }
      }
-    }
+    },
+    "description": "`application/merge-patch+json` (or `application/json`): a JSON merge patch (RFC 7396) of the whole lineup. `application/json-patch+json`: a JSON Patch (RFC 6902) over the API's own key paths, several changes in one reload, a program moved to another carrier among them (`move`)."
    }
   },
   "/api/lineup/{path}": {
@@ -2102,7 +2108,7 @@
       "properties": {
        "code": {
         "type": "string",
-        "description": "A stable word: not_found, bad_body, bad_query, exists, id_mismatch, id_needed, not_a_table, not_a_list, method, lineup_edited, lineup_unreadable, lineup_not_written, no_lineup_file, precondition_failed, precondition_required, too_large, unsupported_media_type, busy."
+        "description": "A stable word: not_found, bad_body, bad_query, exists, id_mismatch, id_needed, not_a_table, not_a_list, method, lineup_edited, lineup_unreadable, lineup_not_written, no_lineup_file, precondition_failed, precondition_required, test_failed, too_large, unsupported_media_type, busy."
        },
        "message": {
         "type": "string",
@@ -2988,6 +2994,43 @@
      }
     },
     "description": "The lineup: the lineup file's tables, as JSON (one model, two encodings; SPEC \u00a713.5.2). Each key means what it means in the file (GUIDE, and crates/totalblonder/totalblonder.example.toml, which lists every key with its default). The loader checks every value; a write the loader refuses is answered 422 with its located error."
+   },
+   "JsonPatch": {
+    "type": "array",
+    "description": "A JSON Patch (RFC 6902) over the API's own key paths: each path a JSON Pointer whose segments are the URL's (an element of a list by its id, else its place from 1; `-` after a list is its end). Applied in order to the lineup's JSON, then made on the file as one change and one reload; any operation that cannot be made, or a `test` that fails, applies nothing.",
+    "items": {
+     "type": "object",
+     "required": [
+      "op",
+      "path"
+     ],
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "type": "string",
+       "enum": [
+        "add",
+        "remove",
+        "replace",
+        "move",
+        "copy",
+        "test"
+       ],
+       "description": "`add`: a key set, an element added by its id (409 `exists` when it is there), inserted at a place, or appended at `-`; `remove`; `replace` (it must be there); `move` and `copy` from `from`; `test`: the value at `path` is `value` (else 409 `test_failed`)."
+      },
+      "path": {
+       "type": "string",
+       "description": "A JSON Pointer: `/carrier/1/program/news/short_name`, `/carrier/2/program/-`."
+      },
+      "from": {
+       "type": "string",
+       "description": "For move and copy: a JSON Pointer."
+      },
+      "value": {
+       "description": "For add, replace, test: the value (any JSON)."
+      }
+     }
+    }
    }
   }
  }

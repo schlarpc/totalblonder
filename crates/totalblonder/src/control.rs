@@ -1072,8 +1072,18 @@ impl Registry {
         let given = req.header("content-type");
         let ctype = given.unwrap_or("application/json");
         let toml = ctype.starts_with("application/toml");
+        let json_patch = ctype.starts_with("application/json-patch+json");
         let guessed = given.is_none() || ctype.starts_with("application/x-www-form-urlencoded");
+        if json_patch && !(method == Method::Patch && path.is_empty()) {
+            return json_error(
+                "415 Unsupported Media Type",
+                "unsupported_media_type",
+                "a JSON Patch (application/json-patch+json) is taken by PATCH /api/lineup, the \
+                 whole lineup: its paths name the parts",
+            );
+        }
         if !(toml
+            || json_patch
             || ctype.starts_with("application/json")
             || ctype.starts_with("application/merge-patch+json")
             || ctype.starts_with("application/x-www-form-urlencoded"))
@@ -1101,6 +1111,7 @@ impl Registry {
             body: req.body.clone(),
             toml,
             guessed,
+            json_patch,
             if_match: req.header("if-match").map(str::to_owned),
             dry: q.dry_run(),
         }) {

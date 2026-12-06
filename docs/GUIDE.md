@@ -2123,9 +2123,19 @@ with `If-Match` set to the ETag of the lineup that runs (the 409's message gives
 write replaces both. The ETag is always the running lineup's.
 
 **Several changes at once.** A move of a program to another carrier, or a new carrier with its
-programs and inputs, is one `PUT` of the whole lineup (JSON, or the file itself with
-`Content-Type: application/toml`). Separate requests would take the program off the air in
-between.
+programs and inputs, is one JSON Patch (RFC 6902) of the whole lineup, whose paths are the
+URL's key paths (`-` after a list appends):
+
+```sh
+curl -X PATCH -H 'Content-Type: application/json-patch+json' $API/api/lineup -d '[
+  {"op": "move", "from": "/carrier/1/program/news", "path": "/carrier/2/program/news"},
+  {"op": "replace", "path": "/carrier/2/program/news/virtual_channel", "value": "21.1"}
+]'
+```
+
+It is one reload: all of it applies, or none (a `{"op": "test", …}` that fails stops it).
+A `PUT` of the whole lineup (JSON, or the file itself with `Content-Type: application/toml`)
+does the same. Separate requests would take the program off the air in between.
 
 **What the API cannot change.** The host file's keys: interfaces and addresses, the control
 API's own address, telemetry, the state file, the GPU, `[tuning]`, the modulator's address

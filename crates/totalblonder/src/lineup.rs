@@ -70,6 +70,9 @@ pub struct Request {
     /// The body's type was not given (or is curl's default for `-d`): read as JSON, and an
     /// error says so when it reads as something else.
     pub guessed: bool,
+    /// The body is a JSON Patch (RFC 6902, `application/json-patch+json`), for a `PATCH` of
+    /// the whole lineup.
+    pub json_patch: bool,
     /// `If-Match`, if given.
     pub if_match: Option<String>,
     /// `?dry_run=1`: planned, nothing applied or written.
@@ -661,12 +664,19 @@ fn apply(at: &mut Json, path: &[&str], full: &[&str], op: &Op) -> Result<(), Ref
         return apply_key(t, k, full, op);
     }
     if !t.contains_key(*k) {
-        // (a list's element, or anything to delete, must be there; a table on the way to a
-        // key that is written is made)
-        if matches!(op, Op::Delete) || id_key(k).is_some() {
+        // (anything to delete must be there, and a list's element but one PUT by its id, for
+        // which the list is made; a table on the way to a key that is written is made)
+        if matches!(op, Op::Delete) {
             return Err(not_found(full));
         }
-        t.insert((*k).to_owned(), Json::Object(Map::new()));
+        if id_key(k).is_some() {
+            if !(matches!(op, Op::Put(_)) && rest.len() == 1) {
+                return Err(not_found(full));
+            }
+            t.insert((*k).to_owned(), Json::Array(Vec::new()));
+        } else {
+            t.insert((*k).to_owned(), Json::Object(Map::new()));
+        }
     }
     let Some(item) = t.get_mut(*k) else {
         return Err(not_found(full));
@@ -857,6 +867,122 @@ fn body_json(req: &Request) -> Result<Json, Refusal> {
     })
 }
 
+// -------------------------------------------------------------------- JSON Patch (RFC 6902)
+
+/// A JSON Pointer (RFC 6901) of a JSON Patch as the API's key path: its segments unescaped
+/// (`~1` is `/`, `~0` is `~`), resolved as the URL's are (an element by its id, else its place
+/// from 1; `-` after a list is its end).
+fn pointer(p: &str, at: &str) -> Result<Vec<String>, Refusal> {
+    if p.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(rest) = p.strip_prefix('/') else {
+        return Err(bad(format!(
+            "{at}: {p:?} is not a JSON Pointer (it starts with /: \"/carrier/1/program/news\")"
+        )));
+    };
+    Ok(rest
+        .split('/')
+        .map(|s| s.replace("~1", "/").replace("~0", "~"))
+        .collect())
+}
+
+/// One operation of a JSON Patch, made on the lineup's JSON `doc`; `at` names it for errors.
+fn patch_op(doc: &mut Json, op: &Json, at: &str) -> Result<(), Refusal> {
+    let field = |k: &str| -> Result<&str, Refusal> {
+        op.get(k)
+            .and_then(Json::as_str)
+            .ok_or_else(|| bad(format!("{at}: no {k:?} (a string)")))
+    };
+    let value = || -> Result<Json, Refusal> {
+        op.get("value")
+            .cloned()
+            .ok_or_else(|| bad(format!("{at}: no \"value\"")))
+    };
+    let name = field("op")?;
+    let path = pointer(field("path")?, at)?;
+    let p: Vec<&str> = path.iter().map(String::as_str).collect();
+    let in_op = |r: Refusal| Refusal {
+        message: format!("{at}: {}", r.message),
+        ..r
+    };
+    match name {
+        "add" => add(doc, &p, value()?).map_err(in_op),
+        "remove" => apply(doc, &p, &p, &Op::Delete).map_err(in_op),
+        "replace" => {
+            get(doc, &p).map_err(in_op)?;
+            apply(doc, &p, &p, &Op::Put(value()?)).map_err(in_op)
+        }
+        "move" | "copy" => {
+            let from = pointer(field("from")?, at)?;
+            let f: Vec<&str> = from.iter().map(String::as_str).collect();
+            let v = get(doc, &f).map_err(in_op)?;
+            if name == "move" {
+                apply(doc, &f, &f, &Op::Delete).map_err(in_op)?;
+            }
+            add(doc, &p, v).map_err(in_op)
+        }
+        "test" => {
+            let v = value()?;
+            let got = get(doc, &p).map_err(in_op)?;
+            if got == v {
+                Ok(())
+            } else {
+                Err(refuse(
+                    "409 Conflict",
+                    "test_failed",
+                    format!("{at}: /{} is {got}, not {v}: nothing applied", url_of(&p)),
+                ))
+            }
+        }
+        o => Err(bad(format!(
+            "{at}: op {o:?}: add, remove, replace, move, copy or test"
+        ))),
+    }
+}
+
+/// JSON Patch's `add` at the key path `p`: after a list, `-` appends; an element by its id
+/// is added (409 `exists` when it is there); by its place, inserted there; any other key is
+/// set.
+fn add(doc: &mut Json, p: &[&str], v: Json) -> Result<(), Refusal> {
+    let Some((last, up)) = p.split_last() else {
+        return Err(bad(
+            "add at the root: PUT /api/lineup replaces the whole lineup".into(),
+        ));
+    };
+    let parent = get(doc, up).ok();
+    let list_key = up.last().copied().unwrap_or("");
+    if *last == "-" {
+        return apply(doc, up, up, &Op::Post(v));
+    }
+    if parent.as_ref().is_some_and(|j| j.is_array() && is_list(j)) {
+        let Some(Json::Array(a)) = parent else {
+            return Err(not_found(p));
+        };
+        if id_key(list_key).is_some() {
+            if element(list_key, &a, last).is_some() {
+                return Err(refuse(
+                    "409 Conflict",
+                    "exists",
+                    format!("/{} exists: replace it", url_of(p)),
+                ));
+            }
+            return apply(doc, p, p, &Op::Put(v));
+        }
+        // (by place: inserted before the element there, or at the end)
+        let n = last
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .filter(|n| *n <= a.len())
+            .ok_or_else(|| not_found(p))?;
+        let mut list = a;
+        list.insert(n, v);
+        return apply(doc, up, up, &Op::Put(Json::Array(list)));
+    }
+    apply(doc, p, p, &Op::Put(v))
+}
+
 /// A `null` left in a lineup (a PUT's body): not a TOML value.
 fn no_nulls(j: &Json) -> Result<(), Refusal> {
     match j {
@@ -893,6 +1019,21 @@ fn changed(text: &str, req: &Request) -> Result<String, Refusal> {
     let mut new = now.clone();
     match (path.is_empty(), req.method) {
         (true, Method::Put) => new = Json::Object(object(&body()?, "a whole lineup")?),
+        (true, Method::Patch) if req.json_patch => {
+            let Json::Array(ops) = body()? else {
+                return Err(bad(
+                    "a JSON Patch: a list of operations ([{\"op\": …, \"path\": …}])".into(),
+                ));
+            };
+            for (i, op) in ops.iter().enumerate() {
+                let at = format!(
+                    "op {} ({})",
+                    i + 1,
+                    op.get("op").and_then(Json::as_str).unwrap_or("?")
+                );
+                patch_op(&mut new, op, &at)?;
+            }
+        }
         (true, Method::Patch) => {
             let p = body()?;
             object(&p, "a merge patch")?;
@@ -1129,6 +1270,12 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
     {
         doc["error"] = j["error"].clone();
     }
+    // (a program put under a carrier while another has it: a move is one JSON Patch)
+    if let Some(h) = move_hint(req, &running.text, report.error.as_deref())
+        && let Some(n) = doc["report"]["notes"].as_array_mut()
+    {
+        n.push(Json::String(h));
+    }
     // (a POST that made an element: 201, and where it is)
     let mut location = None;
     if req.method == Method::Post && written && status == "200 OK" {
@@ -1142,6 +1289,44 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
         etag: Some(source::etag(after)),
         location,
     }
+}
+
+/// When a write puts a program under a carrier while another carrier has a program of its
+/// id (the loader: "this program id is used twice"), how to move it instead: one JSON Patch.
+fn move_hint(req: &Request, running: &str, error: Option<&str>) -> Option<String> {
+    if !error?.contains("this program id is used twice") {
+        return None;
+    }
+    let (to, id) = match req.path.as_slice() {
+        [c, to, p, id] if c == "carrier" && p == "program" => (to, id),
+        [c, to, p] if c == "carrier" && p == "program" => (
+            to,
+            &serde_json::from_slice::<Json>(&req.body)
+                .ok()?
+                .get("id")
+                .and_then(id_json)?,
+        ),
+        _ => return None,
+    };
+    let doc = json_of(running).ok()?;
+    let from = doc["carrier"].as_array()?.iter().find_map(|c| {
+        c["program"]
+            .as_array()?
+            .iter()
+            .any(|p| p.get("id").and_then(id_json).as_deref() == Some(id.as_str()))
+            .then(|| c.get("id").and_then(id_json))?
+    })?;
+    if from == *to {
+        return None;
+    }
+    let at = |c: &str| Json::String(format!("/carrier/{c}/program/{}", url_of(&[id])));
+    Some(format!(
+        "program {id} is on carrier {from}: to move it in one reload, PATCH /api/lineup with \
+         Content-Type: application/json-patch+json and [{{\"op\": \"move\", \"from\": {}, \
+         \"path\": {}}}]",
+        at(&from),
+        at(to)
+    ))
 }
 
 /// Where the element a `POST` appended is, in the lineup `text`: its id, else its place.
@@ -1928,6 +2113,7 @@ mod tests {
                     body: j.to_string().into_bytes(),
                     toml: false,
                     guessed: false,
+                    json_patch: false,
                     if_match: None,
                     dry: false,
                 },
@@ -2259,9 +2445,10 @@ mod tests {
     /// operation that cannot be made, applies nothing; a program moved to another carrier is
     /// one `move`. A PUT of a program whose id another carrier has says how to move it.
     #[test]
-    #[ignore = "finding 9 (2026-12-06): no JSON Patch; a move is a whole PUT"]
     fn a_json_patch_is_one_reload() {
-        let s = server(true);
+        const TWO: &str = "[[carrier]]\nid = 2\ndestination = \"udp://239.1.1.2:5000\"\n";
+        let lineup: &'static str = Box::leak(format!("{LINEUP}{TWO}").into_boxed_str());
+        let s = server_with(Opts { lineup, ..OPTS });
         let jp = |body: &Json, more: &[(&str, &str)]| {
             let mut h = vec![("Content-Type", "application/json-patch+json")];
             h.extend_from_slice(more);
@@ -2328,30 +2515,26 @@ mod tests {
         );
         assert_eq!(code_of(&g).0, 415, "{}", g.body);
         // a move, planned: one transaction, the program the same program
-        let c2 = serde_json::json!({ "id": 2, "destination": "udp://239.1.1.2:5000" });
-        let g = jp(
+        let g = s.ask(
+            "PATCH",
+            "/api/lineup?dry_run=1",
+            &[("Content-Type", "application/json-patch+json")],
             &serde_json::json!([
-                { "op": "add", "path": "/carrier/-", "value": c2 },
                 { "op": "move", "from": "/carrier/1/program/a", "path": "/carrier/2/program/-" }
-            ]),
-            &[],
+            ])
+            .to_string(),
         );
         let r = g.json()["report"].to_string();
         assert!(r.contains("carrier[2]"), "{}", g.body);
         // a PUT of a program another carrier has: how to move it
-        let mut doc = s.ask("GET", "/api/lineup", &[], "").json();
-        doc["carrier"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!({ "id": 2, "destination": "udp://239.1.1.2:5000" }));
-        let g = s.json("PUT", "/api/lineup/carrier/2", &doc["carrier"][1], &[]);
         let a = s
             .ask("GET", "/api/lineup/carrier/1/program/a", &[], "")
             .json();
-        let _ = g;
         let g = s.json("PUT", "/api/lineup/carrier/2/program/a", &a, &[]);
         assert!(
-            g.body.contains("\"op\": \"move\"") || g.body.contains("\\\"op\\\":\\\"move\\\""),
+            g.json()["report"]["notes"]
+                .to_string()
+                .contains("[{\\\"op\\\": \\\"move\\\", \\\"from\\\": \\\"/carrier/1/program/a\\\""),
             "{}",
             g.body
         );
