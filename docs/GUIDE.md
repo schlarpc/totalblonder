@@ -1266,51 +1266,81 @@ The flake provides a NixOS module:
     deviceCredentialsFile = "/run/secrets/eqam";   # passed as a systemd credential
     gpuVendor = "nvidia";                          # or "amd"
     telemetry.logs = "https://logs.example/insert/opentelemetry/v1/logs";
-    settings = {
-      statmux.enabled = true;
-      # … the rest of the configuration, as in the TOML file
+    settings = {                                   # the host file (§3.1)
+      output.interface = [ { address = "10.42.20.1"; modulator_port = 1; } ];
+      modulator = { enabled = true; url = "http://10.42.0.184"; };
     };
+    lineup.seed = ./totalblonder-lineup.toml;      # what a new install starts from
+    inputPorts.tcp = [ 1935 ];                     # the ports inputs may listen on
+    openFirewall = true;
   };
 }
 ```
 
-`settings` is the configuration file as Nix values. `configFile` names a TOML file instead.
-The module reads that file when the system is evaluated, and then treats it exactly as it
-treats `settings`. So everything below holds for both.
+`settings` is the host file as Nix values (§3.1); `configFile` names a TOML file instead, read
+when the system is evaluated and then treated exactly as `settings`. The lineup's tables
+(`carrier`, `defaults`, `input`, `guide`, `statmux`, `overload`, `rating_system`,
+`modulator_plan`) are not allowed there: they go in `lineup`.
 
-- **The check at build time.** The module runs `totalblonder --check` on the configuration
-  when it builds the system. A configuration the server would refuse fails the build, with the
-  same error. (`--check --env` and `--check --device` are not run: they need the host.)
+**Who owns the lineup: `lineup.owner`.**
+
+- **`"api"`** (the default). The server keeps the lineup in `/var/lib/totalblonder/lineup.toml`
+  and the control API changes it (§15.1). `lineup.seed` (a TOML file, used as it is) or
+  `lineup.settings` (Nix values) is only where a new install starts: the server copies it to
+  the lineup file when that file does not exist. **`nixos-rebuild switch` never changes the
+  lineup file.** A changed seed is a reload that leaves the lineup as it is, and its report
+  (which the switch prints) says that the seed differs from the lineup in use. To take the
+  seed anyway: `curl -X PUT -H 'Content-Type: application/toml' --data-binary
+  @/etc/totalblonder/lineup-seed.toml http://127.0.0.1:8090/api/lineup`.
+- **`"nix"`**. The lineup is joined into the one file in `/etc`, as before: the flake owns
+  it, every switch reloads it, and the control API reads it and changes nothing.
+
+**Getting the API's changes into the flake.** On the host, `totalblonder --config
+/etc/totalblonder/config.toml --lineup > totalblonder-lineup.toml` prints the lineup the
+server runs, comments and all. Commit that file to the flake and point `lineup.seed` at it.
+The flake then holds what runs, and the next switch is a reload that changes nothing.
+
+- **The check at build time.** The module runs `totalblonder --check` on the host file with
+  the seed when it builds the system. A configuration the server would refuse fails the
+  build, with the same error. (`--check --env` and `--check --device` are not run: they need
+  the host.) A lineup the API made is checked by the server, at each change.
 - **Filled in for you.** `deviceCredentialsFile` becomes the credential `eqam`, and
   `modulator.credentials_file` points at it unless the `[modulator]` table names another
   file. `telemetry.logs` and `telemetry.metrics` set `logs_url` and `metrics_url`, turn
   telemetry on, and set `instance_name` to the host's name. What `settings` says wins.
+- **Inputs and the firewall.** `inputPorts.tcp` and `inputPorts.udp` are written to the host
+  file's `[listen]`, so the server refuses an input on any other port, and `openFirewall`
+  opens exactly these. An input added through the API on a new port is refused until you add
+  the port here. An RTMP input's stream key (an SRT input's passphrase) goes in
+  `settings.input_secrets`, by the input's id; put it there from a secret file if the store
+  must not hold it.
+- **Paths.** `lineup.fileDirs` lists the only directories a path of the lineup may name
+  (file inputs, captions files, the schedule file); none by default.
 - **The state file.** The unit has a state directory (systemd's `StateDirectory=`), so the
-  server keeps `state.json` there unless `[state] file` names another place. Table versions
-  and source ids then survive restarts and system updates.
-- **`tasksMax`** (the unit's `TasksMax=`) is derived from the configuration: carriers,
-  interfaces, inputs, decoder workers and H.264 programs; 1024 at least. A value you set must
-  be at least what the configuration needs; an assertion says how much.
+  server keeps `state.json` and the lineup file there. Table versions, source ids and the
+  lineup survive restarts and system updates.
+- **`tasksMax`** (the unit's `TasksMax=`) is 16384 unless you set it: about what the largest
+  plant the modulator takes needs. The server counts what a plan needs, and refuses a reload
+  that needs more than the unit allows (`--check --env` prints both numbers).
 - **`gpuVendor`** picks the GPU's device nodes the unit gets. `null`: AMD when
   `tuning.gpu.kind` is `"hip"`, else NVIDIA.
 - **A configuration change reloads.** The unit reads the checked file from
   `/etc/totalblonder/config.toml`, a link into the store, and the file is in the unit's
-  `reloadTriggers`. So when `nixos-rebuild switch` changes the configuration and nothing else
-  of the unit, systemd reloads the server instead of restarting it (§15). The reload runs
-  `totalblonder --reload`: if the server refuses the change (it needs a restart) or finds it
-  invalid, the reload fails, the switch says `Failed to reload totalblonder.service`, and the
-  server goes on with what it had. Then restart it yourself when the restart may happen:
-  `systemctl restart totalblonder`. A change that also changes the unit (the package, or a
-  derived `TasksMax`, which follows the number of carriers and inputs) restarts it as before.
-  The unit's reload command is the same whatever `[control]` says (`--reload` finds the
-  server by the file's path), so moving the control API or turning it off is a reload too.
+  `reloadTriggers`. So when `nixos-rebuild switch` changes the host file (or the seed, which
+  it names) and nothing else of the unit, systemd reloads the server instead of restarting
+  it (§15). The reload runs `totalblonder --reload`: if the server refuses the change (it
+  needs a restart) or finds it invalid, the reload fails, the switch says `Failed to reload
+  totalblonder.service`, and the server goes on with what it had. Then restart it yourself
+  when the restart may happen: `systemctl restart totalblonder`. A change that also changes
+  the unit (the package) restarts it as before. The unit's reload command is the same
+  whatever `[control]` says (`--reload` finds the server by the file's path), so moving the
+  control API or turning it off is a reload too.
 
 The module runs the server as a confined systemd service with access to the GPU's device
 nodes, and sets `TB_AVWORKER` and `TB_ENCWORKER` (`encoderWorkerPackage`, `null` for a plant
-without H.264 programs). `openFirewall` opens the ports of the configured RTMP, SRT and
-MPEG-TS inputs; the control API is never opened, as it has no authentication.
-`firewallInterfaces` names the interfaces those ports are opened on: set it, so that they are
-not open toward the modulator's networks.
+without H.264 programs). The control API is never opened in the firewall, as it has no
+authentication. `firewallInterfaces` names the interfaces the input ports are opened on: set
+it, so that they are not open toward the modulator's networks.
 
 ## 12. Passthrough
 

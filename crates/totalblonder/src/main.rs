@@ -358,6 +358,12 @@ fn real_main() -> anyhow::Result<()> {
     for n in &read.notes {
         plant.warnings.push(n.clone());
     }
+    // (a start runs whatever the count: a reload that would pass the limit is refused, SPEC
+    // §13.5.4)
+    let tasks = totalblonder::check::tasks_here(&plant);
+    if !tasks.ok {
+        plant.warnings.push(tasks.what);
+    }
     // An experiment (GUIDE §13; never for production) is a file of its own, read again at
     // each reload: the configuration cannot carry one.
     if let Some(e) = &experiment {

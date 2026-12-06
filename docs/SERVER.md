@@ -145,8 +145,11 @@ the slots it missed (SPEC §4.3).
 **A reload** (SPEC §13.4) starts no thread and ends none of those that make the streams
 (a change beside the signal path starts and ends threads of its own part: below). `SIGHUP`
 sets a flag, and `POST
-/api/reload` queues a request with a reply channel; the main thread carries either out between
-its 100 ms sleeps: it reads and checks the file, diffs it, and applies it through two queues
+/api/reload` queues a request with a reply channel, as does a write under `/api/lineup` (SPEC
+§13.5.3, its own queue of at most 4); the main thread carries each out between its 100 ms
+sleeps, one at a time: it reads and checks the host file and its lineup file (or, for a
+write, the host text that runs and the new lineup, written to the lineup file once the reload
+is accepted), diffs them, and applies it through two queues
 made at start: the video hub's (`video::HubReload`, at most 8 waiting, taken at the hub's next
 tick: settings and in-place changes at once, a switch when no other switch is in progress) and
 the table thread's mailbox (`tables::TablesMailbox`, taken within 50 ms, then the tables
@@ -157,8 +160,9 @@ first access unit, with the MGT and CVCT the table thread made for the new entry
 mux sends right after the PMT. A program a reload makes H.264 takes a picture slot of the hub's
 (`pictures::PictureStore`, SPEC §13.4), given back when its H.264 encoder is gone; its encoder
 worker is started by the same pool as any H.264 program's and ends with its encoder. A program's importance is a shared value its decoder threads read
-(`decode::Priority`). The plan `/api/config` explains, and the reload status `/healthz` and
-`/api/config` report, are shared with the control thread.
+(`decode::Priority`). The plan `/api/config` explains, the reload status `/healthz` and
+`/api/config` report, and the lineup that runs (`reload::LineupNow`, which `GET /api/lineup`
+reads without the main thread), are shared with the control thread.
 
 **A part beside the signal path** (SPEC §13.4, class *beside*; `beside.rs`,
 `reload/beside.rs`) is replaced whole by a reload, in two steps on the main thread: the new

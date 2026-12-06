@@ -36,11 +36,40 @@ let
         resource."service.version" = cfg.telemetry.version;
       };
   };
-  # The configuration as written: `settings`, or `configFile` read at evaluation. Everything
-  # below (credentials, telemetry, the firewall, the GPU's nodes, TasksMax) is derived from it
-  # the same way, whichever of the two gives it.
+  # The lineup's top-level tables (docs/SPEC.md §13.5.1): in the lineup file, never in the
+  # host file the module writes.
+  lineupTables = [
+    "carrier"
+    "defaults"
+    "input"
+    "guide"
+    "statmux"
+    "overload"
+    "rating_system"
+    "modulator_plan"
+  ];
+  isLineup = k: lib.elem k lineupTables;
+  # The host file as written: `settings`, or `configFile` read at evaluation. Everything below
+  # (credentials, telemetry, the GPU's nodes) is derived from it the same way, whichever of
+  # the two gives it. Nothing is derived from the lineup: in "api" mode it is the server's.
   written =
     if cfg.configFile != null then builtins.fromTOML (builtins.readFile cfg.configFile) else cfg.settings;
+  lineupKeysInHost = lib.filter isLineup (lib.attrNames written);
+  # The lineup the module has: `lineup.seed` read at evaluation, or `lineup.settings`.
+  lineupWritten =
+    if cfg.lineup.seed != null then builtins.fromTOML (builtins.readFile cfg.lineup.seed) else cfg.lineup.settings;
+  # The seed file: `lineup.seed` as it is (comments and all), or `lineup.settings` generated;
+  # none when neither gives a lineup.
+  seedFile =
+    if cfg.lineup.seed != null then
+      cfg.lineup.seed
+    else if cfg.lineup.settings != { } then
+      toml.generate "totalblonder-lineup-seed.toml" cfg.lineup.settings
+    else
+      null;
+  apiMode = cfg.lineup.owner == "api";
+  # Where the server keeps the lineup in "api" mode: its state directory.
+  lineupPath = "/var/lib/totalblonder/lineup.toml";
   # modulator.credentials_file filled in when the credential is given through
   # deviceCredentialsFile and the [modulator] table does not name one.
   withCredentials =
@@ -52,9 +81,28 @@ let
       lib.recursiveUpdate written { modulator.credentials_file = credentialPath; }
     else
       written;
-  settings = lib.recursiveUpdate telemetry withCredentials;
+  # [listen]: the ports the firewall opens for inputs, which the server holds every input to
+  # (docs/SPEC.md §13.5.1); [lineup]: where the lineup is ("api"), or the lineup joined into
+  # the one file ("nix").
+  hostExtra = {
+    listen = {
+      tcp_ports = cfg.inputPorts.tcp;
+      udp_ports = cfg.inputPorts.udp;
+    };
+  }
+  // lib.optionalAttrs apiMode {
+    lineup = {
+      file = lineupPath;
+      file_dirs = cfg.lineup.fileDirs;
+    }
+    // lib.optionalAttrs (seedFile != null) { seed = "${seedFile}"; };
+  };
+  settings =
+    lib.recursiveUpdate (lib.recursiveUpdate telemetry withCredentials) hostExtra
+    // lib.optionalAttrs (!apiMode) lineupWritten;
   # The file the unit runs, checked at build time: `totalblonder --check` refuses whatever the
-  # server would refuse about its values, and depends on nothing but the file.
+  # server would refuse about its values, and depends on nothing but the file (in "api" mode
+  # with the seed: the lineup file is not in the sandbox, and --check reads the seed then).
   configFile =
     let
       raw = toml.generate "totalblonder-unchecked.toml" settings;
@@ -66,37 +114,13 @@ let
   # Where the unit reads it: a stable path (environment.etc), so that the unit's own text does
   # not change with the configuration.
   configPath = "/etc/totalblonder/config.toml";
-  # TasksMax: the server's threads (docs/SERVER.md §4: four, one per carrier, one per interface,
-  # two per input a program uses), a decoder worker's limit (64 tasks decoding on the GPU, 8 in
-  # software) for each group of inputs_per_worker inputs, an H.264 encoder worker per H.264
-  # program (16), and 128 for the GPU driver and telemetry.
-  # (a program's keys as it inherits them: its own, its carrier's, [defaults])
-  defaults = settings.defaults or { };
-  programs = lib.concatMap (
-    c:
-    map (p: {
-      live = p ? live_input;
-      standby = p ? standby_input || c ? standby_input || defaults ? standby_input;
-      codec = p.video.codec or c.video.codec or defaults.video.codec or "mpeg2";
-    }) (c.program or [ ])
-  ) (settings.carrier or [ ]);
-  inputUsers = lib.length (lib.filter (p: p.live) programs) + lib.length (lib.filter (p: p.standby) programs);
-  perWorker = settings.tuning.decode.inputs_per_worker or 1;
-  # (the workers made ahead, [tuning.decode] ready_workers, wait beside those in use, and one
-  # more is being made; a reload changes the number without the unit, so there is room for
-  # sixteen at least: a reload to more than the unit has room for needs the unit restarted)
-  ready = if perWorker > 1 then 0 else lib.max 16 (settings.tuning.decode.ready_workers or 4);
-  workers = (inputUsers + perWorker - 1) / perWorker + ready + 1;
-  workerTasks = if (settings.input.decode or "gpu") == "cpu" then 8 else 64;
-  h264 = lib.length (lib.filter (p: p.codec == "h264") programs);
-  tasksNeeded =
-    4
-    + lib.length (settings.carrier or [ ])
-    + lib.length (settings.output.interface or [ ])
-    + 2 * inputUsers
-    + workers * workerTasks
-    + 16 * h264
-    + 128;
+  # TasksMax: a bound, not a derivation (the lineup is not known at evaluation in "api" mode):
+  # what the largest plant the modulator takes needs by the server's own count
+  # (`check::tasks_needed`: 16 carriers of 6 programs, each with a live and a standby input
+  # decoded on the GPU, every program H.264, 8 interfaces: 15,452). The server compares a
+  # plan's need with the unit's limit at start and at every reload, and refuses one that
+  # does not fit.
+  tasksDefault = 16384;
   # The GPU's device nodes: NVIDIA's (CUDA, NVDEC), or AMD's (HIP through /dev/kfd, VA-API and
   # HIP through the DRM render nodes).
   vendor =
@@ -121,11 +145,6 @@ let
       ];
     }
     .${vendor};
-  # The listeners' ports, for openFirewall: [[input.rtmp]] binds (TCP), [[input.udp]] and
-  # [[input.srt]] binds (UDP).
-  inputs = settings.input or { };
-  portOf = i: lib.toInt (lib.last (lib.splitString ":" i.bind));
-  portsOf = kind: map portOf (inputs.${kind} or [ ]);
 in
 {
   options.services.totalblonder = {
@@ -139,20 +158,90 @@ in
       type = toml.type;
       default = { };
       description = ''
-        The configuration, as the TOML file takes it
-        (crates/totalblonder/totalblonder.example.toml lists every key). It is checked at
-        build time (`totalblonder --check`). Ignored when `configFile` is set. Table versions
-        and source ids are kept in the unit's state directory unless `state.file` says
-        otherwise.
+        The host file, as the TOML file takes it (crates/totalblonder/totalblonder.example.toml
+        lists every key; docs/SPEC.md §13.5.1 says which are the host's): what the machine is
+        and how it is reached. The lineup's tables (`carrier`, `defaults`, `input`, `guide`,
+        `statmux`, `overload`, `rating_system`, `modulator_plan`) are not set here but in
+        `lineup`. Checked at build time (`totalblonder --check`), with the seed. Ignored when
+        `configFile` is set.
       '';
+    };
+    lineup = {
+      owner = lib.mkOption {
+        type = lib.types.enum [
+          "api"
+          "nix"
+        ];
+        default = "api";
+        description = ''
+          Who owns the lineup (docs/SPEC.md §13.5.4).
+
+          `"api"`: the server keeps it in its state directory
+          (`/var/lib/totalblonder/lineup.toml`) and the control API changes it. `seed` or
+          `settings` is only the lineup a new install starts from: `nixos-rebuild switch`
+          never touches the lineup file, and a seed that differs from the lineup in use is
+          said in the reload's report, which the switch prints. To take a new seed, PUT it to
+          the API (`curl -X PUT -H 'Content-Type: application/toml' --data-binary
+          @/etc/totalblonder/lineup-seed.toml http://127.0.0.1:8090/api/lineup`). To get the
+          API's changes into the flake: `totalblonder --config /etc/totalblonder/config.toml
+          --lineup > lineup.toml`, then point `seed` at it.
+
+          `"nix"`: the lineup is joined into the one file in /etc, as `settings` is; the
+          control API reads it and refuses every change.
+        '';
+      };
+      seed = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        example = lib.literalExpression "./totalblonder-lineup.toml";
+        description = ''
+          The lineup as a TOML file (what `--lineup` and `GET /api/lineup?format=toml` print),
+          used as it is, comments and all. Takes the place of `settings`.
+        '';
+      };
+      settings = lib.mkOption {
+        type = toml.type;
+        default = { };
+        description = "The lineup as an attribute set, when `seed` is not given.";
+      };
+      fileDirs = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "/srv/totalblonder" ];
+        description = ''
+          `[lineup] file_dirs`: the only directories a path of the lineup may name (a file
+          input, a captions file, the schedule file, a carrier's file destination). Whoever
+          reaches the control API can change the lineup; this bounds what it can make the
+          server read or write. With none, the lineup names no path.
+        '';
+      };
+    };
+    inputPorts = {
+      tcp = lib.mkOption {
+        type = lib.types.listOf lib.types.port;
+        default = [ ];
+        example = [ 1935 ];
+        description = ''
+          The TCP ports inputs may listen on (`[[input.rtmp]]`), written to the host file's
+          `[listen] tcp_ports`: the server refuses an input on any other port, so an input
+          added through the control API cannot listen where the firewall is shut. Opened in
+          the firewall with `openFirewall`.
+        '';
+      };
+      udp = lib.mkOption {
+        type = lib.types.listOf lib.types.port;
+        default = [ ];
+        example = [ 5004 9000 ];
+        description = "As `tcp`, for `[[input.udp]]` and `[[input.srt]]` (`[listen] udp_ports`).";
+      };
     };
     configFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
       description = ''
-        A configuration file to use instead of `settings`. It is read when the system is
-        evaluated, and then treated exactly as `settings` would be: the credential, telemetry,
-        firewall, GPU and TasksMax derivations, and the build-time check.
+        A host file to use instead of `settings`. It is read when the system is evaluated,
+        and then treated exactly as `settings` would be: the credential, telemetry and GPU
+        derivations, and the build-time check.
       '';
     };
     deviceCredentialsFile = lib.mkOption {
@@ -207,12 +296,11 @@ in
         workers together. The server's own threads (docs/SERVER.md §4) are four, one per
         carrier, one per interface and two per live input (its socket and its decoder), plus
         those of the GPU driver and of telemetry; a decoder worker has at most 8 tasks (64
-        when it decodes on the GPU), by its own limit. Sixteen carriers, eight interfaces and
-        twenty-four inputs come to about 500. systemd's default is 15 % of the kernel's
-        limit of process ids, which bounds nothing. `null` (the default): derived from the
-        configuration (with an H.264 encoder worker of 16 tasks per H.264 program and 128 for
-        the driver and telemetry), at least 1024. A value must be at least what the
-        configuration needs; an assertion says how much.
+        when it decodes on the GPU), by its own limit; an H.264 encoder worker 16. systemd's
+        default is 15 % of the kernel's limit of process ids, which bounds nothing. `null`
+        (the default): 16384, what the largest plant the modulator takes needs. The server
+        counts what a plan needs and refuses, at start and at a reload, one that needs more
+        than the unit allows (`--check --env` says both numbers).
       '';
     };
     memoryMax = lib.mkOption {
@@ -263,9 +351,8 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Open the firewall for the inputs in `settings`: the TCP port of each `input.rtmp` and
-        the UDP port of each `input.udp` and `input.srt` (`input.hls` pulls, and needs none). The control API is never opened: it has no
-        authentication.
+        Open the firewall for `inputPorts` (TCP for RTMP, UDP for UDP and SRT; HLS pulls and
+        needs none). The control API is never opened: it has no authentication.
       '';
     };
     firewallInterfaces = lib.mkOption {
@@ -284,15 +371,23 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.tasksMax == null || cfg.tasksMax >= tasksNeeded;
-        message = "services.totalblonder.tasksMax = ${toString cfg.tasksMax} is below the ${toString tasksNeeded} tasks the configuration needs (or set it to null)";
+        assertion = lineupKeysInHost == [ ];
+        message = "services.totalblonder: ${lib.concatStringsSep ", " lineupKeysInHost} belong in the lineup (services.totalblonder.lineup.seed or lineup.settings), not in the host file (docs/SPEC.md §13.5.1)";
+      }
+      {
+        assertion = cfg.lineup.seed == null || cfg.lineup.settings == { };
+        message = "services.totalblonder.lineup: give seed or settings, not both";
+      }
+      {
+        assertion = lib.all (k: isLineup k) (lib.attrNames lineupWritten);
+        message = "services.totalblonder.lineup: only the lineup's tables (${lib.concatStringsSep ", " lineupTables})";
       }
     ];
     networking.firewall = lib.mkIf cfg.openFirewall (
       let
         ports = {
-          allowedTCPPorts = portsOf "rtmp";
-          allowedUDPPorts = portsOf "udp" ++ portsOf "srt";
+          allowedTCPPorts = cfg.inputPorts.tcp;
+          allowedUDPPorts = cfg.inputPorts.udp;
         };
       in
       if cfg.firewallInterfaces == null then
@@ -303,6 +398,10 @@ in
     # The checked file at a stable path: the unit names the path, and only the link changes
     # when the configuration does.
     environment.etc."totalblonder/config.toml".source = configFile;
+    # The seed at a path to name in a PUT (the host file names its store path).
+    environment.etc."totalblonder/lineup-seed.toml" = lib.mkIf (apiMode && seedFile != null) {
+      source = seedFile;
+    };
     systemd.services.totalblonder = {
       description = "totalblonder MPTS server";
       # A new configuration, and nothing else of the unit, reloads the server (SIGHUP's
@@ -336,7 +435,7 @@ in
         # The unit as a whole: threads and memory of the server and its workers. Inside it
         # each worker has its own limits (tasks, address space, scheduling below the server),
         # set by the sandbox; there is no cgroup per worker.
-        TasksMax = if cfg.tasksMax != null then cfg.tasksMax else lib.max 1024 tasksNeeded;
+        TasksMax = if cfg.tasksMax != null then cfg.tasksMax else tasksDefault;
         MemoryMax = cfg.memoryMax;
         # Hardening.
         NoNewPrivileges = true;

@@ -131,59 +131,58 @@
               level_dbmv = 40;
               rf_module = map (ch: { first_rf_channel = ch; }) [ 2 10 6 140 ];
             };
-            # The same configuration given as a file: credentials, the GPU's nodes and the
-            # firewall follow from it as from `settings`.
+            # The same host file given as a file: credentials and the GPU's nodes follow from
+            # it as from `settings`; the firewall from inputPorts.
             fileCfg = (pkgs.formats.toml { }).generate "tb-test.toml" {
               tuning.gpu.kind = "hip";
               modulator = device;
-              modulator_plan = devicePlan;
-              input.rtmp = [ { id = "a"; bind = "0.0.0.0:1936"; } ];
               input_secrets.a = "k";
             };
             fromFile = eval {
               configFile = fileCfg;
+              lineup.settings = {
+                modulator_plan = devicePlan;
+                input.rtmp = [ { id = "a"; bind = "0.0.0.0:1936"; } ];
+              };
+              inputPorts.tcp = [ 1936 ];
               deviceCredentialsFile = "/run/secrets/eqam";
               openFirewall = true;
             };
-            big = eval {
+            # "api" (the default): the lineup is a seed, the file is the server's
+            seeded = eval {
+              settings.tuning.gpu.kind = "ref";
+              lineup.settings.statmux.enabled = true;
+              lineup.fileDirs = [ "/srv/tb" ];
+            };
+            # "nix": the lineup joined into the one file
+            nixOwned = eval {
+              settings.tuning.gpu.kind = "ref";
+              lineup.owner = "nix";
+              lineup.settings.statmux.enabled = true;
+            };
+            # a lineup key in the host file
+            misplaced = eval {
               settings = {
                 tuning.gpu.kind = "ref";
-                input.file = lib.concatMap (k: [
-                  { id = "i${toString k}"; path = "/x.ts"; }
-                  { id = "j${toString k}"; path = "/x.ts"; }
-                ]) (lib.concatMap (c: map (n: c * 10 + n) (lib.range 1 6)) (lib.range 1 3));
-                # three carriers of six programs, each with a live and a standby input
-                carrier = map (c: {
-                  id = c;
-                  destination = "file:/tmp/c${toString c}.ts";
-                  program = map (n: {
-                    number = n;
-                    id = "s${toString (c * 10 + n)}";
-                    short_name = "S${toString (c * 10 + n)}";
-                    virtual_channel = "2${toString c}.${toString n}";
-                    source_id = c * 10 + n;
-                    live_input = "i${toString (c * 10 + n)}";
-                    standby_input = "j${toString (c * 10 + n)}";
-                    video = { format = "480i"; max_kbps = 1000; };
-                  }) (lib.range 1 6);
-                }) (lib.range 1 3);
+                statmux.enabled = true;
               };
             };
+            failing = c: lib.any (a: !a.assertion) c.assertions;
             creds = eval {
               deviceCredentialsFile = "/run/secrets/eqam";
               settings = {
                 tuning.gpu.kind = "ref";
                 modulator = device;
-                modulator_plan = devicePlan;
               };
+              lineup.settings.modulator_plan = devicePlan;
             };
             own = eval {
               deviceCredentialsFile = "/run/secrets/eqam";
               settings = {
                 tuning.gpu.kind = "ref";
                 modulator = device // { credentials_file = "/etc/eqam"; };
-                modulator_plan = devicePlan;
               };
+              lineup.settings.modulator_plan = devicePlan;
             };
             amd = eval { settings.tuning.gpu.kind = "hip"; };
             tel = eval {
@@ -197,15 +196,21 @@
             };
             open = eval {
               openFirewall = true;
+              inputPorts = {
+                tcp = [ 1935 ];
+                udp = [
+                  5004
+                  9000
+                ];
+              };
               settings = {
                 tuning.gpu.kind = "ref";
-                input = {
-                  rtmp = [ { id = "a"; bind = "0.0.0.0:1935"; } ];
-                  udp = [ { id = "b"; bind = "[::]:5004"; } ];
-                  srt = [ { id = "d"; bind = "0.0.0.0:9000"; } ];
-                  file = [ { id = "c"; path = "/x.ts"; } ];
-                };
                 input_secrets.a = "k";
+              };
+              lineup.settings.input = {
+                rtmp = [ { id = "a"; bind = "0.0.0.0:1935"; } ];
+                udp = [ { id = "b"; bind = "[::]:5004"; } ];
+                srt = [ { id = "d"; bind = "0.0.0.0:9000"; } ];
               };
             };
             svc = c: c.systemd.services.totalblonder.serviceConfig;
@@ -242,8 +247,18 @@
             grep -q 'credentials_file = "/run/credentials/totalblonder.service/eqam"' ${conf fromFile}
             ${check (lib.elem "/dev/kfd rw" (svc fromFile).DeviceAllow) "configFile: AMD nodes"}
             ${check (lib.elem 1936 fromFile.networking.firewall.allowedTCPPorts) "configFile: RTMP port"}
-            ${check ((svc plain).TasksMax == 1024) "TasksMax: 1024 for a small plant"}
-            ${check ((svc big).TasksMax > 1024) "TasksMax: derived for a large plant"}
+            ${check ((svc plain).TasksMax == 16384) "TasksMax: the bound of the largest plant"}
+            grep -q 'tcp_ports = \[1935\]' ${conf open}
+            grep -q 'file = "/var/lib/totalblonder/lineup.toml"' ${conf seeded}
+            grep -q 'seed = "/nix/store/' ${conf seeded}
+            grep -q 'file_dirs = \["/srv/tb"\]' ${conf seeded}
+            ! grep -q '^\[statmux\]' ${conf seeded}
+            grep -q '^enabled = true' ${seeded.environment.etc."totalblonder/lineup-seed.toml".source}
+            ! grep -q '^seed' ${conf plain}
+            grep -q '^\[statmux\]' ${conf nixOwned}
+            ! grep -q '^\[lineup\]' ${conf nixOwned}
+            ${check (failing misplaced) "a lineup key in settings is refused"}
+            ${check (!failing seeded && !failing open) "no assertion fails"}
             echo ${lib.escapeShellArg plain.systemd.services.totalblonder.environment.TB_AVWORKER} | grep -q tb-avworker
             echo ${lib.escapeShellArg plain.systemd.services.totalblonder.environment.TB_ENCWORKER} | grep -q tb-encworker
             touch $out

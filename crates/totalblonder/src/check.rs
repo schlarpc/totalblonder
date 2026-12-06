@@ -99,6 +99,66 @@ fn free_or_held(what: &str, addr: SocketAddr, tcp: bool, held: &[SocketAddr]) ->
     }
 }
 
+/// The tasks (threads and processes) a plan needs of its control group, counted as the
+/// NixOS module counted them before the lineup became the control API's (SPEC §13.5.4): the
+/// server's four, one per carrier and per interface, two per input a program uses (its socket
+/// and its decoder), each decoder worker's limit (64 decoding on the GPU, 8 in software) for
+/// each group of `inputs_per_worker` inputs and for the workers made ahead and the one being
+/// made, 16 per H.264 program (its encoder worker), and 128 for the GPU driver and telemetry.
+pub fn tasks_needed(plant: &Plant) -> u64 {
+    let programs = || plant.carriers.iter().flat_map(|c| &c.programs);
+    let users: u64 = programs()
+        .map(|p| u64::from(p.live.is_some()) + u64::from(p.standby.is_some()))
+        .sum();
+    let per = u64::from(plant.inputs_per_worker.max(1));
+    let ready = if per > 1 {
+        0
+    } else {
+        u64::from(plant.ready_workers)
+    };
+    let workers = users.div_ceil(per) + ready + 1;
+    let worker_tasks = match plant.decode {
+        crate::config::DecodePlan::Host => 8,
+        crate::config::DecodePlan::Device { .. } => 64,
+    };
+    let h264 = programs().filter(|p| p.codec != CodecPlan::Mpeg2).count() as u64;
+    4 + plant.carriers.len() as u64
+        + plant.output.interfaces.len() as u64
+        + 2 * users
+        + workers * worker_tasks
+        + 16 * h264
+        + 128
+}
+
+/// The task limit of this process's control group (`pids.max`, systemd's `TasksMax=`), if
+/// it has one.
+pub fn tasks_max() -> Option<u64> {
+    let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = cg.lines().find_map(|l| l.strip_prefix("0::"))?;
+    let max = std::fs::read_to_string(format!("/sys/fs/cgroup{rel}/pids.max")).ok()?;
+    max.trim().parse().ok()
+}
+
+/// Whether the plan's tasks fit this control group's limit ([`tasks_max`]).
+pub fn tasks_here(plant: &Plant) -> Finding {
+    tasks(plant, tasks_max())
+}
+
+/// Whether the plan's tasks fit `limit` (`None`: no limit known).
+fn tasks(plant: &Plant, limit: Option<u64>) -> Finding {
+    let need = tasks_needed(plant);
+    match limit {
+        Some(max) if need > max => Finding::fail(format!(
+            "tasks: the plan needs about {need}, the unit allows {max} (TasksMax; on NixOS \
+             services.totalblonder.tasksMax): fewer programs or inputs, or a higher limit"
+        )),
+        Some(max) => Finding::ok(format!("tasks: about {need} of the {max} the unit allows")),
+        None => Finding::ok(format!(
+            "tasks: about {need}; no limit on this control group"
+        )),
+    }
+}
+
 /// Everything [`Plant`] needs of this host.
 pub fn environment(plant: &Plant) -> Vec<Finding> {
     environment_with(plant, &[])
@@ -132,6 +192,8 @@ pub fn environment_while_running(plant: &Plant, running: &Plant) -> Vec<Finding>
 
 fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
     let mut v = Vec::new();
+    // the control group's task limit (SPEC §13.5.4)
+    v.push(tasks_here(plant));
     // the GPU
     let node = match plant.video {
         VideoDevice::Cuda(_) => Some("/dev/nvidiactl"),
@@ -290,6 +352,20 @@ fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SPEC §13.5.4: the count the NixOS module made at evaluation, now the server's; a plan
+    /// over the limit fails, under it or with no limit passes.
+    #[test]
+    fn a_plan_over_the_task_limit_fails() {
+        let p = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
+        let need = tasks_needed(&p);
+        // (the example: two carriers, three programs with an input or two, on the card)
+        assert!(need > 128 && need < 1024, "{need}");
+        assert!(tasks(&p, Some(need)).ok);
+        let f = tasks(&p, Some(need - 1));
+        assert!(!f.ok && f.what.contains("TasksMax"), "{f:?}");
+        assert!(tasks(&p, None).ok);
+    }
 
     /// A missing file, a port in use and an address of no interface of this host are found;
     /// what is there passes.

@@ -5726,8 +5726,9 @@ not known at evaluation, so nothing may be derived from it there:
   derives what a plan needs (`check::tasks_needed`, the same count: four, one per carrier
   and per interface, two per input a program uses, the decoder workers' limits, 16 per H.264
   program, 128 for the driver and telemetry) and compares it with the limit of its own
-  control group (`pids.max`) at start, at `--check --env` and at every reload: a plan that
-  needs more is refused with both numbers. The module's default is a fixed 16384, about
+  control group (`pids.max`) at `--check --env` and at every reload: a plan that needs more
+  is refused with both numbers. A start over the limit runs, with a warning (a server that
+  is up degrades rather than refuses). The module's default is a fixed 16384, about
   what the largest plant the modulator takes needs (16 carriers of 6 programs, each with a
   live and a standby input, decoded on the card, every program H.264: 15,452). It still
   bounds a runaway; the server's check is what stops a lineup that would not fit.
@@ -5819,6 +5820,22 @@ which are checked as sent.
 - `POST /api/program/{id}/source` serves only the programs of the start: a program a reload
   adds has no source control (found while routing it; its handler is made per program at
   start).
+
+- *What the web UI's drafts need beyond this section* (2026-12-06), none built. Covered
+  here: writing the configuration with a dry run first (§13.5.3), and the lineup as
+  structured JSON (§13.5.2: programs with their channel, names, carrier, format, rates, live
+  and standby inputs). Not covered, all live state rather than configuration: the source a
+  program uses now as structured data (today the gauge `program_source` in `/api/state`'s
+  series); the modulator's desired and observed state per slot, the drift items, why a write
+  is held back, the mode and the time left on a pause (the proposed `GET /api/device`); per
+  carrier the statmux's state, per program complexity, granted and produced rate, the pool,
+  what is committed, the null share and the audio and table bits (the proposed `GET
+  /api/statmux/{c}`; today `encoder_rate_bps` is the granted rate, the delivery rate in
+  force, and the produced rate is the rate of `encoder_bits_total`); an input's presence as a
+  gauge; an alarm model (key, severity, origin, raised, new, acknowledged, cleared, and an
+  acknowledge endpoint; the server's own conditions, a program on standby or the slate, the
+  GPU at its limit, a step-down, are not alarms today); and the recent event log over the API
+  (logs go over OTLP only).
 
 #### 13.5.8 Endpoint reference
 
