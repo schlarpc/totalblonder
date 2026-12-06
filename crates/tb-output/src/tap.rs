@@ -883,6 +883,113 @@ mod tests {
         assert_eq!(out.len(), 3);
     }
 
+    /// Finding (2026-12-06, `tb-ts-verify --partial` on a viewer stream of the server: CC-ERROR
+    /// at packet 10, "continuity_counter 9 after 13"). H.222.0 §2.4.3.3: continuity_counter
+    /// does not move in a packet without payload, so a PCR alone carries the counter of the
+    /// last payload packet of its PID. Sent before the PID's first unit, it carries the
+    /// counter of a packet the filter left out, and the viewer's first payload packet on the
+    /// PID follows it with a jump, with no discontinuity_indicator: a continuity error at the
+    /// start of the stream, which a player counts. The packets out of the filter, per PID,
+    /// must be continuous from the first one on.
+    #[test]
+    #[ignore = "finding: a PCR alone before a PID's first unit breaks its continuity (H.222.0 §2.4.3.3)"]
+    fn a_pcr_alone_before_the_first_unit_keeps_the_continuity() {
+        let mut pcr_alone = [0xFF; PACKET_LEN];
+        // adaptation field only, a PCR flag; the counter of the payload packet before it (3)
+        pcr_alone[..6].copy_from_slice(&[0x47, 0x00, 0x31, 0x23, 183, 0x10]);
+        let (out, _) = run(
+            &mut ProgramFilter::new(1),
+            &[
+                psi(0, 0, &pat(1, 0, &[(1, 0x30)])),
+                psi(0x30, 0, &pmt(1, 0, 0x31, &[(0x02, 0x31)])),
+                packet(0x31, false, 3, &[1, 2, 3]), // the middle of a PES: left out
+                pcr_alone,
+                packet(0x31, false, 4, &[4, 5, 6]), // still the middle: left out
+                packet(0x31, true, 5, &[0, 0, 1, 0xE0]),
+                packet(0x31, false, 6, &[7]),
+            ],
+        );
+        // H.222.0 §2.4.3.3: a payload packet's counter is one more than the previous packet's
+        // of the PID; a packet without payload repeats it.
+        let mut last: Option<u8> = None;
+        for p in out.iter().filter(|p| pid(p) == 0x31) {
+            let cc = p[3] & 0x0F;
+            let payload = p[3] & 0x10 != 0;
+            if let Some(l) = last {
+                let want = if payload { (l + 1) & 0x0F } else { l };
+                assert_eq!(cc, want, "counter {cc} after {l}");
+            }
+            last = Some(cc);
+        }
+    }
+
+    /// Finding (2026-12-06, `tb-ts-verify --partial` on a viewer stream of a two-program
+    /// carrier: VCT-PROGRAM). The PSIP base PID goes out byte for byte, so the viewer's VCT
+    /// still names the carrier's other programs as channels of this transport stream (its
+    /// channel_TSID), while the viewer's PAT lists one program. A/65 §6.3.1, program_number:
+    /// "For inactive channels (those not currently present in the Transport Stream),
+    /// program_number shall be set to zero." Every channel of the viewer's VCT with the
+    /// stream's TSID names a program of its PAT, or 0. (The MGT likewise lists the carrier's
+    /// EIT and ETT PIDs, which the viewer's stream does not carry; A/65 §6.2.)
+    #[test]
+    #[ignore = "finding: the viewer's VCT names programs its stream does not carry (A/65 §6.3.1)"]
+    fn the_vct_names_only_the_programs_the_stream_carries() {
+        let tsid: u16 = 0x0101;
+        let channel = |major: u16, minor: u16, program: u16| {
+            let mut c = Vec::new();
+            for ch in "TEST\0\0\0".encode_utf16() {
+                c.extend_from_slice(&ch.to_be_bytes());
+            }
+            let n = (0xF << 20) | (u32::from(major) << 10) | u32::from(minor);
+            c.extend_from_slice(&n.to_be_bytes()[1..]);
+            c.push(0x05); // modulation_mode: 256-QAM
+            c.extend_from_slice(&0u32.to_be_bytes()); // carrier_frequency
+            c.extend_from_slice(&tsid.to_be_bytes()); // channel_TSID
+            c.extend_from_slice(&program.to_be_bytes());
+            c.extend_from_slice(&[0x0D, 0xC2]); // ETM_location 0, ..., service_type 0x02
+            c.extend_from_slice(&program.to_be_bytes()); // source_id
+            c.extend_from_slice(&[0xFC, 0x00]); // descriptors_length 0
+            c
+        };
+        let mut body = vec![0x00, 2]; // protocol_version, num_channels_in_section
+        body.extend(channel(20, 1, 1));
+        body.extend(channel(20, 2, 2));
+        body.extend_from_slice(&[0xFC, 0x00]); // additional_descriptors_length 0
+        let cvct = section(0xC9, tsid, 0, 0, &body);
+        let (out, _) = run(
+            &mut ProgramFilter::new(1),
+            &[
+                psi(0, 0, &pat(tsid, 0, &[(1, 0x30), (2, 0x40)])),
+                psi(0x30, 0, &pmt(1, 0, 0x31, &[(0x02, 0x31)])),
+                psi(0x40, 0, &pmt(2, 0, 0x41, &[(0x02, 0x41)])),
+                psi(0x1FFB, 0, &cvct),
+            ],
+        );
+        // the viewer's PAT: its programs
+        let p = &out[0];
+        let len = 3 + usize::from(u16::from_be_bytes([p[6], p[7]]) & 0x0FFF);
+        let pat_programs: Vec<u16> = p[5 + 8..5 + len - 4]
+            .chunks(4)
+            .map(|e| u16::from_be_bytes([e[0], e[1]]))
+            .collect();
+        assert_eq!(pat_programs, [1]);
+        // the viewer's VCT: each channel of this TSID names one of them, or 0
+        let v = out.iter().find(|p| pid(p) == 0x1FFB).expect("the VCT");
+        let s = &v[5..];
+        assert_eq!(s[0], 0xC9);
+        for k in 0..usize::from(s[9]) {
+            let c = &s[10 + 32 * k..10 + 32 * (k + 1)];
+            let channel_tsid = u16::from_be_bytes([c[22], c[23]]);
+            let program = u16::from_be_bytes([c[24], c[25]]);
+            if channel_tsid == tsid {
+                assert!(
+                    program == 0 || pat_programs.contains(&program),
+                    "channel {k} names program {program}, which the stream does not carry"
+                );
+            }
+        }
+    }
+
     /// The ring: what is pushed comes out in order and whole; when full, a push is refused
     /// and counted, and what was in it is not touched.
     #[test]

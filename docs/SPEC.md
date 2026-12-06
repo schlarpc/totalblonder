@@ -6205,7 +6205,8 @@ it by a script written from H.222.0 (not from the tap) fails the T-STD with the 
 packets taken out (25 TSTD-TB-OVERFLOW on the audio PID, MB, EB and B findings), and passes
 it with them replaced by null packets, every kept byte at its place; the server's own viewer
 stream of the same program at the same time fails the same rules in the same numbers, and is
-99.96 % the carrier's packets in order.
+99.96 % the carrier's packets in order. Run on viewer streams, `--partial` finds no fault of
+timing and two of content, both the tap's, open below.
 
 **The listener.** HTTP/1.1 on `[tuner] bind`, a thread of its own (not the control API's),
 and a thread per connection. No authentication: the bind address is the access control, as
@@ -6300,6 +6301,23 @@ the plan's programs, which may run ahead of the wire for a moment while a reload
 takes off a program; a stream of a program not yet on the wire waits (10 s at most) for its
 PAT entry. The server counts the tuner's threads (`max_viewers` + 33) in the tasks a plan
 needs (`check::tasks_needed`, §13.5.4), which it compares with the unit's `TasksMax`.
+
+Two findings against the tap, open (2026-12-06, from `tb-ts-verify --partial` on viewer
+streams; each pinned by an ignored test in `tap::tests`, which the fix turns on):
+
+- **A continuity error at the start.** A PCR alone (adaptation field only) on a kept PID
+  goes at once, before the PID's first unit. It carries the counter of the last payload
+  packet of its PID (the counter does not move without payload, H.222.0 §2.4.3.3), which
+  the filter left out, so the viewer's first payload packet on the PID follows it with a
+  jump and no discontinuity_indicator: one CC-ERROR on the PCR PID at the start of a viewer
+  stream ("continuity_counter 9 after 13" at packet 10 of a 1080i viewer capture).
+  `a_pcr_alone_before_the_first_unit_keeps_the_continuity`.
+- **The PSIP describes the carrier.** 0x1FFB goes out byte for byte, so the viewer's VCT
+  names the carrier's other programs as channels of this transport stream, while its PAT
+  lists one program; A/65 §6.3.1 asks program_number 0 for a channel not present in the
+  transport stream (VCT-PROGRAM on both programs of a two-program plant). Its MGT likewise
+  lists the carrier's EIT and ETT PIDs, which the viewer's stream does not carry (A/65
+  §6.2); no rule of `--partial` sees that yet. `the_vct_names_only_the_programs_the_stream_carries`.
 
 ### 13.7 The operator's view: the plant live, alarms, events **[built 2026-12-06]**
 
