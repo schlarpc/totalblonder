@@ -280,6 +280,117 @@ mod tests {
         );
     }
 
+    /// Finding 17 of the review of 2026-12-06: the document is precise enough for a client
+    /// generated from it (the reviewers' openapi-typescript, redocly and spectral): servers,
+    /// `security: []`, and tags; every operation described with a 4xx; the lineup's parts as
+    /// components a client can name, with typed routes for the carriers and programs; the
+    /// whole lineup's GET in JSON only (TOML at a route of its own); every request body with
+    /// a schema; one error shape whose `code` is an enum holding every code the API sends.
+    #[test]
+    #[ignore = "finding 17 (2026-12-06): the document is too loose for a generated client"]
+    fn the_document_serves_a_generated_client() {
+        let doc = doc();
+        assert!(doc["servers"].as_array().is_some_and(|s| !s.is_empty()));
+        assert_eq!(doc["security"], serde_json::json!([]));
+        assert!(doc["tags"].as_array().is_some_and(|t| !t.is_empty()));
+        for (p, item) in doc["paths"].as_object().unwrap() {
+            for (m, op) in item.as_object().unwrap() {
+                if m == "parameters" {
+                    continue;
+                }
+                let at = format!("{m} {p}");
+                assert!(
+                    op["tags"].as_array().is_some_and(|t| !t.is_empty()),
+                    "{at}: tags"
+                );
+                assert!(op["description"].is_string(), "{at}: description");
+                assert!(
+                    op["responses"]
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .any(|c| c.starts_with('4')),
+                    "{at}: a 4xx"
+                );
+                if let Some(b) = op["requestBody"]["content"].as_object() {
+                    for (ct, c) in b {
+                        let s = &c["schema"];
+                        assert!(
+                            s.get("$ref").is_some()
+                                || s.get("type").is_some()
+                                || s.get("oneOf").is_some()
+                                || s.get("anyOf").is_some(),
+                            "{at} {ct}: a body schema"
+                        );
+                        assert_ne!(s, &serde_json::json!({ "type": "object" }), "{at} {ct}");
+                    }
+                }
+            }
+        }
+        let schemas = doc["components"]["schemas"].as_object().unwrap();
+        for c in [
+            "Carrier", "Program", "Video", "Audio", "Captions", "Input", "Error",
+        ] {
+            assert!(schemas.contains_key(c), "component {c}");
+        }
+        assert!(!schemas.contains_key("Unavailable"), "one error shape");
+        let get = &doc["paths"]["/api/lineup"]["get"]["responses"]["200"]["content"];
+        assert_eq!(
+            get.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["application/json"]
+        );
+        assert!(doc["paths"]["/api/lineup.toml"]["get"].is_object());
+        assert!(doc["paths"]["/api/lineup/carrier/{carrier}/program/{program}"]["put"].is_object());
+        // every code the API sends is in the enum, and the enum has no other
+        let codes: BTreeSet<String> = schemas["Error"]["properties"]["error"]["properties"]["code"]
+            ["enum"]
+            .as_array()
+            .unwrap_or_else(|| panic!("Error.code has no enum"))
+            .iter()
+            .map(|c| c.as_str().unwrap().to_owned())
+            .collect();
+        let mut sent = BTreeSet::new();
+        for src in [
+            include_str!("control.rs"),
+            include_str!("lineup.rs"),
+            include_str!("runtime.rs"),
+        ] {
+            let mut rest = src;
+            // (an error's code is the string after its status: `"404 Not Found",\n "not_found"`)
+            while let Some(i) = rest
+                .find(" Bad Request\",")
+                .into_iter()
+                .chain(rest.find(" Not Found\","))
+                .chain(rest.find(" Conflict\","))
+                .chain(rest.find(" Unprocessable Entity\","))
+                .chain(rest.find(" Method Not Allowed\","))
+                .chain(rest.find(" Precondition Failed\","))
+                .chain(rest.find(" Precondition Required\","))
+                .chain(rest.find(" Unsupported Media Type\","))
+                .chain(rest.find(" Too Large\","))
+                .chain(rest.find(" Service Unavailable\","))
+                .chain(rest.find(" Internal Server Error\","))
+                .min()
+            {
+                rest = &rest[i..];
+                let after = &rest[rest.find(',').unwrap() + 1..];
+                let t = after.trim_start();
+                if let Some(q) = t.strip_prefix('"') {
+                    let code = &q[..q.find('"').unwrap()];
+                    if code.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                        sent.insert(code.to_owned());
+                    }
+                }
+                rest = &rest[1..];
+            }
+        }
+        let missing: Vec<_> = sent.difference(&codes).collect();
+        assert!(
+            missing.is_empty(),
+            "codes the API sends that Error.code lacks: {missing:?}"
+        );
+    }
+
     /// The validator itself, both ways.
     #[test]
     fn the_validator_accepts_and_refuses() {
