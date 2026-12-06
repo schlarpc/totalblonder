@@ -142,18 +142,17 @@ pub fn snapshot(
     let slots: Vec<Json> = Slot::all()
         .map(|s| {
             let row = status.and_then(|(p, _)| p.rows.iter().find(|r| r.slot == s));
-            let items: Vec<&tb_eqam::write::Mismatch> = drift
+            // (its stream table's items, and the RF plan's about its carrier)
+            let mine: Vec<&(WriteKind, tb_eqam::write::Mismatch)> = drift
                 .iter()
-                .filter(|(k, d)| {
-                    *k == WriteKind::StreamTable && d.what.starts_with(&slot_prefix(s))
-                })
-                .map(|(_, d)| d)
+                .filter(|(_, d)| d.what.starts_with(&slot_prefix(s)))
                 .collect();
+            let items: Vec<&tb_eqam::write::Mismatch> = mine.iter().map(|(_, d)| d).collect();
             let state = if row.is_none() {
                 "not_read"
             } else if items.is_empty() {
                 "in_sync"
-            } else if held(WriteKind::StreamTable).is_some() {
+            } else if mine.iter().any(|(k, _)| held(*k).is_some()) {
                 "held"
             } else {
                 "drift"
@@ -356,9 +355,16 @@ mod tests {
         );
         let slots = doc["slots"].as_array().unwrap();
         assert!(slots.iter().all(|s| !s["observed"].is_null()));
-        let drifted: Vec<&Json> = slots.iter().filter(|s| s["state"] == "drift").collect();
-        let synced = slots.iter().filter(|s| s["state"] == "in_sync").count();
-        assert_eq!(drifted.len() + synced, 16, "{doc:#}");
+        let drifted: Vec<&Json> = slots.iter().filter(|s| s["state"] != "in_sync").collect();
+        // (in apply mode the stream table's drift is written; the RF plan's is held back
+        // unless write_rf_plan: a slot whose carrier differs is held)
+        assert!(
+            drifted
+                .iter()
+                .all(|s| s["state"] == "drift" || s["state"] == "held"),
+            "{doc:#}"
+        );
+        assert!(drifted.iter().any(|s| s["state"] == "drift"), "{doc:#}");
         assert!(
             !drifted.is_empty(),
             "the example plan differs from the captured box"

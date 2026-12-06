@@ -37,6 +37,13 @@ pub const GPU_WINDOW: Duration = Duration::from_secs(10);
 pub const PRESENT_WITHIN: Duration = Duration::from_secs(2);
 /// An input that has delivered nothing this long after the watcher started is away.
 pub const FIRST_DATA_GRACE: Duration = Duration::from_secs(10);
+/// A program raises no source alarm, and the GPU none, this long after the watcher's start
+/// or the program's first look: a program shows its slate until its input has delivered for
+/// `promote_after` (3 s), and the ticks give pictures up while everything opens.
+pub const SETTLE: Duration = Duration::from_secs(10);
+/// The GPU's alarm stands this long after the last window that called for it, so a load that
+/// gives a picture up now and then is one alarm, not one per picture.
+pub const GPU_HOLD: Duration = Duration::from_secs(60);
 /// A carrier's self-check finding keeps its alarm standing this long.
 pub const SELFCHECK_HOLD: Duration = Duration::from_secs(60);
 /// What is kept of the past: the longest window and a tick.
@@ -168,11 +175,23 @@ enum Presence {
 #[derive(Debug)]
 pub struct Watch {
     started: Instant,
+    /// The same, Unix milliseconds: a client sees a restart by it (the event ids start again).
+    started_ms: i64,
     history: VecDeque<Look>,
     /// Per input: the sum of its counters, when it last moved, what was decided.
     inputs: HashMap<String, (u64, Option<Instant>, Presence)>,
     /// Per program (service): its source, force and rung at the last look.
     programs: HashMap<String, (u64, u64, u64)>,
+    /// Per program (service): when the watcher first saw it.
+    first_seen: HashMap<String, Instant>,
+    /// [`SETTLE`] (a test's may be shorter).
+    settle: Duration,
+    /// Looks in a row that found the files on disk not what runs (`lineup::health`): it is
+    /// a condition from the second, since an API write replaces the file a moment before the
+    /// lineup that runs follows it.
+    files_off: u32,
+    /// The GPU's condition as last seen standing: when, how bad, and its detail.
+    gpu_hot: Option<(Instant, Severity, String)>,
     /// Per reload id: its result at the last look.
     reloads: BTreeMap<u64, &'static str>,
     /// Per carrier: its self-check findings by severity, and when they last rose.
@@ -184,9 +203,14 @@ impl Watch {
     pub fn new(now: Instant) -> Self {
         Watch {
             started: now,
+            started_ms: crate::alarms::now_ms(),
             history: VecDeque::new(),
             inputs: HashMap::new(),
             programs: HashMap::new(),
+            first_seen: HashMap::new(),
+            settle: SETTLE,
+            gpu_hot: None,
+            files_off: 0,
             reloads: BTreeMap::new(),
             findings: HashMap::new(),
         }
@@ -253,8 +277,9 @@ impl Watch {
             .clone();
         let mut standing = Vec::new();
         let inputs = self.inputs_now(&plant, op, now);
-        let carriers = self.carriers(&plant, &inputs, op, &mut standing);
-        let gpu = self.gpu(&plant, &mut standing);
+        let carriers = self.carriers(&plant, &inputs, op, now, &mut standing);
+        let settled = now.saturating_duration_since(self.started) >= self.settle;
+        let gpu = self.gpu(&plant, (settled, now), &mut standing);
         self.reload_events(src, op, &mut standing);
         self.selfcheck(&plant, now, &mut standing);
         if let Some(r) = &src.ready
@@ -268,8 +293,14 @@ impl Watch {
                 detail: why,
             });
         }
-        if let Some(f) = &src.files
-            && let Some(why) = f()
+        let files = src.files.as_ref().and_then(|f| f());
+        self.files_off = if files.is_some() {
+            self.files_off.saturating_add(1)
+        } else {
+            0
+        };
+        if let Some(why) = files
+            && self.files_off >= 2
         {
             standing.push(Condition {
                 key: "config:files".into(),
@@ -292,6 +323,7 @@ impl Watch {
             .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).generation);
         json!({
             "at_unix_ms": crate::alarms::now_ms(),
+            "started_at_unix_ms": self.started_ms,
             "generation": status,
             "health": { "ok": health.is_empty(), "reasons": health },
             "gpu": gpu,
@@ -389,6 +421,7 @@ impl Watch {
         plant: &Plant,
         inputs: &[(String, &'static str, Option<Presence>)],
         op: &Operator,
+        now: Instant,
         standing: &mut Vec<Condition>,
     ) -> Vec<Json> {
         let presence = |id: &Option<String>| -> &'static str {
@@ -446,7 +479,9 @@ impl Watch {
                 } else {
                     3
                 };
-                if code > best && code <= 3 {
+                let seen = *self.first_seen.entry(svc.to_owned()).or_insert(now);
+                let settled = now.saturating_duration_since(seen) >= self.settle;
+                if code > best && code <= 3 && settled {
                     let why = if forced != 0 {
                         format!(
                             "forced to {} by the operator (POST /api/program/{svc}/source?force=auto ends it)",
@@ -535,6 +570,14 @@ impl Watch {
                 "programs": programs,
             }));
         }
+        // (what is no longer in the plan is forgotten)
+        let svcs: Vec<&str> = plant
+            .carriers
+            .iter()
+            .flat_map(|c| c.programs.iter().map(|p| p.service.as_str()))
+            .collect();
+        self.first_seen.retain(|k, _| svcs.contains(&k.as_str()));
+        self.programs.retain(|k, _| svcs.contains(&k.as_str()));
         out
     }
 
@@ -565,7 +608,8 @@ impl Watch {
                 key.clone(),
             );
         }
-        if now.0 != src && now.0 != 0 {
+        // (a program's first decision, from none, is its start: not an event)
+        if now.0 != src && now.0 != 0 && src != 0 {
             op.event(
                 Kind::Source,
                 match now.0 {
@@ -600,7 +644,12 @@ impl Watch {
 
     /// The GPU's ticks: their use of the time, the shares reduced and late, the pictures
     /// given up, and the decoder card's use; its condition.
-    fn gpu(&self, plant: &Plant, standing: &mut Vec<Condition>) -> Json {
+    fn gpu(
+        &mut self,
+        plant: &Plant,
+        (settled, now): (bool, Instant),
+        standing: &mut Vec<Condition>,
+    ) -> Json {
         let share = |name: &str, window| match (
             self.delta(name, &[], window),
             self.delta("video_ticks_total", &[], window),
@@ -622,23 +671,41 @@ impl Watch {
             .delta("encoder_shed_total", &[], GPU_WINDOW)
             .map_or(0, |(n, _)| n);
         let half = reduced_w.is_some_and(|r| r >= 0.5);
-        if half || shed_w > 0 {
-            standing.push(Condition {
-                key: "gpu".into(),
-                severity: if shed_w > 0 {
-                    Severity::Major
-                } else {
-                    Severity::Minor
-                },
-                origin: "gpu",
-                title: "GPU at its limit".into(),
-                detail: format!(
-                    "in the last {} s: {:.0} % of the ticks coded with reduced effort, {shed_w} \
-                     pictures given up",
-                    GPU_WINDOW.as_secs(),
-                    reduced_w.unwrap_or(0.0) * 100.0
-                ),
-            });
+        if settled && (half || shed_w > 0) {
+            let severity = if shed_w > 0 {
+                Severity::Major
+            } else {
+                Severity::Minor
+            };
+            // (a worse look raises it, a milder one within the hold keeps the worse)
+            let severity = match &self.gpu_hot {
+                Some((t, s, _)) if now.saturating_duration_since(*t) < GPU_HOLD => severity.max(*s),
+                _ => severity,
+            };
+            let detail = format!(
+                "in the last {} s: {:.0} % of the ticks coded with reduced effort, {shed_w} \
+                 pictures given up",
+                GPU_WINDOW.as_secs(),
+                reduced_w.unwrap_or(0.0) * 100.0
+            );
+            self.gpu_hot = Some((now, severity, detail));
+        }
+        if let Some((t, severity, detail)) = &self.gpu_hot {
+            if now.saturating_duration_since(*t) < GPU_HOLD {
+                standing.push(Condition {
+                    key: "gpu".into(),
+                    severity: *severity,
+                    origin: "gpu",
+                    title: "GPU at its limit".into(),
+                    detail: format!(
+                        "{detail} (as last seen, {} s ago; it clears after {} s without)",
+                        now.saturating_duration_since(*t).as_secs(),
+                        GPU_HOLD.as_secs()
+                    ),
+                });
+            } else {
+                self.gpu_hot = None;
+            }
         }
         let r4 = |x: Option<f64>| x.map(|s| (s * 10_000.0).round() / 10_000.0);
         json!({
@@ -876,6 +943,7 @@ video = { format = "720p", max_kbps = 12000 }
         let op = Operator::default();
         let t0 = Instant::now();
         let mut w = Watch::new(t0);
+        w.settle = Duration::ZERO;
         b.source.set(1);
         b.rate.set(8_000_000);
         let doc = w.step(&b.src, &op, t0, vec![]);
@@ -945,6 +1013,7 @@ video = { format = "720p", max_kbps = 12000 }
         let op = Operator::default();
         let t0 = Instant::now();
         let mut w = Watch::new(t0);
+        w.settle = Duration::ZERO;
         b.source.set(1);
         let doc = w.step(&b.src, &op, t0, vec![]);
         assert!(alarm(&doc, "source:news").is_none());
@@ -1002,14 +1071,70 @@ video = { format = "720p", max_kbps = 12000 }
         }
     }
 
+    /// The files on disk not what runs is a condition from the second look in a row that
+    /// finds it (an API write replaces the file a moment before the lineup that runs follows);
+    /// one look raises nothing, and it clears with the first look that finds them the same.
+    #[test]
+    fn the_files_alarm_needs_two_looks() {
+        let mut b = bench();
+        let off = Arc::new(AtomicBool::new(false));
+        let o = off.clone();
+        b.src.files = Some(Arc::new(move || {
+            o.load(Ordering::Relaxed).then(|| "the lineup file was edited".to_owned())
+        }));
+        let op = Operator::default();
+        let t0 = Instant::now();
+        let mut w = Watch::new(t0);
+        off.store(true, Ordering::Relaxed);
+        let doc = w.step(&b.src, &op, t0, vec![]);
+        assert!(alarm(&doc, "config:files").is_none(), "one look");
+        off.store(false, Ordering::Relaxed);
+        let doc = w.step(&b.src, &op, t0 + PERIOD, vec![]);
+        assert!(alarm(&doc, "config:files").is_none());
+        off.store(true, Ordering::Relaxed);
+        w.step(&b.src, &op, t0 + PERIOD * 2, vec![]);
+        let doc = w.step(&b.src, &op, t0 + PERIOD * 3, vec![]);
+        assert_eq!(alarm(&doc, "config:files").unwrap()["state"], "new");
+        off.store(false, Ordering::Relaxed);
+        let doc = w.step(&b.src, &op, t0 + PERIOD * 4, vec![]);
+        assert_eq!(alarm(&doc, "config:files").unwrap()["state"], "cleared");
+    }
+
+    /// The first [`SETTLE`] after a program is first seen raise no source alarm (it shows its
+    /// slate until its input has delivered for 3 s), and the first after the start no GPU
+    /// alarm; after it, both do.
+    #[test]
+    fn nothing_is_raised_while_the_plant_settles() {
+        let b = bench();
+        let op = Operator::default();
+        let t0 = Instant::now();
+        let mut w = Watch::new(t0);
+        b.source.set(3);
+        b.ticks.add(30);
+        b.shed.add(5);
+        let doc = w.step(&b.src, &op, t0, vec![]);
+        assert!(alarm(&doc, "source:news").is_none() && alarm(&doc, "gpu").is_none());
+        b.ticks.add(30);
+        b.shed.add(5);
+        let doc = w.step(&b.src, &op, t0 + SETTLE - PERIOD, vec![]);
+        assert!(alarm(&doc, "source:news").is_none() && alarm(&doc, "gpu").is_none());
+        b.ticks.add(30);
+        b.shed.add(5);
+        let doc = w.step(&b.src, &op, t0 + SETTLE, vec![]);
+        assert_eq!(alarm(&doc, "source:news").unwrap()["severity"], "major");
+        assert_eq!(alarm(&doc, "gpu").unwrap()["severity"], "major");
+    }
+
     /// The GPU's alarm: half the ticks of the window at reduced effort is minor, a picture
-    /// given up is major; neither, none.
+    /// given up is major; it stands for [`GPU_HOLD`] after the last window that called for it
+    /// (one alarm for a load that gives a picture up now and then), then clears.
     #[test]
     fn the_gpu_alarm() {
         let b = bench();
         let op = Operator::default();
         let t0 = Instant::now();
         let mut w = Watch::new(t0);
+        w.settle = Duration::ZERO;
         let mut t = t0;
         let mut look = |w: &mut Watch, reduced: u64, shed: u64| {
             b.ticks.add(30);
@@ -1029,7 +1154,13 @@ video = { format = "720p", max_kbps = 12000 }
         assert_eq!(alarm(&doc, "gpu").unwrap()["severity"], "minor");
         doc = look(&mut w, 15, 1);
         assert_eq!(alarm(&doc, "gpu").unwrap()["severity"], "major");
-        for _ in 0..22 {
+        // held for GPU_HOLD after the last window that called for it, then cleared
+        for _ in 0..(GPU_HOLD.as_millis() / PERIOD.as_millis()) - 1 {
+            doc = look(&mut w, 0, 0);
+        }
+        assert_eq!(alarm(&doc, "gpu").unwrap()["state"], "new", "held");
+        // (the window still holds the picture given up for GPU_WINDOW: the hold runs from then)
+        for _ in 0..(GPU_WINDOW.as_millis() / PERIOD.as_millis()) + 2 {
             doc = look(&mut w, 0, 0);
         }
         assert_eq!(alarm(&doc, "gpu").unwrap()["state"], "cleared");

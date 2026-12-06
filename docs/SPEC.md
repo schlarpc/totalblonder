@@ -6283,7 +6283,9 @@ uses it, so it is not opened, or in the first 10 s before anything came). The GP
 of the time the hub's ticks took over 2 s (`tick_use`), the share of ticks late (after 85 %
 of the period, `late_at`) and coded with reduced effort, the pictures given up, the decoder
 card's use. `/healthz`'s reasons, each apart (`Registry::health_reasons`). The alarms, and the
-last event's id (`events_last`), so a client reads `/api/events` only when it moved.
+last event's id (`events_last`), so a client reads `/api/events` only when it moved, and when
+the watcher started (`started_at_unix_ms`): the ids start again with the server, so a client
+sees a restart by it. A program's first decision (from `none`) is not an event.
 
 *Polling, not a stream.* The control API is one thread that answers one request per
 connection (§13.1). A server-sent event stream would hold that thread for as long as a page is
@@ -6321,12 +6323,18 @@ The server raises them from conditions it already knows (`watch.rs`), evaluated 
 |---|---|---|
 | `source:{program}` | minor on standby, major on the slate | the program airs a source below the best its plan gives it (live when it has a live input, else standby when it has one; a program with no input airs the slate by plan, and is no alarm); the detail says whether the operator forced it, else which of its inputs are away |
 | `format:{program}` | minor | the program is below its configured format (a step-down, §12.1) |
-| `gpu` | minor, major with a picture given up | over the last 10 s (the governor's default window) half the ticks or more were coded with reduced effort (`overload::Governor::eased`'s rule), or a picture was given up |
+| `gpu` | minor, major with a picture given up | over the last 10 s (the governor's default window) half the ticks or more were coded with reduced effort (`overload::Governor::eased`'s rule), or a picture was given up; and for 60 s after the last such window (`GPU_HOLD`), at the worst severity seen in it, so a load that gives a picture up now and then is one alarm and not one per picture (seen on bagel: without the hold it was raised and cleared six times in two minutes) |
 | `decoder:workers` | major | no decoder worker can be started (`ready::ReadyWorkers::health`, §13.4) |
-| `config:files` | minor | the files on disk are not what runs (`lineup::health`, §13.5.3) |
+| `config:files` | minor | the files on disk are not what runs (`lineup::health`, §13.5.3), on two looks in a row: an API write replaces the file a moment before the lineup that runs follows it, and one look caught that moment on bagel |
 | `reload` | minor | the newest reload of the files (`SIGHUP`, `POST /api/reload`) was refused, invalid or failed, and no reload after it applied. A write of the API that is refused is not an alarm: its writer has the answer, and it changed nothing (§13.5.3); it is an event |
 | `selfcheck:{carrier}` | major for S1 or S2, minor for S3 or S4 | the carrier's self-check (§11.2) found faults within the last 60 s |
 | `modulator:…` | §13.7.1 | the modulator's supervisor's conditions |
+
+*Settling.* For the first 10 s after the start, and after a program is first seen (a
+reload that adds it), its source raises no alarm, and for the first 10 s after the start the
+GPU none (`watch::SETTLE`): a program shows its slate until its input has delivered for
+`promote_after` (3 s), and the ticks give pictures up while everything opens. Without it every
+start raised one major alarm per program, each to be acknowledged after it had cleared.
 
 *Kept in memory only.* A restart evaluates every condition again, so one that still stands is
 raised `new` and must be acknowledged again; what a restart loses is acknowledgements and
@@ -6357,8 +6365,9 @@ control API and the watcher read (`device::view::ModulatorView`); neither reache
 supervisor, and it never waits for them. For each of the 16 slots: its RF channel by the plan,
 what the plan wants (name, URL, carrier on), what the status page showed (name, URL, carrier
 on, RF channel, input, average bit rate), its drift items, and a state: `in_sync`, `drift`
-(it differs and apply mode corrects it after `confirm_polls` polls), `held` (it differs and
-the write is held back: paused, report mode, writes stopped, or the supervisor's reason) or
+(it differs, by its stream table's items or the RF plan's about its carrier, and apply mode
+corrects it after `confirm_polls` polls), `held` (it differs and the write of a form it
+differs in is held back: paused, report mode, writes stopped, or the supervisor's reason) or
 `not_read`. For the box: the mode, whether it answers and how old the last read is, a pause
 and its time left, why each form's write is held back, the writes since the supervisor
 started, the drift, the supervisor's own alarms, level, temperature, uptime, the RF modules

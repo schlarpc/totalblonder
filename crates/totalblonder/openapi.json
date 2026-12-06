@@ -8004,6 +8004,7 @@
     "additionalProperties": false,
     "required": [
      "at_unix_ms",
+     "started_at_unix_ms",
      "generation",
      "health",
      "gpu",
@@ -8015,6 +8016,10 @@
     "properties": {
      "at_unix_ms": {
       "type": "integer"
+     },
+     "started_at_unix_ms": {
+      "type": "integer",
+      "description": "When the server's watcher started: a client sees a restart by it (the event ids and the alarms start again)."
      },
      "generation": {
       "type": [
