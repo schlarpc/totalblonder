@@ -3040,15 +3040,15 @@ fn a_lineup_file_reloads_with_its_host_file() {
     let host = |n: &str| {
         format!(
             "{host_part}[lineup]\nfile = \"{}\"\n",
-            d.join(format!("lineup-{n}.toml")).display()
+            d.join(format!("lineup-file-{n}.toml")).display()
         )
     };
-    std::fs::write(d.join("lineup-0.toml"), lineup).unwrap();
+    std::fs::write(d.join("lineup-file-0.toml"), lineup).unwrap();
     let renamed = lineup.replace("short_name = \"A\"", "short_name = \"RENAMED\"");
     assert_ne!(renamed, lineup);
-    std::fs::write(d.join("lineup-1.toml"), &renamed).unwrap();
+    std::fs::write(d.join("lineup-file-1.toml"), &renamed).unwrap();
     std::fs::write(
-        d.join("lineup-2.toml"),
+        d.join("lineup-file-2.toml"),
         format!("{renamed}[tuning.output]\nnull_floor_share = 0.03\n"),
     )
     .unwrap();
