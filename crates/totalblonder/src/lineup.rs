@@ -1303,6 +1303,10 @@ mod tests {
         }
         let mut reg = Registry::default();
         reg.set_lineup(r.lineup());
+        {
+            let p = plant.clone();
+            reg.set_config(Arc::new(move || crate::config::explain::json(&p)));
+        }
         // (`/healthz` as the server has it)
         reg.add_health(health(r.lineup(), status.clone(), Some(host.clone())));
         let r = Arc::new(Mutex::new(r));
@@ -1351,10 +1355,18 @@ mod tests {
         status: String,
         ctype: String,
         etag: Option<String>,
+        headers: Vec<(String, String)>,
         body: String,
     }
 
     impl Got {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+
         fn json(&self) -> Json {
             serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
         }
@@ -1393,6 +1405,12 @@ mod tests {
                 code: status[..3].parse().unwrap(),
                 ctype: header("Content-Type").unwrap_or_default(),
                 etag: header("ETag"),
+                headers: head
+                    .lines()
+                    .skip(1)
+                    .filter_map(|l| l.split_once(": "))
+                    .map(|(n, v)| (n.to_owned(), v.to_owned()))
+                    .collect(),
                 status,
                 body: body.to_owned(),
             };
@@ -1794,6 +1812,165 @@ mod tests {
             j["report"]["result"].as_str().unwrap_or("").to_owned(),
             j["written"].as_bool().unwrap_or(false),
         )
+    }
+
+    /// Finding 13 of the review of 2026-12-06: a write that takes a carrier or a program off
+    /// the air, by any verb (a DELETE of it, of a whole list, a PUT or a root PATCH that
+    /// leaves it out), must name what it replaces by `If-Match`, else 428 saying what would go
+    /// off the air; a dry run, and a write that takes nothing off, need none.
+    #[test]
+    #[ignore = "finding 13 (2026-12-06): a carrier or a program is taken off with no If-Match"]
+    fn taking_something_off_the_air_needs_if_match() {
+        let s = server(true);
+        let etag = s.ask("GET", "/api/lineup", &[], "").etag.unwrap();
+        for (m, target) in [
+            ("DELETE", "/api/lineup/carrier/1/program/a"),
+            ("DELETE", "/api/lineup/carrier/1"),
+            ("DELETE", "/api/lineup/carrier"),
+            ("DELETE", "/api/lineup/input/rtmp"),
+        ] {
+            let g = s.ask(m, target, &[], "");
+            assert_eq!(
+                code_of(&g),
+                (428, Some("precondition_required".into())),
+                "{m} {target}: {}",
+                g.body
+            );
+            assert!(g.body.contains("If-Match"), "{}", g.body);
+        }
+        let g = s.ask("DELETE", "/api/lineup/carrier/1/program/a", &[], "");
+        assert!(g.body.contains("program a"), "{}", g.body);
+        let mut doc = s.ask("GET", "/api/lineup", &[], "").json();
+        doc["carrier"][0]["program"] = serde_json::json!([]);
+        let g = s.json("PUT", "/api/lineup", &doc, &[]);
+        assert_eq!(code_of(&g).0, 428, "{}", g.body);
+        let g = s.json(
+            "PATCH",
+            "/api/lineup",
+            &serde_json::json!({ "carrier": [] }),
+            &[],
+        );
+        assert_eq!(code_of(&g).0, 428, "{}", g.body);
+        assert_eq!(s.file(), LINEUP);
+        // a dry run; a key removed; with If-Match
+        let g = s.ask(
+            "DELETE",
+            "/api/lineup/carrier/1/program/a?dry_run=1",
+            &[],
+            "",
+        );
+        assert_ne!(g.code, 428, "{}", g.body);
+        let g = s.ask("DELETE", "/api/lineup/carrier/1/program/a/video", &[], "");
+        assert_ne!(g.code, 428, "{}", g.body);
+        let etag = s.ask("GET", "/api/lineup", &[], "").etag.unwrap_or(etag);
+        let g = s.ask(
+            "DELETE",
+            "/api/lineup/carrier/1/program/a",
+            &[("If-Match", &etag)],
+            "",
+        );
+        assert_ne!(g.code, 428, "{}", g.body);
+    }
+
+    /// Finding 15: conditional requests as HTTP has them (RFC 9110 §13). `If-Match` takes a
+    /// weak tag (`W/"…"`) and a bare one; a 412 says the lineup changed and carries the
+    /// current `ETag`; `HEAD` answers a GET route's head; `If-None-Match` is 304 on the
+    /// lineup, `/api/state` and `/api/config`; a write's body names the ETag without HTTP's
+    /// quotes.
+    #[test]
+    #[ignore = "finding 15 (2026-12-06): If-Match is exact only, no HEAD, no If-None-Match"]
+    fn conditional_requests_are_http_s() {
+        let s = server(true);
+        let g = s.ask("GET", "/api/lineup", &[], "");
+        let etag = g.etag.clone().unwrap();
+        let bare = etag.trim_matches('"').to_owned();
+        let p = serde_json::json!({ "long_name": "x" });
+        let w = s.json(
+            "PATCH",
+            "/api/lineup/carrier/1/program/a",
+            &p,
+            &[("If-Match", &format!("W/{etag}"))],
+        );
+        assert_eq!(result_of(&w), (200, "applied".into(), true), "{}", w.body);
+        let now = w.etag.clone().unwrap();
+        assert_eq!(
+            w.json()["etag"].as_str(),
+            Some(now.trim_matches('"')),
+            "the body's etag has no quotes"
+        );
+        let w = s.json(
+            "PATCH",
+            "/api/lineup/carrier/1/program/a",
+            &serde_json::json!({ "long_name": "y" }),
+            &[("If-Match", now.trim_matches('"'))],
+        );
+        assert_eq!(result_of(&w), (200, "applied".into(), true), "{}", w.body);
+        let current = w.etag.clone().unwrap();
+        let w = s.json(
+            "PATCH",
+            "/api/lineup/carrier/1/program/a",
+            &p,
+            &[("If-Match", &bare)],
+        );
+        assert_eq!(code_of(&w), (412, Some("precondition_failed".into())));
+        assert!(w.body.contains("changed"), "{}", w.body);
+        assert_eq!(w.etag.as_deref(), Some(current.as_str()));
+        // HEAD
+        let g = s.ask("GET", "/api/lineup", &[], "");
+        let h = s.ask("HEAD", "/api/lineup", &[], "");
+        assert_eq!((h.code, h.body.as_str()), (200, ""));
+        assert_eq!(h.etag, g.etag);
+        assert_eq!(
+            h.header("Content-Length"),
+            Some(g.body.len().to_string().as_str())
+        );
+        assert_eq!(s.ask("HEAD", "/healthz", &[], "").code, 200);
+        // If-None-Match
+        for target in [
+            "/api/lineup",
+            "/api/lineup/carrier/1",
+            "/api/state",
+            "/api/config",
+        ] {
+            let g = s.ask("GET", target, &[], "");
+            let e = g
+                .etag
+                .clone()
+                .unwrap_or_else(|| panic!("{target}: no ETag"));
+            let n = s.ask("GET", target, &[("If-None-Match", &e)], "");
+            assert_eq!((n.code, n.body.as_str()), (304, ""), "{target}");
+            assert_eq!(n.etag.as_deref(), Some(e.as_str()), "{target}");
+            let n = s.ask("GET", target, &[("If-None-Match", "\"other\"")], "");
+            assert_eq!(n.code, 200, "{target}");
+        }
+    }
+
+    /// Finding 16: an element by its place is counted from 1 everywhere, as in the URL (the
+    /// report counted audio tracks from 0), and a DELETE by place, whose target moves when
+    /// the list changes, must carry `If-Match`.
+    #[test]
+    #[ignore = "finding 16 (2026-12-06): places from 0 in the report; DELETE by place unguarded"]
+    fn places_count_from_1_and_a_delete_by_place_needs_if_match() {
+        let s = server(true);
+        let w = s.json(
+            "PATCH",
+            "/api/lineup/carrier/1/program/a",
+            &serde_json::json!({ "audio": [ { "language": "eng" }, { "language": "spa" } ] }),
+            &[],
+        );
+        let keys = w.json()["report"]["keys"].to_string();
+        assert!(
+            keys.contains("audio[1]") && keys.contains("audio[2]") && !keys.contains("audio[0]"),
+            "{}",
+            w.body
+        );
+        let g = s.ask("DELETE", "/api/lineup/carrier/1/program/a/audio/2", &[], "");
+        assert_eq!(
+            code_of(&g),
+            (428, Some("precondition_required".into())),
+            "{}",
+            g.body
+        );
     }
 
     /// Finding 1 of the review of 2026-12-06 (SPEC §13.5.3 "Dry run"): a dry run is asked
