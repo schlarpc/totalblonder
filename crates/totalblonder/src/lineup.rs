@@ -2066,6 +2066,106 @@ mod tests {
         );
     }
 
+    /// Finding 19 of the review of 2026-12-06: the API answers alike. 415 has its own code;
+    /// a POST that makes an element is 201 with its `Location`; a body that is not JSON is
+    /// placed in the request body, and when it reads as TOML sent with no type, or as a word
+    /// not quoted, the message says how to send it; a TOML whole lineup that does not parse
+    /// is 400, not a reload's 422; the loader's messages name no Rust type.
+    #[test]
+    #[ignore = "finding 19 (2026-12-06): 415 bad_body, POST 200 without Location, bare hints"]
+    fn the_api_answers_alike() {
+        let s = server(true);
+        let g = s.ask(
+            "PATCH",
+            "/api/lineup/carrier/1/program/a",
+            &[("Content-Type", "text/plain")],
+            "{}",
+        );
+        assert_eq!(
+            code_of(&g),
+            (415, Some("unsupported_media_type".into())),
+            "{}",
+            g.body
+        );
+        // a POST that makes an element: 201, Location
+        let i = serde_json::json!({ "id": "cam", "bind": "127.0.0.1:1936" });
+        let g = s.json("POST", "/api/lineup/input/rtmp", &i, &[]);
+        assert!(g.code == 201 || g.code == 422, "{}", g.body);
+        let p = serde_json::json!({ "number": 2, "id": "b", "short_name": "B",
+            "virtual_channel": "20.2", "source_id": 2 });
+        let g = s.json("POST", "/api/lineup/carrier/1/program", &p, &[]);
+        if g.code == 201 {
+            assert_eq!(
+                g.header("Location"),
+                Some("/api/lineup/carrier/1/program/b")
+            );
+        } else {
+            // (this server adds no program: refused, and no Location)
+            assert_eq!(g.code, 409, "{}", g.body);
+        }
+        let g = s.json(
+            "POST",
+            "/api/lineup/carrier/1/program/a/audio",
+            &serde_json::json!({ "language": "eng" }),
+            &[],
+        );
+        assert_eq!(g.code, 201, "{}", g.body);
+        assert_eq!(
+            g.header("Location"),
+            Some("/api/lineup/carrier/1/program/a/audio/1")
+        );
+        // TOML with no type; a word not quoted
+        let g = s.ask(
+            "PUT",
+            "/api/lineup",
+            &[],
+            "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n",
+        );
+        assert_eq!(code_of(&g), (400, Some("bad_body".into())), "{}", g.body);
+        assert!(
+            g.body.contains("request body") && g.body.contains("Content-Type: application/toml"),
+            "{}",
+            g.body
+        );
+        let g = s.ask(
+            "PUT",
+            "/api/lineup/carrier/1/program/a/short_name",
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            "NEWS",
+        );
+        assert_eq!(code_of(&g).0, 400, "{}", g.body);
+        assert!(g.body.contains("\\\"NEWS\\\""), "{}", g.body);
+        // TOML that does not parse: the request's fault
+        let g = s.ask(
+            "PUT",
+            "/api/lineup",
+            &[("Content-Type", "application/toml")],
+            "[[carrier]\nid = 1\n",
+        );
+        assert_eq!(code_of(&g), (400, Some("bad_body".into())), "{}", g.body);
+        assert!(g.body.contains("line 1"), "{}", g.body);
+        // no Rust type in the loader's words
+        let g = s.json(
+            "PUT",
+            "/api/lineup/carrier/1/program/a/number",
+            &serde_json::json!("one"),
+            &[],
+        );
+        assert_eq!(g.code, 422, "{}", g.body);
+        assert!(
+            !g.body.contains("u16") && g.body.contains("whole number"),
+            "{}",
+            g.body
+        );
+        let g = s.json(
+            "PUT",
+            "/api/lineup/carrier/1/program/a/short_name",
+            &serde_json::json!("FAR TOO LONG"),
+            &[],
+        );
+        assert!(!g.body.contains("UTF-16"), "{}", g.body);
+    }
+
     /// Finding 1 of the review of 2026-12-06 (SPEC §13.5.3 "Dry run"): a dry run is asked
     /// for exactly one way, and a query the route does not know is refused, never ignored:
     /// `?dry_run=true`, a bare `?dry_run`, `?dry_run=yes`, `?dryrun=1` and `?DRY_RUN=1` all
