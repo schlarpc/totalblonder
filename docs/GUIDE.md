@@ -1207,6 +1207,27 @@ read-only, with no authentication):
 | `/api/metrics` | Prometheus text: per carrier, program, input, audio track and the modulator |
 | `/api/state` | JSON: `series`, the same values as the metrics; `passthrough`, each opted-in stream's mode and reasons (§12) |
 | `/api/config` | JSON: the plan the server runs, as `--check --explain` prints it (§3) |
+| `/api/live` | JSON: the plant now, made twice a second: per carrier its rates, statmux pool and null share; per program its rates, source (`live`, `standby`, `slate`), force and format; per input whether it delivers; the GPU's ticks; `/healthz`'s reasons; the alarms (SPEC §13.7) |
+| `/api/alarms`, `/api/events?since=N` | JSON: the alarms, and the last 512 events (below) |
+
+**Alarms.** The server raises an alarm when a program airs its standby input (minor) or its
+slate (major) though it has a better input configured, when a program is stepped down, when
+the GPU is at its limit (half the ticks of 10 s at reduced effort, or a picture given up),
+when no decoder worker can be started, when the files on disk are not what runs, when the last
+reload of the files was refused or invalid, when the self-check finds faults, and for the
+modulator (§9.3). A new alarm stays `new` until acknowledged; acknowledged it stays while its
+condition stands and then goes; one whose condition went before anyone acknowledged it stays
+`cleared` until acknowledged. Acknowledge one or all:
+
+```sh
+curl -X POST http://127.0.0.1:8090/api/alarms/source%3Anews/ack   # one, by its key
+curl -X POST http://127.0.0.1:8090/api/alarms/ack                 # all
+```
+
+Alarms are in memory: after a restart, what still stands is raised again as new. The event
+log (`/api/events`) says what happened: sources, forces, formats, inputs that went or came
+back, reloads, the modulator's writes, alarms. It is the operator's short memory; the log over
+OpenTelemetry (§10) is the record.
 
 **When decoder workers cannot be started**, `/healthz` says `degraded: decoder workers:
 none could be started since <time> (<n> starts failed; the last: <error>); see the log`,

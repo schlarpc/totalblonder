@@ -161,6 +161,10 @@ pub struct Registry {
     lineup: Option<crate::reload::SharedLineup>,
     /// The reloads' status: the last ones kept by id (`GET /api/reloads`).
     status: Option<crate::reload::SharedStatus>,
+    /// The alarms and the event log (`/api/alarms`, `/api/events`, SPEC §13.7).
+    operator: Option<crate::alarms::Operator>,
+    /// The live document as the watcher last made it (`GET /api/live`).
+    live: Option<crate::watch::Live>,
 }
 
 /// Series added and retired while the server runs (an audio track a reload adds or takes
@@ -322,6 +326,33 @@ pub const ROUTES: &[Route] = &[
     ),
     route("POST", "/api/modulator/resume"),
     route("POST", "/api/gpu/calibrate"),
+    // the operator's view (SPEC §13.7)
+    route("GET", "/api/live"),
+    route("GET", "/api/alarms"),
+    route_q(
+        "POST",
+        "/api/alarms/ack",
+        &[Param {
+            name: "through",
+            values: &[],
+        }],
+    ),
+    route_q(
+        "POST",
+        "/api/alarms/{key}/ack",
+        &[Param {
+            name: "seq",
+            values: &[],
+        }],
+    ),
+    route_q(
+        "GET",
+        "/api/events",
+        &[Param {
+            name: "since",
+            values: &[],
+        }],
+    ),
     route("GET", "/guide.xml"),
     route_q("GET", "/api/lineup", FORMAT_JSON),
     route("GET", "/api/lineup.toml"),
@@ -700,15 +731,31 @@ impl Registry {
         self.reload = Some(r);
     }
 
+    /// Sets the alarms and the event log (`/api/alarms`, `/api/events`).
+    pub fn set_operator(&mut self, op: crate::alarms::Operator) {
+        self.operator = Some(op);
+    }
+
+    /// Sets the live document's slot (`GET /api/live`).
+    pub fn set_live(&mut self, live: crate::watch::Live) {
+        self.live = Some(live);
+    }
+
     /// Sets the reloads' status, which `GET /api/reloads` reads.
     pub fn set_status(&mut self, s: crate::reload::SharedStatus) {
         self.status = Some(s);
     }
 
-    /// The answer of `/healthz`.
-    pub fn health(&self) -> String {
+    /// Why the server is degraded now, each reason apart (none: `/healthz` answers `ok`).
+    pub fn health_reasons(&self) -> Vec<String> {
         let mut why = self.degraded.clone();
         why.extend(self.health.iter().filter_map(|h| h()));
+        why
+    }
+
+    /// The answer of `/healthz`.
+    pub fn health(&self) -> String {
+        let why = self.health_reasons();
         if why.is_empty() {
             "ok\n".to_owned()
         } else {
@@ -1000,7 +1047,9 @@ pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
             || req.path == "/api/lineup.toml"
             || req.path.starts_with("/api/lineup/")
             || req.path == "/api/state"
-            || req.path == "/api/config")
+            || req.path == "/api/config"
+            || req.path == "/api/live"
+            || req.path == "/api/alarms")
     {
         let tag = match a.headers.iter().find(|(n, _)| *n == "ETag") {
             Some((_, t)) => t.clone(),
@@ -1115,6 +1164,26 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
                 },
             }
         }
+        ("GET", "/api/live") => match reg.live.as_ref().and_then(crate::watch::Live::get) {
+            Some((body, tag)) => {
+                let mut a = answer("200 OK", "application/json", body);
+                a.headers.push(("ETag", tag));
+                a
+            }
+            None if reg.live.is_some() => json_error(
+                "503 Service Unavailable",
+                "busy",
+                "the watcher has not looked at the plant yet (it does twice a second)",
+            ),
+            None => not_found(),
+        },
+        (
+            "GET" | "POST",
+            "/api/alarms" | "/api/alarms/ack" | "/api/alarms/{key}/ack" | "/api/events",
+        ) => match &reg.operator {
+            Some(op) => operator(op, r.path, segs.first().map(String::as_str), &q),
+            None => not_found(),
+        },
         ("GET", "/api/lineup.toml") => reg.lineup_toml(),
         (m, p) if p == "/api/lineup" || p.starts_with("/api/lineup/") => {
             reg.lineup(req, m, segs, &q)
@@ -1149,6 +1218,71 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
             None => not_found(),
         },
         _ => not_found(),
+    }
+}
+
+/// The alarms and the events (SPEC §13.7): `GET /api/alarms`, `POST /api/alarms/ack
+/// [?through=SEQ]`, `POST /api/alarms/{key}/ack[?seq=SEQ]`, `GET /api/events[?since=ID]`.
+fn operator(op: &crate::alarms::Operator, path: &str, key: Option<&str>, q: &Query) -> HttpAnswer {
+    let number = |name: &str| -> Result<Option<u64>, HttpAnswer> {
+        match q.get(name) {
+            None => Ok(None),
+            Some(v) => v.parse::<u64>().map(Some).map_err(|_| {
+                json_error(
+                    "400 Bad Request",
+                    "bad_query",
+                    &format!("?{name}={v}: {name} is a whole number"),
+                )
+            }),
+        }
+    };
+    let alarms = || {
+        answer(
+            "200 OK",
+            "application/json",
+            format!("{}\n", op.alarms_json()),
+        )
+    };
+    match path {
+        "/api/alarms" => alarms(),
+        "/api/alarms/ack" => match number("through") {
+            Ok(through) => {
+                op.ack_all(through);
+                alarms()
+            }
+            Err(a) => a,
+        },
+        "/api/alarms/{key}/ack" => {
+            let key = key.unwrap_or("");
+            let seq = match number("seq") {
+                Ok(s) => s,
+                Err(a) => return a,
+            };
+            match op.ack(key, seq) {
+                Ok(()) => alarms(),
+                Err(crate::alarms::AckError::NotFound) => json_error(
+                    "404 Not Found",
+                    "not_found",
+                    &format!("no alarm {key:?} is on the list (GET /api/alarms)"),
+                ),
+                Err(crate::alarms::AckError::Changed(now)) => json_error(
+                    "409 Conflict",
+                    "changed",
+                    &format!(
+                        "the alarm {key:?} was raised again since the raise acknowledged: its seq \
+                         is {now} (read it again, then acknowledge what you saw)"
+                    ),
+                ),
+            }
+        }
+        _ => match number("since") {
+            Ok(since) => answer(
+                "200 OK",
+                "application/json",
+                format!("{}\n", op.events_json(since.unwrap_or(0))),
+            ),
+            Err(a) => a,
+        },
     }
 }
 
@@ -2062,6 +2196,111 @@ mod tests {
                 .any(|(n, v)| *n == "Location" && v == "/api/reloads/7"),
             "{:?}",
             a.headers
+        );
+    }
+
+    /// The operator's routes (SPEC §13.7), every answer checked against the document: the
+    /// alarms read, one acknowledged by the raise it names (409 `changed` for an older one,
+    /// 404 for no such key), all acknowledged through a seq; the events after an id; a query
+    /// that is no number refused; the live document 503 until the watcher has looked, then
+    /// with its ETag and 304.
+    #[test]
+    fn the_operator_s_routes() {
+        use crate::alarms::{Condition, Operator, Severity};
+        let mut r = Registry::default();
+        let op = Operator::default();
+        let live = crate::watch::Live::default();
+        r.set_operator(op.clone());
+        r.set_live(live.clone());
+        let cond = |key: &str| Condition {
+            key: key.into(),
+            severity: Severity::Major,
+            origin: "program",
+            title: "t".into(),
+            detail: "d".into(),
+        };
+        op.sync_at(&[cond("source:a/b"), cond("gpu")], 1);
+        op.sync_at(&[cond("gpu")], 2);
+        op.sync_at(&[cond("gpu"), cond("source:a/b")], 3);
+        let ask = |method: &str, path: &str, query: &str, inm: Option<&str>| {
+            let req = HttpRequest {
+                method: method.into(),
+                path: path.into(),
+                query: query.into(),
+                headers: inm
+                    .map(|t| vec![("if-none-match".to_owned(), t.to_owned())])
+                    .unwrap_or_default(),
+                body: Vec::new(),
+            };
+            let a = handle(&r, &req);
+            let route = route_of(method, path).unwrap();
+            crate::openapi_check::check_answer(method, route, a.status, a.content_type, &a.body);
+            a
+        };
+        let a = ask("GET", "/api/alarms", "", None);
+        let doc: serde_json::Value = serde_json::from_str(&a.body).unwrap();
+        assert_eq!(
+            (doc["new"].as_u64(), doc["cleared"].as_u64()),
+            (Some(2), Some(0))
+        );
+        let seq = doc["alarms"][0]["seq"].as_u64().unwrap();
+        assert_eq!(doc["alarms"][0]["key"], "source:a/b");
+        // (the key's slash encoded, as a client sends it)
+        let path = "/api/alarms/source%3Aa%2Fb/ack";
+        assert_eq!(
+            ask("POST", path, &format!("seq={}", seq - 2), None).status,
+            "409 Conflict"
+        );
+        assert_eq!(ask("POST", path, "seq=x", None).status, "400 Bad Request");
+        let a = ask("POST", path, &format!("seq={seq}"), None);
+        assert_eq!(a.status, "200 OK");
+        assert!(a.body.contains("\"acknowledged\":1"), "{}", a.body);
+        assert_eq!(
+            ask("POST", "/api/alarms/nothing/ack", "", None).status,
+            "404 Not Found"
+        );
+        // (through 0: nothing acknowledged, gpu still new)
+        assert!(
+            ask("POST", "/api/alarms/ack", "through=0", None)
+                .body
+                .contains("\"new\":1")
+        );
+        let a = ask("POST", "/api/alarms/ack", "", None);
+        assert!(a.body.contains("\"new\":0"), "{}", a.body);
+        let a = ask("GET", "/api/events", "since=2", None);
+        let ev: serde_json::Value = serde_json::from_str(&a.body).unwrap();
+        assert_eq!(ev["events"][0]["id"], 3);
+        assert_eq!(
+            ask("GET", "/api/events", "since=-1", None).status,
+            "400 Bad Request"
+        );
+        assert_eq!(
+            ask("GET", "/api/events", "after=1", None).status,
+            "400 Bad Request"
+        );
+        assert_eq!(
+            ask("GET", "/api/live", "", None).status,
+            "503 Service Unavailable"
+        );
+        live.set_body("{}".into());
+        let a = handle(
+            &r,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/live".into(),
+                ..HttpRequest::default()
+            },
+        );
+        let tag = a
+            .headers
+            .iter()
+            .find(|(n, _)| *n == "ETag")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(
+            ask("GET", "/api/live", "", Some(&tag)).status,
+            "304 Not Modified"
         );
     }
 

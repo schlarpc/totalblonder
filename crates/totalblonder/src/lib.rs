@@ -20,6 +20,8 @@
 //! | [`live`] | A live input's decoder thread: sandboxed decoder, mapper, to the program |
 //! | [`on_air`] | Streams on air as they differ from the lineup; the tables' versions, shared |
 //! | [`control`] | Health, Prometheus metrics and state over HTTP |
+//! | [`alarms`] | The operator's alarms (ISA-18.2 states) and the event log |
+//! | [`watch`] | The plant as the operator watches it: the live document, the alarms' conditions, events |
 //! | [`crew`] | Supervised threads: one that ends unexpectedly stops the server or is started again |
 //! | [`decode`] | Where each live input's video is decoded: admission to the card's decoder |
 //! | [`surface`] | Decoded pictures that stay on the card: shared device memory, the hand-over to the hub |
@@ -33,6 +35,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admit;
+pub mod alarms;
 pub mod audio;
 pub mod audio_routes;
 pub mod bench;
@@ -78,4 +81,5 @@ pub mod telemetry;
 pub mod time;
 pub mod tuner;
 pub mod video;
+pub mod watch;
 pub mod xmltv;

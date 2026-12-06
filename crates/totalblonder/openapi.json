@@ -4774,6 +4774,358 @@
     ],
     "description": "Remove a key (back to its default) or an element."
    }
+  },
+  "/api/live": {
+   "get": {
+    "operationId": "live",
+    "summary": "The plant now",
+    "description": "SPEC \u00a713.7. Per carrier its rates, the statmux's pool and commitment, audio, tables, null share; per program its rates, source (a word), force, format and complexity; per input whether it delivers; the GPU's ticks; /healthz's reasons; the alarms; the last event's id. Made twice a second by the watcher, so a request copies it: poll it about twice a second with If-None-Match.",
+    "parameters": [
+     {
+      "name": "If-None-Match",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "An ETag this client has: 304 with no body when it is still the current one (weak comparison: `W/\"x\"`, `\"x\"` and `x` alike; `*` matches)."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The plant now.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Live"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "304": {
+      "description": "Not modified: the If-None-Match tag is current. No body.",
+      "headers": {
+       "ETag": {
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`: this route takes no query.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found`: this server has no watcher (not a running plant).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "`busy`: the watcher has not looked yet (in the first half second).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "operator"
+    ]
+   }
+  },
+  "/api/alarms": {
+   "get": {
+    "operationId": "alarms",
+    "summary": "The alarms",
+    "description": "SPEC \u00a713.7: every alarm on the list, the latest raise first, with the counts by state.",
+    "parameters": [
+     {
+      "name": "If-None-Match",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "An ETag this client has: 304 with no body when it is still the current one (weak comparison: `W/\"x\"`, `\"x\"` and `x` alike; `*` matches)."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The alarms.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Alarms"
+        }
+       }
+      },
+      "headers": {
+       "ETag": {
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "304": {
+      "description": "Not modified. No body.",
+      "headers": {
+       "ETag": {
+        "description": "The entity tag of this answer (the lineup's under /api/lineup: a hash of the lineup that runs; else a hash of the body), for If-None-Match, and under /api/lineup for If-Match.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found`: no alarms on this server (not a running plant).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "operator"
+    ]
+   }
+  },
+  "/api/alarms/ack": {
+   "post": {
+    "operationId": "ackAll",
+    "summary": "Acknowledge every alarm",
+    "description": "Every new alarm becomes acknowledged and every cleared one leaves the list. With `through`, only those whose `seq` is at most it: what the client showed.",
+    "parameters": [
+     {
+      "name": "through",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "description": "The highest `seq` the client showed."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The alarms after it.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Alarms"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`: `through` is not a whole number, or another key.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found`: no alarms on this server.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "operator"
+    ]
+   }
+  },
+  "/api/alarms/{key}/ack": {
+   "parameters": [
+    {
+     "name": "key",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     },
+     "description": "The alarm's key (percent-encoded: `source%3Anews`)."
+    }
+   ],
+   "post": {
+    "operationId": "ack",
+    "summary": "Acknowledge one alarm",
+    "description": "A new alarm becomes acknowledged; a cleared one leaves the list; an acknowledged one stays. With `seq`, refused (409 `changed`) when the alarm was raised again since that raise: a person acknowledges what they saw.",
+    "parameters": [
+     {
+      "name": "seq",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "description": "The raise the client showed."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The alarms after it.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Alarms"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`: `seq` is not a whole number, or another key.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found`: no alarm of this key is on the list.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "`changed`: the alarm was raised again since the `seq` given; the message has its seq now.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "operator"
+    ]
+   }
+  },
+  "/api/events": {
+   "get": {
+    "operationId": "events",
+    "summary": "The event log",
+    "description": "SPEC \u00a713.7: the last 512 events of the server (sources, forces, formats, inputs, reloads, the modulator's writes, alarms raised, cleared and acknowledged), after `since`, the oldest first. The server's log still goes to OpenTelemetry.",
+    "parameters": [
+     {
+      "name": "since",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "description": "The last id the client has (0, or none: all kept)."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The events.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Events"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`: `since` is not a whole number, or another key.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found`: no event log on this server.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "operator"
+    ]
+   }
   }
  },
  "components": {
@@ -5659,7 +6011,8 @@
          "precondition_failed",
          "precondition_required",
          "test_failed",
-         "busy"
+         "busy",
+         "changed"
         ]
        },
        "message": {
@@ -7168,6 +7521,565 @@
       "description": "Set when the reload applied and the file was not written (`lineup_edited`, `lineup_not_written`)."
      }
     }
+   },
+   "Alarm": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "key",
+     "severity",
+     "origin",
+     "title",
+     "detail",
+     "state",
+     "seq",
+     "raised_at_unix_ms",
+     "acknowledged_at_unix_ms",
+     "cleared_at_unix_ms",
+     "count"
+    ],
+    "properties": {
+     "key": {
+      "type": "string",
+      "description": "What the condition is about: `source:{program}`, `format:{program}`, `gpu`, `decoder:workers`, `config:files`, `reload`, `selfcheck:{carrier}`, `modulator:\u2026`."
+     },
+     "severity": {
+      "type": "string",
+      "enum": [
+       "info",
+       "minor",
+       "major"
+      ],
+      "description": "major: something is off the air or about to be; minor: on the air, not as configured; info: to know."
+     },
+     "origin": {
+      "type": "string",
+      "enum": [
+       "program",
+       "gpu",
+       "decoder",
+       "config",
+       "selfcheck",
+       "modulator"
+      ]
+     },
+     "title": {
+      "type": "string"
+     },
+     "detail": {
+      "type": "string",
+      "description": "What stands now (as last seen, for a cleared alarm)."
+     },
+     "state": {
+      "type": "string",
+      "enum": [
+       "new",
+       "acknowledged",
+       "cleared"
+      ],
+      "description": "ISA-18.2: new (the condition stands, unacknowledged), acknowledged (stands, acknowledged), cleared (the condition went before an acknowledgement). An acknowledged alarm whose condition goes leaves the list; so does a cleared one once acknowledged."
+     },
+     "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "This raise's number: an acknowledgement may name it (`?seq=`)."
+     },
+     "raised_at_unix_ms": {
+      "type": "integer"
+     },
+     "acknowledged_at_unix_ms": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "cleared_at_unix_ms": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "count": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "How many times it was raised while on the list."
+     }
+    },
+    "description": "One alarm (SPEC \u00a713.7)."
+   },
+   "Alarms": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "alarms",
+     "new",
+     "acknowledged",
+     "cleared"
+    ],
+    "properties": {
+     "alarms": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Alarm"
+      },
+      "description": "The latest raise first."
+     },
+     "new": {
+      "type": "integer"
+     },
+     "acknowledged": {
+      "type": "integer"
+     },
+     "cleared": {
+      "type": "integer"
+     }
+    },
+    "description": "The alarms, with their counts by state."
+   },
+   "Event": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "id",
+     "at_unix_ms",
+     "kind",
+     "level",
+     "text",
+     "key"
+    ],
+    "properties": {
+     "id": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "at_unix_ms": {
+      "type": "integer"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "server",
+       "alarm",
+       "source",
+       "force",
+       "format",
+       "input",
+       "reload",
+       "modulator"
+      ]
+     },
+     "level": {
+      "type": "string",
+      "enum": [
+       "info",
+       "ok",
+       "minor",
+       "major"
+      ],
+      "description": "ok: back to how it should be."
+     },
+     "text": {
+      "type": "string"
+     },
+     "key": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "The alarm's key, the program, the input or the reload's id it is about."
+     }
+    },
+    "description": "One event of the log."
+   },
+   "Events": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "events",
+     "last",
+     "lost",
+     "kept"
+    ],
+    "properties": {
+     "events": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Event"
+      },
+      "description": "After `since`, the oldest first."
+     },
+     "last": {
+      "type": "integer",
+      "description": "The last event's id (0: none yet): the next `since`."
+     },
+     "lost": {
+      "type": "boolean",
+      "description": "Some events after `since` are no longer kept."
+     },
+     "kept": {
+      "type": "integer",
+      "description": "How many the server keeps."
+     }
+    }
+   },
+   "LiveProgram": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "id",
+     "number",
+     "virtual_channel",
+     "short_name",
+     "codec",
+     "format",
+     "formats",
+     "rung",
+     "max_bps",
+     "min_bps",
+     "granted_bps",
+     "produced_bps",
+     "complexity",
+     "source",
+     "forced",
+     "live_input",
+     "standby_input"
+    ],
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "number": {
+      "type": "integer"
+     },
+     "virtual_channel": {
+      "type": "string",
+      "description": "major.minor"
+     },
+     "short_name": {
+      "type": "string"
+     },
+     "codec": {
+      "type": "string",
+      "enum": [
+       "mpeg2",
+       "h264"
+      ]
+     },
+     "format": {
+      "type": "string",
+      "description": "The format on the air: its ladder's rung now."
+     },
+     "formats": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Its ladder, best first."
+     },
+     "rung": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "0: its configured format; more: stepped down."
+     },
+     "max_bps": {
+      "type": "integer"
+     },
+     "min_bps": {
+      "type": "integer",
+      "description": "The statmux's floor."
+     },
+     "granted_bps": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "The delivery rate in force (the statmux's grant): encoder_rate_bps."
+     },
+     "produced_bps": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "What the encoder made over the last 2 s (encoder_bits_total's rate)."
+     },
+     "complexity": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "The statmux's complexity estimate (bits \u00d7 mean quantiser_scale per second of display), when it has one."
+     },
+     "source": {
+      "type": "string",
+      "enum": [
+       "live",
+       "standby",
+       "slate",
+       "none"
+      ],
+      "description": "The source on the air; none: not decided yet."
+     },
+     "forced": {
+      "type": "string",
+      "enum": [
+       "auto",
+       "standby",
+       "slate"
+      ]
+     },
+     "live_input": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "standby_input": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    }
+   },
+   "LiveCarrier": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "id",
+     "tsid",
+     "destination",
+     "rf_channel",
+     "rate_bps",
+     "statmux",
+     "pool_bps",
+     "committed_bps",
+     "audio_bps",
+     "tables_bps",
+     "null_share",
+     "programs"
+    ],
+    "properties": {
+     "id": {
+      "type": "integer"
+     },
+     "tsid": {
+      "type": "integer"
+     },
+     "destination": {
+      "type": "string"
+     },
+     "rf_channel": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "Its RF channel by the modulator plan, when the modulator is configured."
+     },
+     "rate_bps": {
+      "type": "integer"
+     },
+     "statmux": {
+      "type": "boolean"
+     },
+     "pool_bps": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "The statmux's pool (elementary bit/s)."
+     },
+     "committed_bps": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "The sum of its programs' mux rates."
+     },
+     "audio_bps": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "Its audio tracks' rates, summed."
+     },
+     "tables_bps": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "PSI/PSIP over the last 2 s."
+     },
+     "null_share": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "description": "Null packets' share of the carrier over the last 2 s."
+     },
+     "programs": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/LiveProgram"
+      }
+     }
+    }
+   },
+   "Live": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "at_unix_ms",
+     "generation",
+     "health",
+     "gpu",
+     "carriers",
+     "inputs",
+     "alarms",
+     "events_last"
+    ],
+    "properties": {
+     "at_unix_ms": {
+      "type": "integer"
+     },
+     "generation": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "The configuration's generation."
+     },
+     "health": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "ok",
+       "reasons"
+      ],
+      "properties": {
+       "ok": {
+        "type": "boolean"
+       },
+       "reasons": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      },
+      "description": "/healthz's reasons, each apart."
+     },
+     "gpu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "device",
+       "tick_use",
+       "tick_period_us",
+       "late_at",
+       "reduced_share",
+       "late_share",
+       "given_up",
+       "decoder_card_use_percent"
+      ],
+      "properties": {
+       "device": {
+        "type": "string"
+       },
+       "tick_use": {
+        "type": [
+         "number",
+         "null"
+        ],
+        "description": "The hub's ticks' time over the wall time, last 2 s."
+       },
+       "tick_period_us": {
+        "type": [
+         "integer",
+         "null"
+        ]
+       },
+       "late_at": {
+        "type": "number",
+        "description": "The share of a tick period after which a tick is late (0.85)."
+       },
+       "reduced_share": {
+        "type": [
+         "number",
+         "null"
+        ],
+        "description": "Ticks coded with reduced effort, last 2 s."
+       },
+       "late_share": {
+        "type": [
+         "number",
+         "null"
+        ],
+        "description": "Ticks that ended late, last 2 s."
+       },
+       "given_up": {
+        "type": [
+         "integer",
+         "null"
+        ],
+        "description": "Pictures given up, last 2 s."
+       },
+       "decoder_card_use_percent": {
+        "type": [
+         "integer",
+         "null"
+        ]
+       }
+      }
+     },
+     "carriers": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/LiveCarrier"
+      }
+     },
+     "inputs": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "id",
+        "kind",
+        "present"
+       ],
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string",
+         "enum": [
+          "rtmp",
+          "ts_udp",
+          "srt",
+          "hls",
+          "file"
+         ]
+        },
+        "present": {
+         "type": [
+          "boolean",
+          "null"
+         ],
+         "description": "true: it delivered in the last 2 s; false: away; null: no program uses it, or nothing yet in the first 10 s."
+        }
+       }
+      }
+     },
+     "alarms": {
+      "$ref": "#/components/schemas/Alarms"
+     },
+     "events_last": {
+      "type": "integer",
+      "description": "The last event's id: read /api/events?since= when it moves."
+     }
+    },
+    "description": "The plant now (SPEC \u00a713.7), made by the watcher twice a second."
    }
   },
   "responses": {
@@ -7226,6 +8138,10 @@
   {
    "name": "api",
    "description": "This document"
+  },
+  {
+   "name": "operator",
+   "description": "The operator's view (SPEC \u00a713.7): the plant now, the alarms and the event log."
   }
  ]
 }

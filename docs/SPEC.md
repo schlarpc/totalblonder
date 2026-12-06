@@ -3243,7 +3243,7 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | Video hub **[built]** | `video_ticks_total`; `video_tick_microseconds_total` (the encoder's work per tick, summed: over an interval, its gain divided by the gain of `video_ticks_total` and by the period is the share of the frame period the encoder needs); `video_tick_max_microseconds` (the longest tick of the last second); `video_tick_period_microseconds`; `video_ticks_late_total` (ticks that ended after their deadline, 85 % of the period); `video_ticks_reduced_total` (ticks the deadline policy had coded at reduced effort, §12.1; per program `encoder_reduced_total` counts the pictures coded so, beside `encoder_shed_total`, the pictures given up) |
 | Timeline | `timeline_resets_total{input}`; `skew_ppm{input}`; `jitter_buffer_seconds{input}`; `decode_errors_total{input}`; `input_connected{input}` |
 | Video PID margin (§6.6) **[built]** | `video_buffer_dry_margin_microseconds`, `video_buffer_dry_over_total`, `video_repeats_total{cause}` and the others of §6.6; over the last minute `video_dry_margin_least_microseconds{stream}`, `video_dry_margin_p1_microseconds{stream}`, `video_dry_pes{stream}` with stream = passed, encoded **[built 2026-12-01]** |
-| Statmux | `rate_cap_bps{carrier,program}`; `delivery_rate_bps{carrier,program}`; `complexity{carrier,program}`; `avg_qp{carrier,program}`; `rate_changes_total`; `pool_unallocated_bps{carrier}` |
+| Statmux | **[built]** `statmux_pool_bps{carrier}`, `statmux_committed_bps{carrier}`, `statmux_complexity{service}` (the controller's estimate, bits × mean quantiser_scale per second of display, smoothed; a reading, none while it has none, §13.7); proposed: `rate_cap_bps{carrier,program}`; `delivery_rate_bps{carrier,program}`; `complexity{carrier,program}`; `avg_qp{carrier,program}`; `rate_changes_total`; `pool_unallocated_bps{carrier}` |
 | Audio | `loudness_lkfs{carrier,program,track}`; `gain_db{…}`; `silence_frames_total{…}` |
 | Clock | `clock_frequency_error_ppm`; `clock_synchronized`; `stt_utc_error_seconds` |
 | Device | `device_reachable`; `device_uptime_seconds`; `device_drift_items`; `device_writes_total{form}`; `device_refused_total{rule}`; `device_input_present{carrier}`; `device_bitrate_bps{carrier}`; `device_overflow_total{carrier}`; `device_timestamp_errors_total{carrier}`; `device_ts_sync_errors_total{carrier}`; `device_rf_locked{module}`; `device_seconds_since_table_reset` (how long the program table can have gone uncleared, §10.4); `device_table_patch_enabled`; `device_table_patch_in_place`; `device_table_patch_seconds_since_check`; `device_table_patch_seconds_since_write`; `device_table_patch_writes_total`; `device_table_patch_runs_total{result}` (`in_place`, `written`, `refused`, `failed`); `device_table_patch_trouble{reason}` (1 for the reason standing now); `device_temperature_decifahrenheit`; `device_alarms_active`; `device_alarms_total` |
@@ -6041,7 +6041,8 @@ which are checked as sent.
   gauge; an alarm model (key, severity, origin, raised, new, acknowledged, cleared, and an
   acknowledge endpoint; the server's own conditions, a program on standby or the slate, the
   GPU at its limit, a step-down, are not alarms today); and the recent event log over the API
-  (logs go over OTLP only).
+  (logs go over OTLP only). **Built since, in §13.7** (`/api/live`, `/api/alarms`, `/api/events`), but the
+  modulator's desired and observed state, which is §13.7.1.
 
 #### 13.5.8 Endpoint reference
 
@@ -6061,6 +6062,10 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | POST | `/api/modulator/pause[?minutes=N]`, `/api/modulator/resume` | the supervisor stops and goes on | 200, 400, 404 text |
 | POST | `/api/gpu/calibrate` | time the kernels now (disturbs the output) | 200, 409, 500 text |
 | GET | `/guide.xml` | the guide as XMLTV | 200, 503 |
+| GET | `/api/live` | the plant now (§13.7): carriers, programs, inputs, the GPU, health, alarms | 200 + `ETag`, 304, 503 |
+| GET | `/api/alarms` | the alarms (§13.7) | 200 + `ETag` |
+| POST | `/api/alarms/ack[?through=N]`, `/api/alarms/{key}/ack[?seq=N]` | acknowledge all, or one | 200, 404, 409 `changed` |
+| GET | `/api/events[?since=N]` | the event log after an id | 200 |
 | GET | `/api/lineup` | the whole lineup, JSON | 200 + `ETag` |
 | GET | `/api/lineup.toml` | the lineup file as it is (TOML) | 200 + `ETag` |
 | GET, POST | `/api/lineup/carrier` | the carriers (`Carrier[]`); add one | 200; write answers |
@@ -6250,6 +6255,100 @@ the plan's programs, which may run ahead of the wire for a moment while a reload
 takes off a program; a stream of a program not yet on the wire waits (10 s at most) for its
 PAT entry. The server counts the tuner's threads (`max_viewers` + 33) in the tasks a plan
 needs (`check::tasks_needed`, §13.5.4), which it compares with the unit's `TasksMax`.
+
+### 13.7 The operator's view: the plant live, alarms, events **[built 2026-12-06]**
+
+**Goal.** What the web UI's overview needs (§13.5.7's list) as structured API, not Prometheus
+text: the plant now, alarms a person acknowledges, and a log of what happened. All of it is
+read by `watch.rs`, a thread of its own (`watch`), from what the server already counts: the
+registry's series and the plan that runs. Nothing on the signal path is touched for it but
+one reading added, the statmux's complexity per program (`statmux_complexity{service}`, set
+by the hub at each statmux tick from `tb_statmux::Controller::complexity`; the float is shown
+whole and used for nothing).
+
+**`GET /api/live`** (`watch::Watch::step`, the `Live` schema). Made by the watcher every
+500 ms and kept; a request copies it, with an `ETag` (a hash of the body) and 304 for
+`If-None-Match`. Per carrier: its rate, TSID, destination, RF channel (by the modulator plan,
+when there is one), whether the statmux runs, its pool and the sum of its programs' mux rates,
+its audio tracks' rates, the tables' rate and the null packets' share (both over the last
+2 s). Per program: its channel, name, codec, the format on the air and its ladder (`rung`
+0 is its configured format), `max_bps` and the statmux floor `min_bps`, the rate granted
+(`encoder_rate_bps`, the delivery rate in force) and produced (the rate of
+`encoder_bits_total` over 2 s), the statmux's complexity, the source on the air as a word
+(`live`, `standby`, `slate`; `none` before the first decision), the operator's force, its
+live and standby inputs. Per input: whether it delivers (`present`: one of its counters,
+`input_bytes_total` or `decoded_pictures_total`, moved within 2 s; `null` when no program
+uses it, so it is not opened, or in the first 10 s before anything came). The GPU: the share
+of the time the hub's ticks took over 2 s (`tick_use`), the share of ticks late (after 85 %
+of the period, `late_at`) and coded with reduced effort, the pictures given up, the decoder
+card's use. `/healthz`'s reasons, each apart (`Registry::health_reasons`). The alarms, and the
+last event's id (`events_last`), so a client reads `/api/events` only when it moved.
+
+*Polling, not a stream.* The control API is one thread that answers one request per
+connection (§13.1). A server-sent event stream would hold that thread for as long as a page is
+open, or need a thread per client as the tuner has (§13.6), and a reload's request already
+holds the thread for up to 60 s. Since the document is made by the watcher anyway, polling it
+twice a second costs the control thread one short connection and a copy of a few kilobytes;
+the UI keeps one request in flight and shows the data as stale when an answer is late. The
+watcher's period is the statmux's tick (0.5 s), so a faster poll would see nothing new.
+
+**Alarms** (`alarms.rs`, `GET /api/alarms`). An alarm has a key, a severity (`major`: off
+the air or about to be; `minor`: on the air, not as configured; `info`), an origin, a
+title and detail, the time it was raised, a `seq` per raise, a count, and a state of
+ANSI/ISA-18.2 (§11.5): `new` (the condition stands, unacknowledged), `acknowledged`, or
+`cleared` (the condition went before anyone acknowledged it). The transitions:
+
+| From | Event | To |
+|---|---|---|
+| none | the condition comes | `new` (raised) |
+| `new` | acknowledged | `acknowledged` |
+| `new` | the condition goes | `cleared` (ringback) |
+| `acknowledged` | the condition goes | none (off the list) |
+| `cleared` | acknowledged | none |
+| `cleared` | the condition comes back | `new` (raised again, count + 1) |
+| `new`, `acknowledged` | the condition worsens (its severity rises) | `new` (raised again) |
+| `new`, `acknowledged` | it stands, or eases | the same (detail and severity follow) |
+
+`POST /api/alarms/{key}/ack[?seq=N]` acknowledges one; with `seq`, an alarm raised again since
+that raise is 409 `changed` and nothing changes, so a person never acknowledges what they did
+not see. `POST /api/alarms/ack[?through=N]` acknowledges all, or those whose `seq` is at most
+`N` (what the page showed). Both answer with the alarms after it.
+
+The server raises them from conditions it already knows (`watch.rs`), evaluated at each look:
+
+| Key | Severity | Stands while |
+|---|---|---|
+| `source:{program}` | minor on standby, major on the slate | the program airs a source below the best its plan gives it (live when it has a live input, else standby when it has one; a program with no input airs the slate by plan, and is no alarm); the detail says whether the operator forced it, else which of its inputs are away |
+| `format:{program}` | minor | the program is below its configured format (a step-down, §12.1) |
+| `gpu` | minor, major with a picture given up | over the last 10 s (the governor's default window) half the ticks or more were coded with reduced effort (`overload::Governor::eased`'s rule), or a picture was given up |
+| `decoder:workers` | major | no decoder worker can be started (`ready::ReadyWorkers::health`, §13.4) |
+| `config:files` | minor | the files on disk are not what runs (`lineup::health`, §13.5.3) |
+| `reload` | minor | the newest reload of the files (`SIGHUP`, `POST /api/reload`) was refused, invalid or failed, and no reload after it applied. A write of the API that is refused is not an alarm: its writer has the answer, and it changed nothing (§13.5.3); it is an event |
+| `selfcheck:{carrier}` | major for S1 or S2, minor for S3 or S4 | the carrier's self-check (§11.2) found faults within the last 60 s |
+| `modulator:…` | §13.7.1 | the modulator's supervisor's conditions |
+
+*Kept in memory only.* A restart evaluates every condition again, so one that still stands is
+raised `new` and must be acknowledged again; what a restart loses is acknowledgements and
+`cleared` alarms not yet acknowledged. A restart is itself something the operator sees (an
+event, and every program back on `auto`, §9.5), and the state file holds only what must
+survive one (§13.3). Keeping alarms there would also keep acknowledgements of conditions a
+person has not seen since the restart.
+
+**Events** (`GET /api/events?since=N`). A ring of the last 512, each with an id that only
+grows from 1, a time, a kind (`server`, `alarm`, `source`, `force`, `format`, `input`,
+`reload`, `modulator`), a level (`info`, `ok` for a return to normal, `minor`, `major`), a
+line of text and the key it is about. The watcher logs what changed between two looks: a
+program's source (`NEWS 20.1: live → standby`), its force, its format (stepped down or back
+up), an input away or delivering again (one never seen delivering is said away 10 s after the
+start), each reload by id as it is kept and when its result changes (applied, started,
+refused, invalid; API writes and files alike); the alarms log their raises, clears and
+acknowledgements; the modulator's supervisor its writes (§13.7.1). The answer says `lost` when
+events after `since` are no longer kept. The server's log still goes to OpenTelemetry as
+before; an alarm's change is also a log line.
+
+**Not proven, open.** A condition shorter than the watcher's period (500 ms) may be missed;
+the event log is not a record of every switch (the metrics' counters are). Rates over 2 s lag
+the statmux by up to 2 s. An input that delivers bytes that do not decode counts as present.
 
 ## 14. Capacity estimates
 

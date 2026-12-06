@@ -291,6 +291,10 @@ pub struct HubSession {
     pub ladder: Vec<ProgramPlan>,
     /// Its rung now (metric).
     pub rung_gauge: Gauge,
+    /// The statmux's complexity estimate of it (`statmux_complexity`: bits × mean
+    /// quantiser_scale per second of display time, smoothed; SPEC §8.4), set at each statmux
+    /// tick; nothing while it has none (no statmux, a passed stream, no picture yet).
+    pub complexity: crate::metrics::Reading,
     /// The width and height of the raster on air, and whether the frame on air is 16:9 (1)
     /// or 4:3 (0) (metrics; SPEC §9.4.3).
     pub raster: [Gauge; 3],
@@ -4775,6 +4779,16 @@ pub fn run<D: SurfaceDevice>(
                 ) {
                     pool.set(ctl.pool());
                     committed.set(ctl.committed());
+                }
+                if let Some(ctl) = m.ctl(c) {
+                    for s in sessions.iter().filter(|s| s.carrier == c) {
+                        // (a float the statmux proposes from; shown whole, never used here)
+                        s.complexity.set_opt(
+                            ctl.complexity(s.plan.id.statmux())
+                                .filter(|x| x.is_finite() && *x >= 0.0)
+                                .map(|x| x.round() as u64),
+                        );
+                    }
                 }
             }
         }

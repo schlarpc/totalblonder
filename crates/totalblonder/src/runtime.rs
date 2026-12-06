@@ -1298,6 +1298,7 @@ fn hub_session(
         captioner: video::captioner(p),
         ladder: p.ladder.iter().map(|&f| p.at(f)).collect(),
         rung_gauge: crate::metrics::Gauge::default(),
+        complexity: crate::metrics::Reading::default(),
         raster: video::format_gauges(p.format),
         switches: Counter::default(),
         encoder: video::EncoderStats::default(),
@@ -1333,6 +1334,11 @@ fn session_series(s: &HubSession) -> Vec<crate::control::Series> {
         "video_format_rung",
         l.clone(),
         Value::Gauge(s.rung_gauge.clone()),
+    );
+    reg.add(
+        "statmux_complexity",
+        l.clone(),
+        Value::Reading(s.complexity.clone()),
     );
     reg.add(
         "video_raster_width",
@@ -2968,8 +2974,15 @@ pub fn run_with(
             // The plan that runs and its reloads' status (SPEC §13.4): `GET /api/config`,
             // `/healthz`, the metrics.
             let running = Arc::new(std::sync::Mutex::new(plant.clone()));
-            // (the virtual tuner lists the programs of the plan that runs)
+            // (the virtual tuner lists the programs of the plan that runs, and the watcher
+            // watches it)
             let on_air = running.clone();
+            let watched = running.clone();
+            // The operator's alarms and event log, and the live document (SPEC §13.7)
+            let operator = crate::alarms::Operator::default();
+            let live_doc = crate::watch::Live::default();
+            reg.set_operator(operator.clone());
+            reg.set_live(live_doc.clone());
             // An experiment is never for production: a gauge and /healthz say it is set, as
             // the plan that runs has it (a reload may start, change or end it)
             reg.add("experiment_active", vec![], {
@@ -3069,6 +3082,9 @@ pub fn run_with(
                 .unwrap_or_else(|e| e.into_inner())
                 .ready()
                 .cloned();
+            let decoder_ready = hub_stats.ready.clone();
+            // (more conditions for the watcher: the modulator's supervisor's)
+            let watched_more: Vec<crate::watch::Conditions> = Vec::new();
             if plant.statmux.is_some() {
                 let ids: Vec<crate::ids::CarrierId> = plant.carriers.iter().map(|c| c.id).collect();
                 hub_stats.register_statmux(&mut reg, &ids);
@@ -3388,6 +3404,40 @@ pub fn run_with(
                 register_calibrate(&mut reg, &plant, &state, &Arc::new(AtomicBool::new(false)));
             }
             let reg = Arc::new(reg);
+            // The watcher (SPEC §13.7): the live document, the alarms' conditions, the events.
+            {
+                let src = crate::watch::Sources {
+                    registry: reg.clone(),
+                    running: watched,
+                    status: Some(status.clone()),
+                    ready: decoder_ready,
+                    files: Some(crate::lineup::health(
+                        reloader.lineup(),
+                        status.clone(),
+                        reloads.path.clone(),
+                    )),
+                    more: watched_more,
+                };
+                operator.event(
+                    crate::alarms::Kind::Server,
+                    crate::alarms::Level::Info,
+                    format!(
+                        "server started: {} carriers, {} programs",
+                        plant.carriers.len(),
+                        plant
+                            .carriers
+                            .iter()
+                            .map(|c| c.programs.len())
+                            .sum::<usize>()
+                    ),
+                    None,
+                );
+                let (op, live, stop2) = (operator.clone(), live_doc.clone(), stop.clone());
+                threads.push(crew.spawn("watch".into(), &stop, move || {
+                    let _ctx = tracing::info_span!("watch").entered();
+                    crate::watch::run(src, op, live, stop2)
+                })?);
+            }
             // Beside the signal path (SPEC §13.4): what a reload replaces whole while the
             // carriers run. Telemetry: the exporters, the metrics on their meter, and the
             // summaries, whose thread waits while their interval is "never".

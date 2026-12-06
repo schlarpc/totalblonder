@@ -137,6 +137,7 @@ thread's tracks, the PMT switches, the overload governor.
 | reload-socket | 1 | its Unix socket | `totalblonder --reload`'s way in: one word (`reload`, `dry-run`, or `config` to follow a reload in steps), the same answers as the API's |
 | main | 1 | 100 ms sleeps | signals, the crew's watch, the reload transaction (`reload::Reloader`) |
 | summaries | 1 | 100 ms sleeps | the interval events; waits while their interval is "never" |
+| watch | 1 | 500 ms sleeps | the operator's view (SPEC §13.7): reads the registry's series and the plan that runs, makes the live document `GET /api/live` copies, gives the alarms their conditions and logs events; reads only (atomics, and the plan's lock for a copy) |
 | telemetry-retire | 0, or 1 for a moment | the old collector | the exporters a reload replaced: flushes them and stops them, then ends |
 
 Queues are bounded and never block a producer: a full queue drops and counts. The pacer never
