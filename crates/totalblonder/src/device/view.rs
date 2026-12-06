@@ -332,10 +332,7 @@ mod tests {
         assert_eq!(slots.len(), 16);
         assert!(slots.iter().all(|s| s["state"] == "not_read"));
         assert_eq!(snap.doc["reachable"], false);
-        let page = StatusPage::parse(include_bytes!(
-            "testdata/status.cgi.html"
-        ))
-        .unwrap();
+        let page = StatusPage::parse(include_bytes!("testdata/status.cgi.html")).unwrap();
         sup.on_event(
             Duration::from_secs(1),
             ClientEvent::Observed(Box::new(Observation::Status(page))),
