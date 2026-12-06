@@ -758,7 +758,7 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
     let report = if req.dry {
         reloader.dry_run_read(read, &label, now)
     } else {
-        reloader.reload_read(read, &label, now)
+        reloader.write_read(read, &label, now)
     };
     let accepted = !req.dry
         && matches!(
@@ -812,6 +812,86 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
         body: format!("{doc}\n"),
         etag: Some(source::etag(after)),
     }
+}
+
+/// Why `/healthz` is degraded by the configuration, asked each time: the files on disk are
+/// not what runs (the lineup file edited and not reloaded, or missing; the host file
+/// changed), with why the files' last reload was not applied when it was not; the lineup
+/// applied and not written. `host` is the host file's path (`None`: not read).
+pub fn health(
+    lineup: crate::reload::SharedLineup,
+    status: crate::reload::SharedStatus,
+    host: Option<std::path::PathBuf>,
+) -> crate::control::Health {
+    std::sync::Arc::new(move || {
+        let now = lineup.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let last = status.lock().unwrap_or_else(|e| e.into_inner()).degraded();
+        let mut why = Vec::new();
+        if let Some(u) = &now.unsaved {
+            why.push(u.clone());
+        }
+        // (the joined text ends the host's with a newline: compared so)
+        let line = |t: &str| {
+            if t.is_empty() || t.ends_with('\n') {
+                t.to_owned()
+            } else {
+                format!("{t}\n")
+            }
+        };
+        let mut off = false;
+        if let Some(h) = &host {
+            match std::fs::read_to_string(h) {
+                Ok(t) if line(&t) == line(&now.host) => {}
+                Ok(_) => {
+                    off = true;
+                    why.push(format!(
+                        "the host file {} is not the configuration that runs (reload it)",
+                        h.display()
+                    ));
+                }
+                Err(e) => {
+                    off = true;
+                    why.push(format!("the host file {}: {e}", h.display()));
+                }
+            }
+        }
+        if let Some(f) = &now.file
+            && now.unsaved.is_none()
+        {
+            match std::fs::read_to_string(f) {
+                Ok(t) if t == now.text => {}
+                Ok(_) => {
+                    off = true;
+                    why.push(format!(
+                        "the lineup file {} was edited and is not the lineup that runs (POST \
+                         /api/reload takes it)",
+                        f.display()
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    off = true;
+                    why.push(format!(
+                        "the lineup file {} is missing: the server runs the lineup it had (POST \
+                         /api/reload makes the file from the seed; a PUT of the whole lineup \
+                         writes it)",
+                        f.display()
+                    ));
+                }
+                Err(e) => {
+                    off = true;
+                    why.push(format!("the lineup file {}: {e}", f.display()));
+                }
+            }
+        }
+        // (the last reload's reason, while the files are not what runs, or when they are
+        // not read)
+        if let Some(l) = last
+            && (off || host.is_none())
+        {
+            why.push(l);
+        }
+        (!why.is_empty()).then(|| why.join("; "))
+    })
 }
 
 /// 409 `lineup_edited` when the lineup file on disk is not `running`.
@@ -971,17 +1051,8 @@ mod tests {
         }
         let mut reg = Registry::default();
         reg.set_lineup(r.lineup());
-        {
-            // (`/healthz` as the server has it)
-            let st = status.clone();
-            reg.add_health(Arc::new(move || {
-                st.lock().unwrap_or_else(|e| e.into_inner()).degraded()
-            }));
-            let l = r.lineup();
-            reg.add_health(Arc::new(move || {
-                l.lock().unwrap_or_else(|e| e.into_inner()).unsaved.clone()
-            }));
-        }
+        // (`/healthz` as the server has it)
+        reg.add_health(health(r.lineup(), status.clone(), Some(host.clone())));
         let r = Arc::new(Mutex::new(r));
         let (r1, r2, path) = (r.clone(), r, host.clone());
         reg.set_lineup_write(Arc::new(move |req| {
@@ -1445,8 +1516,6 @@ mod tests {
     /// degraded while the lineup file on disk is not the lineup that runs, edited or gone
     /// (both said `ok`).
     #[test]
-    #[ignore = "finding 2 (2026-12-06): a rejected API write degrades /healthz; a lineup file \
-                edited or gone does not"]
     fn health_says_whether_the_files_are_what_runs() {
         let s = server(true);
         let health = || s.ask("GET", "/healthz", &[], "").body;

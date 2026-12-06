@@ -289,6 +289,9 @@ pub struct Status {
     pub last: Option<Report>,
     /// Whether a reload is in flight (its steps not all applied yet).
     pub in_flight: bool,
+    /// The last reload of the files (`SIGHUP`, `POST /api/reload`, the end of a reload in
+    /// flight): not a write of the control API, which changes nothing it does not apply.
+    pub last_file: Option<Report>,
 }
 
 impl Status {
@@ -302,10 +305,11 @@ impl Status {
         })
     }
 
-    /// Why `/healthz` says degraded, if it does: the file on disk is not what runs, because
-    /// its last reload was not applied.
+    /// Why the files' last reload was not applied, if it was not: `/healthz` says it while
+    /// the files on disk are not what runs (`crate::lineup::health`). A write of the control
+    /// API that is refused or invalid changes nothing, and is not counted.
     pub fn degraded(&self) -> Option<String> {
-        let last = self.last.as_ref()?;
+        let last = self.last_file.as_ref()?;
         match last.result {
             Outcome::Applied | Outcome::Unchanged | Outcome::Planned | Outcome::Started => None,
             r => Some(format!(
@@ -324,6 +328,15 @@ impl Status {
 
 /// The status, shared with the control API.
 pub type SharedStatus = Arc<Mutex<Status>>;
+
+/// How a reload was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Door {
+    /// The files (`SIGHUP`, `POST /api/reload`, the reload socket, a reload in flight).
+    Files,
+    /// A write of the lineup by the control API.
+    Api,
+}
 
 /// The metrics of reloads.
 #[derive(Debug, Clone, Default)]
@@ -863,9 +876,33 @@ impl Reloader {
         let taken = read.as_ref().ok().cloned();
         let mut report = self.transaction_opt(read.map(|r| r.text), label, now, false);
         report.notes.extend(notes);
+        self.seed_after(taken.as_ref(), &mut report);
+        self.publish(report, label, Door::Files)
+    }
+
+    /// A write of the lineup by the control API (SPEC §13.5.3): [`Reloader::reload_read`] of
+    /// the host text that runs and the new lineup, reported as a reload is, but for the
+    /// files' health: a write that is refused or invalid changes nothing.
+    pub fn write_read(
+        &mut self,
+        read: Result<crate::config::source::Read, String>,
+        label: &str,
+        now: i64,
+    ) -> Report {
+        let notes = read.as_ref().map(|r| r.notes.clone()).unwrap_or_default();
+        let mut report = self.transaction_opt(read.map(|r| r.text), label, now, false);
+        report.notes.extend(notes);
+        self.publish(report, label, Door::Api)
+    }
+
+    /// The missing lineup file of `taken` made from its seed when `report` is accepted.
+    fn seed_after(&mut self, taken: Option<&crate::config::source::Read>, report: &mut Report) {
         // a missing lineup file is made from the seed when the reload is accepted, and only
         // then: a refused or invalid reload applies nothing (SPEC §13.5.1 `seed`)
-        if let Some(r) = taken.as_ref().filter(|r| r.lineup.as_ref().is_some_and(|l| l.seeded)) {
+        if let Some(r) = taken
+            .as_ref()
+            .filter(|r| r.lineup.as_ref().is_some_and(|l| l.seeded))
+        {
             if matches!(
                 report.result,
                 Outcome::Applied | Outcome::Unchanged | Outcome::Started
@@ -875,7 +912,10 @@ impl Reloader {
                     Err(e) => {
                         let why = format!("the lineup that runs is not the file on disk: {e}");
                         report.notes.push(why.clone());
-                        self.lineup.lock().unwrap_or_else(|e| e.into_inner()).unsaved = Some(why);
+                        self.lineup
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .unsaved = Some(why);
                     }
                 }
             } else if let Some(l) = &r.lineup {
@@ -886,7 +926,6 @@ impl Reloader {
                 ));
             }
         }
-        self.publish(report, label)
     }
 
     /// The lineup the server runs (SPEC §13.5): what the control API reads, and what the
@@ -901,7 +940,7 @@ impl Reloader {
     pub fn poll(&mut self, now: i64) -> Option<Report> {
         self.flight.as_ref()?;
         match self.advance(now) {
-            Some(r) => Some(self.publish(r, "(the reload in flight)")),
+            Some(r) => Some(self.publish(r, "(the reload in flight)", Door::Files)),
             None => {
                 // (what it waits for, for `GET /api/config`)
                 let f = self.flight.as_ref()?;
@@ -915,8 +954,9 @@ impl Reloader {
         }
     }
 
-    /// Reports `report`: the wide event, the metric of its result, the status.
-    fn publish(&mut self, mut report: Report, config: &str) -> Report {
+    /// Reports `report`, of a reload that came through `door`: the wide event, the metric of
+    /// its result, the status.
+    fn publish(&mut self, mut report: Report, config: &str, door: Door) -> Report {
         let ev = tb_telemetry::wide!("config.reload", config = config);
         let generation = self.status_generation();
         report.generation = generation;
@@ -959,6 +999,9 @@ impl Reloader {
         // its report stays the status)
         if !(st.in_flight && matches!(report.result, Outcome::Refused | Outcome::Invalid)) {
             st.last = Some(report.clone());
+            if door == Door::Files {
+                st.last_file = Some(report.clone());
+            }
         }
         report
     }

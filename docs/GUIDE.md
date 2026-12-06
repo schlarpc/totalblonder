@@ -1932,9 +1932,11 @@ make, and compares it with the plan it runs. Then one of these happens:
 | failed | The server could not apply it (its video thread is gone). Nothing was applied | 1, 500 |
 
 A reload is checked whole before anything is applied. If one change of the file needs a
-restart, the others are not applied either: fix the file or restart. While the last reload
-was refused, invalid or failed, `/healthz` says `degraded` and why, because the file on disk
-is not what runs. The report is also in the log (event `config.reload`), in `GET
+restart, the others are not applied either: fix the file or restart. While the files on
+disk are not what runs (the host file or the lineup file edited and not reloaded, or the
+lineup file missing), `/healthz` says `degraded` and why, with the reason the last reload was
+refused, invalid or failed when it was. A change through the control API that is refused or
+invalid changes nothing, and `/healthz` stays `ok`. The report is also in the log (event `config.reload`), in `GET
 /api/config` (member `reload`: the generation, when it was loaded, `in_flight`, the last
 report) and in the metrics `config_reload_total{result}` and `config_generation`.
 

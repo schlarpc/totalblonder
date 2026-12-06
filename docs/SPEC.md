@@ -5337,8 +5337,10 @@ real-time storm covers (STATUS).
 
 **Reported** as one wide event, `config.reload` (`result`, `generation`, the steps done and
 in all, each `key.N`, `action.N`, `pending.N`, `waiting.N`, `note.N`, `refused.N`, the
-error), in `/healthz` (degraded while the last reload was refused, invalid or failed: the
-file on disk is not what runs), in `GET /api/config`'s `reload` member (the generation, when
+error), in `/healthz` (degraded while the files on disk are not what runs, read at each
+`/healthz`: the host file changed, the lineup file edited or missing, with why the files'
+last reload was refused, invalid or failed when it was; `lineup::health`), in `GET
+/api/config`'s `reload` member (the generation, when
 it was loaded, whether a reload is in flight, the last report) and in the metrics
 `config_reload_total{result}` and `config_generation`. A started reload has two events: one
 when it starts and one when it ends, and it is counted once, by how it ended.
@@ -5719,6 +5721,15 @@ fails with 409 `lineup_edited` after the transaction applied: the server runs th
 lineup, the file holds the person's, and `/healthz` is degraded ("the lineup that runs is
 not the file on disk") until the next reload, which takes the file. A reload by `SIGHUP`
 while an API write waits runs before or after it, never inside.
+
+**Health.** `/healthz` compares the files on disk with what runs each time it is asked
+(`lineup::health`): the host file not the host text that runs, the lineup file edited and
+not reloaded, or missing, each degrades it and says how to go on; while they differ it also
+says why the files' last reload (`SIGHUP`, `POST /api/reload`) was not applied, if it was
+not. A write of the API that is refused or invalid changes nothing and degrades nothing.
+(Until 2026-12-06 it was the other way: a refused API write said "the configuration file's
+last reload was invalid", and a lineup file edited or deleted said `ok`. The review's
+second finding.)
 
 #### 13.5.4 NixOS, and getting the lineup back into the flake
 

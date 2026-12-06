@@ -2955,10 +2955,6 @@ pub fn run_with(
                     doc
                 })
             });
-            reg.add_health({
-                let st = status.clone();
-                Arc::new(move || st.lock().unwrap_or_else(|e| e.into_inner()).degraded())
-            });
             let prio = priorities(&plant);
             reg.add_doc("passthrough", {
                 let b = board.clone();
@@ -3174,7 +3170,7 @@ pub fn run_with(
                         .collect(),
                 },
                 reload_stats,
-                status,
+                status.clone(),
                 unix_now(),
             );
             reloader.host = reloads.host.clone();
@@ -3200,10 +3196,13 @@ pub fn run_with(
                 rx.recv_timeout(Duration::from_secs(60))
                     .map_err(|_| "the write did not answer".to_owned())
             }));
-            reg.add_health({
-                let l = reloader.lineup();
-                Arc::new(move || l.lock().unwrap_or_else(|e| e.into_inner()).unsaved.clone())
-            });
+            // (the files on disk against what runs, the last reload's reason, a lineup not
+            // written: SPEC §13.5.3)
+            reg.add_health(crate::lineup::health(
+                reloader.lineup(),
+                status.clone(),
+                reloads.path.clone(),
+            ));
 
             // Pacers: one per interface, plus one for carriers on none.
             let mut groups: Vec<Vec<pacer::CarrierTx>> = (0..=plant.output.interfaces.len())

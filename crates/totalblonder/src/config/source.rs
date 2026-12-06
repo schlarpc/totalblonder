@@ -230,8 +230,7 @@ pub fn make_seeded(read: &Read) -> Result<Option<String>, String> {
             l.path.display()
         )));
     }
-    write_atomic(&l.path, &l.text)
-        .map_err(|e| format!("lineup.file {}: {e}", l.path.display()))?;
+    write_atomic(&l.path, &l.text).map_err(|e| format!("lineup.file {}: {e}", l.path.display()))?;
     Ok(Some(match &l.seed {
         Some(s) => format!(
             "the lineup file {} was made from the seed {}",
