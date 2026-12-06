@@ -3,7 +3,7 @@
  "info": {
   "title": "totalblonder control API",
   "version": "1",
-  "description": "The control API of a totalblonder server (SPEC \u00a713.1, \u00a713.5). Plain HTTP/1.1, no authentication: the bind address (`[control] bind`, default 127.0.0.1:8090) is the access control. One request per connection; a request's head is at most 8 KiB (else 431) and its body at most 1 MiB (else 413). A path that is no route is 404 (`not found`, text); a route asked with a method it does not take is 405 with `Allow`.\n\n**The lineup** (`/api/lineup`) is what goes on the air: carriers, programs, inputs, defaults, the guide, statmux and overload settings, the modulator plan. Its JSON is the lineup file's TOML in another encoding; a path is a key path. A write is a reload (SPEC \u00a713.4) of the host file and the new lineup: it is answered with the reload's report and written to the lineup file only when the reload is accepted. Host plumbing (interfaces, listen addresses, telemetry, the GPU, tuning) is read-only, in GET /api/config; credentials are never readable or writable here."
+  "description": "The control API of a totalblonder server (SPEC \u00a713.1, \u00a713.5). Plain HTTP/1.1, no authentication: the bind address (`[control] bind`, default 127.0.0.1:8090) is the access control. One request per connection; a request's head is at most 8 KiB (else 431) and its body at most 1 MiB (else 413). A path that is no route is 404 (`not found`, text); a route asked with a method it does not take is 405 with `Allow`. A query is checked against the route's parameters: a key the route does not take, a key given twice, or a value a parameter does not have is 400 `bad_query`, never ignored (`/healthz` and `/guide.xml` are the exceptions: their query is not looked at).\n\n**The lineup** (`/api/lineup`) is what goes on the air: carriers, programs, inputs, defaults, the guide, statmux and overload settings, the modulator plan. Its JSON is the lineup file's TOML in another encoding; a path is a key path. A write is a reload (SPEC \u00a713.4) of the host file and the new lineup: it is answered with the reload's report and written to the lineup file only when the reload is accepted. Host plumbing (interfaces, listen addresses, telemetry, the GPU, tuning) is read-only, in GET /api/config; credentials are never readable or writable here."
  },
  "paths": {
   "/healthz": {
@@ -39,6 +39,16 @@
         }
        }
       }
+     },
+     "400": {
+      "description": "`bad_query`: a query key the route does not take, a key given twice, or a value it does not have (the message says what the route takes). Never ignored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     }
    }
@@ -54,6 +64,16 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/State"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`: a query key the route does not take, a key given twice, or a value it does not have (the message says what the route takes). Never ignored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
         }
        }
       }
@@ -73,6 +93,16 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Config"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`: a query key the route does not take, a key given twice, or a value it does not have (the message says what the route takes). Never ignored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
         }
        }
       }
@@ -104,6 +134,16 @@
         }
        }
       }
+     },
+     "400": {
+      "description": "`bad_query`: a query key the route does not take, a key given twice, or a value it does not have (the message says what the route takes). Never ignored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     }
    }
@@ -121,10 +161,13 @@
       "schema": {
        "type": "string",
        "enum": [
-        "1"
+        "1",
+        "true",
+        "0",
+        "false"
        ]
       },
-      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+      "description": "`1` or `true`: plan only, the report of what would be applied (result `planned`); nothing applied or written. `0` or `false`, or no `dry_run`: applied. Any other value is 400 `bad_query`."
      }
     ],
     "responses": {
@@ -144,6 +187,26 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Report"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`: a query key the route does not take, a key given twice, or a value it does not have (the message says what the route takes). Never ignored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No reload in this server.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
         }
        }
       }
@@ -184,16 +247,6 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Unavailable"
-        }
-       }
-      }
-     },
-     "404": {
-      "description": "No reload in this server.",
-      "content": {
-       "text/plain": {
-        "schema": {
-         "type": "string"
         }
        }
       }
@@ -242,11 +295,16 @@
       }
      },
      "400": {
-      "description": "No or a wrong `force`.",
+      "description": "No or a wrong `force`; or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "text/plain": {
         "schema": {
          "type": "string"
+        }
+       },
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
         }
        }
       }
@@ -293,11 +351,16 @@
       }
      },
      "400": {
-      "description": "A wrong `minutes`.",
+      "description": "A wrong `minutes`; or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "text/plain": {
         "schema": {
          "type": "string"
+        }
+       },
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
         }
        }
       }
@@ -330,6 +393,16 @@
        }
       }
      },
+     "400": {
+      "description": "`bad_query`: a query key the route does not take, a key given twice, or a value it does not have (the message says what the route takes). Never ignored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
      "404": {
       "description": "The supervisor is off.",
       "content": {
@@ -354,6 +427,16 @@
        "text/plain": {
         "schema": {
          "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`: a query key the route does not take, a key given twice, or a value it does not have (the message says what the route takes). Never ignored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
         }
        }
       }
@@ -425,7 +508,7 @@
         "toml"
        ]
       },
-      "description": "`toml`: the lineup file as it is, comments and all (the export to the flake, SPEC \u00a713.5.4)."
+      "description": "`toml`: the lineup file as it is, comments and all (the export to the flake, SPEC \u00a713.5.4). Any other value is 400 `bad_query`."
      }
     ],
     "responses": {
@@ -451,6 +534,16 @@
         }
        }
       }
+     },
+     "400": {
+      "description": "`bad_query`: a query key the route does not take, a key given twice, or a value it does not have (the message says what the route takes). Never ignored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
      }
     }
    },
@@ -465,10 +558,13 @@
       "schema": {
        "type": "string",
        "enum": [
-        "1"
+        "1",
+        "true",
+        "0",
+        "false"
        ]
       },
-      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+      "description": "`1` or `true`: plan only, the report of what would be applied (result `planned`); nothing applied or written. `0` or `false`, or no `dry_run`: applied. Any other value is 400 `bad_query`."
      },
      {
       "name": "If-Match",
@@ -533,7 +629,7 @@
       }
      },
      "400": {
-      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`).",
+      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`); or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "application/json": {
         "schema": {
@@ -659,10 +755,13 @@
       "schema": {
        "type": "string",
        "enum": [
-        "1"
+        "1",
+        "true",
+        "0",
+        "false"
        ]
       },
-      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+      "description": "`1` or `true`: plan only, the report of what would be applied (result `planned`); nothing applied or written. `0` or `false`, or no `dry_run`: applied. Any other value is 400 `bad_query`."
      },
      {
       "name": "If-Match",
@@ -727,7 +826,7 @@
       }
      },
      "400": {
-      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`).",
+      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`); or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "application/json": {
         "schema": {
@@ -875,6 +974,16 @@
        }
       }
      },
+     "400": {
+      "description": "`bad_query`: a query key the route does not take, a key given twice, or a value it does not have (the message says what the route takes). Never ignored.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
      "404": {
       "description": "Nothing there (`not_found`).",
       "content": {
@@ -885,7 +994,21 @@
        }
       }
      }
-    }
+    },
+    "parameters": [
+     {
+      "name": "format",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "json"
+       ]
+      },
+      "description": "A part is JSON only; `toml` is the whole lineup's (`GET /api/lineup?format=toml`), and is 400 here."
+     }
+    ]
    },
    "put": {
     "operationId": "putLineupPart",
@@ -898,10 +1021,13 @@
       "schema": {
        "type": "string",
        "enum": [
-        "1"
+        "1",
+        "true",
+        "0",
+        "false"
        ]
       },
-      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+      "description": "`1` or `true`: plan only, the report of what would be applied (result `planned`); nothing applied or written. `0` or `false`, or no `dry_run`: applied. Any other value is 400 `bad_query`."
      },
      {
       "name": "If-Match",
@@ -960,7 +1086,7 @@
       }
      },
      "400": {
-      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`).",
+      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`); or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "application/json": {
         "schema": {
@@ -1086,10 +1212,13 @@
       "schema": {
        "type": "string",
        "enum": [
-        "1"
+        "1",
+        "true",
+        "0",
+        "false"
        ]
       },
-      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+      "description": "`1` or `true`: plan only, the report of what would be applied (result `planned`); nothing applied or written. `0` or `false`, or no `dry_run`: applied. Any other value is 400 `bad_query`."
      },
      {
       "name": "If-Match",
@@ -1154,7 +1283,7 @@
       }
      },
      "400": {
-      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`).",
+      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`); or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "application/json": {
         "schema": {
@@ -1280,10 +1409,13 @@
       "schema": {
        "type": "string",
        "enum": [
-        "1"
+        "1",
+        "true",
+        "0",
+        "false"
        ]
       },
-      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+      "description": "`1` or `true`: plan only, the report of what would be applied (result `planned`); nothing applied or written. `0` or `false`, or no `dry_run`: applied. Any other value is 400 `bad_query`."
      },
      {
       "name": "If-Match",
@@ -1342,7 +1474,7 @@
       }
      },
      "400": {
-      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`).",
+      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`); or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "application/json": {
         "schema": {
@@ -1468,10 +1600,13 @@
       "schema": {
        "type": "string",
        "enum": [
-        "1"
+        "1",
+        "true",
+        "0",
+        "false"
        ]
       },
-      "description": "Plan only: the report of what would be applied (result `planned`); nothing applied or written."
+      "description": "`1` or `true`: plan only, the report of what would be applied (result `planned`); nothing applied or written. `0` or `false`, or no `dry_run`: applied. Any other value is 400 `bad_query`."
      },
      {
       "name": "If-Match",
@@ -1521,7 +1656,7 @@
       }
      },
      "400": {
-      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`).",
+      "description": "The body is not JSON (or TOML), or not of the shape the path takes (`bad_body`); or `bad_query` (JSON): a query key the route does not take, given twice, or a value it does not have.",
       "content": {
        "application/json": {
         "schema": {
@@ -1657,7 +1792,7 @@
       "properties": {
        "code": {
         "type": "string",
-        "description": "A stable word: not_found, bad_body, exists, id_mismatch, id_needed, not_a_table, not_a_list, method, lineup_edited, lineup_unreadable, lineup_not_written, no_lineup_file, precondition_failed, too_large, busy."
+        "description": "A stable word: not_found, bad_body, bad_query, exists, id_mismatch, id_needed, not_a_table, not_a_list, method, lineup_edited, lineup_unreadable, lineup_not_written, no_lineup_file, precondition_failed, too_large, busy."
        },
        "message": {
         "type": "string",

@@ -212,6 +212,43 @@ mod tests {
         assert_eq!(doc["openapi"], "3.1.0");
     }
 
+    /// Every route's query parameters ([`crate::control::Route::query`]) are its operation's
+    /// in the document, with the same values, and the operation has no other: a parameter the
+    /// document lists is one the dispatch takes, and one it takes is documented.
+    #[test]
+    fn the_routes_queries_are_the_document_s() {
+        let doc = doc();
+        for r in crate::control::ROUTES {
+            let op = &doc["paths"][r.path][r.method.to_ascii_lowercase()];
+            let documented: BTreeMap<String, Vec<String>> = op["parameters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["in"] == "query")
+                .map(|p| {
+                    let values = p["schema"]["enum"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                    (p["name"].as_str().unwrap().to_owned(), values)
+                })
+                .collect();
+            let taken: BTreeMap<String, Vec<String>> = r
+                .query
+                .iter()
+                .map(|p| {
+                    (
+                        p.name.to_owned(),
+                        p.values.iter().map(|v| (*v).to_owned()).collect(),
+                    )
+                })
+                .collect();
+            assert_eq!(documented, taken, "{} {}", r.method, r.path);
+        }
+    }
+
     /// Every key of the lineup's tables in the loader's schema is in the document's `Lineup`
     /// schema with its JSON type, and the schema has no other key.
     #[test]

@@ -1374,7 +1374,6 @@ mod tests {
     /// else is 400 and changes nothing; so is a key the route does not take, and `format`
     /// with a value it does not have or on a route that has no other format.
     #[test]
-    #[ignore = "finding 1 (2026-12-06): a dry run not spelled dry_run=1 applies the change"]
     fn a_dry_run_is_asked_one_way_and_a_query_is_never_ignored() {
         let s = server(true);
         let p = serde_json::json!({ "short_name": "X" });
@@ -1418,8 +1417,11 @@ mod tests {
         assert_eq!(code_of(&g), (400, Some("bad_query".into())), "{}", g.body);
         let g = s.ask("POST", "/api/reload?dry_run=yes", &[], "");
         assert_eq!(code_of(&g), (400, Some("bad_query".into())), "{}", g.body);
+        // (a file changed by hand: a dry run of its reload plans it, applies nothing)
+        std::fs::write(&s.file, LINEUP.replace("\"A\"", "\"HAND\"")).unwrap();
         let g = s.ask("POST", "/api/reload?dry_run=true", &[], "");
         assert_eq!(g.json()["result"], "planned", "{}", g.body);
+        std::fs::write(&s.file, LINEUP).unwrap();
         let g = s.ask("GET", "/api/state?verbose=1", &[], "");
         assert_eq!(code_of(&g), (400, Some("bad_query".into())), "{}", g.body);
         // `0`/`false`: not a dry run

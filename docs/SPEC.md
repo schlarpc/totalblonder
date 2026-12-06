@@ -5684,9 +5684,16 @@ changes neither the server nor the file. Errors of the request itself (400, 404,
 `exists`, 409 `lineup_edited`, 409 `no_lineup_file`, 412, 413, 415) are `{ "error": {
 "code": …, "message": … } }`.
 
-**Dry run.** `?dry_run=1` on any write runs the same steps up to the transaction's plan and
-answers as `POST /api/reload?dry_run=1` does: result `planned`, the steps and their waits,
-the modulator writes it implies; nothing is applied or written; `written` is false.
+**Dry run.** `?dry_run=1` (or `true`) on any write runs the same steps up to the
+transaction's plan and answers as `POST /api/reload?dry_run=1` does: result `planned`, the
+steps and their waits, the modulator writes it implies; nothing is applied or written;
+`written` is false. `0` or `false` is a write. **A query is never ignored**: each route has
+its parameters in `control::ROUTES` (held to the OpenAPI document's by a test), and a key the
+route does not take, a key given twice, or a value a parameter does not have is 400
+`bad_query`, with what the route takes. (Until 2026-12-06 only `dry_run=1` was a dry run,
+and `?dry_run=true`, a bare `?dry_run`, `?dryrun=1` or `?DRY_RUN=1` applied the change: the
+review's first finding.) `/healthz` and `/guide.xml`, outside `/api`, do not look at their
+query: a monitor or a DVR may add one to defeat a cache, and they change nothing.
 
 **Concurrency.** The ETag of the lineup is a hash of the lineup file's bytes (the strong
 `ETag` header of every `GET` under `/api/lineup` and of every write's answer). Two API
@@ -5855,7 +5862,7 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | GET | `/api/state` | every series as values, and the parts' documents | 200 JSON |
 | GET | `/api/config` | the plan that runs, explained (the host's keys read-only), with `reload` | 200 JSON |
 | GET | `/api/openapi.json` | the OpenAPI 3.1 document | 200 JSON |
-| POST | `/api/reload[?dry_run=1]` | reload the host file and its lineup file | 200, 202, 409, 422, 500: the report |
+| POST | `/api/reload[?dry_run=1\|true]` | reload the host file and its lineup file | 200, 202, 409, 422, 500: the report |
 | POST | `/api/program/{id}/source?force=standby\|slate\|auto` | force a program's source (programs of the start) | 200, 400, 404 text |
 | POST | `/api/modulator/pause[?minutes=N]`, `/api/modulator/resume` | the supervisor stops and goes on | 200, 400, 404 text |
 | POST | `/api/gpu/calibrate` | time the kernels now (disturbs the output) | 200, 409, 500 text |
@@ -5872,9 +5879,11 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 *Write answers*: 200 applied, unchanged or planned; 202 started; 409 refused, or `exists`,
 `lineup_edited`, `no_lineup_file`; 412 `precondition_failed`; 422 invalid, `id_mismatch`,
 `id_needed`; 400 `bad_body`; 404 `not_found`; 405 `not_a_table`, `not_a_list`, `method`; 413;
-415; 500 failed or `lineup_not_written`; 503 `busy`. A reload's outcome is the body
+415; 500 failed or `lineup_not_written`; 503 `busy`; 400 `bad_query`. A reload's outcome is the body
 `{report, etag, written}`; a request's own error is `{error: {code, message}}`. Every write
-takes `?dry_run=1` and `If-Match`. A body with no `Content-Type`, or curl's default for `-d`
+takes `?dry_run=1` (or `true`) and `If-Match`; a query key a route does not take, or a value
+it does not have, is 400 `bad_query`. `GET /api/lineup` takes `format=json|toml`, a part
+`format=json` only. A body with no `Content-Type`, or curl's default for `-d`
 (`application/x-www-form-urlencoded`), is read as JSON (found in use: `curl -d` alone was
 refused 415). An error located in the lineup names the line of the lineup the request would
 make, which is not on disk when the write is refused.

@@ -16,8 +16,13 @@
 //! - `POST /api/reload` → reloads the configuration file, as `SIGHUP` does (SPEC §13.4), and
 //!   answers with the report: 200 applied or unchanged, 202 started (the server makes it in
 //!   several steps, or waits before one: `GET /api/config` says how it goes on and how it
-//!   ended), 409 refused (a key needs a restart), 422 invalid, 500 failed; `POST /api/reload?dry_run=1` → the same checks and report
-//!   (result `planned` when it would apply), the modulator writes it implies, nothing applied
+//!   ended), 409 refused (a key needs a restart), 422 invalid, 500 failed; `POST
+//!   /api/reload?dry_run=1` (or `true`) → the same checks and report (result `planned` when
+//!   it would apply), the modulator writes it implies, nothing applied
+//!
+//! A query is checked against its route's parameters ([`Route::query`], [`Query`]): a key
+//! the route does not take, given twice, or with a value it does not have is 400
+//! `bad_query`, never ignored.
 //! - `POST /api/modulator/pause?minutes=N` (30 when not given, at most a day) and
 //!   `POST /api/modulator/resume` → the modulator's supervisor stops polling and writing for
 //!   that long, so a person can use the box's web UI, or goes on (SPEC §10.1); `/healthz` says
@@ -233,18 +238,49 @@ pub type LineupWrite =
     Arc<dyn Fn(crate::lineup::Request) -> Result<crate::lineup::Answer, String> + Send + Sync>;
 
 /// One route of the control API: a method and a path template, whose `{id}` is one segment
-/// and whose `{path}` is one or more.
+/// and whose `{path}` is one or more, and the query parameters it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
     /// The method.
     pub method: &'static str,
     /// The path template.
     pub path: &'static str,
+    /// The query parameters it takes; any other is refused (400 `bad_query`), never ignored.
+    pub query: &'static [Param],
+}
+
+/// A query parameter of a route: its name and the values it takes (empty: the handler
+/// checks the value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Param {
+    /// Its name.
+    pub name: &'static str,
+    /// The values it takes.
+    pub values: &'static [&'static str],
 }
 
 const fn route(method: &'static str, path: &'static str) -> Route {
-    Route { method, path }
+    Route {
+        method,
+        path,
+        query: &[],
+    }
 }
+
+const fn route_q(method: &'static str, path: &'static str, query: &'static [Param]) -> Route {
+    Route {
+        method,
+        path,
+        query,
+    }
+}
+
+/// `?dry_run=`: `1` or `true` plans only, `0` or `false` (or no `dry_run`) applies.
+const DRY_RUN: Param = Param {
+    name: "dry_run",
+    values: &["1", "true", "0", "false"],
+};
+const WRITE: &[Param] = &[DRY_RUN];
 
 /// Every route the control API serves, and nothing else: the dispatch goes through this
 /// table, a handler registered for a path not in it is refused ([`Registry::add_action`]),
@@ -255,21 +291,123 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/api/state"),
     route("GET", "/api/config"),
     route("GET", "/api/openapi.json"),
-    route("POST", "/api/reload"),
-    route("POST", "/api/program/{id}/source"),
-    route("POST", "/api/modulator/pause"),
+    route_q("POST", "/api/reload", WRITE),
+    route_q(
+        "POST",
+        "/api/program/{id}/source",
+        &[Param {
+            name: "force",
+            values: &["standby", "slate", "auto"],
+        }],
+    ),
+    route_q(
+        "POST",
+        "/api/modulator/pause",
+        &[Param {
+            name: "minutes",
+            values: &[],
+        }],
+    ),
     route("POST", "/api/modulator/resume"),
     route("POST", "/api/gpu/calibrate"),
     route("GET", "/guide.xml"),
-    route("GET", "/api/lineup"),
-    route("PUT", "/api/lineup"),
-    route("PATCH", "/api/lineup"),
-    route("GET", "/api/lineup/{path}"),
-    route("PUT", "/api/lineup/{path}"),
-    route("PATCH", "/api/lineup/{path}"),
-    route("POST", "/api/lineup/{path}"),
-    route("DELETE", "/api/lineup/{path}"),
+    route_q(
+        "GET",
+        "/api/lineup",
+        &[Param {
+            name: "format",
+            values: &["json", "toml"],
+        }],
+    ),
+    route_q("PUT", "/api/lineup", WRITE),
+    route_q("PATCH", "/api/lineup", WRITE),
+    route_q(
+        "GET",
+        "/api/lineup/{path}",
+        &[Param {
+            name: "format",
+            values: &["json"],
+        }],
+    ),
+    route_q("PUT", "/api/lineup/{path}", WRITE),
+    route_q("PATCH", "/api/lineup/{path}", WRITE),
+    route_q("POST", "/api/lineup/{path}", WRITE),
+    route_q("DELETE", "/api/lineup/{path}", WRITE),
 ];
+
+/// Routes outside `/api` whose query is not looked at: a monitor or a DVR may add one to
+/// defeat a cache, and nothing they answer changes anything.
+const QUERY_IGNORED: &[&str] = &["/healthz", "/guide.xml"];
+
+/// A request's query, checked against its route's parameters ([`Route::query`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Query(Vec<(String, String)>);
+
+impl Query {
+    /// The value of `name`, if given.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// `?dry_run=1` or `true` was given.
+    pub fn dry_run(&self) -> bool {
+        matches!(self.get("dry_run"), Some("1" | "true"))
+    }
+
+    /// The query of `route` in `raw` (after `?`): every key a parameter of the route, once,
+    /// with one of its values. `Err`: the 400 to answer, which names what the route takes.
+    fn parse(route: &Route, raw: &str) -> Result<Query, HttpAnswer> {
+        let mut got: Vec<(String, String)> = Vec::new();
+        if QUERY_IGNORED.contains(&route.path) {
+            return Ok(Query(got));
+        }
+        let takes = || {
+            if route.query.is_empty() {
+                format!("{} {} takes no query", route.method, route.path)
+            } else {
+                let each: Vec<String> = route
+                    .query
+                    .iter()
+                    .map(|p| {
+                        if p.values.is_empty() {
+                            format!("{}=…", p.name)
+                        } else {
+                            format!("{}={}", p.name, p.values.join("|"))
+                        }
+                    })
+                    .collect();
+                format!("{} {} takes {}", route.method, route.path, each.join(", "))
+            }
+        };
+        let bad = |what: String| {
+            json_error(
+                "400 Bad Request",
+                "bad_query",
+                &format!("{what}: {}", takes()),
+            )
+        };
+        for kv in raw.split('&').filter(|kv| !kv.is_empty()) {
+            let (k, v) = match kv.split_once('=') {
+                Some((k, v)) => (decode(k), decode(v)),
+                None => (decode(kv), String::new()),
+            };
+            let Some(p) = route.query.iter().find(|p| p.name == k) else {
+                return Err(bad(format!("?{kv}: no parameter {k:?}")));
+            };
+            if got.iter().any(|(g, _)| *g == k) {
+                return Err(bad(format!("?{raw}: {k} given twice")));
+            }
+            if !p.values.is_empty() && !p.values.contains(&v.as_str()) {
+                return Err(bad(format!("?{kv}: {k} is not {v:?}")));
+            }
+            got.push((k, v));
+        }
+        Ok(Query(got))
+    }
+}
 
 /// The OpenAPI document of the control API (SPEC §13.5.6), as served.
 pub const OPENAPI: &str = include_str!("../openapi.json");
@@ -348,7 +486,7 @@ fn find_route(method: &str, path: &str) -> Result<(Route, Vec<String>), Vec<&'st
 pub type Health = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// A reload, carried out when `POST /api/reload` asks: its report, or why none came.
-/// The argument is true for a dry run (`?dry_run=1`): nothing is applied.
+/// The argument is true for a dry run (`?dry_run=1` or `true`): nothing is applied.
 pub type Reload = Arc<dyn Fn(bool) -> Result<crate::reload::Report, String> + Send + Sync>;
 
 /// A page served by `GET` at a path of its own, made when it is asked for: its body, or
@@ -467,7 +605,7 @@ impl Registry {
     /// is not one is refused, with an error in the log (and a panic in a debug build): the
     /// API serves no route its OpenAPI document does not have.
     pub fn add_action(&mut self, path: &'static str, a: Action) {
-        if !ROUTES.contains(&route("POST", path)) {
+        if !ROUTES.iter().any(|r| r.method == "POST" && r.path == path) {
             tracing::error!(
                 path,
                 "control API: no such route; the handler is not served"
@@ -549,7 +687,7 @@ impl Registry {
     /// Serves `page` at `GET path` (a query is not part of the path) as `content_type`. As
     /// [`Registry::add_action`], `path` must be a route of [`ROUTES`].
     pub fn add_page(&mut self, path: &'static str, content_type: &'static str, page: Page) {
-        if !ROUTES.contains(&route("GET", path)) {
+        if !ROUTES.iter().any(|r| r.method == "GET" && r.path == path) {
             tracing::error!(path, "control API: no such route; the page is not served");
             debug_assert!(false, "GET {path} is not in control::ROUTES");
             return;
@@ -650,10 +788,6 @@ impl HttpRequest {
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.as_str())
-    }
-
-    fn query_has(&self, kv: &str) -> bool {
-        self.query.split('&').any(|x| x == kv)
     }
 }
 
@@ -779,6 +913,10 @@ pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
     if reg.pages_only && !(r.method == "GET" && reg.pages.iter().any(|(p, _, _)| *p == r.path)) {
         return not_found();
     }
+    let q = match Query::parse(&r, &req.query) {
+        Ok(q) => q,
+        Err(a) => return a,
+    };
     match (r.method, r.path) {
         ("GET", "/healthz") => answer("200 OK", "text/plain", reg.health()),
         ("GET", "/api/metrics") => answer("200 OK", "text/plain; version=0.0.4", reg.prometheus()),
@@ -789,10 +927,10 @@ pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
         },
         ("GET", "/api/openapi.json") => answer("200 OK", "application/json", OPENAPI.to_owned()),
         ("POST", "/api/reload") => {
-            let (status, body) = reg.reload(req.query_has("dry_run=1"));
+            let (status, body) = reg.reload(q.dry_run());
             answer(status, "application/json", body)
         }
-        (_, "/api/lineup" | "/api/lineup/{path}") => reg.lineup(req, segs),
+        (_, "/api/lineup" | "/api/lineup/{path}") => reg.lineup(req, segs, &q),
         ("GET", p) => match reg.pages.iter().find(|(a, _, _)| *a == p) {
             Some((_, ctype, page)) => match page() {
                 Some(body) => answer("200 OK", ctype, body),
@@ -821,7 +959,7 @@ pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
 impl Registry {
     /// A request under `/api/lineup` (SPEC §13.5): reads from the lineup that runs, writes
     /// through the server's main thread.
-    fn lineup(&self, req: &HttpRequest, path: Vec<String>) -> HttpAnswer {
+    fn lineup(&self, req: &HttpRequest, path: Vec<String>, q: &Query) -> HttpAnswer {
         use crate::lineup::{Method, Request};
         let Some(method) = Method::parse(&req.method) else {
             return json_error(
@@ -845,7 +983,7 @@ impl Registry {
             return to(crate::lineup::read(
                 &now,
                 &path,
-                req.query_has("format=toml"),
+                q.get("format") == Some("toml"),
             ));
         }
         let Some(w) = &self.lineup_write else {
@@ -884,7 +1022,7 @@ impl Registry {
             body: req.body.clone(),
             toml,
             if_match: req.header("if-match").map(str::to_owned),
-            dry: req.query_has("dry_run=1"),
+            dry: q.dry_run(),
         }) {
             Ok(a) => to(a),
             Err(e) => json_error("503 Service Unavailable", "busy", &e),

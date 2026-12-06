@@ -2080,7 +2080,8 @@ curl $API/api/lineup/carrier/1/program/news/audio/1    # its first audio track
 # change a name (a merge patch: keys you give are set, null removes one)
 curl -X PATCH -d '{"short_name": "NEWS2"}' $API/api/lineup/carrier/1/program/news
 
-# what it would do, without doing it
+# what it would do, without doing it (dry_run=1 or dry_run=true; anything else is
+# refused with 400, never taken for a write)
 curl -X PATCH -d '{"video": {"format": "1080i"}}' "$API/api/lineup/carrier/1/program/news?dry_run=1"
 
 # add a program, replace one, take one off
