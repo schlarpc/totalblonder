@@ -2063,7 +2063,7 @@ fn the_plan_is_explained_and_comparable() {
     for want in [
         "tsid: 0x0101",
         "rate_bps: 38600000",
-        "carrier.1.rate_bps = 38600000 (Qam256B (no modulator configured) payload",
+        "carrier.1.rate_bps = 38600000 (modulation \"256b\" (no modulator configured) payload",
         "tuning.passthrough.hold_ms = 2850",
         "carrier.2.program.1.audio[1].rate_kbps = 384 (the rate of layout \"5.1\")",
         "carrier.2.program.1.audio[1].language = \"eng\" (default)",

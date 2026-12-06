@@ -5,10 +5,76 @@
 
 use serde_json::{Value, json};
 
-use super::{CodecPlan, Destination, Pacing, Plant, ProgramPlan};
+use super::{
+    CodecPlan, DecodePlan, Destination, InputPlan, Pacing, Plant, ProgramPlan, VideoDevice,
+};
 
 fn ms(ticks: u64) -> u64 {
     ticks / 27_000
+}
+
+/// 27 MHz ticks in seconds.
+fn secs(ticks: u64) -> f64 {
+    ticks as f64 / 27_000_000.0
+}
+
+/// A Rust name in the file's spelling: `DigitalTv` is `digital_tv`.
+fn snake(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// An input as the file has it (its secret never).
+fn input(i: &InputPlan) -> Value {
+    match i {
+        InputPlan::Rtmp { id, bind, app, .. } => {
+            json!({ "id": id, "kind": "rtmp", "bind": bind.to_string(), "app": app })
+        }
+        InputPlan::TsUdp { id, bind, source } => json!({
+            "id": id, "kind": "udp", "bind": bind.to_string(),
+            "sender": source.map(|s| s.to_string()),
+        }),
+        InputPlan::Srt {
+            id,
+            bind,
+            passphrase,
+            latency,
+        } => json!({
+            "id": id, "kind": "srt", "bind": bind.to_string(),
+            "buffer_ms": latency.as_millis() as u64,
+            "passphrase": passphrase.is_some(),
+        }),
+        InputPlan::Hls {
+            id,
+            url,
+            max_bandwidth,
+        } => json!({
+            "id": id, "kind": "hls", "url": url.as_str(),
+            "max_variant_kbps": max_bandwidth.map(|b| b / 1000),
+        }),
+        InputPlan::File { id, path } => {
+            json!({ "id": id, "kind": "file", "path": path.display().to_string() })
+        }
+    }
+}
+
+/// What a passed track's dialnorm must be.
+fn dialnorm(d: &tb_passthrough::DialnormPolicy) -> Value {
+    match d {
+        tb_passthrough::DialnormPolicy::Exactly(v) => json!({ "dialnorm": [v, v] }),
+        tb_passthrough::DialnormPolicy::Range(a, b) => json!({ "dialnorm": [a, b] }),
+        tb_passthrough::DialnormPolicy::Measured(_) => json!({ "dialnorm": "measured" }),
+    }
 }
 
 fn program(p: &ProgramPlan, pcr_ms: u64) -> Value {
@@ -25,7 +91,7 @@ fn program(p: &ProgramPlan, pcr_ms: u64) -> Value {
                 "auto": a.auto,
                 "rate_kbps": a.kbps,
                 "transport_bps": super::audio_ts_bps(a.kbps),
-                "passthrough": a.passthrough.map(|x| format!("{:?}", x.dialnorm)),
+                "passthrough": a.passthrough.map(|x| dialnorm(&x.dialnorm)),
             })
         })
         .collect();
@@ -48,7 +114,7 @@ fn program(p: &ProgramPlan, pcr_ms: u64) -> Value {
         "virtual_channel": p.psip.channel.number.to_string(),
         "short_name": short_name(&p.psip.channel.short_name),
         "source_id": p.psip.channel.source_id.get(),
-        "service_type": format!("{:?}", p.psip.channel.service_type),
+        "service_type": snake(&format!("{:?}", p.psip.channel.service_type)),
         "pmt_pid": format!("{:#06x}", p.psip.pmt_pid.pid().get()),
         "video": {
             "pid": format!("{:#06x}", p.psip.video.pid.pid().get()),
@@ -64,7 +130,9 @@ fn program(p: &ProgramPlan, pcr_ms: u64) -> Value {
             "film": p.film,
             "raster": if p.raster_source { "input" } else { "format" },
             "aspect": p.aspect.name(),
-            "passthrough": p.passthrough.map(|v| format!("{:?}", v.vbv_delay)),
+            "passthrough": p.passthrough.map(|v| json!({
+                "vbv_delay": snake(&format!("{:?}", v.vbv_delay)),
+            })),
         },
         "audio": audio,
         "captions": if p.subtitles.is_some() { "file" } else if p.source_captions { "input" } else { "off" },
@@ -100,7 +168,7 @@ pub fn json(plant: &Plant) -> Value {
                 "pacing": pacing,
                 "rate_bps": c.rate.bps(),
                 "video_pool_bps": c.video_pool_ts,
-                "budget": c.budget.iter().map(|l| format!("{:>12} bit/s  {}", l.bps, l.what)).collect::<Vec<_>>(),
+                "budget": c.budget.iter().map(|l| json!({ "bps": l.bps, "what": l.what })).collect::<Vec<_>>(),
                 "programs": c.programs.iter().map(|p| program(p, o.pcr_interval_ms)).collect::<Vec<_>>(),
             })
         })
@@ -115,27 +183,76 @@ pub fn json(plant: &Plant) -> Value {
             "start_preamble_ms": o.preamble_ms,
             "null_floor_share": o.null_floor,
             "self_check": o.self_check,
-            "pacing": format!("{:?}", o.pacing),
+            "pacing": snake(&format!("{:?}", o.pacing)),
             "interfaces": o.interfaces.iter().map(|i| json!({"address": i.address.to_string(), "multicast_ttl": i.ttl})).collect::<Vec<_>>(),
         },
         "carriers": carriers,
-        "inputs": plant.inputs.iter().map(|i| format!("{i:?}")).collect::<Vec<_>>(),
-        "gpu": format!("{:?}", plant.video),
-        "decode": format!("{:?}", plant.decode),
-        "statmux": plant.statmux.map(|s| format!("{s:?}")),
-        "overload": format!("{:?}", plant.overload),
+        "inputs": plant.inputs.iter().map(input).collect::<Vec<_>>(),
+        "gpu": match plant.video {
+            VideoDevice::Cuda(i) => json!({ "device": "cuda", "index": i }),
+            VideoDevice::Hip(i) => json!({ "device": "hip", "index": i }),
+            VideoDevice::Ref => json!({ "device": "ref", "index": null }),
+        },
+        "decode": match &plant.decode {
+            DecodePlan::Host => json!({ "where": "cpu", "hardware": null }),
+            DecodePlan::Device { hw } => json!({
+                "where": "gpu",
+                "hardware": snake(&format!("{hw:?}")),
+            }),
+        },
+        "statmux": plant.statmux.map(|s| json!({
+            "alpha": s.alpha,
+            "max_step_share": s.max_step,
+            "min_change_share": s.hysteresis,
+        })),
+        "overload": {
+            "enabled": plant.overload.enabled,
+            "window_s": secs(plant.overload.window),
+            "threshold_share": plant.overload.threshold,
+            "recover_s": secs(plant.overload.recover),
+            "headroom_share": plant.overload.headroom,
+        },
         "passthrough_hold_ms": ms(pass.gate.latency.0.max(0) as u64),
-        "guide": format!("{:?}", plant.guide),
+        "guide": {
+            "windows": plant.guide.windows,
+            "length_h": u32::from(plant.guide.windows) * 3,
+            "ett_unique_extension": plant.guide.ett_unique_extension,
+            "placeholders": plant.guide.placeholders,
+            "service_location": plant.guide.service_location,
+        },
+        "lineup": {
+            "file": plant.lineup.file.as_ref().map(|p| p.display().to_string()),
+            "seed": plant.lineup.seed.as_ref().map(|p| p.display().to_string()),
+            "file_dirs": plant.lineup.file_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        },
+        "listen": {
+            "tcp_ports": plant.lineup.tcp_ports,
+            "udp_ports": plant.lineup.udp_ports,
+        },
         "state_file": plant.state.as_ref().map(|s| s.display().to_string()),
         "control": plant.control.map(|a| a.to_string()),
         "guide_api": plant.guide_api.map(|a| a.to_string()),
         "modulator": plant.device.as_ref().map(|d| json!({
             "url": d.base_url,
-            "mode": format!("{:?}", d.supervisor.mode),
+            "mode": snake(&format!("{:?}", d.supervisor.mode)),
             "owner": d.desired.streams.owner().to_string(),
-            "managed_slots": d.desired.streams.managed().map(|(s, c)| format!("{s}: {c:?}")).collect::<Vec<_>>(),
+            "managed_slots": d.desired.streams.managed().map(|(s, c)| json!({
+                "slot": s.get(),
+                "stream": match c {
+                    tb_eqam::plan::SlotConfig::Assigned { url } => Some(url.to_string()),
+                    tb_eqam::plan::SlotConfig::Empty => None,
+                },
+            })).collect::<Vec<_>>(),
             "write_rf_plan": d.supervisor.write_rf_plan,
-            "rf_plan": format!("{:?}", d.desired.rf),
+            "rf_plan": {
+                "level_dbmv": d.desired.rf.level().get(),
+                "modules": d.desired.rf.modules().iter().map(|m| json!({
+                    "first_rf_channel": m.channels()[0].get(),
+                    "modulation": format!("{:?}", m.qam).trim_start_matches("Qam").to_lowercase(),
+                    "channel_plan": format!("{:?}", m.map).to_lowercase(),
+                    "carriers_on": m.carriers_on,
+                })).collect::<Vec<_>>(),
+            },
         })),
         "telemetry": {
             "logs": plant.telemetry.exporter().logs,
@@ -143,14 +260,51 @@ pub fn json(plant: &Plant) -> Value {
             "headers": plant.telemetry.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>(),
         },
         "warnings": plant.warnings,
-        "defaults_and_derived": plant.notes.iter().map(|n| format!("{} = {} ({})", n.key, n.value, n.why)).collect::<Vec<_>>(),
+        "defaults_and_derived": plant.notes.iter().map(|n| json!({
+            "key": n.key,
+            "value": n.value,
+            "why": n.why,
+        })).collect::<Vec<_>>(),
     })
 }
 
-/// The plan as text: [`json`], indented.
+/// The plan as text: [`json`], indented; a carrier's budget and the defaults and derived
+/// values one line each.
 pub fn text(plant: &Plant) -> String {
+    let mut j = json(plant);
+    if let Some(cs) = j["carriers"].as_array_mut() {
+        for c in cs {
+            let lines: Vec<Value> = c["budget"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|l| {
+                    Value::String(format!(
+                        "{:>12} bit/s  {}",
+                        l["bps"],
+                        l["what"].as_str().unwrap_or("")
+                    ))
+                })
+                .collect();
+            c["budget"] = Value::Array(lines);
+        }
+    }
+    let lines: Vec<Value> = j["defaults_and_derived"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|n| {
+            Value::String(format!(
+                "{} = {} ({})",
+                n["key"].as_str().unwrap_or(""),
+                n["value"].as_str().unwrap_or(""),
+                n["why"].as_str().unwrap_or("")
+            ))
+        })
+        .collect();
+    j["defaults_and_derived"] = Value::Array(lines);
     let mut out = String::new();
-    render(&json(plant), 0, &mut out);
+    render(&j, 0, &mut out);
     out
 }
 

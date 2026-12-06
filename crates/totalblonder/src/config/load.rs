@@ -1326,23 +1326,25 @@ fn carrier(
     let (payload, modulation) = match cfg.modules {
         Some(m) if network => {
             let q = m[slot_module].plan.qam;
+            // (the file's spelling of the modulation: `Qam256B` is "256b")
+            let name = format!("{q:?}").trim_start_matches("Qam").to_lowercase();
             let p = match q {
                 tb_eqam::types::QamMode::Qam256B => QAM256_PAYLOAD,
                 tb_eqam::types::QamMode::Qam64B => QAM64_PAYLOAD,
-                q => {
+                _ => {
                     return Err(cloc.err(format!(
-                        "carrier {id} goes out on RF module {} in {q:?}, and the payload rate of \
+                        "carrier {id} goes out on RF module {} in {name}, and the payload rate of \
                          Annex A on this box is not known (its symbol rate is set on the box): \
                          use \"256b\" or \"64b\" for that module",
                         slot_module + 1
                     )));
                 }
             };
-            (p, format!("{q:?}"))
+            (p, format!("modulation {name:?}"))
         }
         _ => (
             QAM256_PAYLOAD,
-            "Qam256B (no modulator configured)".to_owned(),
+            "modulation \"256b\" (no modulator configured)".to_owned(),
         ),
     };
     let rl = cloc.key("rate_bps");

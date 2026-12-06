@@ -5709,7 +5709,16 @@ resolved with its default and why, in `GET /api/config` (the explained plan, §1
 | `lineup.*`, `listen.*` | read | where the lineup is kept and what the host allows it |
 
 Nothing else is in the schema; the test of §13.5.6 fails when a key is added without a row
-in the OpenAPI document. **The other endpoints** keep their paths and answers (§13.1):
+in the OpenAPI document. `GET /api/config` is data (`config::explain::json`): the file's spellings (`digital_tv`,
+`256b`, `udp`), times in seconds or named `_ms`, each input, the GPU, the decoder, the
+statmux, the overload governor, the guide, `lineup` and `listen` as objects, a carrier's
+budget and the defaults and derived values as items (`{bps, what}`, `{key, value, why}`); no
+value is a Rust `Debug` text. `--check --explain` prints the same, the budget and the
+defaults one line each. (Until 2026-12-06 several members were `Debug` texts, the overload
+governor's times in 27 MHz ticks, and `lineup.*` and `listen.*` were missing: the review's
+eighteenth finding.)
+
+**The other endpoints** keep their paths and answers (§13.1):
 `GET /healthz`, `GET /api/metrics`, `GET /api/state`, `GET /api/config`, `POST
 /api/reload`, `POST /api/program/{id}/source`, `POST /api/modulator/pause` and `/resume`,
 `POST /api/gpu/calibrate`, `GET /guide.xml`, and the new `GET /api/openapi.json`. The

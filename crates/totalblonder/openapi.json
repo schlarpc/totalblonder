@@ -2489,13 +2489,19 @@
    },
    "Config": {
     "type": "object",
-    "description": "The plan, explained (`config::explain`). Its members follow the plan's structure, which changes with the server; the members below are always there.",
+    "description": "The plan, explained (`config::explain`). Its members follow the plan's structure, which changes with the server; the members below are always there. Data, not text: the file's spellings, times in seconds (or `_ms`), no value a Rust `Debug` text.",
     "required": [
      "output",
      "carriers",
      "inputs",
      "warnings",
-     "defaults_and_derived"
+     "defaults_and_derived",
+     "gpu",
+     "decode",
+     "overload",
+     "guide",
+     "lineup",
+     "listen"
     ],
     "properties": {
      "output": {
@@ -2504,11 +2510,119 @@
      "carriers": {
       "type": "array",
       "items": {
-       "type": "object"
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "tsid": {
+         "type": "string"
+        },
+        "destination": {
+         "type": "string"
+        },
+        "rate_bps": {
+         "type": "integer"
+        },
+        "video_pool_bps": {
+         "type": "integer"
+        },
+        "budget": {
+         "type": "array",
+         "description": "The carrier's rate, line by line: what each part takes (negative: spent) or what is left.",
+         "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+           "bps",
+           "what"
+          ],
+          "properties": {
+           "bps": {
+            "type": "integer"
+           },
+           "what": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "programs": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "id": {
+            "type": "string"
+           },
+           "service_type": {
+            "type": "string",
+            "enum": [
+             "digital_tv",
+             "parameterized"
+            ]
+           }
+          }
+         }
+        }
+       }
       }
      },
      "inputs": {
-      "type": "array"
+      "type": "array",
+      "description": "The inputs as the file has them (no secret: an SRT input says only whether it has a passphrase).",
+      "items": {
+       "type": "object",
+       "required": [
+        "id",
+        "kind"
+       ],
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string",
+         "enum": [
+          "rtmp",
+          "udp",
+          "srt",
+          "hls",
+          "file"
+         ]
+        },
+        "bind": {
+         "type": "string"
+        },
+        "app": {
+         "type": "string"
+        },
+        "sender": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "buffer_ms": {
+         "type": "integer"
+        },
+        "passphrase": {
+         "type": "boolean"
+        },
+        "url": {
+         "type": "string"
+        },
+        "max_variant_kbps": {
+         "type": [
+          "integer",
+          "null"
+         ]
+        },
+        "path": {
+         "type": "string"
+        }
+       }
+      }
      },
      "warnings": {
       "type": "array",
@@ -2517,7 +2631,30 @@
       }
      },
      "defaults_and_derived": {
-      "type": "array"
+      "type": "array",
+      "description": "Every value the plan took that the file does not say: a default, or derived from other values, and why.",
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "key",
+        "value",
+        "why"
+       ],
+       "properties": {
+        "key": {
+         "type": "string",
+         "description": "The loader's key path (`carrier.1.rate_bps`, a program by its number)."
+        },
+        "value": {
+         "type": "string",
+         "description": "The value, as the file would write it."
+        },
+        "why": {
+         "type": "string"
+        }
+       }
+      }
      },
      "reload": {
       "type": "object",
@@ -2547,6 +2684,193 @@
           "type": "null"
          }
         ]
+       }
+      }
+     },
+     "gpu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "device",
+       "index"
+      ],
+      "properties": {
+       "device": {
+        "type": "string",
+        "enum": [
+         "cuda",
+         "hip",
+         "ref"
+        ]
+       },
+       "index": {
+        "type": [
+         "integer",
+         "null"
+        ]
+       }
+      }
+     },
+     "decode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "where",
+       "hardware"
+      ],
+      "properties": {
+       "where": {
+        "type": "string",
+        "enum": [
+         "cpu",
+         "gpu"
+        ],
+        "description": "`[input] decode`."
+       },
+       "hardware": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "enum": [
+         "cuda",
+         "vaapi",
+         "off",
+         null
+        ]
+       }
+      }
+     },
+     "statmux": {
+      "type": [
+       "object",
+       "null"
+      ],
+      "description": "The statmux's settings (`[tuning.statmux]`), null when it is off.",
+      "properties": {
+       "alpha": {
+        "type": "number"
+       },
+       "max_step_share": {
+        "type": "number"
+       },
+       "min_change_share": {
+        "type": "number"
+       }
+      }
+     },
+     "overload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "enabled",
+       "window_s",
+       "threshold_share",
+       "recover_s",
+       "headroom_share"
+      ],
+      "properties": {
+       "enabled": {
+        "type": "boolean"
+       },
+       "window_s": {
+        "type": "number"
+       },
+       "threshold_share": {
+        "type": "number"
+       },
+       "recover_s": {
+        "type": "number"
+       },
+       "headroom_share": {
+        "type": "number"
+       }
+      }
+     },
+     "guide": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "windows",
+       "length_h",
+       "ett_unique_extension",
+       "placeholders",
+       "service_location"
+      ],
+      "properties": {
+       "windows": {
+        "type": "integer"
+       },
+       "length_h": {
+        "type": "integer"
+       },
+       "ett_unique_extension": {
+        "type": "boolean"
+       },
+       "placeholders": {
+        "type": "boolean"
+       },
+       "service_location": {
+        "type": "boolean"
+       }
+      }
+     },
+     "lineup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "file",
+       "seed",
+       "file_dirs"
+      ],
+      "description": "`[lineup]` of the host file.",
+      "properties": {
+       "file": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "seed": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "file_dirs": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "listen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "tcp_ports",
+       "udp_ports"
+      ],
+      "description": "`[listen]` of the host file (null: any port).",
+      "properties": {
+       "tcp_ports": {
+        "type": [
+         "array",
+         "null"
+        ],
+        "items": {
+         "type": "integer"
+        }
+       },
+       "udp_ports": {
+        "type": [
+         "array",
+         "null"
+        ],
+        "items": {
+         "type": "integer"
+        }
        }
       }
      }

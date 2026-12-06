@@ -2905,7 +2905,6 @@ mod tests {
     /// spellings are the file's, a carrier's budget is items, and it has `lineup.*` and
     /// `listen.*` as SPEC §13.5.2 says.
     #[test]
-    #[ignore = "finding 18 (2026-12-06): /api/config holds Rust Debug strings"]
     fn the_plan_reads_as_data() {
         let s = server(true);
         let c = s.ask("GET", "/api/config", &[], "").json();
@@ -2915,7 +2914,8 @@ mod tests {
                     if t.contains(" { ")
                         || t.ends_with(" }")
                         || t.contains("Some(")
-                        || t.contains("(0)")
+                        || t.contains("Hip(")
+                        || t.contains("Cuda(")
                         || t.chars().next().is_some_and(char::is_uppercase)
                             && t.chars().any(char::is_uppercase)
                             && !t.contains(' ')
