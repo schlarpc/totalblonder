@@ -7,7 +7,7 @@ mod common;
 
 use common::{decode, golden_streams, pictures, psnr};
 
-const DVD: &[u8] = include_bytes!("../../tb-passthrough/tests/fixtures/dvd_like.m2v");
+const DVD: &[u8] = tb_golden::DVD_LIKE;
 
 struct Rng(u64);
 impl Rng {

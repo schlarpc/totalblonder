@@ -271,8 +271,7 @@ fn eighteen_picture_film_groups_fit_the_group_limit() {
 // ------------------------------------------------------------------ real encoders' streams
 
 fn dvd_like() -> Vec<u8> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dvd_like.m2v");
-    std::fs::read(p).unwrap()
+    tb_golden::DVD_LIKE.to_vec()
 }
 
 fn quick() -> GateConfig {
@@ -282,7 +281,7 @@ fn quick() -> GateConfig {
     }
 }
 
-/// `fixtures/dvd_like.sh`: mpeg2enc's 3:2 soft telecine and ffmpeg's interlaced video, open
+/// `crates/tb-golden/streams/dvd_like.sh`: mpeg2enc's 3:2 soft telecine and ffmpeg's interlaced video, open
 /// groups, a sequence header per group, four sequences. After the hysteresis the gate enters
 /// at the first closed group (the video sequence's start) and passes everything after it bit
 /// for bit, through two sequence ends and two cadence changes, each picture starting when the

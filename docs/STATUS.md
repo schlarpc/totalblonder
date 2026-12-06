@@ -623,7 +623,7 @@ off, fed over UDP (`tools/drift/ts_udp/sender.py`, `LOOP=jump`); the carrier wri
 file and checked after; the server's self-check on.
 
 - **A DVD-like stream** (120 s, synthetic pictures; the cycle of
-  `crates/tb-passthrough/tests/fixtures/dvd_like.sh` at longer length: mpeg2enc 3:2 soft
+  `crates/tb-golden/streams/dvd_like.sh` at longer length: mpeg2enc 3:2 soft
   telecine with 18-picture open GOPs, ffmpeg interlaced video with 15-picture open GOPs,
   720×480 4:3 MP@ML, a sequence header per GOP, a sequence end every 6–8 s; 5 video packets
   dropped at 52 s, 40 bytes of a picture overwritten at 82 s). Into passthrough at the first

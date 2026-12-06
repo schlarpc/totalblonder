@@ -7,7 +7,7 @@
 //!
 //! - every coded stream of the golden vectors (`crates/tb-golden/vectors`: the access units
 //!   of each session, in order), our encoder's output;
-//! - `crates/tb-passthrough/tests/fixtures/dvd_like.m2v` (mpeg2enc and ffmpeg);
+//! - `crates/tb-golden/streams/dvd_like.m2v` (mpeg2enc and ffmpeg);
 //! - hand-built streams of the tests' writer (frame and field pictures, 4:2:2);
 //! - seeded mutants of all of them (bit flips, cuts, deleted and duplicated ranges), which
 //!   take the error paths: aborts in every layer, resynchronization, concealment vectors
@@ -158,10 +158,7 @@ fn hand_built() -> Vec<(String, Vec<u8>)> {
 }
 
 fn fixture() -> Vec<(String, Vec<u8>)> {
-    vec![(
-        "fixture/dvd_like".to_string(),
-        include_bytes!("../../tb-passthrough/tests/fixtures/dvd_like.m2v").to_vec(),
-    )]
+    vec![("fixture/dvd_like".to_string(), tb_golden::DVD_LIKE.to_vec())]
 }
 
 struct Rng(u64);

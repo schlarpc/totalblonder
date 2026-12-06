@@ -84,7 +84,7 @@ fn golden_streams_match_ffmpeg() {
     }
 }
 
-const DVD: &[u8] = include_bytes!("../../tb-passthrough/tests/fixtures/dvd_like.m2v");
+const DVD: &[u8] = tb_golden::DVD_LIKE;
 
 #[test]
 fn dvd_like_decodes_cleanly() {

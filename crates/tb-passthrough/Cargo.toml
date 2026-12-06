@@ -17,6 +17,7 @@ tb-ac3.workspace = true
 tb-audio.workspace = true
 
 [dev-dependencies]
+tb-golden.workspace = true
 tb-m2v-syntax.workspace = true
 tb-mux.workspace = true
 tb-psip.workspace = true

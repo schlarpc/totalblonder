@@ -26,6 +26,13 @@ use serde_json::Value;
 
 pub mod write;
 
+/// `streams/dvd_like.m2v`: MPEG-2 with the structure of a DVD title, made by real encoders
+/// (mpeg2enc's 3:2 soft telecine and ffmpeg's interlaced video, open groups, four sequences;
+/// `streams/dvd_like.sh` makes it). Embedded here, beside the vectors, so the tests of every
+/// crate that reads it (the passthrough gate, the verifier's snapshot, the decoder) have it in the
+/// Nix sandbox, where a crate sees only its own files and its dependencies'.
+pub const DVD_LIKE: &[u8] = include_bytes!("../streams/dvd_like.m2v");
+
 /// The embedded cases: name and text.
 const CASES: &[(&str, &str)] = &[
     ("tables", include_str!("../vectors/tables.jsonl")),
