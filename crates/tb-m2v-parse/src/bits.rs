@@ -3,37 +3,44 @@
 /// Reads bits, most significant first. Reading past the end yields zero bits and sets
 /// [`BitReader::overrun`].
 #[derive(Debug, Clone)]
-pub(crate) struct BitReader<'a> {
+pub struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> BitReader<'a> {
-    pub(crate) fn new(data: &'a [u8]) -> Self {
+    /// A reader at the first bit of `data`.
+    pub fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
     /// Position in bits from the start of the unit.
     #[inline]
-    pub(crate) fn pos(&self) -> usize {
+    pub fn pos(&self) -> usize {
         self.pos
     }
 
     /// Total number of bits.
     #[inline]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.data.len() * 8
+    }
+
+    /// True if the unit has no bits.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
     }
 
     /// True if a read went past the end.
     #[inline]
-    pub(crate) fn overrun(&self) -> bool {
+    pub fn overrun(&self) -> bool {
         self.pos > self.len()
     }
 
     /// The next `n` bits (n <= 32) without consuming them.
     #[inline]
-    pub(crate) fn peek(&self, n: u32) -> u32 {
+    pub fn peek(&self, n: u32) -> u32 {
         debug_assert!(n <= 32);
         if n == 0 {
             return 0;
@@ -61,13 +68,13 @@ impl<'a> BitReader<'a> {
 
     /// Consumes `n` bits.
     #[inline]
-    pub(crate) fn skip(&mut self, n: u32) {
+    pub fn skip(&mut self, n: u32) {
         self.pos += n as usize;
     }
 
     /// Reads `n` bits (n <= 32).
     #[inline]
-    pub(crate) fn read(&mut self, n: u32) -> u32 {
+    pub fn read(&mut self, n: u32) -> u32 {
         let v = self.peek(n);
         self.skip(n);
         v
@@ -75,12 +82,12 @@ impl<'a> BitReader<'a> {
 
     /// Reads one bit.
     #[inline]
-    pub(crate) fn bit(&mut self) -> bool {
+    pub fn bit(&mut self) -> bool {
         self.read(1) != 0
     }
 
     /// True if every remaining bit is zero.
-    pub(crate) fn rest_is_zero(&self) -> bool {
+    pub fn rest_is_zero(&self) -> bool {
         if self.pos >= self.len() {
             return true;
         }

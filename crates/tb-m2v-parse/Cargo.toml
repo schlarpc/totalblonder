@@ -1,0 +1,13 @@
+[package]
+name = "tb-m2v-parse"
+description = "MPEG-2 video syntax read from the bitstream, from the text of H.262 alone: bit reader, the variable length code tables, the slice, macroblock and block layers with the decoding of 7.2 and 7.6.3 (coefficients, DC and motion vector prediction). Shared by the verifier and the decoder; independent of the encoder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

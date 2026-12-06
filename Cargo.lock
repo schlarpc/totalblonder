@@ -1970,6 +1970,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tb-m2v-parse"
+version = "0.0.0"
+
+[[package]]
 name = "tb-m2v-rate"
 version = "0.0.0"
 dependencies = [
@@ -1997,6 +2001,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tb-golden",
+ "tb-m2v-parse",
  "thiserror 2.0.21",
 ]
 

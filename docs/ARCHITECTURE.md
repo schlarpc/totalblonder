@@ -58,7 +58,8 @@ needs a measurement or the owner. Work packages (`E4`, `K3`, …) are the steps 
                         tb-m2venc  (command-line driver)      tb-pipe  (pipeline harness)
 
    tb-timeline  (no dependencies)   tb-golden  (golden vectors: reader, record writer)
-   tb-m2v-verify  (conformance verifier, from the standards; used by the gate)
+   tb-m2v-parse  (H.262 syntax read: bits, tables, slice/macroblock/block layers)
+     └── tb-m2v-verify  (conformance verifier, from the standards; used by the gate)
 
    The sandboxed decoder (§5.5):
    tb-media ── tb-decoder-proto (pure) ──┬── tb-decoder-client (server side; no libav)
@@ -97,6 +98,7 @@ needs a measurement or the owner. Work packages (`E4`, `K3`, …) are the steps 
 | `tb-golden` | pure | Embeds and parses `crates/tb-golden/vectors/*.jsonl`; the record writer (`write`) of the encoder's golden recorder | none |
 | `tb-engine` | adapter | The device-owning loop: `Engine` (an adapter, the encoder and the plan; one tick at a time), `TickDevice` (what the loop needs of an adapter), `Guarded` (the host-arena rule around any adapter), the drivers' random sequences | the driver's loop |
 | `tb-ac3` | pure | AC-3 (A/52 main body) encoder at 48 kHz: MDCT with block switching, exponents, the decoder's parametric bit allocation, SNR offset search per block, mantissa quantization, syncframe packing with both CRCs; a strict frame parser and a reference decoder for tests | none (new; written from A/52:2012) |
+| `tb-m2v-parse` | pure | The syntax of H.262 read from the bitstream, from the standard's text alone: bit reader, the Annex B tables (`tools/gen_tables.py`), the slice, macroblock and block layers with the decoding of 7.2 and 7.6.3, reported to a `Visitor`. Moved out of `tb-m2v-verify` so that the verifier and the decoder share one reading of the syntax; independent of the encoder (whose writer is `tb-m2v-syntax`, its tables generated apart) | none |
 | `tb-m2v-verify` | pure + binary | MPEG-2 video conformance verifier written from H.262, A/53, SCTE 43 and CTA-708 (`docs/notes/m2v-conformance-rules.md`); runs on every stream of the gate | none |
 | `tb-m2venc` | binary | Command-line driver for the gate and the benchmarks | the driver `m2venc` |
 | `tb-pipe` | binary | The pipeline harness: inputs, frame selection, conversion, sessions | the harness `m2vpipe` |

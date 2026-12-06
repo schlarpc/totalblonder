@@ -25,6 +25,7 @@ tb-golden = { path = "crates/tb-golden" }
 tb-decode = { path = "crates/tb-decode" }
 tb-engine = { path = "crates/tb-engine" }
 tb-m2v-verify = { path = "crates/tb-m2v-verify" }
+tb-m2v-parse = { path = "crates/tb-m2v-parse" }
 tb-media = { path = "crates/tb-media" }
 tb-ts = { path = "crates/tb-ts" }
 tb-psip = { path = "crates/tb-psip" }

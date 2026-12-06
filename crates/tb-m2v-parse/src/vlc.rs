@@ -4,7 +4,7 @@ use crate::tables::{self, Code, DctCode, MbTypeCode};
 
 /// A lookup table over the next `bits` bits: (value index + 1, code length), zero for no code.
 #[derive(Debug, Clone)]
-pub(crate) struct Lut {
+pub struct Lut {
     bits: u32,
     entries: Vec<(u16, u8)>,
 }
@@ -26,14 +26,14 @@ impl Lut {
 
     /// Number of bits to peek.
     #[inline]
-    pub(crate) fn bits(&self) -> u32 {
+    pub fn bits(&self) -> u32 {
         self.bits
     }
 
     /// The index of the code that `peek` (the next [`Lut::bits`] bits) starts with, and its
     /// length.
     #[inline]
-    pub(crate) fn get(&self, peek: u32) -> Option<(usize, u32)> {
+    pub fn get(&self, peek: u32) -> Option<(usize, u32)> {
         let (i, len) = self.entries.get(peek as usize).copied().unwrap_or((0, 0));
         if i == 0 {
             None
@@ -45,9 +45,12 @@ impl Lut {
 
 /// What a DCT coefficient code means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DctSym {
+pub enum DctSym {
+    /// No code starts with these bits.
     Invalid,
+    /// End of block.
     Eob,
+    /// Escape: 6 bits of run and 12 of signed level follow.
     Escape,
     /// (run, level); the sign bit follows the code.
     Coef(u8, u16),
@@ -55,7 +58,7 @@ pub(crate) enum DctSym {
 
 /// A DCT coefficient table indexed by the next 16 bits.
 #[derive(Debug, Clone)]
-pub(crate) struct DctLut {
+pub struct DctLut {
     entries: Vec<(DctSym, u8)>,
     /// has_code[run][level] for level 1..=40: the (run, level) pairs that have a code.
     has_code: Vec<bool>,
@@ -83,8 +86,9 @@ impl DctLut {
         Self { entries, has_code }
     }
 
+    /// What the code that the next 16 bits start with means, and its length.
     #[inline]
-    pub(crate) fn get(&self, peek16: u32) -> (DctSym, u32) {
+    pub fn get(&self, peek16: u32) -> (DctSym, u32) {
         let (s, l) = self
             .entries
             .get(peek16 as usize)
@@ -95,7 +99,7 @@ impl DctLut {
 
     /// True if (run, |level|) has a variable length code in this table.
     #[inline]
-    pub(crate) fn has_code(&self, run: u32, level: u32) -> bool {
+    pub fn has_code(&self, run: u32, level: u32) -> bool {
         level < 64
             && self
                 .has_code
@@ -107,20 +111,34 @@ impl DctLut {
 
 /// All decoding tables.
 #[derive(Debug, Clone)]
-pub(crate) struct Tables {
-    pub(crate) mb_addr_inc: Lut,
-    pub(crate) mb_type: [Lut; 3],
-    pub(crate) cbp: Lut,
-    pub(crate) motion_code: Lut,
-    pub(crate) dc_size_luma: Lut,
-    pub(crate) dc_size_chroma: Lut,
-    pub(crate) dct: [DctLut; 2],
+pub struct Tables {
+    /// Table B.1.
+    pub mb_addr_inc: Lut,
+    /// Tables B.2 to B.4, by picture_coding_type - 1.
+    pub mb_type: [Lut; 3],
+    /// Table B.9.
+    pub cbp: Lut,
+    /// Table B.10.
+    pub motion_code: Lut,
+    /// Table B.12.
+    pub dc_size_luma: Lut,
+    /// Table B.13.
+    pub dc_size_chroma: Lut,
+    /// Tables B.14 (index 0) and B.15 (index 1).
+    pub dct: [DctLut; 2],
     /// inverse scans: raster index (v * 8 + u) of scan position n, for both scans.
-    pub(crate) scan_pos: [[u8; 64]; 2],
+    pub scan_pos: [[u8; 64]; 2],
+}
+
+impl Default for Tables {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Tables {
-    pub(crate) fn new() -> Self {
+    /// Builds every table.
+    pub fn new() -> Self {
         let mut scan_pos = [[0u8; 64]; 2];
         for (which, scan) in [tables::SCAN_ZIGZAG, tables::SCAN_ALTERNATE]
             .iter()

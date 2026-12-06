@@ -19,16 +19,16 @@
 //! ```
 #![forbid(unsafe_code)]
 
-mod bits;
 mod mb;
 mod report;
 pub mod rules;
 pub mod stream;
-pub mod tables;
 mod userdata;
 mod vbv;
 mod verify;
-mod vlc;
+
+/// The tables of H.262 the verifier decodes with (in `tb-m2v-parse`, shared with the decoder).
+pub use tb_m2v_parse::tables;
 
 pub use report::{Features, Finding, Position, Report};
 pub use rules::{Check, Rule, RuleInfo, Scope, Severity};

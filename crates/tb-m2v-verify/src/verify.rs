@@ -2,14 +2,14 @@
 //! H.262 6.2.2, parses headers and extensions, and runs the picture, cross-picture, buffer
 //! and profile checks.
 
-use crate::bits::BitReader;
 use crate::mb::{self, B, FRAME, I, P, PicParams, PicState};
 use crate::report::{Position, Report, Sink};
 use crate::rules::Rule;
-use crate::tables;
 use crate::userdata::{self, CcInfo, UdKind};
 use crate::vbv::{self, Delivery, VbvPic, VbvSeq};
-use crate::vlc::Tables;
+use tb_m2v_parse::BitReader;
+use tb_m2v_parse::tables;
+use tb_m2v_parse::{SliceParams, Tables};
 
 /// The broadcast rule set applied on top of H.262.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2246,19 +2246,21 @@ impl Verifier {
             .level
             .map(|l| if frame_pic { l.vr_frame } else { l.vr_field });
         Some(PicParams {
-            ptype: pic.ptype,
-            structure: pic.structure,
-            f_code: pic.f_code,
-            dc_prec: pic.dc_prec,
+            syn: SliceParams {
+                ptype: pic.ptype,
+                structure: pic.structure,
+                f_code: pic.f_code,
+                dc_prec: pic.dc_prec,
+                fpfd: pic.fpfd,
+                cmv: pic.cmv,
+                q_scale_type: pic.q_scale_type,
+                intra_vlc: pic.intra_vlc,
+                chroma: seq.ext.chroma.max(1),
+                mb_w: seq.mb_w,
+                mb_h: if frame_pic { seq.mb_h } else { seq.mb_h / 2 },
+                vsize_gt_2800: seq.height > 2800,
+            },
             tff: pic.tff,
-            fpfd: pic.fpfd,
-            cmv: pic.cmv,
-            q_scale_type: pic.q_scale_type,
-            intra_vlc: pic.intra_vlc,
-            chroma: seq.ext.chroma.max(1),
-            mb_w: seq.mb_w,
-            mb_h: if frame_pic { seq.mb_h } else { seq.mb_h / 2 },
-            vsize_gt_2800: seq.height > 2800,
             wq,
             second_field_after_i: pic.second_field_after_i,
             level_vrange,
