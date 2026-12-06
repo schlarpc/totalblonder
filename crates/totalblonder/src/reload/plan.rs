@@ -1040,6 +1040,8 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
     // the hub's arenas, sized at start, must hold the new plan's sessions and pictures
     refused.extend(limits.fit(new));
     // whatever is still different cannot be applied live
+    // (where the lineup is kept: no thread takes it; the reload has read it, SPEC §13.5.1)
+    m.lineup.clone_from(&new.lineup);
     m.warnings.clone_from(&new.warnings);
     m.notes.clone_from(&new.notes);
     if m != *new {

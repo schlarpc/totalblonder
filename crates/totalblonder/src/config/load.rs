@@ -599,6 +599,8 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         }
     }
 
+    let lineup = lineup_plan(&root, &f, &inputs)?;
+
     // ---------------------------------------------------------------- [statmux], [overload]
     let (statmux_on, _) = cx.or(
         &root.key("statmux").key("enabled"),
@@ -990,8 +992,133 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         telemetry,
         passthrough: pass,
         experiment,
+        lineup,
         warnings: cx.warnings,
         notes: cx.notes,
+    })
+}
+
+/// `[lineup]` and `[listen]` (SPEC §13.5.1): where the lineup is kept, the paths a lineup file
+/// may name (`file_dirs`) and the ports its inputs may listen on. The fence holds for the
+/// lineup's keys only where they come from a lineup file (`[lineup] file`): the single-file
+/// mode's one file is the host's.
+fn lineup_plan(root: &Loc, f: &File, inputs: &[InputPlan]) -> Result<LineupPlan, ConfigError> {
+    use std::path::{Component, Path};
+    let ll = root.key("lineup");
+    let abs = |k: &str, v: &S<String>| -> Result<PathBuf, ConfigError> {
+        let p = PathBuf::from(v.get_ref());
+        if p.is_absolute() {
+            Ok(p)
+        } else {
+            Err(ll.of(k, v).err("an absolute path"))
+        }
+    };
+    let file = f.lineup.file.as_ref().map(|v| abs("file", v)).transpose()?;
+    let seed = f.lineup.seed.as_ref().map(|v| abs("seed", v)).transpose()?;
+    if seed.is_some() && file.is_none() {
+        return Err(ll
+            .key("seed")
+            .err("a seed is copied to lineup.file, which is not given"));
+    }
+    let mut file_dirs = Vec::new();
+    if let Some(d) = &f.lineup.file_dirs {
+        for x in d.get_ref() {
+            let p = PathBuf::from(x);
+            if !p.is_absolute() || p.components().any(|c| c == Component::ParentDir) {
+                return Err(ll
+                    .of("file_dirs", d)
+                    .err(format!("{x:?}: an absolute path without \"..\"")));
+            }
+            file_dirs.push(p);
+        }
+    }
+    if file.is_some() {
+        let fence = |loc: Loc, v: &S<String>, p: &str| -> Result<(), ConfigError> {
+            let path = Path::new(p);
+            let inside = path.is_absolute()
+                && !path.components().any(|c| c == Component::ParentDir)
+                && file_dirs.iter().any(|d| path.starts_with(d));
+            if inside {
+                return Ok(());
+            }
+            Err(loc.at(v.span()).err(format!(
+                "{p:?} is not inside a directory of [lineup] file_dirs ({}): a lineup file names \
+                 files only there, as an absolute path without \"..\" (SPEC §13.5.1); the host \
+                 file says which directories",
+                if file_dirs.is_empty() {
+                    "none given".to_owned()
+                } else {
+                    file_dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            )))
+        };
+        let captions = |loc: Loc, c: &Option<schema::CaptionsKeys>| -> Result<(), ConfigError> {
+            match c.as_ref().and_then(|c| c.file.as_ref()) {
+                Some(v) => fence(loc.key("captions").key("file"), v, v.get_ref()),
+                None => Ok(()),
+            }
+        };
+        let li = root.key("input").key("file");
+        for x in &f.input.file {
+            let x = x.get_ref();
+            fence(
+                li.key(x.id.get_ref()).key("path"),
+                &x.path,
+                x.path.get_ref(),
+            )?;
+        }
+        if let Some(v) = &f.guide.schedule_file {
+            fence(root.key("guide").key("schedule_file"), v, v.get_ref())?;
+        }
+        captions(root.key("defaults"), &f.defaults.captions)?;
+        for c in &f.carrier {
+            let c = c.get_ref();
+            let lc = root.key("carrier").key(c.id.get_ref());
+            if let Some(p) = c.destination.get_ref().strip_prefix("file:") {
+                fence(lc.key("destination"), &c.destination, p)?;
+            }
+            captions(lc.clone(), &c.captions)?;
+            for p in &c.program {
+                let p = p.get_ref();
+                captions(lc.key("program").key(p.id.get_ref()), &p.captions)?;
+            }
+        }
+    }
+    let ports = |k: &str| f.listen_ports(k);
+    let (tcp_ports, udp_ports) = (ports("tcp_ports"), ports("udp_ports"));
+    for i in inputs {
+        let (bind, open, k) = match i {
+            InputPlan::Rtmp { bind, .. } => (bind, &tcp_ports, "tcp_ports"),
+            InputPlan::TsUdp { bind, .. } | InputPlan::Srt { bind, .. } => {
+                (bind, &udp_ports, "udp_ports")
+            }
+            InputPlan::Hls { .. } | InputPlan::File { .. } => continue,
+        };
+        if let Some(open) = open
+            && !open.contains(&bind.port())
+        {
+            return Err(root
+                .key("input")
+                .key(i.kind())
+                .key(i.id())
+                .key("bind")
+                .err(format!(
+                    "port {} is not open on this host for inputs ([listen] {k} = {open:?} in the \
+                 host file; on NixOS, services.totalblonder.inputPorts): open it there first",
+                    bind.port()
+                )));
+        }
+    }
+    Ok(LineupPlan {
+        file,
+        seed,
+        file_dirs,
+        tcp_ports,
+        udp_ports,
     })
 }
 

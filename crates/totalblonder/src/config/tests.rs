@@ -262,7 +262,7 @@ fn errors_carry_their_place() {
         .position(|l| l.contains("rate_kbps = 500"))
         .unwrap()
         + 1;
-    assert_eq!(e.at.map(|a| a.0), Some(line));
+    assert_eq!(e.at.map(|a| a.0), Some(line as u32));
     assert!(e.message.contains("448"), "{e}");
     // an inherited value names where it is set
     let t = format!(
@@ -271,7 +271,7 @@ fn errors_carry_their_place() {
     );
     let e = load(&t).unwrap_err();
     assert_eq!(
-        (e.key.as_str(), e.set_in.as_deref()),
+        (e.key.as_str(), e.set_in),
         ("carrier.1.program.1.video.format", Some("[defaults]"))
     );
     assert_eq!(e.at, Some((2, 20)));

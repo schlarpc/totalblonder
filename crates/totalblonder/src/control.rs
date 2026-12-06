@@ -144,6 +144,8 @@ pub struct Registry {
     pages: Vec<(&'static str, &'static str, Page)>,
     /// Serves its pages and nothing else ([`Registry::pages_only`]).
     pages_only: bool,
+    /// The lineup the server runs (SPEC §13.5), as its TOML file.
+    lineup: Option<crate::reload::SharedLineup>,
 }
 
 /// Series added and retired while the server runs (an audio track a reload adds or takes
@@ -398,6 +400,17 @@ impl Registry {
     /// Serves `page` at `GET path` (a query is not part of the path) as `content_type`.
     pub fn add_page(&mut self, path: &'static str, content_type: &'static str, page: Page) {
         self.pages.push((path, content_type, page));
+    }
+
+    /// Sets the lineup the server runs (SPEC §13.5): what `--lineup` and the API read.
+    pub fn set_lineup(&mut self, l: crate::reload::SharedLineup) {
+        self.lineup = Some(l);
+    }
+
+    /// The lineup the server runs, as its TOML file (`None`: none set).
+    pub fn lineup_text(&self) -> Option<String> {
+        let l = self.lineup.as_ref()?;
+        Some(l.lock().unwrap_or_else(|e| e.into_inner()).text.clone())
     }
 
     /// Sets what `GET /api/config` answers: the plan, explained.
@@ -772,7 +785,7 @@ impl ReloadSocket {
         Ok(ReloadSocket)
     }
 
-    /// One request: a line `reload`, `dry-run` or `config`; the answer is the status line of
+    /// One request: a line `reload`, `dry-run`, `config` or `lineup`; the answer is the status line of
     /// the API's answer and its body. Who is answered: [`may_ask`], by the credentials the
     /// kernel gives for the other end (`SO_PEERCRED`); one whose credentials cannot be read
     /// is refused.
@@ -798,7 +811,15 @@ impl ReloadSocket {
                 Some(d) => ("200 OK", d().to_string()),
                 None => ("404 Not Found", "not found\n".to_owned()),
             },
-            (true, _) => ("400 Bad Request", "reload, dry-run or config\n".to_owned()),
+            // (the lineup that runs, as its file: `--lineup`, SPEC §13.5.4)
+            (true, "lineup") => match reg.lineup_text() {
+                Some(t) => ("200 OK", t),
+                None => ("404 Not Found", "not found\n".to_owned()),
+            },
+            (true, _) => (
+                "400 Bad Request",
+                "reload, dry-run, config or lineup\n".to_owned(),
+            ),
         };
         let _ = (&s).write_all(format!("{status}\n{body}").as_bytes());
     }

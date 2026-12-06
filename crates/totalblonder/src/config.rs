@@ -21,6 +21,7 @@ mod error;
 pub mod explain;
 mod load;
 mod schema;
+pub mod source;
 
 pub use error::ConfigError;
 pub use load::{default_rate, load_with, max_rate};
@@ -1611,6 +1612,21 @@ impl InputPlan {
     }
 }
 
+/// Where the lineup is kept and what the host allows it (SPEC §13.5.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LineupPlan {
+    /// The lineup file (`[lineup] file`): `None`, the single-file mode.
+    pub file: Option<PathBuf>,
+    /// The seed it is made from when it does not exist (`[lineup] seed`).
+    pub seed: Option<PathBuf>,
+    /// The directories the lineup file's paths may name (`[lineup] file_dirs`).
+    pub file_dirs: Vec<PathBuf>,
+    /// The TCP ports an input may listen on (`[listen] tcp_ports`; `None`: any).
+    pub tcp_ports: Option<Vec<u16>>,
+    /// The UDP ports an input may listen on (`[listen] udp_ports`; `None`: any).
+    pub udp_ports: Option<Vec<u16>>,
+}
+
 /// The whole validated configuration: immutable once loaded, and comparable, so two plans
 /// can be diffed.
 #[derive(Debug, Clone, PartialEq)]
@@ -1680,6 +1696,9 @@ pub struct Plant {
     /// The experiment, if the server was started with one (`--experiment FILE`,
     /// [`load_experiment`]; GUIDE §13; not for production). Never from the configuration.
     pub experiment: Option<ExperimentPlan>,
+    /// Where the lineup is kept and what the host allows it (`[lineup]`, `[listen]`, SPEC
+    /// §13.5.1): no thread takes it, a reload copies it.
+    pub lineup: LineupPlan,
     /// What loads but has no effect, or works otherwise than the file may suggest, each with
     /// the key named: printed by `--check`, logged at start.
     pub warnings: Vec<String>,

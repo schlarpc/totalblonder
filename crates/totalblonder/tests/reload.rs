@@ -3023,3 +3023,57 @@ fn a_program_added_steps_no_version_of_an_unchanged_table() {
         noop.join("\n")
     );
 }
+
+/// SPEC §13.5.1: a host file with its lineup in a file of its own. The plan runs from the two
+/// joined; a reload of the host file reads the lineup file again (a name changed there is a
+/// change of the tables, applied), and a lineup file that holds a host key is invalid with
+/// nothing applied.
+#[test]
+#[ignore = "slow on the reference kernels: run by hand, see the module documentation"]
+fn a_lineup_file_reloads_with_its_host_file() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let whole = plant_of(&gpu, false, &[(1, "a"), (2, "b")], &[(1, "c")]);
+    let at = whole.find("[statmux]").unwrap();
+    let (host_part, lineup) = whole.split_at(at);
+    let host = |n: &str| {
+        format!(
+            "{host_part}[lineup]\nfile = \"{}\"\n",
+            d.join(format!("lineup-{n}.toml")).display()
+        )
+    };
+    std::fs::write(d.join("lineup-0.toml"), lineup).unwrap();
+    let renamed = lineup.replace("short_name = \"A\"", "short_name = \"RENAMED\"");
+    assert_ne!(renamed, lineup);
+    std::fs::write(d.join("lineup-1.toml"), &renamed).unwrap();
+    std::fs::write(
+        d.join("lineup-2.toml"),
+        format!("{renamed}[tuning.output]\nnull_floor_share = 0.03\n"),
+    )
+    .unwrap();
+    let base = totalblonder::config::source::read_host(host("0"), false)
+        .unwrap()
+        .text;
+    let r = run(
+        d,
+        "lineup",
+        &base,
+        &[(2.0, host("1")), (3.0, host("2"))],
+        5.0,
+    );
+    assert_eq!(r.results, ["applied", "invalid"], "{:?}", r.reports);
+    assert!(
+        r.reports[0].keys.iter().any(|k| k.contains("short_name")),
+        "{:?}",
+        r.reports[0]
+    );
+    assert!(
+        r.reports[1]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("belongs in the host file")),
+        "{:?}",
+        r.reports[1]
+    );
+}

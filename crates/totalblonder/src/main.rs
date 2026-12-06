@@ -1,6 +1,6 @@
 //! `totalblonder --config FILE [--experiment FILE] [--offline SECONDS --out DIR [--reload-at
 //! SECONDS FILE]…] [--duration SECONDS] [--check [--env] [--device] [--explain]] [--reload]
-//! [--calibrate [--if-missing]]`, or `totalblonder --bench [--mix MIX]... [--gpu KIND]
+//! [--lineup] [--calibrate [--if-missing]]`, or `totalblonder --bench [--mix MIX]... [--gpu KIND]
 //! [--seconds S]`
 #![allow(
     clippy::print_stdout,
@@ -18,7 +18,7 @@ use totalblonder::{config, runtime};
 const USAGE: &str = "totalblonder --config FILE [--experiment FILE] \
                      [--check [--env] [--device] [--explain]] \
                      [--offline SECONDS --out DIR [--reload-at SECONDS FILE]...] \
-                     [--duration SECONDS] [--reload [--dry-run]] \
+                     [--duration SECONDS] [--reload [--dry-run]] [--lineup] \
                      [--calibrate [--if-missing]]\n\
                      totalblonder --bench [--mix [COUNTx]FORMAT[/h264],...]... \
                      [--gpu auto|cuda|hip|ref] [--seconds S]";
@@ -218,6 +218,30 @@ fn ask_reload(path: &std::path::Path, text: &str, dry: bool) -> anyhow::Result<(
     Ok(())
 }
 
+/// `--lineup`: prints the lineup the server that runs this file runs (SPEC §13.5.4), as its
+/// TOML file: asked through the reload socket, so it works with the control API off, and
+/// else of the control API the file names.
+fn print_lineup(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+    use totalblonder::control::Asked;
+    let (status, body) = match totalblonder::control::ReloadSocket::ask(path, "lineup") {
+        Asked::Answer(status, body) => (status, body),
+        Asked::Refused(why) => bail!("{}", refused(&why)),
+        Asked::NoServer => {
+            let (status, body) =
+                control_request(&control_of(text)?, "GET /api/lineup?format=toml")?;
+            (status, format!("{body}\n"))
+        }
+    };
+    if !status.starts_with("200") {
+        bail!(
+            "the server did not give its lineup: {status} {}",
+            body.trim()
+        );
+    }
+    print!("{body}");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     // First of all: SIGHUP asks for a reload, and must never end the process (its default),
     // even in the first milliseconds (SPEC §13.4); and the start's time line begins.
@@ -246,6 +270,7 @@ fn real_main() -> anyhow::Result<()> {
     let mut env = false;
     let mut explain = false;
     let mut reload = false;
+    let mut lineup = false;
     let mut dry_run = false;
     let mut calibrate = false;
     let mut if_missing = false;
@@ -280,6 +305,7 @@ fn real_main() -> anyhow::Result<()> {
                 return Ok(());
             }
             "--reload" => reload = true,
+            "--lineup" => lineup = true,
             "--dry-run" => dry_run = true,
             "--calibrate" => calibrate = true,
             "--if-missing" => if_missing = true,
@@ -312,15 +338,26 @@ fn real_main() -> anyhow::Result<()> {
         bail!("--mix, --gpu and --seconds go with --bench\n{USAGE}");
     }
     let path = cfg.with_context(|| format!("no configuration\n{USAGE}"))?;
-    let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+    let host_text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
     if reload {
-        return ask_reload(&path, &text, dry_run);
+        return ask_reload(&path, &host_text, dry_run);
     }
+    if lineup {
+        return print_lineup(&path, &host_text);
+    }
+    // The host file and, when it names one, its lineup file (SPEC §13.5.1). A start makes a
+    // missing lineup file from the seed; a check only reads the seed.
+    let read =
+        config::source::read_host(host_text, !check).with_context(|| path.display().to_string())?;
+    let text = read.text.clone();
     if !reload_at.is_empty() && offline.is_none() {
         bail!("--reload-at goes with --offline (in real time: SIGHUP, or --reload)\n{USAGE}");
     }
     let mut plant = config::load_with(&text, &config::Host::from_env())
         .with_context(|| path.display().to_string())?;
+    for n in &read.notes {
+        plant.warnings.push(n.clone());
+    }
     // An experiment (GUIDE §13; never for production) is a file of its own, read again at
     // each reload: the configuration cannot carry one.
     if let Some(e) = &experiment {

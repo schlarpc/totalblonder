@@ -3707,7 +3707,9 @@ GET   /healthz
 
 ### 13.2 Configuration
 
-One TOML file, path from `--config` or `TOTALBLONDER_CONFIG`. Every table refuses unknown keys
+One TOML file, path from `--config` or `TOTALBLONDER_CONFIG`; or that file (the host file) and
+the lineup file it names (`[lineup] file`), each key in one of the two, joined as one document
+before anything else reads them (`config::source`, §13.5.1). Every table refuses unknown keys
 (`serde`, `deny_unknown_fields`). The example file
 [`totalblonder.example.toml`](../crates/totalblonder/totalblonder.example.toml) lists every key
 the schema accepts, set or in a commented line, with its default; a test holds it to that
@@ -3780,7 +3782,9 @@ holds only what must survive a restart:
   `totalblonder --calibrate` and `POST /api/gpu/calibrate` write it.
 
 Without a state file nothing is kept; the server warns and exports `state_persisted 0`. The
-TOML file is the source of the lineup and of all settings; the state file never overrides it.
+TOML files are the source of the lineup and of all settings; the state file never overrides
+them. The lineup file (§13.5.1), when the host file names one, is the other file the server
+writes: the lineup, for the control API, replaced atomically as the state file is.
 A reload moves the state file with nothing lost, or stops or starts keeping one (§13.4,
 "Beside the signal path").
 No media is written to disk except failed probe captures (§11.1).
@@ -5385,6 +5389,8 @@ inherited keys are named under `defaults`.
 | `control.bind` | beside |  |
 | `control.guide_bind` | beside |  |
 | `state.file` | beside |  |
+| `lineup.*` | in place |  |
+| `listen.*` | in place |  |
 | `statmux.enabled` | restart | turning the statmux on or off changes every carrier's rate model |
 | `overload.enabled` | in place |  |
 | `overload.recover_s` | in place |  |

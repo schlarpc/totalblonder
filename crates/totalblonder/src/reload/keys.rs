@@ -149,6 +149,10 @@ pub const KEYS: &[KeyRule] = &[
     r("control.bind", Beside),
     r("control.guide_bind", Beside),
     r("state.file", Beside),
+    // where the lineup is kept, and what the host allows it (SPEC §13.5.1): the reload that
+    // changes them has read the lineup from the new place already, and checked it
+    r("lineup.*", InPlace),
+    r("listen.*", InPlace),
     // [statmux], [overload]
     r("statmux.enabled", STATMUX),
     r("overload.enabled", InPlace),

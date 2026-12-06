@@ -55,6 +55,7 @@ url = "2.5"
 # The control API's listener waits with a timeout (poll), and the reload socket asks who is
 # at its other end (SO_PEERCRED): the safe system-call layer, no `unsafe` here.
 rustix.workspace = true
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 
 [dev-dependencies]
 tempfile.workspace = true

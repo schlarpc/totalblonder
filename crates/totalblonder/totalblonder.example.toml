@@ -189,6 +189,19 @@ bind = "127.0.0.1:8090"       # /healthz, /api/metrics, /api/state, /api/config,
 # file = "/var/lib/totalblonder/state.json"   # table versions and the source ids given out
                               # (default: state.json in $STATE_DIRECTORY, which systemd sets; else none)
 
+[lineup]                      # the lineup in a file of its own, which the server writes for the control
+                              # API (SPEC §13.5). Without `file`, this file holds the lineup (as here), and
+                              # the API reads it and changes nothing. With it, the lineup's tables
+                              # ([[carrier]], [defaults], [input], [guide], [statmux], [overload],
+                              # [[rating_system]], [modulator_plan]) are in that file only
+# file = "/var/lib/totalblonder/lineup.toml"
+# seed = "/etc/totalblonder/lineup-seed.toml"   # copied to `file` when it does not exist
+# file_dirs = ["/srv/totalblonder"]   # the directories the lineup file's paths may name (default: none)
+
+[listen]                      # the ports the host lets inputs listen on (its firewall opens these)
+# tcp_ports = [1935]          # [[input.rtmp]] (default: any port)
+# udp_ports = [5004, 9000]    # [[input.udp]], [[input.srt]] (default: any port)
+
 [telemetry]                   # OpenTelemetry over OTLP/HTTP (docs/SERVER.md "Telemetry")
 enabled = false
 # logs_url = "https://monitoring.example:9428/insert/opentelemetry/v1/logs"   # log lines, wide events

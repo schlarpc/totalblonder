@@ -677,6 +677,27 @@ struct Studied {
     refused: Vec<String>,
 }
 
+/// The lineup the server runs, shared with the control API (SPEC §13.5).
+pub type SharedLineup = Arc<Mutex<LineupNow>>;
+
+/// The lineup the server runs: the lineup file's text, or the lineup tables of the one file
+/// of the single-file mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LineupNow {
+    /// The lineup file (`None`: the single-file mode, the lineup is not the API's to write).
+    pub file: Option<std::path::PathBuf>,
+    /// Its text.
+    pub text: String,
+}
+
+impl LineupNow {
+    /// The lineup of a configuration's joined text (`config::source::join`).
+    pub fn of(joined: &str) -> Self {
+        let (file, text) = crate::config::source::split(joined);
+        LineupNow { file, text }
+    }
+}
+
 /// The reload transaction's state: the file and plan that run, the hub's limits, where
 /// changes go and where outcomes are reported.
 pub struct Reloader {
@@ -703,6 +724,10 @@ pub struct Reloader {
     )>,
     /// The reload on its way, if one is.
     flight: Option<Flight>,
+    /// The lineup that runs (SPEC §13.5), for the control API.
+    lineup: SharedLineup,
+    /// The text of the transaction being made: the lineup that runs once it is accepted.
+    target_text: String,
     /// The messages sent to the video hub, and what it says of them.
     hub_sent: u64,
     hub_progress: Arc<HubProgress>,
@@ -758,6 +783,8 @@ impl Reloader {
             device_given: plant.device.as_ref().map(|d| d.desired.clone()),
             device_running: plant.device.clone(),
             replacing: false,
+            lineup: Arc::new(Mutex::new(LineupNow::of(&text))),
+            target_text: String::new(),
             text,
             plant,
             limits,
@@ -784,8 +811,32 @@ impl Reloader {
     /// outcome reported (log, status, metrics) and returned. A reload of several steps, or
     /// one that must wait, is `started`: [`Reloader::poll`] carries it on.
     pub fn reload(&mut self, path: &Path, now: i64) -> Report {
-        let report = self.transaction_opt(path, now, false);
-        self.publish(report, &path.display().to_string())
+        // (the host file, and its lineup file or the seed, which a missing lineup file is
+        // made from: SPEC §13.5.1)
+        let read = crate::config::source::read(path, true).map_err(|e| e.to_string());
+        self.reload_read(read, &path.display().to_string(), now)
+    }
+
+    /// One reload of a configuration already read (`read`: the host file and its lineup
+    /// joined, or why it could not be read), `label` naming it in the report: the control
+    /// API's write of the lineup (SPEC §13.5.3) is one, of the host file on disk and the
+    /// lineup it makes.
+    pub fn reload_read(
+        &mut self,
+        read: Result<crate::config::source::Read, String>,
+        label: &str,
+        now: i64,
+    ) -> Report {
+        let notes = read.as_ref().map(|r| r.notes.clone()).unwrap_or_default();
+        let mut report = self.transaction_opt(read.map(|r| r.text), label, now, false);
+        report.notes.extend(notes);
+        self.publish(report, label)
+    }
+
+    /// The lineup the server runs (SPEC §13.5): what the control API reads, and what the
+    /// lineup file on disk must be for the API to write it.
+    pub fn lineup(&self) -> SharedLineup {
+        self.lineup.clone()
     }
 
     /// Carries the reload in flight on, at Unix time `now`: makes each next step that
@@ -862,7 +913,20 @@ impl Reloader {
     /// with the modulator writes it implies; nothing is applied, a reload in flight goes on,
     /// and the status and the metrics of reloads do not change.
     pub fn dry_run(&mut self, path: &Path, now: i64) -> Report {
-        let mut r = self.transaction_opt(path, now, true);
+        let read = crate::config::source::read(path, false).map_err(|e| e.to_string());
+        self.dry_run_read(read, &path.display().to_string(), now)
+    }
+
+    /// [`Reloader::dry_run`] of a configuration already read ([`Reloader::reload_read`]).
+    pub fn dry_run_read(
+        &mut self,
+        read: Result<crate::config::source::Read, String>,
+        label: &str,
+        now: i64,
+    ) -> Report {
+        let notes = read.as_ref().map(|r| r.notes.clone()).unwrap_or_default();
+        let mut r = self.transaction_opt(read.map(|r| r.text), label, now, true);
+        r.notes.extend(notes);
         r.generation = self.status_generation();
         r
     }
@@ -1007,7 +1071,34 @@ impl Reloader {
     /// The transaction of the file at `path`: checked and planned whole, every step of it,
     /// before anything is applied; then its first step, and each next one that nothing
     /// holds.
-    fn transaction_opt(&mut self, path: &Path, now: i64, dry: bool) -> Report {
+    fn transaction_opt(
+        &mut self,
+        text: Result<String, String>,
+        label: &str,
+        now: i64,
+        dry: bool,
+    ) -> Report {
+        let r = self.transaction_inner(text, label, now, dry);
+        // (an accepted reload: its lineup is the one the server runs, or is on its way to)
+        if !dry
+            && matches!(
+                r.result,
+                Outcome::Applied | Outcome::Unchanged | Outcome::Started
+            )
+        {
+            let now_lineup = LineupNow::of(&self.target_text);
+            *self.lineup.lock().unwrap_or_else(|e| e.into_inner()) = now_lineup;
+        }
+        r
+    }
+
+    fn transaction_inner(
+        &mut self,
+        text: Result<String, String>,
+        label: &str,
+        now: i64,
+        dry: bool,
+    ) -> Report {
         let mut r = Report {
             result: Outcome::Invalid,
             generation: 0,
@@ -1035,19 +1126,21 @@ impl Reloader {
             ));
         }
         // 1. the file, and every check --check and --check --env make
-        let text = match std::fs::read_to_string(path) {
+        let text = match text {
             Ok(t) => t,
             Err(e) => {
-                r.error = Some(format!("{}: {e}", path.display()));
+                r.error = Some(format!("{label}: {e}"));
                 return r;
             }
         };
+        // (the operator's file: what an accepted reload makes the lineup that runs)
+        self.target_text.clone_from(&text);
         // 2. what changed, and what applying it takes: in one step, or in several
         let mut ids = self.ids.clone();
         let direct = match self.study((&self.text, &self.plant), &text, &mut ids) {
             Ok(s) => s,
             Err(e) => {
-                r.error = Some(format!("{}: {e}", path.display()));
+                r.error = Some(format!("{label}: {e}"));
                 return r;
             }
         };

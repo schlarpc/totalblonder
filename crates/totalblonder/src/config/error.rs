@@ -15,9 +15,12 @@ pub struct ConfigError {
     /// The program's service id, where the key is a program's.
     pub service: Option<String>,
     /// Where an inherited value is set (`[defaults]`, `carrier 2`), when not at `key` itself.
-    pub set_in: Option<String>,
+    pub set_in: Option<&'static str>,
     /// Line and column (1-based) of the value, or of the table that holds it.
-    pub at: Option<(usize, usize)>,
+    pub at: Option<(u32, u32)>,
+    /// The file the line is in, when it is not the one `--config` names: the lineup file of
+    /// a host file that has one (SPEC §13.5.1).
+    pub file: Option<Box<str>>,
     /// What is wrong, what is legal, what to change.
     pub message: String,
 }
@@ -32,8 +35,10 @@ impl ConfigError {
         if let Some(o) = &self.set_in {
             detail.push(format!("set in {o}"));
         }
-        if let Some((l, c)) = self.at {
-            detail.push(format!("line {l}, column {c}"));
+        match (self.at, &self.file) {
+            (Some((l, c)), None) => detail.push(format!("line {l}, column {c}")),
+            (Some((l, c)), Some(f)) => detail.push(format!("line {l}, column {c} of {f}")),
+            (None, _) => {}
         }
         if !detail.is_empty() {
             if !s.is_empty() {
@@ -56,27 +61,50 @@ impl ConfigError {
             service: None,
             set_in: None,
             at: None,
+            file: None,
             message: message.into(),
         }
     }
 }
 
-/// The start of each line of the file, for line and column numbers.
+/// The line that starts the lineup file's text in a host file joined with it
+/// (`config::source::join`): the lines after it are the lineup file's, and an error there
+/// names that file and its own line.
+pub(crate) const LINEUP_MARK: &str = "# totalblonder: the lineup file ";
+
+/// The start of each line of the file, for line and column numbers; and, for a host file
+/// joined with its lineup file, where the lineup file's text begins ([`LINEUP_MARK`]).
 #[derive(Debug, Clone)]
-pub(crate) struct Lines(Rc<[usize]>);
+pub(crate) struct Lines(Rc<[usize]>, Option<(usize, Rc<str>)>);
 
 impl Lines {
     pub(crate) fn of(text: &str) -> Self {
         let starts: Vec<usize> = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
-        Lines(starts.into())
+        // (the mark's line: the lineup file's first line is the next one)
+        let mark = starts.iter().enumerate().find_map(|(k, &s)| {
+            let line = text[s..].lines().next()?;
+            let name = line.strip_prefix(LINEUP_MARK)?;
+            Some((k + 1, Rc::from(name.trim())))
+        });
+        Lines(starts.into(), mark)
     }
 
     /// Line and column (1-based) of byte `pos`.
     pub(crate) fn at(&self, pos: usize) -> (usize, usize) {
         let line = self.0.partition_point(|&s| s <= pos).max(1);
         (line, pos - self.0[line - 1] + 1)
+    }
+
+    /// Line and column of byte `pos` in the file it is in: `None` for the file `--config`
+    /// names, the lineup file's name after the mark.
+    pub(crate) fn place(&self, pos: usize) -> ((usize, usize), Option<String>) {
+        let (l, c) = self.at(pos);
+        match &self.1 {
+            Some((mark, name)) if l > *mark => ((l - mark, c), Some(name.to_string())),
+            _ => ((l, c), None),
+        }
     }
 }
 
@@ -165,11 +193,13 @@ impl Loc {
 
     /// An error here.
     pub(crate) fn err(&self, message: impl Into<String>) -> ConfigError {
+        let place = self.span.as_ref().map(|s| self.lines.place(s.start));
         ConfigError {
             key: self.key.clone(),
             service: self.service.clone(),
-            set_in: self.set_in.map(str::to_owned),
-            at: self.span.as_ref().map(|s| self.lines.at(s.start)),
+            set_in: self.set_in,
+            at: place.as_ref().map(|p| narrow(p.0)),
+            file: place.and_then(|p| p.1).map(String::into_boxed_str),
             message: message.into(),
         }
     }
@@ -190,13 +220,23 @@ impl Loc {
     }
 }
 
+/// A line and column, as an error keeps them.
+fn narrow((l, c): (usize, usize)) -> (u32, u32) {
+    (
+        u32::try_from(l).unwrap_or(u32::MAX),
+        u32::try_from(c).unwrap_or(u32::MAX),
+    )
+}
+
 /// The parser's error, with its line and column.
 pub(crate) fn parse_error(lines: &Lines, e: &toml::de::Error) -> ConfigError {
+    let place = e.span().map(|s| lines.place(s.start));
     ConfigError {
         key: String::new(),
         service: None,
         set_in: None,
-        at: e.span().map(|s| lines.at(s.start)),
+        at: place.as_ref().map(|p| narrow(p.0)),
+        file: place.and_then(|p| p.1).map(String::into_boxed_str),
         message: e.message().to_owned(),
     }
 }
@@ -223,5 +263,17 @@ mod tests {
             e.to_string(),
             "carrier.2.audio[1] (service \"news\", line 2, column 1): bad"
         );
+    }
+
+    /// After the lineup file's mark, a line is the lineup file's, counted from its own start.
+    #[test]
+    fn a_line_of_the_lineup_file_names_it() {
+        let text = format!("a = 1\n{LINEUP_MARK}/l.toml\nb = 2\nc = 3\n");
+        let l = Lines::of(&text);
+        assert_eq!(l.place(0), ((1, 1), None));
+        let c = text.find("c =").unwrap();
+        assert_eq!(l.place(c), ((2, 1), Some("/l.toml".to_owned())));
+        let e = Loc::root(l).key("c").at(c..c + 1).err("bad");
+        assert_eq!(e.to_string(), "c (line 2, column 1 of /l.toml): bad");
     }
 }

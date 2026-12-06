@@ -34,6 +34,8 @@ pub(super) struct File {
     /// The inputs' credentials, by input id: an RTMP input's stream key, an SRT input's
     /// passphrase (SPEC §13.5.1: a host key, never part of the lineup).
     pub input_secrets: BTreeMap<String, S<String>>,
+    pub lineup: LineupKeys,
+    pub listen: ListenKeys,
     pub defaults: Inherit,
     pub carrier: Vec<S<CarrierKeys>>,
     pub input: InputKeys,
@@ -41,6 +43,17 @@ pub(super) struct File {
     pub tuning: TuningKeys,
     // (no `experiment`: experiments are in a file of their own, `--experiment FILE`, GUIDE
     // §13, so a production file cannot carry one)
+}
+
+impl File {
+    /// `[listen] tcp_ports` or `udp_ports`.
+    pub(super) fn listen_ports(&self, k: &str) -> Option<Vec<u16>> {
+        match k {
+            "tcp_ports" => self.listen.tcp_ports.as_ref(),
+            _ => self.listen.udp_ports.as_ref(),
+        }
+        .map(|v| v.get_ref().clone())
+    }
 }
 
 /// `[output]`.
@@ -71,6 +84,23 @@ pub(super) struct GuideKeys {
     pub schedule_file: O<String>,
     pub length_h: O<u32>,
     pub daylight_saving: O<String>,
+}
+
+/// `[lineup]`: where the lineup is kept (SPEC §13.5.1).
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct LineupKeys {
+    pub file: O<String>,
+    pub seed: O<String>,
+    pub file_dirs: O<Vec<String>>,
+}
+
+/// `[listen]`: the ports the host lets inputs listen on.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct ListenKeys {
+    pub tcp_ports: O<Vec<u16>>,
+    pub udp_ports: O<Vec<u16>>,
 }
 
 /// `[gpu]`.

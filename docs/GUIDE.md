@@ -82,6 +82,11 @@ If the libraries are elsewhere, name the directory:
 TB_DRIVER_LIB_DIR=/path/to/libs totalblonder --config my.toml
 ```
 
+**Where the lineup is kept off NixOS.** Either keep everything in one file, as above (the
+control API then reads the lineup but changes nothing), or give the lineup a file of its own
+that the server writes for the control API (§3.1): in `my.toml`, `[lineup] file` at a path
+the server's user may write, and a `seed` to start from if you like.
+
 Do not put the system's library directory on `LD_LIBRARY_PATH` yourself: its C library
 replaces the server's and the server does not start. `totalblonder --bench` prints where the
 libraries came from on its first line.
@@ -144,6 +149,8 @@ picture with the channel's name. §4 adds inputs, sound and more programs.
 | `[modulator]`, `[modulator_plan]`, `[[modulator_plan.rf_module]]` | The modulator supervisor (§9.3) |
 | `[[rating_system]]` | Parental-control rating systems of your own (§7.3) |
 | `[input_secrets]` | The inputs' credentials by input id: an RTMP stream key, an SRT passphrase (§5) |
+| `[lineup]` | Where the lineup is kept: one file, or a file of its own that the control API writes (§3.1) |
+| `[listen]` | The ports inputs may listen on (`tcp_ports`, `udp_ports`; default: any) |
 | `[tuning.output]`, `[tuning.gpu]`, `[tuning.decode]`, `[tuning.statmux]`, `[tuning.overload]`, `[tuning.passthrough]`, `[tuning.guide]`, `[tuning.telemetry]`, `[tuning.modulator]` | Internal tuning, restated standards and values measured on one machine. Every key has a default. Change one only for a reason you can measure. |
 
 The example configuration,
@@ -209,6 +216,48 @@ additions go with it:
   prints what `mode = "apply"` would write there now (§9.3). With the program-table patch on
   it also looks at the patch, over telnet and FTP, and says whether the server would write it
   (§9.4). It writes nothing.
+
+### 3.1 One file, or a host file and a lineup file
+
+The configuration can be one file, as above, or two (SPEC §13.5):
+
+- **The host file** (the one `--config` names) says what the machine is and how it is reached:
+  `[output]`, `[control]`, `[state]`, `[telemetry]`, `[gpu]`, `[tuning.*]`, `[modulator]`,
+  `[input_secrets]`, `[listen]` and `[lineup]`. The server never writes it.
+- **The lineup file** says what goes on the air: `[[carrier]]` and their programs,
+  `[defaults]`, `[input]` and the inputs, `[guide]`, `[statmux]`, `[overload]`,
+  `[[rating_system]]` and `[modulator_plan]`. The server writes it when the control API
+  changes the lineup (§15.1). You may edit it too, and reload.
+
+```toml
+# the host file
+[lineup]
+file = "/var/lib/totalblonder/lineup.toml"   # the server writes it: its user must be able to
+seed = "/etc/totalblonder/lineup-seed.toml"  # copied to `file` when `file` does not exist
+file_dirs = ["/srv/totalblonder"]            # the only directories the lineup's paths may name
+
+[listen]
+tcp_ports = [1935]                           # the ports the lineup's inputs may listen on
+udp_ports = [5004]
+```
+
+Each key is in one of the two files only: a lineup table in the host file, or any other table
+in the lineup file, is an error that says which file it belongs in. An error in the lineup
+file names that file and its own line.
+
+**The fences.** Whoever reaches the control API can change the lineup, so the host file
+bounds what the lineup can make the server do. A path in the lineup file (a file input, a
+captions file, the schedule file, a carrier's `file:` destination) must be inside a directory
+of `file_dirs`; with none given, the lineup file names no path. With `[listen]`, an input may
+listen only on a port listed there (on NixOS, the ports the firewall opens). Credentials are
+never in the lineup: an input's stream key or passphrase is in the host file's
+`[input_secrets]`, so the API can neither read nor set one.
+
+**The seed.** When the lineup file does not exist, the server copies the seed to it at a
+start or a reload (`--check` reads the seed and writes nothing). Once the lineup file exists,
+the seed is not read for the lineup; when it differs from the lineup in use, the reload's
+report says so. To take a new seed, `PUT` it to the API (§15.1), or remove the lineup file and
+reload.
 
 ## 4. Channels: carriers and programs
 
