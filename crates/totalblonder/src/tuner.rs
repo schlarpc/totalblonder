@@ -886,7 +886,16 @@ mod tests {
         assert_eq!(&all[13..17], &[0, 2, 0xE0, 0x40]);
         drop(s);
         let labels = [("carrier", "1"), ("program", "2")];
-        assert!(series(&b.group, "tuner_packets_sent_total", &labels).unwrap() >= 30);
+        // (the viewer's thread counts a write after it returns, so the client can have the
+        // packets a moment before the count: wait for it)
+        let t = Instant::now();
+        while series(&b.group, "tuner_packets_sent_total", &labels).unwrap_or(0) < 30 {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "30 packets counted sent"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(series(&b.group, "tuner_packets_dropped_total", &labels).is_some());
     }
 
