@@ -2113,7 +2113,9 @@ id that is taken), 422 `id_mismatch` (the body's id is not the path's).
 it too, as `etag`, without the quotes; either form works). Send it back as `If-Match`; if
 someone changed the lineup in between, the answer is 412, nothing is changed, and the answer's
 `ETag` is the lineup's now: read it again. `If-None-Match` with the tag you have answers 304
-while nothing changed, and `HEAD` gives the head of any `GET`. If you edit the lineup file by hand, reload it before you use the
+while nothing changed, and `HEAD` gives the head of any `GET`. To retry a write safely (a
+timeout, a lost answer), send it with `If-Match`: if the first attempt went through, the
+retry is 412 and changes nothing; `GET` the lineup to see that it holds your change. If you edit the lineup file by hand, reload it before you use the
 API: until then every write is refused with 409 `lineup_edited`, so the API never carries
 your unreloaded edit along unseen. To throw the edit away instead, `PUT` the whole lineup
 with `If-Match` set to the ETag of the lineup that runs (the 409's message gives it): that

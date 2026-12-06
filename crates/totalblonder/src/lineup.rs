@@ -2043,7 +2043,6 @@ mod tests {
     /// report counted audio tracks from 0), and a DELETE by place, whose target moves when
     /// the list changes, must carry `If-Match`.
     #[test]
-    #[ignore = "finding 16 (2026-12-06): places from 0 in the report; DELETE by place unguarded"]
     fn places_count_from_1_and_a_delete_by_place_needs_if_match() {
         let s = server(true);
         let w = s.json(

@@ -5726,6 +5726,19 @@ must carry `If-Match` (any tag; a stale one is 412 as always). Without it the an
 is changed. A dry run needs none. (Until 2026-12-06 any of these applied at once: the
 review's thirteenth finding, and the sixteenth's for removal by place.)
 
+**Retrying a write.** There is no `Idempotency-Key`; the recipe is `If-Match`. A client
+that sends every write with the ETag it read can retry it whatever happened to the first
+attempt: if the first was applied the lineup changed, the retry is 412 and changes nothing,
+and a `GET` shows whether the lineup is what the client asked for; if it was not applied the
+retry is the same request on the same lineup. A `POST` of an element with an id is safe
+even without it (the second is 409 `exists`). Why not keys: a stored answer would have to
+live as long as a client may retry (across a restart of the server, so in the state file),
+it would replay a report of a plan that may no longer run, and two keys for one change
+would still apply it twice; the lineup's own version, which every write already checks,
+says the same thing without a store. An element by its place is named from 1 everywhere: in
+the path, and in the report's keys (`carrier[1].program[news].audio[2]`, the second track;
+until 2026-12-06 the report counted from 0, the review's sixteenth finding).
+
 **Conditional requests** (RFC 9110 §13). `If-Match` and `If-None-Match` compare weakly:
 `"x"`, `W/"x"` and a bare `x` name the same tag (a write's body gives `etag` bare, the `ETag`
 header quoted; either is taken back). A 412 says that the lineup changed and carries the

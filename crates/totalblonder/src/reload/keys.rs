@@ -324,7 +324,7 @@ pub fn effect_of(key: &str) -> Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyChange {
     /// Where, with each list element named by its id (`carrier[1].program[news].video.weight`)
-    /// or its place (`audio[0]`).
+    /// or its place, from 1 (`audio[1]`, the first track).
     pub at: String,
     /// The key as the schema names it (`carrier[].program[].video.weight`).
     pub key: String,
@@ -432,8 +432,9 @@ fn list(out: &mut Vec<KeyChange>, at: &str, key: &str, a: Vec<&toml::Table>, b: 
             }
         }
     } else {
+        // (by place, from 1, as the control API's paths count them)
         for k in 0..a.len().max(b.len()) {
-            let eat = format!("{at}[{k}]");
+            let eat = format!("{at}[{}]", k + 1);
             match (a.get(k), b.get(k)) {
                 (Some(x), Some(y)) => table(out, &eat, &ekey, Some(x), Some(y)),
                 _ => push(out, eat, ekey.clone()),
@@ -484,12 +485,12 @@ mod tests {
         let got = keys(a, b);
         let want = [
             (
-                "carrier[1].program[a].audio[0].label",
+                "carrier[1].program[a].audio[1].label",
                 "carrier[].program[].audio[].label",
                 "tables",
             ),
             (
-                "carrier[1].program[a].audio[0].layout",
+                "carrier[1].program[a].audio[1].layout",
                 "carrier[].program[].audio[].layout",
                 "track",
             ),
