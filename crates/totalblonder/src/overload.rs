@@ -168,7 +168,17 @@ impl Ticks {
         }
         self.longest = self.longest.max(t.took);
         self.limit = (t.budget as f64 / t.safety.max(1.0)) as u64;
-        true
+        // A tick that began late has that much less time: the policy gives up pictures for
+        // it that it would have coded on time. Those are no work that did not fit (a step
+        // of a program does not give the time back). Whether they would have fitted: the
+        // policy's own test, its work (at reduced effort, its macroblocks) against what the
+        // throughput it planned with does in the time it would have had.
+        let fitted_on_time = t.late > 0
+            && t.plan.is_some_and(|p| {
+                let left = p.budget + t.late as f64 / HZ as f64;
+                p.rate > 0.0 && left > 0.0 && p.mbs <= p.rate * left / t.safety.max(1.0)
+            });
+        !fitted_on_time
     }
 }
 

@@ -109,6 +109,9 @@ pub struct Counters {
     pub repeats: u64,
     /// Pictures given up because the encoder was behind (the overload signal).
     pub shed: u64,
+    /// Of `shed`, those given up in ticks that began late and would have fitted had they
+    /// begun on time (SPEC §12.1, "Work that did not fit"): no work that did not fit.
+    pub late_start: u64,
     /// Pictures coded at reduced effort because the encoder was behind (MPEG-2: without the
     /// second motion pass, in a tick that would not have fitted with it).
     pub reduced: u64,
@@ -194,6 +197,11 @@ pub trait ProgramEncoder<D: SurfaceDevice> {
 
     /// Its counters now.
     fn counters(&self, cx: &Cx<'_, D>) -> Option<Counters>;
+
+    /// The tick just coded began late, and its pictures would have fitted had it begun on
+    /// time (`overload::Ticks::count`): a picture of this encoder that the hub's deadline
+    /// policy gave up in it is counted in [`Counters::late_start`] as well.
+    fn given_up_late(&mut self, _cx: &Cx<'_, D>) {}
 
     /// Waits, until `until` at most, for work in flight outside the hub's thread: until an
     /// encoder in another process is open and has given out the access units it owes for the

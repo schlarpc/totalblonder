@@ -1047,7 +1047,7 @@ impl Hub {
     fn tick(&mut self) {
         let safety = 1.1;
         let due: Vec<usize> = (0..self.c.len())
-            .filter(|&i| self.k % self.every[i] == 0)
+            .filter(|&i| self.k.is_multiple_of(self.every[i]))
             .collect();
         let mbs: u64 = due.iter().map(|&i| self.c[i].mb_per_picture).sum();
         let left = TICK_BUDGET as f64 - self.late as f64;
@@ -1157,7 +1157,6 @@ fn bagel_tick() -> u64 {
 /// counted as work that did not fit, over the threshold, and the 720p program was stepped
 /// to 480i, where its ticks had three quarters of their time to spare.
 #[test]
-#[ignore = "SPEC §12.1 Work that did not fit: pictures given up for a late start are counted"]
 fn a_late_start_is_not_work_that_did_not_fit() {
     let mut h = Hub::new(bagel(), bagel_tick() * S / (TICK_LIMIT / 4));
     h.held = (0..12)
@@ -1177,7 +1176,6 @@ fn a_late_start_is_not_work_that_did_not_fit() {
 /// work that did not fit when the tick's pictures would not have fitted had it begun on
 /// time either, and are not when they would have.
 #[test]
-#[ignore = "SPEC §12.1 Work that did not fit: pictures given up for a late start are counted"]
 fn a_late_start_counts_what_would_not_have_fitted_on_time() {
     let ms = S / 1000;
     let tick = |late: u64, mbs: f64| Tick {

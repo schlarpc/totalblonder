@@ -4365,7 +4365,17 @@ pub fn run<D: SurfaceDevice>(
                     safety: shed_safety,
                     plan: eng.enc().tick_stats().budget,
                 };
-                tick_counts.count(&tick);
+                // (pictures given up for the tick's late start are no work that did not
+                // fit: the encoders count them apart)
+                if !tick_counts.count(&tick) && eng.enc().tick_stats().shed > 0 {
+                    let cx = Cx {
+                        eng: &mut eng,
+                        dc: dc.as_mut(),
+                    };
+                    for e in encs.iter_mut() {
+                        e.given_up_late(&cx);
+                    }
+                }
             }
             if deadline.is_some_and(|d| ended > d) {
                 timing.stats.late.inc();
@@ -4825,11 +4835,12 @@ pub fn run<D: SurfaceDevice>(
                     && let Some(c) = e.counters(&cx)
                 {
                     // (an access unit that came late is a picture given up as well, by the
-                    // mux if it cannot make up the time)
+                    // mux if it cannot make up the time; one given up for a tick's late start
+                    // is not work that did not fit)
                     g.sample(
                         wake,
                         sessions[i].plan.id,
-                        c.shed + sessions[i].encoder.late.get(),
+                        c.shed.saturating_sub(c.late_start) + sessions[i].encoder.late.get(),
                         c.pictures + c.repeats,
                     );
                 }

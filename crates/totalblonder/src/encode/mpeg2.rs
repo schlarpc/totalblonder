@@ -29,6 +29,8 @@ pub struct Mpeg2 {
     afd: Option<ActiveFormat>,
     /// The next frame submitted starts a closed GOP ([`ProgramEncoder::force_key`]).
     want_key: bool,
+    /// Pictures given up for a late start ([`Counters::late_start`]).
+    late_start: u64,
 }
 
 impl Mpeg2 {
@@ -39,6 +41,7 @@ impl Mpeg2 {
             format,
             afd: None,
             want_key: false,
+            late_start: 0,
         }
     }
 }
@@ -218,12 +221,19 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for Mpeg2 {
         }
     }
 
+    fn given_up_late(&mut self, cx: &Cx<'_, D>) {
+        if cx.eng.enc().shed_now(self.sid).unwrap_or(false) {
+            self.late_start += 1;
+        }
+    }
+
     fn counters(&self, cx: &Cx<'_, D>) -> Option<Counters> {
         let sn = cx.eng.enc().snapshot(self.sid).ok()?;
         Some(Counters {
             pictures: sn.stats.pictures,
             repeats: sn.stats.repeats,
             shed: sn.stats.shed,
+            late_start: self.late_start,
             reduced: sn.stats.reduced,
             failed: sn.stats.failed,
             keys_missed: sn.stats.keys_missed,

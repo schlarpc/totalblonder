@@ -3600,6 +3600,27 @@ The estimate takes the ticks that ran over to have carried as much work as the o
 they carried more, so it reads low, by less than the headroom while overruns are under a
 tenth of the budget, and the next window measures again.
 
+**A late start is not work that did not fit [changed 2026-12-06].** A tick begins late when
+the thread is woken late or the tick before ran into its time; the deadline policy then has
+that much less time and gives up pictures it would have coded on time, every picture when
+the tick begins past its deadline. No step gives that time back. The pictures given up in a
+tick that began late are not counted as work that did not fit when the tick's pictures
+would have fitted had it begun on time (`overload::Ticks::count`: the policy's own test, the
+tick's macroblocks against its throughput times the time it had plus the lateness, over the
+safety factor); where they would not have fitted either, they are counted, as before. They
+stay in `encoder_shed_total` (the viewer lost them) and are counted apart for the governor
+(`Counters::late_start`). The tick that ran into the next one's time is counted as having
+run over, by its own time. (This section said of the ticks that ran over that a late wake
+is not counted, and was silent on the pictures given up for one: the code counted them.
+Found on bagel, an RX 7900 XTX, 2026-12-06: four programs (1080i, 720p, two 480i) with their
+ticks at a quarter of their limit; at every start, and with a decoder worker stopped and
+started, single ticks waited 100 to 400 ms for the device, and the eight to twenty ticks
+after each began past their deadline and gave every picture up. With four programs a few of
+those are 2 % of a window's pictures: the 720p and the 1080i program were stepped to 480i
+within 30 s of every start. Tests through a model of the hub tick by tick, `overload/tests.rs`:
+`a_late_start_is_not_work_that_did_not_fit`, `a_late_start_counts_what_would_not_have_fitted_on_time`,
+and the other direction, `work_that_does_not_fit_steps_down_still`.)
+
 When a step is made: a step that **costs the viewer picture** (the input is larger than
 the rung below) when the pictures given up, or the ticks that ran over, are
 `threshold_share` of all (2 %); a step that **costs nothing** (the input is no larger than
