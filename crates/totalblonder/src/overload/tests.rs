@@ -1106,6 +1106,7 @@ impl Hub {
             }),
             coded: coded as f64,
             coding: device,
+            waited_before: 0,
         };
         if coded > 0 {
             self.rates = [
@@ -1219,6 +1220,7 @@ fn a_late_start_counts_what_would_not_have_fitted_on_time() {
         }),
         coded: 0.0,
         coding: 0,
+        waited_before: 0,
     };
     // (on time, at a million macroblocks a second, 12,895 fit in a tick)
     let mut t = Ticks::default();
@@ -1275,6 +1277,7 @@ fn time_waited_for_a_cpu_is_not_overrun() {
         plan: None,
         coded: 0.0,
         coding: 0,
+        waited_before: 0,
     };
     t.count(&tick(TICK_BUDGET + 3 * ms, 4 * ms));
     assert_eq!((t.over, t.over_time), (0, 0));
@@ -1355,6 +1358,7 @@ fn pictures_given_up_for_a_wait_for_a_cpu_are_not_work_that_did_not_fit() {
         }),
         coded,
         coding,
+        waited_before: 0,
     };
     let mut t = Ticks::default();
     t.count(&tick(14_400.0, 7 * ms, 2_000_000.0));
@@ -1374,4 +1378,46 @@ fn pictures_given_up_for_a_wait_for_a_cpu_are_not_work_that_did_not_fit() {
     assert!(h.steps.is_empty(), "{:?}", h.steps);
     assert_eq!(h.ticks.over, 0);
     assert!(h.counters.iter().all(|k| k.0 == 0), "{:?}", h.counters);
+}
+
+/// The time the thread waited for a CPU before the coding began (in the hub's preparation of
+/// the tick: choosing the pictures, queuing their conversions) is time the policy did not
+/// have either: the pictures it gave up for it are no work that did not fit, as for a late
+/// wake (SPEC §12.1). On bagel, 2026-12-06, at a start with every CPU busy, preparations of
+/// 14.6 ms with 19.6 ms waited, and the ticks after them gave pictures up: counted, five
+/// seconds of ten, and the 720p program stepped (`steps decided deficit=32975
+/// overrun=8845 seconds=5`) with the fixes before.
+#[test]
+#[ignore = "SPEC §12.1 Work that did not fit: pictures given up for a wait for a CPU before the coding are counted"]
+fn a_wait_for_a_cpu_before_the_coding_is_a_late_start() {
+    let ms = S / 1000;
+    let tick = |waited_before: u64, mbs: f64| Tick {
+        budget: TICK_BUDGET,
+        took: TICK_BUDGET / 2 + waited_before,
+        late: 0,
+        waited: waited_before,
+        safety: 1.1,
+        plan: Some(tb_m2v_encoder::shed::Budget {
+            budget: (TICK_BUDGET as f64 - waited_before as f64) / S as f64,
+            rate: 1_000_000.0,
+            allowed: 0.0,
+            mbs,
+            pass: 0.0,
+            pass_cost: 0.0,
+            effort: tb_m2v_encoder::shed::Effort::Full,
+        }),
+        coded: 0.0,
+        coding: 0,
+        waited_before,
+    };
+    // (on time, at a million macroblocks a second, 12,895 fit in a tick)
+    let mut t = Ticks::default();
+    assert!(
+        !t.count(&tick(5 * ms, 12_000.0)),
+        "5 ms waited before the coding, and it would have fitted without"
+    );
+    assert!(
+        t.count(&tick(5 * ms, 13_000.0)),
+        "5 ms waited, and too much without as well"
+    );
 }

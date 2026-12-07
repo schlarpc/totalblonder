@@ -4371,6 +4371,7 @@ pub fn run<D: SurfaceDevice>(
                     plan: eng.enc().tick_stats().budget,
                     coded: eng.enc().tick_stats().mbs,
                     coding: t27(ended.duration_since(began).saturating_sub(waited_coding)),
+                    waited_before: t27(waited_tick.saturating_sub(waited_coding)),
                 };
                 // (pictures given up for the tick's late start are no work that did not
                 // fit: the encoders count them apart)

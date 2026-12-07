@@ -161,6 +161,9 @@ pub struct Tick {
     /// The time the tick's coding took (from the conversions' submit to their end, the
     /// encoder's tick between), less the time the thread waited for a CPU in it.
     pub coding: u64,
+    /// Of `waited`, the part before the coding began (the hub's preparation of the tick:
+    /// the time left to the deadline when the policy planned is less by it).
+    pub waited_before: u64,
 }
 
 impl Ticks {
