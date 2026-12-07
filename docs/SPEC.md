@@ -1263,10 +1263,41 @@ section boundary. A PMT change tied to an access unit is sent at once, outside t
   "downloadable" or "open V-chip" ratings (47 CFR §15.120(d): receivers respond to changes in
   the rating system). `tb-ts-verify` checks the RRT's syntax and that every region an advisory
   uses has its RRT with the values used.
-- Captions: CEA-608 and CEA-708 bytes built with `cea608-types` and `cea708-types`, attached
-  to frames as A/53 side data so the encoder writes them, at the fixed counts per frame rate;
-  `caption_service_descriptor` in the PMT and EIT (standards-digest §6; software-survey §1).
-  Where caption text comes from is [unknown].
+- Captions **[built]**: a program's subtitle file (`captions = { from = "file", file }`,
+  SubRip or WebVTT) is translated by `tb-captions` into pop-on captions on CEA-608 CC1 and
+  CEA-708 service 1, laid out on CEA-608's 15 rows of 32 columns (at most four rows on the
+  screen, CTA-608-E B.3) and scheduled into each picture's `cc_data()` at the fixed counts
+  per frame rate (CTA-708-E §4.3.6); a source's own captions are passed through and win per
+  service (`ccdata::Merger`); `caption_service_descriptor` in the PMT and EIT
+  (standards-digest §6).
+  - **Styling translated** (2026-12-06). Read from the file: italics (`<i>`), underline
+    (`<u>`), the text color of SubRip `<font color>` and of the ASS overrides such files
+    carry (`{\c&HBBGGRR&}`, `{\i}`, `{\u}`, `{\r}`), WebVTT's default color and
+    background classes (W3C WebVTT §5.1, §5.2) and the `::cue` rules of its `STYLE` blocks
+    (tag and class selectors; `color`, `background-color`, `font-style`, `text-decoration`);
+    the placement of SubRip `{\an1}` to `{\an9}` (bottom, middle line, top; left, center,
+    right) and of WebVTT's `line`, `position` and `align` settings. A line goes on the
+    CEA-608 rows that cover that place of the safe-title area, within the configured top and
+    bottom rows; a position puts the cue's box edge or center at that place of the 32
+    columns. CEA-608 carries each character's color as the nearest by hue of its seven
+    (white for none, black and grays), with PACs and mid-row codes (47 CFR 79.101(h)(1)),
+    italics and underline, and the placement as row and column. CEA-708 carries the colors
+    at the nearest two-bit level of each component (§8.8) with the alpha as solid,
+    translucent or transparent, the background too, italics and underline in the pen, and a
+    cue's alignment or position as a window as wide as its text, anchored at its bottom left,
+    center or right on the grid and justified that way (§8.4.4, §8.4.9.1); centered cues
+    without a position keep the 32-column window of predefined window style 2.
+  - **Not translated.** Bold: neither service has a weight (79.101(h); CTA-708-E §8.10.5.9),
+    and a larger pen or another font would change the row's width. Backgrounds on CEA-608:
+    the background attribute codes of CTA-608-E §6.2 are optional in receivers and each
+    costs a space and a doubled code. WebVTT `size`, `vertical` and regions; SubRip `\pos`
+    (its coordinates are on a script resolution SubRip does not carry). Roll-up
+    presentation keeps its fixed window (the server sends pop-on).
+  - **Colors that do not fit.** A pop-on screen whose load fits before its start only
+    without its colors is sent on that service with italics and underline alone, and
+    logged ("subtitle cue sent without its colors"). Plain files (no colors, no alignment
+    other than centered, no position) give the bytes they gave before styling was carried
+    (`tb-captions/tests/plain_bytes.rs`).
 - Multi-audio: SAP and described-video signaling per standards-digest §4.3, including the
   unresolved labeling conflict noted there.
 - AFD and bar data **[built]**: every picture carries an Active Format Description (`DTG1`
@@ -6745,10 +6776,34 @@ has one; this project has no H.264 decoder of its own):
   safe-title area (the middle 80 %, CTA-708-E §8.2): CEA-608 rows 1 to 15 of 32 columns in
   pop-on, roll-up and paint-on (the decoder's two memories); CEA-708 visible windows at their
   anchor point and position on the 210 by 75 grid (160 by 75 at 4:3) or in percent, their
-  rows and columns, the pen's place in them and the window priority (§8.4.2 to §8.4.6);
-  white on black with italics and underline. Not drawn, because `tb-captions`' decoders do not
-  model them: colors and opacity, borders, fonts and pen sizes, justification, flashing,
-  smooth scrolling, the 708 Delay command, CEA-608 text mode and XDS.
+  rows and columns, the pen's place in them and the window priority (§8.4.2 to §8.4.6).
+  **Styles drawn** (2026-12-06), as the decoders model them: CEA-608 each character's color
+  (the seven of PACs and mid-row codes, black from FA), italics, underline, flash (Flash On,
+  turned off by a mid-row code, 47 CFR 79.101(h)(1)), and the background color and opacity
+  of CTA-608-E §6.2 Table 3 (opaque, semi-transparent, transparent; cells never written and
+  transparent spaces draw nothing). CEA-708 each character's pen (foreground, background
+  and edge colors, their opacities solid, flash, translucent and transparent, edge type,
+  font style as a CSS family, pen size, sub- and superscript, italics, underline; text tag
+  15 not drawn, §8.5.9), and each window's fill color and opacity, border type and color,
+  and justification (rows centered, right or full justified across the window); the
+  predefined window and pen styles of §8.4.12 Tables 26 and 27; print and scroll in all
+  eight directions of Table 24. A 708 level is drawn 0, 0x80, 0xE0, 0xFF per component
+  (Table 31's dark, normal, bright: white (2,2,2) reads as white), CEA-608's colors as Table
+  30's (the same white). Flashing text and fills blink once a second (79.101(h)(2): "at least
+  once per second"), and stay on under `prefers-reduced-motion`. Not drawn: smooth
+  scrolling, the display effects fade and wipe (snapped, §9.9.6), the 708 Delay command,
+  CEA-608 text mode and XDS, and C.7's rule that a character takes the attributes of the one
+  to its left. Checked in Chromium (2026-12-06, a local plant on bagel: a 480i MPEG-2
+  program with a styled SubRip file, a 720p H.264 program with a styled WebVTT file): on CC1
+  and service 1 the yellow, cyan, red underlined, magenta italic, blue and ASS-yellow words,
+  the top, top-left and right-aligned cues (the right edge at column 32); on the WebVTT
+  program the default classes, the style sheet's white on translucent blue, `bg_red`, the
+  `line:0`, `align:end position:90%` and `line:50%,center position:20%` cues where the
+  settings put them; flash blinking at 1 Hz on a test span. **Found:** a 480i program with
+  `aspect = "input"` whose input is 16:9 keeps the 4:3 CEA-708 grid its captioner was made
+  with (`video::captioner` takes `Format::aspect` of the configured format) while the
+  pictures say 16:9, so a receiver places its windows on the 210-column grid by 160-column
+  coordinates (centered windows left of center); not fixed here.
 - **Caption choice.** The services offered are those the pictures carry (a CEA-608 channel
   once a command that starts a caption style, RCL, RU2 to RU4 or RDC, is sent on it,
   CTA-608-E Table 52; a CEA-708 service once a block of it comes, CTA-708-E §6.2) and those
