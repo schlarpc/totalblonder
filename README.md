@@ -10,6 +10,8 @@ a 24/7 scheduled channel. It encodes MPEG-2 video on the GPU and AC-3 audio, bui
 constant-rate transport stream per QAM carrier with all the tables a TV needs, and supervises
 the modulator through its web interface.
 
+![The operator's web UI: the Status page, with two carriers and their programs](docs/img/web-ui-status.png)
+
 ![The operator's web UI: the Watch page, playing a channel live beside its player readouts and program](docs/img/web-ui-watch.png)
 
 The operator's web UI shows the plant live, edits the channel line-up, plays any channel in the
