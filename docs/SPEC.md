@@ -5884,14 +5884,11 @@ inherited keys are named under `defaults`.
 | `gpu.index` | restart | the GPU and its arenas are set up at start |
 | `control.enabled` | beside |  |
 | `control.bind` | beside |  |
-| `control.guide_bind` | beside |  |
 | `control.hosts` | in place |  |
 | `control.ui_dir` | restart | the control API serves the UI's directory it was started with |
 | `state.file` | beside |  |
 | `lineup.*` | in place |  |
 | `listen.*` | in place |  |
-| `tuner.bind` | beside |  |
-| `tuner.enabled` | beside |  |
 | `tuner.*` | in place |  |
 | `statmux.enabled` | restart | turning the statmux on or off changes every carrier's rate model |
 | `overload.enabled` | in place |  |
@@ -5932,6 +5929,7 @@ inherited keys are named under `defaults`.
 | `defaults.captions.from` | in place |  |
 | `defaults.captions.file` | in place |  |
 | `defaults.captions.language` | in place |  |
+| `defaults.captions.input_track` | in place |  |
 | `defaults.passthrough` | gates |  |
 | `defaults.importance` | in place |  |
 | `carrier` | carrier |  |

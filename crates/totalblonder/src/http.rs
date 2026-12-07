@@ -848,30 +848,22 @@ mod tests {
         l.retire();
     }
 
-    /// Every listener checks the name: the guide's own (`[control] guide_bind`), which a DVR
-    /// reads by the host's LAN name once it is configured, and the viewing listener (`[tuner]
-    /// bind`). A listener of every address (0.0.0.0) reached on loopback answers to
-    /// loopback's names and to its bound literal (`totalblonder --reload` sends `Host:` the
-    /// bind as the file has it).
+    /// A listener of every address (0.0.0.0, the default bind) reached on loopback answers to
+    /// loopback's names, to its bound literal (`totalblonder --reload` sends `Host:` the bind
+    /// as the file has it) and to a configured name; to no other, for the guide and the
+    /// streams as for the rest.
     #[test]
-    fn every_listener_answers_only_for_its_names() {
-        let names: crate::control::Hosts = Arc::new(|| vec!["headend.lan".to_owned()]);
-        let mut guide = crate::control::Registry::pages_only();
-        guide.add_page(
+    fn a_listener_of_every_address_answers_only_for_its_names() {
+        let mut r = crate::control::Registry::default();
+        r.add_page(
             "/guide.xml",
             "application/xml",
             Arc::new(|| Some("<tv/>".to_owned())),
         );
-        guide.set_hosts(names.clone());
-        let mut viewing = crate::control::Registry::default();
-        viewing.set_hosts(names);
-        let sites: [Arc<dyn Site>; 2] = [
-            Arc::new(guide),
-            Arc::new(crate::control::ViewingOnly(Arc::new(viewing))),
-        ];
-        for (site, path) in sites.into_iter().zip(["/guide.xml", "/api/channels"]) {
-            let l = serve(([0, 0, 0, 0], 0).into(), site).unwrap();
-            let addr: SocketAddr = ([127, 0, 0, 1], l.addr().port()).into();
+        r.set_hosts(Arc::new(|| vec!["headend.lan".to_owned()]));
+        let l = serve(([0, 0, 0, 0], 0).into(), Arc::new(r)).unwrap();
+        let addr: SocketAddr = ([127, 0, 0, 1], l.addr().port()).into();
+        for path in ["/guide.xml", "/api/channels"] {
             let get = format!("GET {path}");
             for host in ["127.0.0.1", "localhost", "headend.lan:8091", "0.0.0.0:8091"] {
                 assert_eq!(
@@ -885,8 +877,8 @@ mod tests {
                 "HTTP/1.1 421 Misdirected Request",
                 "{path}"
             );
-            l.retire();
         }
+        l.retire();
     }
 
     /// `[control] hosts` as the loader takes a name: a DNS name or an address, no port; lower
@@ -921,7 +913,6 @@ mod tests {
         let taps = crate::tuner::Taps::default();
         let mut port = taps.port(crate::ids::CarrierId::new(1));
         let plan = crate::config::TunerPlan {
-            bind: None,
             max_viewers: 2,
             ring_packets: 256,
             player_dir: None,

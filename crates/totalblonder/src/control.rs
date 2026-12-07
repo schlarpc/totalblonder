@@ -7,8 +7,7 @@
 //!   thread, written to the lineup file when it is accepted
 //! - `GET /api/openapi.json` → the OpenAPI document
 //! - `GET /api/channels`, `GET /stream/{program}`, `GET /player/…` → viewing
-//!   (SPEC §13.6, `crate::tuner`): one origin with the API and the web UI; [`ViewingOnly`]
-//!   serves these alone (`[tuner] bind`)
+//!   (SPEC §13.6, `crate::tuner`): one origin with the API and the web UI
 //!
 //! - `GET /healthz` → `ok`, or `degraded: ` and why (an experiment is set, the
 //!   configuration file's last reload was refused or invalid, no decoder worker can be
@@ -163,8 +162,6 @@ pub struct Registry {
     lineup_write: Option<LineupWrite>,
     /// Other `GET` requests, by path, with their content type ([`Registry::add_page`]).
     pages: Vec<(&'static str, &'static str, Page)>,
-    /// Serves its pages and nothing else ([`Registry::pages_only`]).
-    pages_only: bool,
     /// The lineup the server runs (SPEC §13.5), as its TOML file.
     lineup: Option<crate::reload::SharedLineup>,
     /// The reloads' status: the last ones kept by id (`GET /api/reloads`).
@@ -457,25 +454,6 @@ const QUERY_IGNORED: &[&str] = &[
     "/player/",
     "/player/{path}",
 ];
-
-/// The routes of viewing (SPEC §13.6): all that the viewing listener (`[tuner] bind`)
-/// serves.
-pub const VIEWING: &[&str] = &[
-    "/api/channels",
-    "/stream/{program}",
-    "/player",
-    "/player/",
-    "/player/{path}",
-];
-
-/// Which routes a listener serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scope {
-    /// Every route of [`ROUTES`] (the control API's listener).
-    All,
-    /// The routes of [`VIEWING`] alone (`[tuner] bind`).
-    Viewing,
-}
 
 /// A request's query, checked against its route's parameters ([`Route::query`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -803,8 +781,8 @@ impl Registry {
         self.ui = dir;
     }
 
-    /// Sets viewing: the routes of [`VIEWING`] (`None`: `/api/channels` lists nothing, the
-    /// rest answer 404).
+    /// Sets viewing: `/api/channels`, the streams and the player (none set: `/api/channels`
+    /// lists nothing, the rest answer 404).
     pub fn set_viewing(&mut self, t: Arc<crate::tuner::Tuner>) {
         self.viewing = Some(t);
     }
@@ -886,24 +864,6 @@ impl Registry {
     /// Adds a document to `/api/state` under `name`, made when it is asked for.
     pub fn add_doc(&mut self, name: &'static str, doc: Doc) {
         self.docs.push((name, doc));
-    }
-
-    /// A registry whose listener serves its pages ([`Registry::add_page`]) and answers 404 to
-    /// everything else: no health, no metrics, no state, no reload, no action.
-    pub fn pages_only() -> Registry {
-        Registry {
-            pages_only: true,
-            ..Registry::default()
-        }
-    }
-
-    /// What its listener is called in the log.
-    fn name(&self) -> &'static str {
-        if self.pages_only {
-            "guide listener"
-        } else {
-            "control API"
-        }
     }
 
     /// Serves `page` at `GET path` (a query is not part of the path) as `content_type`. As
@@ -1067,11 +1027,6 @@ pub(crate) fn json_error(status: &'static str, code: &str, message: &str) -> Htt
 
 /// The answer to `req` (the dispatch: [`ROUTES`] and the registry's handlers).
 pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
-    handle_in(reg, req, Scope::All)
-}
-
-/// The answer to `req` on a listener that serves `scope`'s routes; any other is 404.
-pub fn handle_in(reg: &Registry, req: &HttpRequest, scope: Scope) -> HttpAnswer {
     // (HEAD is a GET route's head: its body is not sent, `respond`)
     let method = if req.method == "HEAD" {
         "GET"
@@ -1081,7 +1036,7 @@ pub fn handle_in(reg: &Registry, req: &HttpRequest, scope: Scope) -> HttpAnswer 
     if let Some(why) = cross_origin(req) {
         return json_error("403 Forbidden", "cross_origin", &why);
     }
-    let mut a = dispatch(reg, req, method, scope);
+    let mut a = dispatch(reg, req, method);
     // a GET of the lineup, the state or the plan: its ETag, and 304 for `If-None-Match`
     // (RFC 9110 §13.1.2)
     if method == "GET"
@@ -1161,7 +1116,7 @@ pub fn tag_matches(list: &str, etag: &str) -> bool {
     })
 }
 
-fn dispatch(reg: &Registry, req: &HttpRequest, method: &str, scope: Scope) -> HttpAnswer {
+fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
     let not_found = || {
         json_error(
             "404 Not Found",
@@ -1175,10 +1130,6 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str, scope: Scope) -> Ht
         Err(mut allow) => {
             if allow.contains(&"GET") {
                 allow.push("HEAD");
-            }
-            let viewing = VIEWING.iter().any(|t| matches(t, &req.path).is_some());
-            if reg.pages_only || scope == Scope::Viewing && !viewing {
-                return not_found();
             }
             let mut a = json_error(
                 "405 Method Not Allowed",
@@ -1194,14 +1145,6 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str, scope: Scope) -> Ht
             return a;
         }
     };
-    // the viewing listener: viewing, nothing else
-    if scope == Scope::Viewing && !VIEWING.contains(&r.path) {
-        return not_found();
-    }
-    // the guide's own listener: its pages, nothing else
-    if reg.pages_only && !(r.method == "GET" && reg.pages.iter().any(|(p, _, _)| *p == r.path)) {
-        return not_found();
-    }
     let q = match Query::parse(&r, &req.query) {
         Ok(q) => q,
         Err(a) => return a,
@@ -1288,7 +1231,7 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str, scope: Scope) -> Ht
                 (None, _) => json_error(
                     "404 Not Found",
                     "not_found",
-                    "viewing is off ([tuner] enabled = false)",
+                    "this server sends no carrier, so there is nothing to watch",
                 ),
             }
         }
@@ -1569,7 +1512,7 @@ impl Registry {
 
 impl crate::http::Site for Registry {
     fn label(&self) -> &'static str {
-        self.name()
+        "control API"
     }
 
     fn answer(&self, req: &HttpRequest) -> HttpAnswer {
@@ -1609,36 +1552,11 @@ pub struct Api {
     serving: Arc<std::sync::Mutex<Option<Serving>>>,
 }
 
-/// The viewing listener (`[tuner] bind`, SPEC §13.6): the registry's routes of [`VIEWING`]
-/// alone, 404 to everything else.
-#[derive(Debug)]
-pub struct ViewingOnly(pub Arc<Registry>);
-
-impl crate::http::Site for ViewingOnly {
-    fn label(&self) -> &'static str {
-        "viewing listener"
-    }
-
-    fn answer(&self, req: &HttpRequest) -> HttpAnswer {
-        handle_in(&self.0, req, Scope::Viewing)
-    }
-
-    fn hosts(&self) -> Vec<String> {
-        crate::http::Site::hosts(&*self.0)
-    }
-}
-
 impl Api {
     /// Serves `reg` on `addr` (`None`: the API is off). An address that cannot be bound at
     /// start is a warning, and the server runs without the API.
     pub fn start(reg: Arc<Registry>, addr: Option<SocketAddr>) -> Api {
         Api::of(reg, addr)
-    }
-
-    /// Serves the viewing listener ([`ViewingOnly`]) on `addr` (`None`: none), as
-    /// [`Api::start`] does the control API.
-    pub fn viewing(reg: Arc<Registry>, addr: Option<SocketAddr>) -> Api {
-        Api::of(Arc::new(ViewingOnly(reg)), addr)
     }
 
     fn of(site: Arc<dyn crate::http::Site>, addr: Option<SocketAddr>) -> Api {
@@ -1954,7 +1872,7 @@ mod tests {
     /// A page with nothing to serve yet is 503.
     #[test]
     fn a_page_not_ready_is_503() {
-        let mut r = Registry::pages_only();
+        let mut r = Registry::default();
         r.add_page("/guide.xml", "application/xml", Arc::new(|| None));
         let req = HttpRequest {
             method: "GET".into(),
@@ -1966,40 +1884,6 @@ mod tests {
             (a.status, a.body.as_str()),
             ("503 Service Unavailable", "not ready yet\n")
         );
-    }
-
-    /// A registry of pages only answers its pages and nothing else.
-    #[test]
-    fn pages_only() {
-        let mut r = Registry::pages_only();
-        r.add_page(
-            "/guide.xml",
-            "application/xml",
-            Arc::new(|| Some("<tv/>".into())),
-        );
-        r.set_reload(Arc::new(|_| Err("never".into())));
-        let reg = Arc::new(r);
-        let addr = serve(free_addr(), reg.clone()).unwrap().addr();
-        for (req, status) in [
-            ("GET /guide.xml", 200),
-            ("GET /healthz", 404),
-            ("GET /api/state", 404),
-            ("POST /api/reload", 404),
-            ("POST /api/modulator/pause", 404),
-        ] {
-            let mut s = TcpStream::connect(addr).unwrap();
-            write!(
-                s,
-                "{req} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-            )
-            .unwrap();
-            let mut out = String::new();
-            s.read_to_string(&mut out).unwrap();
-            assert!(
-                out.starts_with(&format!("HTTP/1.1 {status}")),
-                "{req}: {out}"
-            );
-        }
     }
 
     /// A reading with nothing measured is in no export: not in the Prometheus text, not in

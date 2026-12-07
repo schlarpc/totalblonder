@@ -3,7 +3,7 @@
  "info": {
   "title": "totalblonder control API",
   "version": "1",
-  "description": "The control API of a totalblonder server (SPEC \u00a713.1, \u00a713.5). Plain HTTP/1.1, no authentication: the bind address (`[control] bind`, default 127.0.0.1:8090) is the access control. One request per connection; a request's head is at most 8 KiB (else 431) and its body at most 1 MiB (else 413). A path that is no route is 404 `not_found`; a route asked with a method it does not take is 405 `method` with `Allow`; both in the Error shape, as every error of the API is (but /guide.xml's 503, text). Every GET route also takes HEAD (the same head, no body). A query is checked against the route's parameters: a key the route does not take, a key given twice, or a value a parameter does not have is 400 `bad_query`, never ignored (`/healthz` and `/guide.xml` are the exceptions: their query is not looked at).\n\n**The lineup** (`/api/lineup`) is what goes on the air: carriers, programs, inputs, defaults, the guide, statmux and overload settings, the modulator plan. Its JSON is the lineup file's TOML in another encoding; a path is a key path. A write is a reload (SPEC \u00a713.4) of the host file and the new lineup: it is answered with the reload's report and written to the lineup file only when the reload is accepted. Host plumbing (interfaces, listen addresses, telemetry, the GPU, tuning) is read-only, in GET /api/config; credentials are never readable or writable here. A request that changes something (POST, PUT, PATCH, DELETE) that a browser marks as from another site (`Sec-Fetch-Site: cross-site` or `same-site`, or an `Origin` other than this server's) is 403 `cross_origin`: a page of another site open in the operator's browser cannot act through the API; curl and scripts send neither header. Every request, reads included, must name in its `Host` (or an absolute-form target's authority) a name the server answers to, the port not compared: the address it was reached at and the listener's own, `localhost` and the loopback addresses when reached on loopback, and the names of `[control] hosts`; any other is 421 `misdirected` (against DNS rebinding: a page whose name was made to resolve to this address). HTTP/1.1 with no `Host`, or two, is 400.",
+  "description": "The control API of a totalblonder server (SPEC \u00a713.1, \u00a713.5). Plain HTTP/1.1, no authentication: the bind address (`[control] bind`, default 0.0.0.0:8090) is the access control. One request per connection; a request's head is at most 8 KiB (else 431) and its body at most 1 MiB (else 413). A path that is no route is 404 `not_found`; a route asked with a method it does not take is 405 `method` with `Allow`; both in the Error shape, as every error of the API is (but /guide.xml's 503, text). Every GET route also takes HEAD (the same head, no body). A query is checked against the route's parameters: a key the route does not take, a key given twice, or a value a parameter does not have is 400 `bad_query`, never ignored (`/healthz` and `/guide.xml` are the exceptions: their query is not looked at).\n\n**The lineup** (`/api/lineup`) is what goes on the air: carriers, programs, inputs, defaults, the guide, statmux and overload settings, the modulator plan. Its JSON is the lineup file's TOML in another encoding; a path is a key path. A write is a reload (SPEC \u00a713.4) of the host file and the new lineup: it is answered with the reload's report and written to the lineup file only when the reload is accepted. Host plumbing (interfaces, listen addresses, telemetry, the GPU, tuning) is read-only, in GET /api/config; credentials are never readable or writable here. A request that changes something (POST, PUT, PATCH, DELETE) that a browser marks as from another site (`Sec-Fetch-Site: cross-site` or `same-site`, or an `Origin` other than this server's) is 403 `cross_origin`: a page of another site open in the operator's browser cannot act through the API; curl and scripts send neither header. Every request, reads included, must name in its `Host` (or an absolute-form target's authority) a name the server answers to, the port not compared: the address it was reached at and the listener's own, `localhost` and the loopback addresses when reached on loopback, and the names of `[control] hosts`; any other is 421 `misdirected` (against DNS rebinding: a page whose name was made to resolve to this address). HTTP/1.1 with no `Host`, or two, is 400.",
   "license": {
    "name": "MIT",
    "identifier": "MIT"
@@ -5481,16 +5481,6 @@
        }
       }
      },
-     "404": {
-      "description": "`not_found` (the guide's own listener).",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
      "431": {
       "$ref": "#/components/responses/TooLarge"
      }
@@ -5520,16 +5510,6 @@
        "text/plain": {
         "schema": {
          "type": "string"
-        }
-       }
-      }
-     },
-     "404": {
-      "description": "`not_found` (the guide's own listener).",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
         }
        }
       }
@@ -5688,7 +5668,7 @@
    "get": {
     "operationId": "channels",
     "summary": "The programs on the air",
-    "description": "SPEC \u00a713.6: one element per program of the plan that runs, in carrier and program order; an empty list while viewing is off ([tuner] enabled = false).",
+    "description": "SPEC \u00a713.6: one element per program of the plan that runs, in carrier and program order.",
     "responses": {
      "200": {
       "description": "The programs.",
@@ -5705,16 +5685,6 @@
      },
      "400": {
       "description": "`bad_query`: it takes no query.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "404": {
-      "description": "`not_found` (the guide's own listener).",
       "content": {
        "application/json": {
         "schema": {
@@ -5771,7 +5741,7 @@
       }
      },
      "404": {
-      "description": "`not_found`: no program with this id on the air, or viewing is off.",
+      "description": "`not_found`: no program with this id on the air.",
       "content": {
        "application/json": {
         "schema": {
@@ -5819,16 +5789,6 @@
        "text/plain": {
         "schema": {
          "type": "string"
-        }
-       }
-      }
-     },
-     "404": {
-      "description": "`not_found` (the guide's own listener).",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
         }
        }
       }
@@ -5904,7 +5864,7 @@
       }
      },
      "404": {
-      "description": "`not_found`: the player is not installed, or viewing is off.",
+      "description": "`not_found`: the player is not installed.",
       "content": {
        "application/json": {
         "schema": {
@@ -6005,7 +5965,7 @@
       }
      },
      "404": {
-      "description": "`not_found`: no such file, the player is not installed, or viewing is off.",
+      "description": "`not_found`: no such file, or the player is not installed.",
       "content": {
        "application/json": {
         "schema": {
@@ -6814,25 +6774,15 @@
       }
      },
      "tuner": {
-      "type": [
-       "object",
-       "null"
-      ],
+      "type": "object",
       "additionalProperties": false,
       "required": [
-       "bind",
        "max_viewers",
        "ring_packets",
        "player_dir"
       ],
-      "description": "`[tuner]` of the host file, viewing (SPEC \u00a713.6); null: off. Its routes are this document's (tag viewing); bind, when not null, is a listener that serves them alone.",
+      "description": "`[tuner]` of the host file, viewing (SPEC \u00a713.6), always on. Its routes are this document's (tag viewing).",
       "properties": {
-       "bind": {
-        "type": [
-         "string",
-         "null"
-        ]
-       },
        "max_viewers": {
         "type": "integer",
         "minimum": 1,
@@ -9528,7 +9478,7 @@
  "servers": [
   {
    "url": "http://127.0.0.1:8090",
-   "description": "The default [control] bind; the server's own is its host file's."
+   "description": "The default [control] bind (every address), reached on loopback; the server's own is its host file's."
   }
  ],
  "security": [],
@@ -9579,7 +9529,7 @@
   },
   {
    "name": "viewing",
-   "description": "Viewing, the virtual tuner (SPEC \u00a713.6): the programs on the air, a program's stream as it goes out on the cable, and the player's files. Also served alone on [tuner] bind when one is given."
+   "description": "Viewing, the virtual tuner (SPEC \u00a713.6): the programs on the air, a program's stream as it goes out on the cable, and the player's files."
   }
  ]
 }

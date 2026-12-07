@@ -336,6 +336,28 @@ fn the_names_the_listeners_answer_to() {
     assert!(e.message.contains("no port"), "{e}");
 }
 
+/// One listener (2026-12-07): the control API's, on every address by default; viewing is
+/// always on, on it. `[control] guide_bind`, `[tuner] bind` and `[tuner] enabled` are gone,
+/// and a file that sets one is refused as naming an unknown key.
+#[test]
+fn one_listener_and_its_old_keys_refused() {
+    let v = "video = { format = \"480i\", max_kbps = 4000 }";
+    let p = load(&plant("", &[v], "")).unwrap();
+    assert_eq!(p.control, Some("0.0.0.0:8090".parse().unwrap()));
+    assert_eq!(p.tuner.max_viewers, 8);
+    for (table, key) in [
+        ("control", "guide_bind = \"0.0.0.0:8091\""),
+        ("tuner", "bind = \"0.0.0.0:8092\""),
+        ("tuner", "enabled = true"),
+        ("tuner", "enabled = false"),
+    ] {
+        let e = load(&plant(&format!("[{table}]\n{key}\n"), &[v], "")).unwrap_err();
+        assert!(e.message.contains("unknown field"), "[{table}] {key}: {e}");
+        let name = key.split(' ').next().unwrap();
+        assert!(e.message.contains(name), "[{table}] {key}: {e}");
+    }
+}
+
 /// `[defaults]`, a carrier and a program give the same keys; the nearest wins, tables key by
 /// key, lists whole.
 #[test]

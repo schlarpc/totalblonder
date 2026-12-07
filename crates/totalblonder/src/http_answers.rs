@@ -9,6 +9,10 @@
 //!
 //! `TB_HTTP_CAPTURE=1` writes the file anew from the servers as they are; the file of the
 //! commit that captured it is the hand-rolled servers' (control.rs and tuner.rs before hyper).
+//!
+//! Since 2026-12-07 the server has one listener: the requests captured from the guide's own
+//! listener are no longer sent ([`one_listener`]), and those captured from the tuner's are
+//! sent to the control API, which serves the same routes with the same handler.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -40,11 +44,10 @@ const HEADERS: &[&str] = &[
 /// A body longer than this is compared by its length and hash.
 const WHOLE: usize = 4096;
 
-/// Which listener a request goes to.
+/// Which listener a request was captured from (both are the control API's now).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum To {
     Control,
-    Guide,
     Tuner,
 }
 
@@ -52,17 +55,14 @@ impl To {
     fn name(self) -> &'static str {
         match self {
             To::Control => "control",
-            To::Guide => "guide",
             To::Tuner => "tuner",
         }
     }
 }
 
-/// The servers under test.
+/// The server under test.
 pub(crate) struct Servers {
     pub control: SocketAddr,
-    pub guide: SocketAddr,
-    pub tuner: SocketAddr,
     /// Stops the carrier's pump.
     pub stop: Arc<AtomicBool>,
     /// The UI's and the player's files (kept while the servers run).
@@ -79,8 +79,8 @@ impl Drop for Servers {
 const LINEUP: &str = "[[carrier]]\nid = 1\n";
 
 /// The registry of the control API under test: a stand-in for every handler, each answer
-/// fixed.
-pub(crate) fn registry(ui: PathBuf) -> Registry {
+/// fixed, and viewing of `taps` with the player's files from `player`.
+pub(crate) fn registry(ui: PathBuf, player: PathBuf, taps: crate::tuner::Taps) -> Registry {
     use crate::alarms::{Condition, Operator, Severity};
     let mut r = Registry::default();
     r.counter(
@@ -177,6 +177,17 @@ pub(crate) fn registry(ui: PathBuf) -> Registry {
         crate::xmltv::CONTENT_TYPE,
         Arc::new(|| Some("<tv/>\n".into())),
     );
+    let plan = crate::config::TunerPlan {
+        max_viewers: 2,
+        ring_packets: 8192,
+        player_dir: Some(player),
+    };
+    r.set_viewing(Arc::new(crate::tuner::Tuner::new(
+        taps,
+        Arc::new(move || plan.clone()),
+        channels(),
+        crate::control::SeriesGroup::default(),
+    )));
     r
 }
 
@@ -288,39 +299,17 @@ pub(crate) fn pumped(taps: &crate::tuner::Taps, stop: &Arc<AtomicBool>) {
     });
 }
 
-/// The servers as they are built now.
+/// The server as it is built now.
 fn servers() -> Servers {
     let dirs = tempfile::tempdir().unwrap();
     let (ui, player) = files(dirs.path());
-    let reg = Arc::new(registry(ui));
-    let control = crate::control::serve(free(), reg).unwrap();
-    let mut g = Registry::pages_only();
-    g.add_page(
-        "/guide.xml",
-        crate::xmltv::CONTENT_TYPE,
-        Arc::new(|| Some("<tv/>\n".into())),
-    );
-    let guide = crate::control::serve(free(), Arc::new(g)).unwrap();
-    let (control, guide) = (bound(control), bound(guide));
     let taps = crate::tuner::Taps::default();
     let stop = Arc::new(AtomicBool::new(false));
     pumped(&taps, &stop);
-    let plan = crate::config::TunerPlan {
-        bind: None,
-        max_viewers: 2,
-        ring_packets: 8192,
-        player_dir: Some(player),
-    };
-    let tuner = crate::tuner::serve_alone(
-        &plan,
-        taps,
-        channels(),
-        crate::control::SeriesGroup::default(),
-    );
+    let reg = Arc::new(registry(ui, player, taps));
+    let control = bound(crate::control::serve(free(), reg).unwrap());
     Servers {
         control,
-        guide,
-        tuner,
         stop,
         _dirs: dirs,
     }
@@ -492,13 +481,6 @@ pub(crate) const REQUESTS: &[(To, &str)] = &[
         To::Control,
         "PUT /api/lineup\r\nContent-Length: 1048576\r\nContent-Type: application/json\r\n\r\n{max-body}",
     ),
-    // the guide's own listener
-    (To::Guide, "GET /guide.xml"),
-    (To::Guide, "HEAD /guide.xml"),
-    (To::Guide, "GET /healthz"),
-    (To::Guide, "POST /api/reload"),
-    (To::Guide, "DELETE /guide.xml"),
-    (To::Guide, "GET /ui/"),
     // the virtual tuner
     (To::Tuner, "GET /api/channels"),
     (To::Tuner, "HEAD /api/channels"),
@@ -673,12 +655,7 @@ pub(crate) fn answers(s: &Servers) -> Vec<Got> {
     REQUESTS
         .iter()
         .map(|(to, req)| {
-            let addr = match to {
-                To::Control => s.control,
-                To::Guide => s.guide,
-                To::Tuner => s.tuner,
-            };
-            let mut g = ask(*to, addr, &moved(*to, req));
+            let mut g = ask(*to, s.control, &moved(*to, req));
             g.request = format!("{} {}", to.name(), req.split("\r\n").next().unwrap_or(""));
             g
         })
@@ -787,6 +764,16 @@ fn golden() -> PathBuf {
 /// The answers as captured.
 pub(crate) fn captured() -> Vec<Got> {
     serde_json::from_str(&std::fs::read_to_string(golden()).unwrap()).unwrap()
+}
+
+/// The answers captured that are still asked: not those of the guide's own listener
+/// (`[control] guide_bind`, gone 2026-12-07 with every listener but the control API's, which
+/// serves `GET /guide.xml` and is asked it above).
+fn one_listener(captured: Vec<Got>) -> Vec<Got> {
+    captured
+        .into_iter()
+        .filter(|w| !w.request.starts_with("guide "))
+        .collect()
 }
 
 /// The answer captured from the hand-rolled servers, `w`, as the server on hyper gives it to
@@ -968,7 +955,7 @@ fn the_answers_are_the_captured_ones() {
         std::fs::write(golden(), serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
         return;
     }
-    let want: Vec<Got> = captured()
+    let want: Vec<Got> = one_listener(captured())
         .into_iter()
         .zip(REQUESTS)
         .map(|(w, (to, req))| {

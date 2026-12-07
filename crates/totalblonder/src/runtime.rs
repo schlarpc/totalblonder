@@ -3060,8 +3060,6 @@ pub fn run_with(
             let reload_stats = crate::reload::ReloadStats::default();
             reload_stats.register(&mut reg);
             // The guide the tables were last built from, as XMLTV (`GET /guide.xml`).
-            // The control API serves it, and so does the guide's own listener
-            // (`[control] guide_bind`), which serves nothing else.
             let guide_slot = crate::guide::GuideSlot::default();
             let guide_page: crate::control::Page = {
                 let slot = guide_slot.clone();
@@ -3070,20 +3068,14 @@ pub fn run_with(
                     Some(crate::xmltv::document(&g))
                 })
             };
-            reg.add_page("/guide.xml", crate::xmltv::CONTENT_TYPE, guide_page.clone());
+            reg.add_page("/guide.xml", crate::xmltv::CONTENT_TYPE, guide_page);
             // The names every listener answers to besides its own addresses (SPEC §13.1,
             // `http::misdirected`), as the plan that runs has them
             let hosts: crate::control::Hosts = {
                 let p = running.clone();
                 Arc::new(move || locked(&p).hosts.clone())
             };
-            reg.set_hosts(hosts.clone());
-            let guide_reg = {
-                let mut r = Registry::pages_only();
-                r.add_page("/guide.xml", crate::xmltv::CONTENT_TYPE, guide_page);
-                r.set_hosts(hosts);
-                Arc::new(r)
-            };
+            reg.set_hosts(hosts);
             let status = crate::reload::SharedStatus::default();
             reg.set_config({
                 let (p, st) = (running.clone(), status.clone());
@@ -3469,7 +3461,7 @@ pub fn run_with(
                 register_calibrate(&mut reg, &plant, &state, &Arc::new(AtomicBool::new(false)));
             }
             // Viewing (SPEC §13.6): routes of the control API, as the plan that runs has them
-            // (a reload turns it on or off, or changes its settings, in place)
+            // (a reload changes its settings in place)
             if let Some(taps) = &shared.taps {
                 let (p, q) = (on_air.clone(), on_air);
                 reg.set_viewing(Arc::new(crate::tuner::Tuner::new(
@@ -3530,12 +3522,6 @@ pub fn run_with(
             // The control API, and the reload socket `totalblonder --reload` asks through:
             // found by the file's path, so it is there whatever `[control]` says.
             let api = crate::control::Api::start(reg.clone(), plant.control);
-            let guide_api = crate::control::Api::start(guide_reg, plant.guide_api);
-            // The viewing listener (`[tuner] bind`, SPEC §13.6): viewing's routes alone
-            let viewing = crate::control::Api::viewing(
-                reg.clone(),
-                plant.tuner.as_ref().and_then(|t| t.bind),
-            );
             if let Some(path) = &reloads.path
                 && let Err(e) = crate::control::ReloadSocket::serve(path, reg.clone(), api.served())
             {
@@ -3548,8 +3534,6 @@ pub fn run_with(
             reloader.beside = Some(Box::new(crate::beside::Parts {
                 exporters,
                 api,
-                guide_api,
-                viewing,
                 state,
                 supervisor,
             }));
@@ -3982,7 +3966,6 @@ mod tests {
             pacer::run(vec![ctx], epoch, pacer_timing(false, 20), &s2);
         });
         let tuner = crate::config::TunerPlan {
-            bind: None,
             max_viewers: 2,
             ring_packets: 8192,
             player_dir: None,

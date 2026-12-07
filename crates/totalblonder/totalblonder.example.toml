@@ -185,10 +185,9 @@ ladder_1440 = false           # true: a 1080-line program's default ladder has 1
 
 [control]
 enabled = true
-bind = "127.0.0.1:8090"       # /healthz, /api/metrics, /api/state, /api/config, /guide.xml
-                              # (no authentication: whoever reaches it can reload)
-# guide_bind = "0.0.0.0:8091" # a listener of its own that serves GET /guide.xml (the guide as
-                              # XMLTV, for a DVR such as Plex) and nothing else
+bind = "0.0.0.0:8090"         # the server's one listener: the API (/api/...), the web UI (/ui/),
+                              # the guide as XMLTV (/guide.xml, for a DVR such as Plex), /healthz,
+                              # and viewing (/api/channels, /stream/<id>, /player/)
 hosts = []                    # names every listener answers to besides the address it is reached
                               # at (and localhost, reached on loopback): a request whose Host is
                               # another name is refused (421), against DNS rebinding. Add the
@@ -198,12 +197,8 @@ hosts = []                    # names every listener answers to besides the addr
                               # none: /ui/ answers 404)
 
 [tuner]                       # viewing, the virtual tuner: watch a channel in a browser (SPEC §13.6),
-                              # served by the control API: /api/channels, /stream/<program id>,
-                              # the player at /player/ (no authentication: whoever reaches the API can
-                              # watch every channel)
-enabled = true                # false: no channel listed, no stream, no player
-# bind = "0.0.0.0:8092"       # a listener of its own that serves viewing and nothing else (default:
-                              # none)
+                              # always on, served by the control API: /api/channels,
+                              # /stream/<program id>, the player at /player/
 max_viewers = 8               # streams at once; one more is answered 503
 ring_packets = 8192           # how far a viewer may fall behind (packets) before it loses some
 # player_dir = "/srv/player"  # the player's files (default: the build's; none: /player/ answers 404)

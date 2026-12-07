@@ -117,7 +117,6 @@ pub(super) struct GpuKeys {
 pub(super) struct ControlKeys {
     pub enabled: O<bool>,
     pub bind: O<String>,
-    pub guide_bind: O<String>,
     pub hosts: O<Vec<String>>,
     pub ui_dir: O<String>,
 }
@@ -126,8 +125,6 @@ pub(super) struct ControlKeys {
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct TunerKeys {
-    pub enabled: O<bool>,
-    pub bind: O<String>,
     pub max_viewers: O<u16>,
     pub ring_packets: O<u32>,
     pub player_dir: O<String>,

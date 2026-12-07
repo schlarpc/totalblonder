@@ -249,15 +249,13 @@ pub fn json(plant: &Plant) -> Value {
         },
         "state_file": plant.state.as_ref().map(|s| s.display().to_string()),
         "control": plant.control.map(|a| a.to_string()),
-        "guide_api": plant.guide_api.map(|a| a.to_string()),
         "hosts": plant.hosts,
         "ui_dir": plant.ui_dir.as_ref().map(|d| d.display().to_string()),
-        "tuner": plant.tuner.as_ref().map(|t| json!({
-            "bind": t.bind.map(|a| a.to_string()),
-            "max_viewers": t.max_viewers,
-            "ring_packets": t.ring_packets,
-            "player_dir": t.player_dir.as_ref().map(|d| d.display().to_string()),
-        })),
+        "tuner": json!({
+            "max_viewers": plant.tuner.max_viewers,
+            "ring_packets": plant.tuner.ring_packets,
+            "player_dir": plant.tuner.player_dir.as_ref().map(|d| d.display().to_string()),
+        }),
         "modulator": plant.device.as_ref().map(|d| json!({
             "url": d.base_url,
             "mode": snake(&format!("{:?}", d.supervisor.mode)),

@@ -242,16 +242,12 @@
                 srt = [ { id = "d"; bind = "0.0.0.0:9000"; } ];
               };
             };
-            # the viewing listener of its own (`[tuner] bind`): its port opened
-            tuner = eval {
+            # the control API's one listener: its port opened, the default's or the file's
+            moved = eval {
               openFirewall = true;
-              tasksMax = null;
               settings = {
                 tuning.gpu.kind = "ref";
-                tuner = {
-                  enabled = true;
-                  bind = "0.0.0.0:8093";
-                };
+                control.bind = "0.0.0.0:8093";
               };
             };
             # no card: no decoder worker mounts a /proc, so the unit keeps the options that
@@ -291,7 +287,10 @@
             ${check (lib.elem 5004 open.networking.firewall.allowedUDPPorts) "TS/UDP port"}
             ${check (lib.elem 9000 open.networking.firewall.allowedUDPPorts) "SRT port"}
             ${check (!lib.elem 1935 plain.networking.firewall.allowedTCPPorts) "closed by default"}
-            ${check (lib.elem 8093 tuner.networking.firewall.allowedTCPPorts) "the virtual tuner's port"}
+            ${check (lib.elem 8090 open.networking.firewall.allowedTCPPorts) "the control API's default port"}
+            ${check (lib.elem 8093 moved.networking.firewall.allowedTCPPorts) "the control API's port, from bind"}
+            ${check (!lib.elem 8090 moved.networking.firewall.allowedTCPPorts) "not the default's when bind moves it"}
+            ${check (!lib.elem 8090 plain.networking.firewall.allowedTCPPorts) "the control API closed without openFirewall"}
             grep -q 'credentials_file = "/run/credentials/totalblonder.service/eqam"' ${conf fromFile}
             ${check (lib.elem "/dev/kfd rw" (svc fromFile).DeviceAllow) "configFile: AMD nodes"}
             ${check (lib.elem 1936 fromFile.networking.firewall.allowedTCPPorts) "configFile: RTMP port"}

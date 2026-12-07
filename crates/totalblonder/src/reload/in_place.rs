@@ -353,7 +353,7 @@ fn hosts(s: &Server, _: &Report, _: &[HubReload]) {
 
 /// Viewing's settings, which each request reads from the plan that runs (SPEC §13.6).
 fn tuner(s: &Server, _: &Report, _: &[HubReload]) {
-    let t = s.running().tuner.unwrap();
+    let t = s.running().tuner;
     assert!(
         (t.max_viewers, t.ring_packets, t.player_dir) != (8, 8192, Some(s.files.path("player")))
     );

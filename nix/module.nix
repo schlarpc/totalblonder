@@ -146,11 +146,11 @@ let
       ];
     }
     .${vendor};
-  # Viewing (docs/SPEC.md §13.6), a host table: the port of its own listener, when it has one
-  # (viewing is otherwise the control API's, which is never opened).
-  tuner = written.tuner or { };
-  tunerPorts = lib.optional ((tuner.enabled or true) && tuner ? bind) (
-    lib.toInt (lib.last (lib.splitString ":" tuner.bind))
+  # The control API's one listener (docs/SPEC.md §13.1): the port of `[control] bind`, the
+  # server's default when the host file names none; none while `[control] enabled = false`.
+  control = written.control or { };
+  controlPorts = lib.optional (control.enabled or true) (
+    lib.toInt (lib.last (lib.splitString ":" (control.bind or "0.0.0.0:8090")))
   );
 in
 {
@@ -359,8 +359,8 @@ in
       default = false;
       description = ''
         Open the firewall for `inputPorts` (TCP for RTMP, UDP for UDP and SRT; HLS pulls and
-        needs none), and the viewing listener's TCP port when the host file's `tuner.bind`.
-        The control API is never opened: it has no authentication.
+        needs none), and the control API's TCP port (the port of the host file's
+        `control.bind`, 8090 by default), which serves the web UI, the guide and viewing.
       '';
     };
     firewallInterfaces = lib.mkOption {
@@ -368,7 +368,7 @@ in
       default = null;
       example = [ "lan" ];
       description = ''
-        With `openFirewall`: the interfaces the input ports are opened on. `null` opens them on
+        With `openFirewall`: the interfaces the ports are opened on. `null` opens them on
         every interface, and that includes the ones that face the modulator: an `input.udp`
         takes datagrams from any sender, so a machine on those networks could then be an input.
         Name the interfaces the encoders are on.
@@ -394,7 +394,7 @@ in
     networking.firewall = lib.mkIf cfg.openFirewall (
       let
         ports = {
-          allowedTCPPorts = cfg.inputPorts.tcp ++ tunerPorts;
+          allowedTCPPorts = cfg.inputPorts.tcp ++ controlPorts;
           allowedUDPPorts = cfg.inputPorts.udp;
         };
       in

@@ -5,8 +5,7 @@
 //!   a viewer joins the tap of its carrier. The tap copies the program's packets into the
 //!   viewer's ring, never waiting and never allocating per packet (`tb_output::tap`).
 //! - [`Tuner`]: viewing, as routes of the control API (`crate::control::ROUTES`, its
-//!   OpenAPI document; served on `[control] bind`, and on `[tuner] bind` when one is given, a
-//!   listener that serves these routes alone):
+//!   OpenAPI document; served on `[control] bind`):
 //!   - `GET /stream/{program}`: the program named by its id (the lineup's `id`, unique across
 //!     the plant) as a chunked `video/mp2t` response, from its single-program PAT on, every
 //!     chunk whole packets; at most `max_viewers` at once (503 over it). The id is looked up
@@ -17,14 +16,13 @@
 //!     connection takes it: a viewer that does not read fast enough loses packets in its ring
 //!     (counted); nothing else waits for it. A viewer takes a task of the HTTP runtime, not
 //!     a thread.
-//!   - `GET /api/channels`: the programs on the air, as JSON ([`Channel`]); none while
-//!     viewing is off.
+//!   - `GET /api/channels`: the programs on the air, as JSON ([`Channel`]).
 //!   - the player's files from `player_dir` under `/player/` (`/player/` is `index.html`):
 //!     regular files under the directory only (no listing, no `..`, no percent-encoding, no
 //!     symbolic link out), with their content types and [`PLAYER_CSP`].
 //!
 //!   What the plan that runs says of viewing is read at each request ([`PlanFn`]): a reload
-//!   turns it on or off, or changes `max_viewers`, `ring_packets` or `player_dir`, in place.
+//!   changes `max_viewers`, `ring_packets` or `player_dir` in place.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -227,9 +225,9 @@ impl Metrics {
     }
 }
 
-/// What the plan that runs says of viewing, asked at each request (`None`: viewing is off,
-/// `[tuner] enabled = false`). A reload changes it in place.
-pub type PlanFn = Arc<dyn Fn() -> Option<TunerPlan> + Send + Sync>;
+/// What the plan that runs says of viewing, asked at each request. A reload changes it in
+/// place.
+pub type PlanFn = Arc<dyn Fn() -> TunerPlan + Send + Sync>;
 
 /// Viewing (SPEC §13.6), as the control API serves it: the routes `GET /api/channels`,
 /// `GET /stream/{carrier}/{program}` and the player's files under `/player/`
@@ -285,9 +283,6 @@ fn not_found(why: &str) -> HttpAnswer {
     error("404 Not Found", "not_found", why)
 }
 
-/// Why viewing answers nothing.
-const OFF: &str = "viewing is off ([tuner] enabled = false)";
-
 /// The Content-Security-Policy of the player's files: its own scripts, its WebAssembly
 /// (`'wasm-unsafe-eval'`, to compile the decoder), its worker and audio worklet, its own style,
 /// and framed only by its own origin (the web UI's viewer embeds it).
@@ -309,13 +304,9 @@ impl Tuner {
         }
     }
 
-    /// `GET /api/channels`: the programs on the air; none while viewing is off.
+    /// `GET /api/channels`: the programs on the air.
     pub fn channels(&self) -> HttpAnswer {
-        let list = if (self.plan)().is_some() {
-            (self.channels)()
-        } else {
-            Vec::new()
-        };
+        let list = (self.channels)();
         let mut a = answer(
             "200 OK",
             "application/json",
@@ -328,9 +319,7 @@ impl Tuner {
     /// `GET /stream/{program}`: program `id`'s stream, from the carrier it is on now
     /// (`head_only`: its HEAD, which takes no viewer).
     pub fn stream(&self, id: &str, head_only: bool) -> HttpAnswer {
-        let Some(plan) = (self.plan)() else {
-            return not_found(OFF);
-        };
+        let plan = (self.plan)();
         let Some((carrier, program)) = (self.channels)()
             .iter()
             .find(|c| c.id == id)
@@ -385,9 +374,7 @@ impl Tuner {
     /// `GET /player/…`: the player's file at `path` (under `/player`: `/` is `index.html`),
     /// with [`PLAYER_CSP`].
     pub fn player(&self, path: &str) -> HttpAnswer {
-        let Some(plan) = (self.plan)() else {
-            return not_found(OFF);
-        };
+        let plan = (self.plan)();
         let mut a = match &plan.player_dir {
             Some(dir) => player_file(dir, path),
             None => not_found(
@@ -404,8 +391,8 @@ impl Tuner {
     }
 }
 
-/// Viewing as `plan` has it, on taps `taps`, served alone on a listener of 127.0.0.1 (a
-/// viewing listener, as `[tuner] bind`): its address. For tests.
+/// Viewing as `plan` has it, on taps `taps`, served on a control API of 127.0.0.1 that has
+/// nothing else: its address. For tests.
 #[cfg(test)]
 pub(crate) fn serve_alone(
     plan: &TunerPlan,
@@ -417,12 +404,12 @@ pub(crate) fn serve_alone(
     let mut reg = crate::control::Registry::default();
     reg.set_viewing(Arc::new(Tuner::new(
         taps,
-        Arc::new(move || Some(plan.clone())),
+        Arc::new(move || plan.clone()),
         channels,
         group,
     )));
-    let site = Arc::new(crate::control::ViewingOnly(Arc::new(reg)));
-    let l = crate::http::serve(([127, 0, 0, 1], 0).into(), site).unwrap_or_else(|e| panic!("{e}"));
+    let l = crate::control::serve(([127, 0, 0, 1], 0).into(), Arc::new(reg))
+        .unwrap_or_else(|e| panic!("{e}"));
     let a = l.addr();
     std::mem::forget(l);
     a
@@ -633,10 +620,6 @@ mod tests {
     struct Bench {
         /// The control API's listener.
         addr: SocketAddr,
-        /// The viewing listener's (`[tuner] bind`).
-        viewing: SocketAddr,
-        /// Viewing is on (`[tuner] enabled`), as the plan that runs says.
-        on: Arc<std::sync::atomic::AtomicBool>,
         /// The programs on the air, as the plan that runs lists them.
         list: Arc<Mutex<Vec<Channel>>>,
         group: SeriesGroup,
@@ -703,14 +686,11 @@ mod tests {
         }
         let group = SeriesGroup::default();
         let plan = TunerPlan {
-            bind: None,
             max_viewers,
             ring_packets,
             player_dir,
         };
-        let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let o = on.clone();
-        let plan: PlanFn = Arc::new(move || o.load(Ordering::Relaxed).then(|| plan.clone()));
+        let plan: PlanFn = Arc::new(move || plan.clone());
         let list = Arc::new(Mutex::new(listed()));
         let l = list.clone();
         let channels: ChannelsFn = Arc::new(move || l.lock().unwrap().clone());
@@ -718,15 +698,11 @@ mod tests {
         reg.set_viewing(Arc::new(Tuner::new(taps, plan, channels, group.clone())));
         let reg = Arc::new(reg);
         let free = || -> SocketAddr { "127.0.0.1:0".parse().unwrap() };
-        let api = crate::control::serve(free(), reg.clone()).unwrap();
-        let viewing =
-            crate::http::serve(free(), Arc::new(crate::control::ViewingOnly(reg))).unwrap();
-        let (addr, v) = (api.addr(), viewing.addr());
-        std::mem::forget((api, viewing));
+        let api = crate::control::serve(free(), reg).unwrap();
+        let addr = api.addr();
+        std::mem::forget(api);
         Bench {
             addr,
-            viewing: v,
-            on,
             list,
             group,
             stop,
@@ -1137,52 +1113,5 @@ mod tests {
             head.starts_with("HTTP/1.1 404") && head.ends_with("\r\n\r\n"),
             "{head}"
         );
-    }
-
-    /// One origin (SPEC §13.6): viewing's routes are the control API's, and the viewing
-    /// listener (`[tuner] bind`) serves them and nothing else. With viewing off (`[tuner]
-    /// enabled = false`, read from the plan that runs at each request) the channels are none
-    /// and a stream or the player is 404; on again, a stream is served at once.
-    #[test]
-    fn viewing_is_the_control_api_s_and_its_own_listener_s() {
-        let b = bench(2, None);
-        for addr in [b.addr, b.viewing] {
-            let (status, h, s) = get(addr, "/api/channels");
-            assert_eq!(status, "HTTP/1.1 200 OK");
-            let v: serde_json::Value = serde_json::from_slice(&body(&h, s)).unwrap();
-            assert_eq!(v.as_array().unwrap().len(), 3);
-            let (status, _, mut s) = get(addr, "/stream/beta");
-            assert_eq!(status, "HTTP/1.1 200 OK");
-            assert_eq!(chunk(&mut s).len() % 188, 0);
-        }
-        // the viewing listener: nothing of the API
-        for path in ["/healthz", "/api/state", "/ui/", "/guide.xml", "/"] {
-            let (status, _, _) = get(b.viewing, path);
-            assert_eq!(status, "HTTP/1.1 404 Not Found", "{path}");
-        }
-        assert_eq!(get(b.addr, "/healthz").0, "HTTP/1.1 200 OK");
-        // viewing off, then on
-        b.on.store(false, Ordering::Relaxed);
-        let (status, h, s) = get(b.addr, "/api/channels");
-        assert_eq!(status, "HTTP/1.1 200 OK");
-        assert_eq!(body(&h, s), b"[]");
-        for path in ["/stream/alpha", "/player/"] {
-            let (status, h, s) = get(b.addr, path);
-            assert_eq!(status, "HTTP/1.1 404 Not Found", "{path}");
-            let text = String::from_utf8(body(&h, s)).unwrap();
-            assert!(text.contains("viewing is off"), "{text}");
-        }
-        b.on.store(true, Ordering::Relaxed);
-        // (the two streams of the first loop hold both places of max_viewers = 2 until their
-        // threads see the clients gone: wait for that, or the request below is a fair 503)
-        let t = Instant::now();
-        while series(&b.group, "tuner_viewers", &[]).unwrap_or(0) > 0 {
-            assert!(
-                t.elapsed() < Duration::from_secs(10),
-                "the viewers' places were freed"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(get(b.addr, "/stream/alpha").0, "HTTP/1.1 200 OK");
     }
 }

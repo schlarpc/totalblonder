@@ -1787,8 +1787,6 @@ pub struct Plant {
     pub input_clock_locked: bool,
     /// Control API address.
     pub control: Option<std::net::SocketAddr>,
-    /// The guide's own listener (`[control] guide_bind`): `GET /guide.xml` only.
-    pub guide_api: Option<std::net::SocketAddr>,
     /// The names every HTTP listener answers to besides its own addresses and, reached on
     /// loopback, `localhost` (`[control] hosts`, as `crate::http::host_name` writes them;
     /// SPEC §13.1): any other `Host` is 421.
@@ -1796,8 +1794,8 @@ pub struct Plant {
     /// The web UI's files, served under `/ui/` on the control API (`[control] ui_dir`, else
     /// the build's `TB_UI_DIR`; SPEC §13.8); `None`: `/ui/` answers 404.
     pub ui_dir: Option<PathBuf>,
-    /// Viewing (`[tuner]`, SPEC §13.6); `None`: off (`enabled = false`).
-    pub tuner: Option<TunerPlan>,
+    /// Viewing (`[tuner]`, SPEC §13.6), always on.
+    pub tuner: TunerPlan,
     /// The state file: table versions and the source ids given out (`[state] file`, by
     /// default in the state directory); `None`: nothing is kept across restarts.
     pub state: Option<PathBuf>,
@@ -1834,12 +1832,9 @@ pub struct Plant {
 
 /// Viewing, the virtual tuner (`[tuner]`, SPEC §13.6): each program of the carriers served to
 /// a browser as it goes out on the cable, with the player's files, as routes of the control
-/// API and, when `bind` is given, on a listener of their own.
+/// API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunerPlan {
-    /// A listener that serves viewing alone (`bind`; `None`: none, viewing is on the control
-    /// API's).
-    pub bind: Option<std::net::SocketAddr>,
     /// The most streams served at once; one more is refused with 503 (`max_viewers`).
     pub max_viewers: u16,
     /// Each stream's ring, in packets: what a viewer may fall behind by before its packets

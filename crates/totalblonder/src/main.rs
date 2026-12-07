@@ -141,11 +141,22 @@ fn control_of(text: &str) -> anyhow::Result<String> {
              file: send the server SIGHUP to reload instead"
         );
     }
-    Ok(control
+    let bind = control
         .and_then(|c| c.get("bind"))
         .and_then(toml::Value::as_str)
-        .unwrap_or("127.0.0.1:8090")
-        .to_owned())
+        .unwrap_or("0.0.0.0:8090");
+    // (a listener of every address is asked on loopback)
+    Ok(match bind.parse::<std::net::SocketAddr>() {
+        Ok(mut a) if a.ip().is_unspecified() => {
+            a.set_ip(if a.is_ipv4() {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            } else {
+                std::net::Ipv6Addr::LOCALHOST.into()
+            });
+            a.to_string()
+        }
+        _ => bind.to_owned(),
+    })
 }
 
 /// `--reload`: asks the server running this configuration to reload it, prints the report,

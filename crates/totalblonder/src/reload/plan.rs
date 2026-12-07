@@ -160,9 +160,8 @@ pub struct Plan {
     /// The overload governor's settings, when they change.
     pub overload: Option<OverloadPlan>,
     /// Viewing's settings (`[tuner]`, SPEC §13.6), when they change: read by its requests
-    /// from the plan that runs, so they are taken once the reload puts the new plan there
-    /// (`None` inside: viewing off).
-    pub viewing: Option<Option<crate::config::TunerPlan>>,
+    /// from the plan that runs, so they are taken once the reload puts the new plan there.
+    pub viewing: Option<crate::config::TunerPlan>,
     /// The names the HTTP listeners answer to (`[control] hosts`, SPEC §13.1), when they
     /// change: read by every request from the plan that runs.
     pub hosts: Option<Vec<String>>,
@@ -340,16 +339,12 @@ impl Plan {
         if self.overload.is_some() {
             v.push("overload settings".into());
         }
-        match &self.viewing {
-            Some(Some(_)) => v.push(
+        if self.viewing.is_some() {
+            v.push(
                 "viewing settings (the next request takes them; streams that run keep their \
                  rings)"
                     .into(),
-            ),
-            Some(None) => v.push(
-                "viewing off: no channel listed, no new stream (streams that run go on)".into(),
-            ),
-            None => {}
+            );
         }
         if let Some(h) = &self.hosts {
             v.push(format!(
@@ -1083,22 +1078,14 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         m.control = new.control;
         out.beside.control = Some(new.control);
     }
-    if old.guide_api != new.guide_api {
-        m.guide_api = new.guide_api;
-        out.beside.guide_api = Some(new.guide_api);
-    }
     // the names the listeners answer to: read by every request from the plan that runs
     if old.hosts != new.hosts {
         m.hosts.clone_from(&new.hosts);
         out.hosts = Some(new.hosts.clone());
     }
-    // viewing (SPEC §13.6): its listener beside the signal path; on or off, and its other
-    // settings, are read by the requests from the plan that runs, in place
+    // viewing (SPEC §13.6): its settings are read by the requests from the plan that runs,
+    // in place
     if old.tuner != new.tuner {
-        let bind = |p: &Plant| p.tuner.as_ref().and_then(|t| t.bind);
-        if bind(old) != bind(new) {
-            out.beside.viewing = Some(bind(new));
-        }
         m.tuner.clone_from(&new.tuner);
         out.viewing = Some(new.tuner.clone());
     }
@@ -1772,39 +1759,13 @@ mod tests {
         assert_eq!(run(&moved, &off).unwrap().beside.control, Some(None));
         assert_eq!(
             run(&off, &a).unwrap().beside.control,
-            Some("127.0.0.1:8090".parse().ok())
+            Some("0.0.0.0:8090".parse().ok())
         );
-        // the guide's own listener: on, and off; the control API untouched
-        let guide = a.replace(
-            "[statmux]",
-            "[control]\nguide_bind = \"127.0.0.1:9001\"\n[statmux]",
-        );
-        let p = run(&a, &guide).unwrap();
-        assert_eq!(p.beside.guide_api, Some("127.0.0.1:9001".parse().ok()));
-        assert_eq!(p.beside.control, None);
-        assert!(p.describe().iter().any(|l| l.contains("guide listener")));
-        assert_eq!(run(&guide, &a).unwrap().beside.guide_api, Some(None));
-        // viewing: its listener moved, turned off, on again, beside; on or off and its
-        // settings in place, no listener touched
-        let v1 = a.replace("[statmux]", "[tuner]\nbind = \"127.0.0.1:9002\"\n[statmux]");
-        let v_off = a.replace("[statmux]", "[tuner]\nenabled = false\n[statmux]");
+        // viewing's settings: in place, no listener touched
         let v_more = a.replace("[statmux]", "[tuner]\nmax_viewers = 3\n[statmux]");
-        assert_eq!(
-            run(&a, &v1).unwrap().beside.viewing,
-            Some("127.0.0.1:9002".parse().ok())
-        );
-        assert!(
-            run(&a, &v1)
-                .unwrap()
-                .describe()
-                .iter()
-                .any(|l| l.contains("viewing listener"))
-        );
-        assert_eq!(run(&v1, &a).unwrap().beside.viewing, Some(None));
-        assert_eq!(run(&v1, &v_off).unwrap().beside.viewing, Some(None));
-        for (x, y) in [(&a, &v_off), (&v_off, &a), (&a, &v_more)] {
+        let v_ring = a.replace("[statmux]", "[tuner]\nring_packets = 1024\n[statmux]");
+        for (x, y) in [(&a, &v_more), (&v_more, &v_ring), (&v_ring, &a)] {
             let p = run(x, y).unwrap();
-            assert_eq!(p.beside.viewing, None);
             assert!(p.beside.is_empty());
             // (taken in place: the plan is not empty, so the reload puts the new plan where
             // viewing's requests read it; an empty plan would be "unchanged")
@@ -1827,12 +1788,6 @@ mod tests {
             assert_eq!(p.hosts, Some(want));
             assert!(p.describe().iter().any(|l| l.contains("answer to")));
         }
-        // the same address as the control API's is refused
-        let same = a.replace(
-            "[statmux]",
-            "[control]\nguide_bind = \"127.0.0.1:8090\"\n[statmux]",
-        );
-        assert!(crate::config::load(&same).is_err());
         // the state file: named, moved, no longer named
         let s1 = a.replace("[statmux]", "[state]\nfile = \"/s/1.json\"\n[statmux]");
         let s2 = a.replace("[statmux]", "[state]\nfile = \"/s/2.json\"\n[statmux]");

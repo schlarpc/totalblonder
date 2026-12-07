@@ -195,7 +195,6 @@ pub const KEYS: &[KeyRule] = &[
     r("gpu.index", HARDWARE),
     r("control.enabled", Beside),
     r("control.bind", Beside),
-    r("control.guide_bind", Beside),
     // (read by every request from the plan that runs)
     r("control.hosts", InPlace),
     r(
@@ -208,10 +207,7 @@ pub const KEYS: &[KeyRule] = &[
     r("lineup.*", InPlace),
     r("listen.*", InPlace),
     // [tuner]
-    // (the viewing listener beside the signal path; viewing's settings are read by each
-    // request from the plan that runs)
-    r("tuner.bind", Beside),
-    r("tuner.enabled", Beside),
+    // (viewing's settings are read by each request from the plan that runs)
     r("tuner.*", InPlace),
     // [statmux], [overload]
     r("statmux.enabled", STATMUX),
