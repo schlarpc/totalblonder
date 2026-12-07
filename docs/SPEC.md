@@ -4119,7 +4119,9 @@ was a 404 of a path. The move is pinned by `http_answers::the_answers_are_the_ca
 servers, compared with the new server's, each difference listed with why (`intended`). **Not from another site's page** (2026-12-06): a request that
 changes something (`POST`, `PUT`, `PATCH`, `DELETE`) and that a browser marks as from another
 origin, by `Sec-Fetch-Site: cross-site` or `same-site` or an `Origin` that is not `http://`
-and the request's `Host`, is 403 `cross_origin` and changes nothing (`control::cross_origin`).
+or `https://` and the request's `Host`, is 403 `cross_origin` and changes nothing
+(`control::cross_origin`). `https://` is the UI served through a TLS reverse proxy that passes
+the `Host` on (a secure context, which the player needs for H.264, §13.6).
 A page of any site can send a `POST` with no preflight to the server: until then it could
 force a program to its slate, start a GPU timing or add a lineup element. (Since the token,
 such a request is also 401, as the page has no token; the check stays as a second wall.) A

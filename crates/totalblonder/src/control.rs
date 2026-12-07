@@ -1175,10 +1175,12 @@ fn unauthorized() -> HttpAnswer {
 
 /// Why a request that changes something is refused as coming from another origin, if it is:
 /// a browser says where a request comes from (`Sec-Fetch-Site`, Fetch Metadata; `Origin`,
-/// RFC 6454), and a page of another site may send a `POST` with no preflight. The API has no
-/// credential, so such a request would act for whoever runs the browser (SPEC §13.1). Refused:
-/// `Sec-Fetch-Site` `cross-site` or `same-site`, or an `Origin` that is not
-/// `http://` and this request's `Host` (`null` included). Not looked at: a `GET` or `HEAD`,
+/// RFC 6454), and a page of another site may send a `POST` with no preflight. The API's token
+/// is in no field a browser adds by itself, so such a request is refused anyway; this check is
+/// kept beside it (SPEC §13.1). Refused: `Sec-Fetch-Site` `cross-site` or `same-site`, or an
+/// `Origin` that is not `http://` or `https://` and this request's `Host` (`null` included):
+/// `https://` is the UI served through a TLS reverse proxy that passes the `Host` on. Not
+/// looked at: a `GET` or `HEAD`,
 /// which change nothing and whose answer the other origin's page cannot read (no CORS header is
 /// sent), and a request with neither header (curl, a script: not a browser's).
 fn cross_origin(req: &HttpRequest) -> Option<String> {
@@ -1198,10 +1200,13 @@ fn cross_origin(req: &HttpRequest) -> Option<String> {
     }
     let origin = req.header("origin")?.trim();
     let host = req.header("host").unwrap_or("").trim();
-    let own = !host.is_empty() && origin.eq_ignore_ascii_case(&format!("http://{host}"));
+    let own = !host.is_empty()
+        && ["http", "https"]
+            .iter()
+            .any(|scheme| origin.eq_ignore_ascii_case(&format!("{scheme}://{host}")));
     (!own).then(|| {
         format!(
-            "{} {}: Origin {origin} is not this server's (http://{host}): the control API takes \
+            "{} {}: Origin {origin} is not this server's (http:// or https://{host}): the control API takes \
              changes only from its own pages and from clients that are not browsers",
             req.method, req.path
         )
@@ -2603,7 +2608,6 @@ mod tests {
     /// must be carried out; they were refused 403 `cross_origin`, since only an `http://` origin
     /// was taken as the server's own. Another host's `https://` origin is still refused.
     #[test]
-    #[ignore = "finding: the UI's writes through an HTTPS reverse proxy are refused as cross-origin"]
     fn a_write_from_the_ui_through_an_https_proxy_is_carried_out() {
         let done = Arc::new(AtomicBool::new(false));
         let mut r = authed();
