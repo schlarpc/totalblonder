@@ -216,6 +216,15 @@ fn program_selection_and_pmt_changes() {
     assert_eq!(packets(&ev, 0x200).len(), 2);
     assert_eq!(packets(&ev, 0x202).len(), 1);
     assert!(d.stats().skipped_streams >= 1, "LATM is skipped");
+    // the PMT kept is the last one, with every entry and descriptor, the skipped one too
+    let pmt = d.pmt().unwrap();
+    let entries: Vec<(u8, u16)> = pmt
+        .streams
+        .iter()
+        .map(|s| (s.stream_type, s.pid.get()))
+        .collect();
+    assert_eq!(entries, [(0x1B, 0x200), (0x06, 0x202), (0x11, 0x203)]);
+    assert_eq!(pmt.streams[1].descriptors[0].tag, 0x6A);
 }
 
 /// Datagrams of 7 packets, as RTP with shuffled order inside a small window, through TsInput:

@@ -150,6 +150,8 @@ pub struct Demuxer {
     pmt: SectionAssembler,
     pmt_cc: Option<u8>,
     pmt_version: Option<u8>,
+    /// The last PMT of the program followed, as parsed.
+    program_map: Option<psi::Pmt>,
     streams: BTreeMap<Pid, PesState>,
     announced: Option<Vec<StreamInfo>>,
     unwrap: Unwrap33,
@@ -171,6 +173,7 @@ impl Demuxer {
             pmt: SectionAssembler::default(),
             pmt_cc: None,
             pmt_version: None,
+            program_map: None,
             streams: BTreeMap::new(),
             announced: None,
             unwrap: Unwrap33::new(),
@@ -203,6 +206,14 @@ impl Demuxer {
     /// The program followed, once the PAT has named it.
     pub fn program(&self) -> Option<u16> {
         self.selected.map(|s| s.program)
+    }
+
+    /// The last PMT of the program followed (current_next_indicator 1, its CRC good), with
+    /// every descriptor, including those of the streams `Streams` leaves out: what a player
+    /// reads to name the tracks (languages, roles, the caption services). None before the
+    /// first one, or after the PAT moved the program's PMT.
+    pub fn pmt(&self) -> Option<&psi::Pmt> {
+        self.program_map.as_ref()
     }
 
     /// Events produced so far.
@@ -315,6 +326,7 @@ impl Demuxer {
             self.pmt = SectionAssembler::default();
             self.pmt_cc = None;
             self.pmt_version = None;
+            self.program_map = None;
         }
     }
 
@@ -334,6 +346,7 @@ impl Demuxer {
             return;
         };
         self.pmt_version = Some(h.version);
+        self.program_map = Some(pmt.clone());
         let mut infos = Vec::new();
         for es in &pmt.streams {
             if infos.len() >= self.config.max_streams {
