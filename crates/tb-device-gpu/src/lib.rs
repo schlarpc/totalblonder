@@ -2150,4 +2150,113 @@ mod tests {
     fn no_hip_runtime_is_an_error_value() {
         no_driver_is_an_error_value::<Hip>();
     }
+
+    /// Kibibytes of anonymous memory the process has under `[addr, addr + len)`
+    /// (`/proc/self/smaps`): pages the system has put there, not the shared zero page.
+    fn anonymous_kib(addr: usize, len: usize) -> u64 {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+        let mut inside = false;
+        let mut kib = 0;
+        for line in smaps.lines() {
+            let head = line.split_whitespace().next().unwrap_or("");
+            if let Some((a, b)) = head.split_once('-')
+                && let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
+            {
+                inside = a < addr + len && addr < b;
+            } else if inside && let Some(v) = line.strip_prefix("Anonymous:") {
+                kib += v
+                    .trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0);
+            }
+        }
+        kib
+    }
+
+    /// FOUND on the plant's start of 2026-12-07 17:27:21 (STATUS §1.6zc), pinned 2026-12-07.
+    /// A range's pages are put under it without holding up the rest of the process.
+    ///
+    /// The clauses: SPEC §13.4, "on air the hub never waits for memory", and through the
+    /// muxes H.222.0 §2.7.2 (PCRs at most 0.1 s apart) and SCTE 54 §7.5 (the PAT at most
+    /// 100 ms apart). [`HostRange::populate`] runs on the memory thread when an extent is
+    /// made. It held the process's memory map (`mmap_lock`) for reading for as long as it
+    /// ran (`MADV_POPULATE_WRITE`), 276 ms on nixark where each huge page had to be
+    /// compacted first. A thread that changes the map meanwhile (an allocator growing its
+    /// heap: `mprotect`, `mmap`) waits for all of it, and the faults of every other thread
+    /// queue behind that writer: the video hub waited 56 ms in `mprotect`, and on
+    /// 2026-12-07 carrier 1's mux made nothing for 118 ms (the self-check's PCR and PAT
+    /// findings). Here a second thread changes the map (`mmap`, `munmap`) throughout a
+    /// populate of 128 MiB: it must get on with it while the pages come in, and the range
+    /// must have its pages afterwards.
+    #[test]
+    #[ignore = "finding: HostRange::populate holds the memory map for its whole run \
+                (SPEC §13.4; H.222.0 §2.7.2)"]
+    fn populating_a_range_does_not_hold_up_the_memory_map() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        const LEN: u64 = 128 << 20;
+        let r = HostRange::detached(LEN).unwrap();
+        let base = Instant::now();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        // the times at which the second thread's changes of the map were done (its memory
+        // taken before it starts: it changes the map with nothing else)
+        let writer = std::thread::spawn(move || {
+            let mut done = vec![0u64; 1 << 16];
+            let mut n = 0;
+            while !stopped.load(Ordering::Relaxed) && n < done.len() {
+                // SAFETY: a new private anonymous mapping of one page, unmapped at once;
+                // nothing else is touched.
+                unsafe {
+                    let p = libc::mmap(
+                        std::ptr::null_mut(),
+                        PAGE,
+                        libc::PROT_READ,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    );
+                    assert_ne!(p, libc::MAP_FAILED);
+                    libc::munmap(p, PAGE);
+                }
+                done[n] = base.elapsed().as_nanos() as u64;
+                n += 1;
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            done.truncate(n);
+            done
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let from = base.elapsed();
+        assert!(r.populate());
+        let to = base.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let done = writer.join().unwrap();
+        // the pages are there
+        let kib = anonymous_kib(r.addr(), LEN as usize);
+        assert!(
+            kib >= LEN >> 10,
+            "{kib} KiB of {} under the range",
+            LEN >> 10
+        );
+        // and the other thread changed the map all along: in the middle 80 % of the
+        // populate, at least one change in every 10 ms of it
+        let took = to - from;
+        let (a, b) = (
+            (from + took / 10).as_nanos() as u64,
+            (to - took / 10).as_nanos() as u64,
+        );
+        let inside = done.iter().filter(|t| (a..b).contains(t)).count();
+        let want = (took.as_millis() / 10).max(1) as usize;
+        let longest = done.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        assert!(
+            inside >= want,
+            "the populate took {took:?}; another thread changed the memory map {inside} \
+             times in its middle (at least {want} wanted); the longest time between two \
+             changes was {:.1} ms",
+            longest as f64 / 1e6
+        );
+    }
 }
