@@ -530,14 +530,18 @@ impl Subtitles {
     const AHEAD_MS: i64 = 20_000;
 
     /// The `cc_data()` of the next picture, which shows the input's picture at `media` (none:
-    /// the slate or the standby input) for `fields` field periods.
+    /// the slate or the standby input) for `fields` field periods, in a frame that is 16:9
+    /// when `wide` (else 4:3).
     pub fn picture(
         &mut self,
         media: Option<crate::surface::MediaAt>,
         fields: u8,
         top_first: Option<bool>,
+        wide: bool,
         out: &mut Vec<u8>,
     ) {
+        // (not followed yet: subtitle_tests::the_708_grid_follows_the_frame_s_aspect)
+        let _ = wide;
         // A captioner starts on a CEA-608 field 1. Where the pictures do not say which field
         // is first (progressive), field 1 is every other field period from the program's
         // first: a new captioner waits for one, so the fields keep their turns.
@@ -4147,7 +4151,8 @@ pub fn run<D: SurfaceDevice>(
                     // (carrier 5 program 1, the sync clip): in about one capture in three a caption
                     // came up one or two frames after its cue's flash (33 or 67 ms), on the others
                     // never. Not looked into; `tools/rfprobe/sync.py` prints "caption minus flash".
-                    capt.picture(media, (count / 10) as u8, tf, &mut cc);
+                    let wide = format.aspect() == crate::config::DisplayAspect::SixteenByNine;
+                    capt.picture(media, (count / 10) as u8, tf, wide, &mut cc);
                 } else if let Some((carrier, _)) = carried[i].as_mut() {
                     // up to the newest frame the picture shows (the slate: whatever waits)
                     let newest = first_unit.idx.max(second_unit.map_or(-1, |d| d.idx));
@@ -4263,7 +4268,8 @@ pub fn run<D: SurfaceDevice>(
                     Scene::Live { now, .. } if now.idx >> 48 == 0 => now.pic.media,
                     _ => None,
                 };
-                capt.picture(media, (count / 10) as u8, tf, &mut cc);
+                let wide = format.aspect() == crate::config::DisplayAspect::SixteenByNine;
+                capt.picture(media, (count / 10) as u8, tf, wide, &mut cc);
             } else if let Some((carrier, _)) = carried[i].as_mut() {
                 carrier.take(shown_idx, &mut cc);
             }
@@ -6275,7 +6281,13 @@ mod subtitle_tests {
         let mut at: Vec<u64> = Vec::new();
         for k in 0..pictures {
             out.clear();
-            s.picture(media(k), fields, (fields == 2).then_some(true), &mut out);
+            s.picture(
+                media(k),
+                fields,
+                (fields == 2).then_some(true),
+                true,
+                &mut out,
+            );
             // the encoder's check of what it is given
             let (code, per_frame) = if fields == 2 { (4, 2) } else { (7, 1) };
             tb_m2v_syntax::captions::validate_shown(&out, code, fields, per_frame)
@@ -6296,6 +6308,60 @@ mod subtitle_tests {
             }
         }
         at
+    }
+
+    /// SPEC §8.2 "The display aspect": with `aspect = "input"` a 480i program's frame is 16:9
+    /// while its input is, and CEA-708 places windows on the grid of the display's aspect, 210
+    /// columns at 16:9 and 160 at 4:3 (CTA-708-E §8.2, §8.4.5). Here the program was planned
+    /// 4:3 (the captioner's grid from the configured format) and its frame is 16:9: a centered
+    /// caption must be anchored at the 16:9 grid's center (104), not the 4:3 one's (79).
+    #[test]
+    #[ignore = "finding: the CEA-708 grid stays the configured format's when the frame switches to 16:9 (SPEC §8.2, CTA-708-E §8.2)"]
+    fn the_708_grid_follows_the_frame_s_aspect() {
+        use tb_captions::cea708::ServiceNumber;
+        use tb_captions::cea708::decode::Decoder;
+        use tb_captions::schedule::Aspect;
+        let cues = vec![Cue::plain(Millis(1000), Millis(3000), &["centered"])];
+        let mut s = subs(cues);
+        // as `captioner` makes it for a program planned at 480i 4:3
+        for t in &mut s.cfg.tracks {
+            if let Some(c) = t.cea708.as_mut() {
+                c.aspect = Aspect::Standard;
+            }
+        }
+        s.capt = tb_captions::Captioner::new(s.cfg.clone()).unwrap();
+        let mut d = Decoder::new(ServiceNumber::PRIMARY);
+        let mut out = Vec::new();
+        let mut anchors = Vec::new();
+        // 2 s of 480i pictures of a 16:9 frame, the input's from its first
+        for k in 0..120u64 {
+            out.clear();
+            let media = Some(MediaAt {
+                run: 1,
+                ms: (k * 1001 / 30) as i64,
+            });
+            s.picture(media, 2, Some(true), true, &mut out);
+            for c in tb_captions::ccdata::constructs(&out) {
+                if matches!(c.ty, 2 | 3) {
+                    d.feed(c.valid, c.ty, c.data);
+                }
+            }
+            for (id, rows) in d.svc.screen() {
+                if !rows.is_empty()
+                    && let Some(w) = d.svc.window(id)
+                {
+                    anchors.push((w.relative, w.ah));
+                }
+            }
+        }
+        assert!(
+            !anchors.is_empty(),
+            "the caption was never shown on service 1"
+        );
+        assert!(
+            anchors.iter().all(|&a| a == (false, 104)),
+            "anchors: {anchors:?}"
+        );
     }
 
     #[test]
