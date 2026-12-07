@@ -2887,6 +2887,50 @@ input (480i MPEG-2 and 720p H.264), control API on 127.0.0.1:18190, `[tuner] max
   `a_reload_in_steps_carries_what_is_beside` fails at its first assertion (the stand-in box
   never sees a Guest login), as it does at f7951b1d, before this work: not this change's.
 
+### 1.6za Streams by program, names the server answers to, VLC (2026-12-06) **[built; run in a real-time server on bagel, not yet on the plant]**
+
+A stream is `GET /stream/{program id}` (SPEC §13.6): a move to another carrier keeps the URL,
+and a stream running across the move ends. `/api/channels` has the lineup's names (`id`,
+`number`, `virtual_channel` written `50.1`, `short_name`). Every listener answers only for
+the names it has (SPEC §13.1): the address it was reached at, loopback's names on loopback,
+`[control] hosts`; anything else is 421, which closes DNS rebinding (§13.5.7).
+
+Run on bagel (RX 7900 XTX, HIP), the Nix package, one carrier of a 1080i MPEG-2 program
+(`mpeg2`, 14 Mbit/s) and a 720p H.264 program (`avc`, `superfast`), each with a stereo AC-3
+track, from one file input (720p30 test pattern), control API on 127.0.0.1:18490:
+
+- **VLC 3.0.24** (`cvlc --ignore-config -vv --vout dummy --aout dummy --stats`, 21 s each,
+  both at once; stats asked over the rc interface at about 10 s and 21 s). Each found one
+  program in the PAT (`new PAT ts_id=257 … number=1 pid=48`), its PMT's video (`type=0x2`
+  mpgv, `type=0x1b` h264) and AC-3 (`type=0x81` a52), and selected both. Between the two
+  readings the MPEG-2 program displayed 330 frames (about 30 a second) and played 344 audio
+  buffers (31.25 AC-3 frames a second), the H.264 one 666 frames (60 a second) and 347
+  buffers; `demux corrupted 0`, `discontinuities 0`, `frames lost 0`, `buffers lost 0` in
+  both; no line about the PCR, no discontinuity, no demux error in either log. Warnings: at
+  the join, `h264 packetizer warning: waiting for SPS/PPS` (28 times: the stream begins at
+  the next PAT, the picture at the next IDR, at most 0.5 s), and once in each, `too low
+  audio sample frequency (0)` / `failed to create audio output`, as VLC makes the AC-3
+  decoder before its packetizer has read a header (the audio then went to the dummy output
+  as S/PDIF pass-through, 48 kHz stereo). A viewer notices none of them; the partial
+  transport stream's byte positions (SPEC §13.6) drew no PCR complaint.
+- **ffprobe -show_programs -show_streams**: `program_num=1 pmt_pid=48 pcr_pid=49`,
+  mpeg2video Main@High 1920×1080 30000/1001, 16:9, BT.709, and ac3 48 kHz stereo 192 kbit/s
+  `language=eng`; `program_num=2 pmt_pid=64 pcr_pid=65`, h264 High 4.0 1280×720 60000/1001,
+  and the same AC-3. Each first said what a join before a sequence header or an IDR says
+  (`Invalid frame dimensions 0x0`, `non-existing PPS 0 referenced`). ffmpeg decoding 15 s of
+  each to null: nothing after that. A frame of each (PNG) shows the pattern whole.
+- **Names.** `Host: 127.0.0.1:18490`, `localhost:8090`, `127.0.0.1:8090`: `/api/state` and a
+  stream's HEAD 200; `evil.example:18490`: 421 `misdirected` for both, and for a `POST
+  /api/reload` with a matching `Origin` and `Sec-Fetch-Site: same-origin`. No `Host` on
+  HTTP/1.1 400, on HTTP/1.0 200. Through a real `ssh -N -L 18590:127.0.0.1:18490 localhost`:
+  `http://127.0.0.1:18590/` and `http://localhost:18590/` serve `/healthz`, `/api/state`,
+  `/ui/`, `/player/` and a stream; `Host: evil.example:18590` through the tunnel 421.
+- **A move.** With a curl reading `/stream/avc`, a reload that added carrier 2 and moved
+  `avc` to it as its program 1: the reload answered at 03:25:15.80, the server logged "a
+  viewer left: the program moved, or left the plan that runs" at 15.89, and curl ended with
+  200, exit 0, whole packets. `/stream/avc` then began with a PAT of transport_stream_id 258
+  listing program 1 (carrier 2), H.264 and AC-3.
+
 ### 1.7 The modulator
 
 | Item | State |
