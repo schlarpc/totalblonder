@@ -987,3 +987,282 @@ fn a_step_up_waits_for_room_that_lasts() {
     assert_eq!(s.steps.len(), 10);
     assert!(matches!(s.steps[9], (t, Step::Up(_, 0)) if (3700..3725).contains(&t)));
 }
+
+/// A tick period of the models (59.94 Hz).
+const PERIOD: u64 = S * 1001 / 60_000;
+
+/// The hub tick by tick, as it counts for the governor (`video::run`): each tick's pictures
+/// planned by a model of the deadline policy, coded by a device of a given throughput, and
+/// counted by [`Ticks::count`]; the pictures given up in a tick whose count says they are
+/// not work that did not fit are not given to the governor. Once a second, the counters to
+/// the governor and its step made at once.
+struct Hub {
+    g: Governor,
+    t: u64,
+    c: Vec<Candidate>,
+    /// Per program: its pictures come every this many ticks (1: 59.94 a second, 2: 29.97).
+    every: Vec<u64>,
+    /// Per program: pictures given up that the governor is given, and pictures due.
+    counters: Vec<(u64, u64)>,
+    /// What the device codes, macroblocks per second.
+    capacity: u64,
+    ticks: Ticks,
+    k: u64,
+    /// How late the next tick begins (the tick before ran into its time).
+    late: u64,
+    /// Ticks (by number) in which the device is held by somebody else, and for how long.
+    held: Vec<(u64, u64)>,
+    /// Of every tick, the time the thread waits for a CPU in it.
+    waits: u64,
+    steps: Vec<(u64, Step)>,
+}
+
+impl Hub {
+    /// Programs `c`, each with a picture every `every` ticks, on a device of `capacity`.
+    fn new(c: Vec<(Candidate, u64)>, capacity: u64) -> Hub {
+        let (c, every): (Vec<Candidate>, Vec<u64>) = c
+            .into_iter()
+            .enumerate()
+            .map(|(i, (x, e))| (Candidate { id: p(i), ..x }, e))
+            .unzip();
+        Hub {
+            g: Governor::new(plan(), 0),
+            t: 0,
+            counters: vec![(0, 0); c.len()],
+            c,
+            every,
+            capacity,
+            ticks: Ticks::default(),
+            k: 0,
+            late: 0,
+            held: Vec::new(),
+            waits: 0,
+            steps: Vec::new(),
+        }
+    }
+
+    /// One tick: the policy gives up pictures until the rest fits the time left (as
+    /// `tb_m2v_encoder::shed` plans: the throughput over the safety factor), everything
+    /// when no time is left; the device codes the rest.
+    fn tick(&mut self) {
+        let safety = 1.1;
+        let due: Vec<usize> = (0..self.c.len())
+            .filter(|&i| self.k % self.every[i] == 0)
+            .collect();
+        let mbs: u64 = due.iter().map(|&i| self.c[i].mb_per_picture).sum();
+        let left = TICK_BUDGET as f64 - self.late as f64;
+        let allowed = if left > 0.0 {
+            self.capacity as f64 * left / S as f64 / safety
+        } else {
+            0.0
+        };
+        let mut given = vec![false; self.c.len()];
+        let mut rest = mbs as f64;
+        // (the lowest priority first, then the later program)
+        let mut order = due.clone();
+        order.sort_by_key(|&i| (self.c[i].priority, std::cmp::Reverse(i)));
+        for &i in &order {
+            if rest <= allowed {
+                break;
+            }
+            given[i] = true;
+            rest -= self.c[i].mb_per_picture as f64;
+        }
+        let held = self
+            .held
+            .iter()
+            .find(|(k, _)| *k == self.k)
+            .map_or(0, |h| h.1);
+        let took = (rest.max(0.0) as u64) * S / self.capacity.max(1) + held + self.waits;
+        let t = Tick {
+            budget: TICK_BUDGET,
+            took,
+            late: self.late,
+            waited: self.waits,
+            safety,
+            plan: Some(tb_m2v_encoder::shed::Budget {
+                budget: left / S as f64,
+                rate: self.capacity as f64,
+                allowed,
+                mbs: mbs as f64,
+                pass: 0.0,
+                pass_cost: 0.0,
+                effort: tb_m2v_encoder::shed::Effort::Full,
+            }),
+        };
+        let counted = self.ticks.count(&t);
+        for &i in &due {
+            self.counters[i].1 += 1;
+            if given[i] && counted {
+                self.counters[i].0 += 1;
+            }
+        }
+        // (the next tick begins when this one has ended, if that is after its time)
+        self.late = (self.late + took).saturating_sub(PERIOD);
+        self.k += 1;
+    }
+
+    fn second(&mut self) {
+        for _ in 0..60 {
+            self.tick();
+        }
+        self.t += S;
+        self.g.sample_ticks(self.t, self.ticks);
+        self.ticks.longest = 0;
+        for (i, k) in self.counters.iter().enumerate() {
+            self.g.sample(self.t, p(i), k.0, k.1);
+        }
+        if let Some(st) = self.g.decide(self.t, &self.c) {
+            let (Step::Down(id, to) | Step::Up(id, to)) = st;
+            let i = self.c.iter().position(|x| x.id == id).unwrap();
+            let x = &mut self.c[i];
+            x.rung = to;
+            x.mb_per_picture = x.ladder[to].mbs * self.every[i] * 1001 / 60_000;
+            self.counters[i] = (0, 0);
+            self.g.reset(id);
+            self.steps.push((self.t / S, st));
+        }
+    }
+
+    fn run(&mut self, secs: u64) {
+        for _ in 0..secs {
+            self.second();
+        }
+    }
+}
+
+/// The plant of the reports on bagel (2026-12-06): a 1080i and a 720p program fed in HD and
+/// two 480i programs.
+fn bagel() -> Vec<(Candidate, u64)> {
+    vec![
+        (prog(0, 0, &[I1080, I480], HD), 2),
+        (prog(0, 0, &[P720, I480], HD), 1),
+        (sd(0), 2),
+        (sd(0), 2),
+    ]
+}
+
+/// The macroblocks of its heaviest tick, in which every program has a picture.
+fn bagel_tick() -> u64 {
+    bagel().iter().map(|(c, _)| c.mb_per_picture).sum()
+}
+
+/// A tick that begins late gives its pictures up for the time it lost, not for work that
+/// did not fit (SPEC §12.1, "Work that did not fit": "a tick that ends late only because
+/// the thread was woken late did not run over: no step cures that"). On a device that codes
+/// the heaviest tick in a quarter of the time at which pictures begin to be given up, the
+/// device held by somebody else for 150 ms in one tick, in four seconds of every ten (as
+/// on bagel, 2026-12-06, ticks at a quarter of their limit): the tick held runs over, the
+/// eight after it begin past their deadline and give everything up. Those pictures were
+/// counted as work that did not fit, over the threshold, and the 720p program was stepped
+/// to 480i, where its ticks had three quarters of their time to spare.
+#[test]
+#[ignore = "SPEC §12.1 Work that did not fit: pictures given up for a late start are counted"]
+fn a_late_start_is_not_work_that_did_not_fit() {
+    let mut h = Hub::new(bagel(), bagel_tick() * S / (TICK_LIMIT / 4));
+    h.held = (0..12)
+        .flat_map(|w| [1, 3, 5, 8].map(|s| ((w * 10 + s) * 60 + 7, S * 15 / 100)))
+        .collect();
+    h.run(120);
+    assert!(h.steps.is_empty(), "{:?}", h.steps);
+    // the held ticks ran over (and only they); no picture was counted given up
+    assert_eq!(h.ticks.over, 48);
+    assert!(h.counters.iter().all(|k| k.0 == 0), "{:?}", h.counters);
+    // and the usual second's longest tick says the room there is
+    let load = h.g.load().unwrap();
+    assert!(load < 0.3, "{load}");
+}
+
+/// The count of one tick, both ways: the pictures given up in a tick that began late are
+/// work that did not fit when the tick's pictures would not have fitted had it begun on
+/// time either, and are not when they would have.
+#[test]
+#[ignore = "SPEC §12.1 Work that did not fit: pictures given up for a late start are counted"]
+fn a_late_start_counts_what_would_not_have_fitted_on_time() {
+    let ms = S / 1000;
+    let tick = |late: u64, mbs: f64| Tick {
+        budget: TICK_BUDGET,
+        took: TICK_BUDGET / 2,
+        late,
+        waited: 0,
+        safety: 1.1,
+        plan: Some(tb_m2v_encoder::shed::Budget {
+            budget: (TICK_BUDGET as f64 - late as f64) / S as f64,
+            rate: 1_000_000.0,
+            allowed: 0.0,
+            mbs,
+            pass: 0.0,
+            pass_cost: 0.0,
+            effort: tb_m2v_encoder::shed::Effort::Full,
+        }),
+    };
+    // (on time, at a million macroblocks a second, 12,895 fit in a tick)
+    let mut t = Ticks::default();
+    assert!(t.count(&tick(0, 13_000.0)), "on time and too much");
+    assert!(
+        t.count(&tick(5 * ms, 13_000.0)),
+        "late, and too much on time as well"
+    );
+    assert!(
+        !t.count(&tick(5 * ms, 12_000.0)),
+        "late, and it would have fitted"
+    );
+    assert!(
+        !t.count(&tick(40 * ms, 12_000.0)),
+        "after its deadline, and it would have fitted"
+    );
+    assert!(t.count(&tick(0, 12_000.0)), "on time: nothing to excuse");
+    // (and without a plan, as counted before)
+    assert!(t.count(&Tick {
+        plan: None,
+        ..tick(5 * ms, 12_000.0)
+    }));
+}
+
+/// The other direction: work that does not fit is work that did not fit. The same plant on
+/// a device that needs a tenth more than the limit for the heaviest tick: the pictures
+/// given up are counted, the governor steps down, and stops once the work fits.
+#[test]
+fn work_that_does_not_fit_steps_down_still() {
+    let mut h = Hub::new(bagel(), bagel_tick() * S / (TICK_LIMIT * 11 / 10));
+    h.run(60);
+    assert!(!h.steps.is_empty());
+    assert!(h.steps.iter().all(|(_, st)| matches!(st, Step::Down(..))));
+    let n = h.steps.len();
+    h.run(120);
+    assert_eq!(h.steps.len(), n, "{:?}", h.steps);
+    assert_eq!(h.ticks.over, 0);
+}
+
+/// Time the hub's thread waited for a CPU in a tick (it was ready to run, and another
+/// thread ran) is no work of the device: no step of a program gives it back. CPU
+/// contention, every tick waiting 4 ms with the device's work in the heaviest tick at 80 %
+/// of the budget: each such tick ran over by the wait and was counted, half of all ticks,
+/// and the governor stepped the HD programs down.
+#[test]
+#[ignore = "SPEC §12.1 Work that did not fit: time waited for a CPU is counted as overrun"]
+fn time_waited_for_a_cpu_is_not_overrun() {
+    let ms = S / 1000;
+    let mut t = Ticks::default();
+    let tick = |took: u64, waited: u64| Tick {
+        budget: TICK_BUDGET,
+        took,
+        late: 0,
+        waited,
+        safety: 1.1,
+        plan: None,
+    };
+    t.count(&tick(TICK_BUDGET + 3 * ms, 4 * ms));
+    assert_eq!((t.over, t.over_time), (0, 0));
+    assert_eq!(t.longest, TICK_BUDGET - ms);
+    // (what the tick took beyond its budget besides the wait is counted)
+    t.count(&tick(TICK_BUDGET + 3 * ms, ms));
+    assert_eq!((t.over, t.over_time), (1, 2 * ms));
+    assert_eq!(t.longest, TICK_BUDGET + 2 * ms);
+
+    let mut h = Hub::new(bagel(), bagel_tick() * S / (TICK_BUDGET * 8 / 10));
+    h.waits = 4 * ms;
+    h.run(120);
+    assert!(h.steps.is_empty(), "{:?}", h.steps);
+    assert_eq!(h.ticks.over, 0);
+}

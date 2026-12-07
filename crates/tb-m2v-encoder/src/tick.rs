@@ -505,6 +505,9 @@ pub struct TickStats {
     pub mbs: f64,
     /// The tick ended with a failed plan.
     pub failed: bool,
+    /// What the deadline policy planned the tick with, where it planned it
+    /// ([`crate::shed::ShedState::plan_with_budget`]).
+    pub budget: Option<crate::shed::Budget>,
 }
 
 /// Counters of one session.
@@ -1741,6 +1744,7 @@ impl Encoder {
         self.stats.candidates = self.cands.len() as u32;
         self.stats.shed = n;
         self.stats.effort = budget.map_or(Effort::Full, |b| b.effort);
+        self.stats.budget = budget;
         if self.gold.on() {
             let steps = self.shed.steps;
             if let Some(b) = budget {
@@ -2336,6 +2340,11 @@ impl Encoder {
     /// What the last tick did.
     pub fn tick_stats(&self) -> TickStats {
         self.stats
+    }
+
+    /// Whether the deadline policy gave up session `s`'s picture in the last tick.
+    pub fn shed_now(&self, s: SessionId) -> Result<bool, EncoderError> {
+        Ok(self.sessions[self.si(s)?].shed_now)
     }
 
     /// The state of the deadline policy (throughput history, tick count, the test hook's

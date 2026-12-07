@@ -3085,6 +3085,8 @@ pub fn run<D: SurfaceDevice>(
     // the ticks run, those that ran over their budget, and the time they ran over by
     let mut tick_counts = Ticks::default();
     let shed_safety = encoder_options().shed_safety.max(1.0);
+    // (the time this thread waits for a CPU, for the governor's count of each tick)
+    let waited = tb_sandbox::sched::Waited::this_thread();
     let mut marks: Vec<(&'static str, Instant)> = Vec::with_capacity(16);
     loop {
         let t = timing.p0 + k * tick;
@@ -3451,6 +3453,7 @@ pub fn run<D: SurfaceDevice>(
             }
         }
         let woke = Instant::now();
+        let waited_woke = waited.now();
         marks.push(("membership", Instant::now()));
         // (a tick is at work from here: the memory thread calls the driver between ticks)
         if timing.epoch.is_some()
@@ -4345,23 +4348,24 @@ pub fn run<D: SurfaceDevice>(
                     work_period / 27,
                 );
             }
-            // What the overload governor counts as work that did not fit: the time from the
-            // thread's wake to the tick's end beyond the tick's budget (a tick that ends
-            // late only because the thread was woken late did not run over: no step of a
-            // program cures that).
-            if deadline.is_some() {
-                let budget = work_period * crate::overload::BUDGET.0 / crate::overload::BUDGET.1;
-                let took = ended.duration_since(woke).as_nanos() as u64 * 27 / 1000;
-                tick_counts.ticks += 1;
-                if took > budget {
-                    tick_counts.over += 1;
-                    tick_counts.over_time += took - budget;
-                }
-                // (and how full the ticks are: the longest since the governor's last sample,
-                // against the time at which the deadline policy begins to give pictures up,
-                // which plans a tick to use `1 / shed_safety` of its time)
-                tick_counts.longest = tick_counts.longest.max(took);
-                tick_counts.limit = (budget as f64 / shed_safety) as u64;
+            // What the overload governor counts as work that did not fit (SPEC §12.1):
+            // the tick as measured, from the thread's wake to the tick's end, and what the
+            // deadline policy planned it with.
+            if let (Some(_), Some(epoch)) = (deadline, timing.epoch) {
+                let t27 = |d: Duration| (d.as_nanos() * 27 / 1000) as u64;
+                let due = epoch + Duration::from_nanos((u128::from(wake) * 1000 / 27) as u64);
+                let tick = crate::overload::Tick {
+                    budget: work_period * crate::overload::BUDGET.0 / crate::overload::BUDGET.1,
+                    took: t27(ended.duration_since(woke)),
+                    late: t27(woke.saturating_duration_since(due)),
+                    waited: match (waited_woke, waited.now()) {
+                        (Some(a), Some(b)) => t27(b.saturating_sub(a)),
+                        _ => 0,
+                    },
+                    safety: shed_safety,
+                    plan: eng.enc().tick_stats().budget,
+                };
+                tick_counts.count(&tick);
             }
             if deadline.is_some_and(|d| ended > d) {
                 timing.stats.late.inc();

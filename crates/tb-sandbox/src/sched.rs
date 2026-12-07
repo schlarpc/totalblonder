@@ -103,6 +103,32 @@ impl ThreadUse {
     }
 }
 
+/// The time one thread has waited for a CPU while it was ready to run (the kernel's
+/// `run_delay`, the second field of its `schedstat`): a wake from a sleep or from a wait in
+/// a driver that the thread was not run for at once, and a CPU taken from it, are in it; a
+/// sleep, a wait in a driver and the time it ran are not. Of the thread that made it.
+#[derive(Debug)]
+pub struct Waited(Option<std::fs::File>);
+
+impl Waited {
+    /// For the calling thread (nothing to read where the kernel does not count it, or
+    /// `/proc` cannot be read).
+    pub fn this_thread() -> Self {
+        Waited(std::fs::File::open("/proc/thread-self/schedstat").ok())
+    }
+
+    /// The time waited so far (one read of the open file).
+    pub fn now(&self) -> Option<std::time::Duration> {
+        use std::os::unix::fs::FileExt;
+        let f = self.0.as_ref()?;
+        let mut buf = [0u8; 96];
+        let n = f.read_at(&mut buf, 0).ok()?;
+        let text = std::str::from_utf8(buf.get(..n)?).ok()?;
+        let ns: u64 = text.split_ascii_whitespace().nth(1)?.parse().ok()?;
+        Some(std::time::Duration::from_nanos(ns))
+    }
+}
+
 /// The CPUs that take the interrupts of the devices whose handler is one of `handlers` (the
 /// names in the last column of `/proc/interrupts`: `nvidia`, `amdgpu`), as the kernel routes
 /// them now. Empty when there is none, or `/proc/irq` cannot be read.
@@ -185,6 +211,17 @@ pub fn keep_off(cpus: &[u32]) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waited_is_read_and_moves_only_forward() {
+        let w = Waited::this_thread();
+        let Some(a) = w.now() else {
+            // (a kernel without the count: nothing to read, and nothing is made up)
+            return;
+        };
+        std::thread::yield_now();
+        assert!(w.now().is_some_and(|b| b >= a));
+    }
 
     #[test]
     fn cpu_lists() {

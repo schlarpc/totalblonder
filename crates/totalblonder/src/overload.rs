@@ -131,6 +131,47 @@ pub struct Ticks {
     pub reduced: u64,
 }
 
+/// One tick as the hub measured it, for [`Ticks::count`]. Times in 27 MHz ticks.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Tick {
+    /// Its budget: [`BUDGET`] of the time to the next tick at which a program is due.
+    pub budget: u64,
+    /// From the thread's wake to the tick's end.
+    pub took: u64,
+    /// How late the thread woke: from the time the tick was due to begin to the thread's
+    /// wake (the clock woke it late, or the tick before ran into this one's time).
+    pub late: u64,
+    /// Of `took`, the time the thread was ready to run and waited for a CPU (0: not
+    /// measured).
+    pub waited: u64,
+    /// The deadline policy's safety factor: it plans a tick to use `1 / safety` of the time
+    /// left.
+    pub safety: f64,
+    /// What the deadline policy planned the tick with, where it planned it: the time left,
+    /// the throughput and the work of the tick's pictures (`None`: it did not, the tick
+    /// had no deadline, no candidate or no measured throughput yet).
+    pub plan: Option<tb_m2v_encoder::shed::Budget>,
+}
+
+impl Ticks {
+    /// Count tick `t` (SPEC §12.1, "Work that did not fit"): a tick that took longer than
+    /// its budget from the thread's wake ran over by the difference (a tick that ended late
+    /// because the thread was woken late did not run over: no step of a program cures
+    /// that); and the longest tick since the governor's last sample, against the time at
+    /// which the deadline policy begins to give pictures up. Whether the pictures the
+    /// deadline policy gave up in the tick are work that did not fit.
+    pub fn count(&mut self, t: &Tick) -> bool {
+        self.ticks += 1;
+        if t.took > t.budget {
+            self.over += 1;
+            self.over_time += t.took - t.budget;
+        }
+        self.longest = self.longest.max(t.took);
+        self.limit = (t.budget as f64 / t.safety.max(1.0)) as u64;
+        true
+    }
+}
+
 /// The governor of one hub.
 #[derive(Debug, Clone)]
 pub struct Governor {
