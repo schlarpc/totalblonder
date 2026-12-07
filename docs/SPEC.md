@@ -6886,16 +6886,47 @@ has one; this project has no H.264 decoder of its own):
   and cost 1.8 ms a frame in software and 5.4 ms a frame from the card in Chrome.)
 - A browser without WebCodecs, or whose decoder fails three times without a frame between,
   shows "This browser can't show this channel's video." on the page, and the readouts carry
-  it (the UI's viewer shows it, §13.8); the sound plays on.
+  it (the UI's viewer shows it, §13.8); the sound plays on. A page that is not a secure
+  context (plain HTTP by a LAN address or a name; `http://127.0.0.1` and `localhost` are
+  secure) has no `VideoDecoder`: WebCodecs' interfaces are `[SecureContext]` (W3C WebCodecs
+  §4), and Chromium's and Firefox's IDL declare it so (Chromium 157 and Firefox 159 on bagel,
+  2026-12-07: `typeof VideoDecoder` is `"undefined"` by the LAN address, `"function"` by
+  `127.0.0.1`). There the page shows "This browser can't show this channel's video here: it
+  needs HTTPS or localhost." and the sound plays on; MPEG-2, decoded in the module, plays.
+  (Media Source Extensions are not `[SecureContext]` and could carry H.264 to a `<video>`
+  element over plain HTTP, remuxed to fragmented MP4 and timed by that element: not built.)
 
 - A worker fetches `/stream/...` as a `ReadableStream`, writes it into the module's memory,
   and posts frames and PCM to the page with their buffers transferred. It stops reading (the
-  socket holds the stream) while the page holds more than 45 frames.
+  socket holds the stream) while the page holds more than 45 frames (66 where the sound plays
+  through the script node, below).
 - **Audio is the master clock.** An AudioWorklet plays a ring of PCM from a cushion of 0.4 s
   and counts the samples it plays; with the PTS of the PES packet each syncframe started in,
   that is the PTS being heard (less the output latency). A gap in the audio up to 2 s is
   filled with silence; a larger jump of its PTS re-anchors the clock. Without audio the
   page's own clock runs from the first frame.
+- **Without a secure context** **[built 2026-12-07]**. `BaseAudioContext.audioWorklet` is
+  `[SecureContext]` (Web Audio API 1.1 §1.1.1), so a page reached over plain HTTP by a LAN
+  address has none. There the same ring (`web/audio-ring.js`, one implementation for both)
+  runs on the page's thread in a `ScriptProcessorNode` of 8192 samples (`createScriptProcessor`
+  has no such restriction; deprecated, in Chrome and Firefox), with the same cushion, flush,
+  clock, A/V offset, buffer and underrun readouts and "Click for sound". Each buffer is filled
+  before it is heard and reported as the samples before it with its `playbackTime`, so the
+  clock counts the node's delay and the A/V offset does not see it. A buffer the page's
+  thread did not fill in time (its `playbackTime` 1.5 buffers or more past the one before)
+  is counted as an underrun. The readouts' `audioPath` is `"worklet"` or `"script"` (the UI's
+  viewer shows it, §13.8).
+  - *The buffer's size* (measured in headless Chromium 157 on bagel): with the page's thread
+    held once a second, 2048 samples lost buffers at 40 and 70 ms, 4096 and 8192 none up to
+    150 ms; with all 16 CPUs held by busy loops for 45 s, 4096 lost 287 buffers, 8192 lost
+    38, the worklet (on the audio thread) none of its own (one underrun, the stream's).
+  - *Its cost* is latency: a buffer is filled 170 ms before it starts to be heard and plays
+    for 170 ms, so its samples leave the ring 170 to 340 ms before they are heard, where the
+    worklet takes them as they are played. The sound, the picture timed by it, a click for
+    sound and another audio track are that much later than by a secure context. The picture
+    waits in the page for it (480i29.97, in two pairs of runs: 25 to 28 and 29 to 35 frames
+    held, 15 to 17 and 23 to 26 through the worklet), so the worker is told to stop reading
+    the socket only past 66 frames instead of 45 (two buffers' more at 60 Hz).
 - **Video by PTS.** A frame is shown while the clock is within its display period: one frame
   period, or with `repeat_first_field` three fields (an interlaced sequence) or two or three
   frame periods (a progressive one, by `top_field_first`; H.262 §6.3.10). A frame whose time
@@ -7272,10 +7303,12 @@ Stop; the picture, the tuner's player (§13.6) in a frame of the UI's own origin
 `/player/?embed&stream=/stream/<id>`; and a status bar (playing, tuning or stopped, the
 picture format and codec, the audio track, the A/V offset against the audio clock or "no
 sound" while the browser holds the audio, the frames dropped). Beside it, the player's
-readouts as it posts them (frames shown and dropped, the audio buffer, decode time per
-frame, bytes received, continuity and transport errors, marked only when not none, or "video
-not shown" when the browser cannot show the video; the player's failure, "This browser can't
-show this channel's video.", or the stream's end as an error line) and the program as the
+readouts as it posts them (frames shown and dropped, the audio buffer, the audio output,
+"AudioWorklet" or "ScriptProcessor (plain HTTP)" where the page is not a secure context
+(§13.6), decode time per frame, bytes received, continuity and transport errors, marked only
+when not none, or "video not shown" when the browser cannot show the video; the player's
+failure, "This browser can't show this channel's video." or, H.264 without a secure context,
+"… here: it needs HTTPS or localhost.", or the stream's end as an error line) and the program as the
 live document says it (format, with a step-down marked; the source and the input it comes
 from; the rate against the ceiling; its audio tracks and caption services; Settings opens
 its line-up form), with the source force (`POST /api/program/{id}/source`, at once: Automatic,
@@ -7367,11 +7400,31 @@ Forget token (the box again, the token gone, no polling, the stream playing on).
 Watch does not play when the page is reached by a LAN address over plain HTTP: the player's
 audio worklet needs a secure context (`audioWorklet` is undefined, the frame shows
 `TypeError: … 'addModule'`). By `127.0.0.1` (a secure context) it plays (1280×720 59.94p
-MPEG-2, frames shown). Not fixed here: watching from another machine needs HTTPS in front,
-or the tunnel, or a player that starts without the worklet.
+MPEG-2, frames shown). Fixed since (2026-12-07, §13.6 "Without a secure context"): the
+sound plays through a ScriptProcessorNode there.
 
-**Not done, open.** One token with every right, kept in the browser's storage (§13.5.7). Watch
-from another machine over plain HTTP (above). The table edits the keys of the mockup only;
+*Watch over plain HTTP, tested* (2026-12-07, headless Chromium 157 over the DevTools
+protocol and headless Firefox 159 through geckodriver on bagel, the server on the RX 7900 XTX
+bound to `0.0.0.0:18090`, a file input with two audio tracks (English 440 Hz, Spanish 1 kHz)
+and captions from a SubRip file, an MPEG-2 480i program and an x264 720p program; bagel under
+other work, load 4 to 17). By the LAN address (`isSecureContext` false), the script node of
+8192 samples: in Chromium over 60 s 1918 frames shown, 23 dropped, no underrun or re-anchor,
+A/V offset 12 to 19 ms, audio buffer 320 to 352 ms, 29 to 35 frames held; CC1 drawn; English
+to Spanish with no underrun, re-anchor or dropped frame; "Click for sound" shown without the
+autoplay switch, gone and the sound on after a click on it. Firefox played it the same way
+(30 s: 1106 shown, 5 dropped, no underrun; it offers `VideoFrame` and `EncodedVideoChunk`
+there but not `VideoDecoder`). The x264 program in both: the frame says "This browser can't
+show this channel's video here: it needs HTTPS or localhost.", the Player box carries it, the
+sound plays. By `127.0.0.1` the same run took the worklet: 1927 shown, 16 dropped, no
+underrun, A/V offset 10 to 22 ms, 23 to 26 frames held, captions and the switch as above, and
+the x264 program shown. At 720p59.94 MPEG-2 neither path kept up in headless Chromium
+(software WebGL; through the worklet 711 of 1497 dropped), and the server's overload governor
+stepped the program to 480i.
+
+**Not done, open.** One token with every right, kept in the browser's storage (§13.5.7). H.264
+from another machine over plain HTTP: WebCodecs is not offered there (§13.6); HTTPS or the
+tunnel shows it. The sound's timing through the script node is the browser's `playbackTime`,
+checked against the clock's own readouts, not against the sound heard (headless). The table edits the keys of the mockup only;
 the rest of the lineup is the API's (or the file's). Moving a program to a carrier where its
 number is taken gives it the first free number, said in the pending list. Several pages may
 edit at once: each sends `If-Match`, so the second is 412. The page was not tested with a

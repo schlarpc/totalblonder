@@ -1486,11 +1486,16 @@ address) and sends it with each request. The page stops asking the server while 
 signed out; after Save it goes on. If the server refuses the token, the box says "The server
 refused this token." **Forget token**, at the bottom of the tree on the left, signs this
 browser out. The Watch page and its stream need no token, so a browser that is not signed
-in can still watch. **But** the player plays only in what the browser calls a secure context:
-`http://127.0.0.1` or `localhost` (as through an SSH tunnel), or HTTPS. Opened by a LAN
-address over plain HTTP, the picture shows "TypeError: … 'addModule'" and nothing plays; use
-the tunnel to watch from another machine for now. VLC and ffplay play
-`http://<server>:8090/stream/<id>` from anywhere.
+in can still watch. Opened by a LAN address over plain HTTP, which the browser does not
+count as a secure context (`http://127.0.0.1`, `localhost` and HTTPS are), MPEG-2 programs
+play with sound, 0.2 to 0.35 s later than by `127.0.0.1` (the Player box's **Audio output**
+says "ScriptProcessor (plain HTTP)" instead of "AudioWorklet"; picture and sound stay in step),
+and the sound may break up when the machine's CPUs are all busy (counted as underruns).
+H.264 programs show "This browser can't show this channel's video here: it needs HTTPS or
+localhost." and play only their sound: the browser's H.264 decoder is not offered to such a
+page. To watch H.264 from another machine, open the page through an SSH tunnel (`ssh -N -L
+8090:127.0.0.1:8090 <server>`, then `http://127.0.0.1:8090/`) or behind HTTPS. VLC and
+ffplay play `http://<server>:8090/stream/<id>` from anywhere.
 
 The server answers whatever name you reach it by (`http://nixark:8090/`, an address, a
 tunnel's `127.0.0.1`). A web page of another site cannot use the API through your browser:
