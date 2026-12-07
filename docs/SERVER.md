@@ -269,7 +269,8 @@ worker: `TB_ENCWORKER=/path/to/tb-encworker` (the NixOS module sets it too), or
 are the same each time (with `TB_OFFLINE_UNIX0` set, byte for byte).
 
 `crates/totalblonder/totalblonder.example.toml` lists every key. The control API (default
-`127.0.0.1:8090`) serves `/healthz`, `/api/metrics` (Prometheus) and `/api/state`.
+`0.0.0.0:8090`, the server's one listener) serves `/healthz`, `/api/metrics` (Prometheus) and
+`/api/state`; every `/api/` route but `/api/channels` and `/api/auth` needs its token (GUIDE §10).
 
 ### Telemetry
 

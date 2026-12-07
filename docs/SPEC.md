@@ -4015,15 +4015,63 @@ capacity: the lowest-priority program stepped to 480i after 7 s, then one progra
 
 ### 13.1 Control API
 
-Plain HTTP/1.1 on `[control] bind`, default `127.0.0.1:8090`. No authentication; the bind
-address is the access control.
+Plain HTTP/1.1 on `[control] bind`, default `0.0.0.0:8090`: the server's **one listener**
+(2026-12-07; before, the control API on `127.0.0.1:8090`, the guide's own listener on
+`guide_bind` and the viewing listener on `[tuner] bind`, all three gone). It serves the API,
+the web UI (`/ui/`, §13.8), the guide (`/guide.xml`), `/healthz` and viewing (§13.6), which
+is always on (`[tuner] enabled` is gone). The NixOS module's `openFirewall` opens its port.
+
+**Who may ask: a bearer token** (2026-12-07; `control::Access`, `control::needs_token`,
+`token.rs`). Every route under `/api/` except `GET /api/channels` and `GET /api/auth`, and
+every method other than `GET` and `HEAD` on any path, needs `Authorization: Bearer <token>`.
+The token is compared in constant time (every byte looked at; the length, 43 for a token the
+server makes, is not a secret). Without it, with a wrong one, with another scheme, with no
+credentials or with two `Authorization` fields, the answer is the same: 401, `WWW-Authenticate:
+Bearer` (RFC 6750 §3, no `error` attribute, so a guess is not told from no try), and the
+API's JSON error `unauthorized`; nothing is done. A request that is no route but needs the
+token by the rule (any path under `/api/`, any method but `GET` and `HEAD`) is 401 before it
+is 404 or 405, so nothing that is not open is listed without the token. **Open**, with no
+token: `/`, `/ui`, `/ui/*`, `/player`, `/player/*`, `/stream/*`, `GET /api/channels`,
+`/guide.xml`, `/healthz`, and `GET /api/auth`, which answers `{token_file}`, the file's path
+(the UI's sign-in says where the token is), never the token. Each route of `control::ROUTES`
+names its access (no default), and `control::tests::every_route_is_open_or_needs_the_token`
+holds the table to the owner's list of open routes and to the rule stated apart from it; the
+OpenAPI document's per-operation `security` is held to the same field (§13.5.6).
+
+*The token file* (`[control] token_file`; default `$XDG_CONFIG_HOME/totalblonder/api-token`,
+else `$HOME/.config/totalblonder/api-token`; the NixOS module sets
+`/var/lib/totalblonder/api-token`, the unit's state directory, as the unit has no home). At
+start, before anything else is started (`token::load_or_make`): a file that does not exist is
+made from 32 bytes of the operating system's random source (`getrandom`), written as
+unpadded base64url (43 characters) and a newline, whole, under a name of its own (created
+new, mode 0600, synced) and then hard-linked to its path, which fails if a file is there: no
+reader sees part of a token, and a file another process made meanwhile is read, never
+replaced. Its directory is made with mode 0700 where missing. A file that exists is read and
+its trailing newline (`\n` or `\r\n`) taken off. An empty file, one that cannot be read,
+or one whose key is not text a header can carry (visible ASCII, one line, no space) stops the
+start with an error that names the path. No `token_file` and no `$XDG_CONFIG_HOME` or `$HOME`
+also stops it. The path is logged at start, never the token; `GET /api/config` names the
+path. A change of `token_file` needs a restart (as `ui_dir`; `bind` is a reload). To make a
+new token, delete the file and restart.
+
+**Any name** (2026-12-07; the check of the `Host`'s name, 421 `misdirected`, and `[control]
+hosts`, built 2026-12-06 against DNS rebinding, are gone by the owner's decision). Why it is
+not needed: a page of another site whose name was made to resolve to this server is
+same-origin to the browser with the server, so it could read whatever the server answers it.
+But the API's token goes in an `Authorization` header, which a browser never adds by itself
+(it is not a cookie), and the rebound page's origin never holds it: the web UI keeps it in
+its own origin's `localStorage`, which another origin cannot read. So such a page reaches
+only what is open to anyone anyway: the UI's files, the streams, the channel list, the guide
+and `/healthz`. Pinned by `http::tests::a_request_is_answered_whatever_name_it_gives` and
+`control::tests::a_page_by_a_rebound_name_reaches_only_what_is_open`. An HTTP/1.1 request
+with no `Host`, or with two, is still 400 (RFC 9112 §3.2; an HTTP/1.0 request with none is
+answered).
 
 **The server** (2026-12-06; `http.rs`): hyper's HTTP/1.1 server, no framework, on a tokio
 runtime of its own: two worker threads and at most 16 for the handlers, all named `http`, at
 the default policy, kept to the CPUs that take the card's interrupts, which the threads that
 keep the stream's time stay off (`crew::keep_beside`; with no such CPUs, anywhere, below every
-`SCHED_FIFO` thread). Every listener of the server is served by it: the control API, the
-guide's own (`guide_bind`) and the viewing listener (`[tuner] bind`, §13.6). Each request is answered by the
+`SCHED_FIFO` thread). It serves the server's one listener. Each request is answered by the
 control API's synchronous handler on a thread of the runtime's, so a reload's request, which
 waits for the main thread's report (60 s at most), holds that thread and no other request.
 What a handler reaches is what it reached before: atomics, snapshots, the registry, the
@@ -4047,77 +4095,41 @@ servers, compared with the new server's, each difference listed with why (`inten
 changes something (`POST`, `PUT`, `PATCH`, `DELETE`) and that a browser marks as from another
 origin, by `Sec-Fetch-Site: cross-site` or `same-site` or an `Origin` that is not `http://`
 and the request's `Host`, is 403 `cross_origin` and changes nothing (`control::cross_origin`).
-The bind address keeps other hosts out, not a browser on the operator's own machine, and a
-page of any site can send a `POST` with no preflight to `127.0.0.1:8090`: until then it could
-force a program to its slate, start a GPU timing or add a lineup element. A client that is not
-a browser sends neither header and is answered as before; the web UI (§13.8) is same-origin.
-A `GET` changes nothing and its answer is not readable by another origin (no CORS header).
-DNS rebinding (a name of the attacker's that resolves to 127.0.0.1, whose `Origin` and `Host`
-then agree) is not stopped by this; the next rule stops it. **Only for its own names**
-(2026-12-06; `http::misdirected`): every request to every listener (the control API, the
-guide's, the viewing listener), reads and streams included, must name in its `Host` (or in an
-absolute-form target's authority, RFC 9112 §3.2.2) a name the server answers to, or it is 421
-Misdirected Request (RFC 9110 §7.4), code `misdirected`, and reaches no handler. The names,
-compared without the port and in any case, a trailing dot dropped: the address the
-connection came to and the listener's bound address, as literals (`127.0.0.1`, `[::1]`, and
-`0.0.0.0` for a listener of every address, which `totalblonder --reload` sends when the file's
-bind is that); `localhost` and every loopback address, when the connection came in on
-loopback; and the names of `[control] hosts` (a list of DNS names or addresses, no port;
-none by default), for a browser or a DVR that reaches the server by the host's LAN name. A
-page of another site whose name was made to resolve to this address sends its own name, which
-is none of them; an address literal cannot be rebound. The port is not compared, so a tunnel
-whose local port is another (`ssh -L 9000:127.0.0.1:8090`) works as `ssh -L
-8090:127.0.0.1:8090` does: the browser sends `Host: 127.0.0.1:9000` or `localhost:9000`, and
-sshd's connection comes in on loopback. An HTTP/1.1 request with no `Host`, or with two, is
-400 (RFC 9112 §3.2); an HTTP/1.0 request with none is answered (no browser sends one).
-`[control] hosts` is read by every request from the plan that runs (a reload changes it in
-place). Pinned by `control::tests::a_page_by_a_rebound_name_reaches_nothing` (the attack's
-exact headers: a read and a write refused, the write not run) and
-`http::tests::a_request_is_answered_only_for_a_name_the_server_has`,
-`it_answers_through_an_ssh_tunnel` (a forwarder in the tunnel's place) and
-`every_listener_answers_only_for_its_names`. The address, and whether the API is on, change
-by a reload (§13.4).
+A page of any site can send a `POST` with no preflight to the server: until then it could
+force a program to its slate, start a GPU timing or add a lineup element. (Since the token,
+such a request is also 401, as the page has no token; the check stays as a second wall.) A
+client that is not a browser sends neither header and is answered as before; the web UI
+(§13.8) is same-origin. A `GET` changes nothing and its answer is not readable by another
+origin (no CORS header). The address, and whether the API is on, change by a reload (§13.4).
 
-**Who may reload.** A reload has three doors: the API's `POST /api/reload`, `SIGHUP`, and
-the reload socket `totalblonder --reload` asks through (§13.4). The rule is one, and the
-socket is made to agree with the other two (`control::may_ask`):
+**Who may reload.** A reload has three doors: the API's `POST /api/reload` (with the token),
+`SIGHUP`, and the reload socket `totalblonder --reload` asks through (§13.4). The rule is one,
+and the socket is made to agree with the other two (`control::may_ask`):
 
-| Who | The control API served | The control API off (`[control] enabled = false`) |
-|---|---|---|
-| The server's own user | yes: socket, API, `SIGHUP` | yes: socket, `SIGHUP` |
-| root | yes: socket, API, `SIGHUP` | yes: socket, `SIGHUP` |
-| Any other local user | yes: API, and so the socket | **no** |
-| Another host | only if `bind` is an address it reaches | no |
+| Who | May reload |
+|---|---|
+| The server's own user | yes: socket, API (it can read the token file), `SIGHUP` |
+| root | yes: socket, API, `SIGHUP` |
+| Any other local user | **no**: the socket refuses them, and the API without the token |
+| Another host | only through the API, with the token |
 
-Why. The API takes no credential, and a local user can reach any address this host listens
-on, so while the API is served every local user can reload already. Refusing them on the
-socket would protect nothing, and it would break `--reload` exactly when it is needed: when
-the file on disk names an address the server does not have yet. With the API off the
-operator has closed that door, and the socket does not open it again: then only those who
-could send `SIGHUP` are answered. The socket decides at each request, by the credentials
-the kernel gives for the other end (`SO_PEERCRED`) and by whether the API is served at
-that moment, so a reload that turns the API on or off changes who is answered next. A user
-who is refused is told so and why; `--reload` then asks nowhere else (a server that
-refuses has its API off, so there is no address to try) and fails. A user whose reload
-turns the API off is answered for that reload and refused when it asks how the reload
-went on: the outcome is in the log. `sudo totalblonder --config FILE --reload` works in
-every case. **Built:** the lineup through the API and the OpenAPI document (§13.5; its §13.5.8 is the
+Why. The socket takes no token, so it answers only those who could read the token file (mode
+0600, the server's) or send `SIGHUP`. Until 2026-12-07 it answered every local user while the
+API was served, because the API took no credential and they could reload through it anyway;
+with the token that would have opened what the API keeps shut. A user who is refused is told
+so and why; `--reload` then asks nowhere else and fails. `sudo totalblonder --config FILE
+--reload` works in every case; the NixOS unit's `ExecReload` runs as its own user. Where no
+server answers on the socket at all, `--reload` asks the address the file names, with the
+token from the file `[control] token_file` names when it can read it. **Built:** the lineup through the API and the OpenAPI document (§13.5; its §13.5.8 is the
 list of endpoints), `GET /healthz`, `GET /api/metrics`, `GET /api/state`
 and `GET /api/config` (the plan the server runs, as `--check --explain` prints it, §13.2, with
 its reload generation and the last reload's report), `POST /api/reload` (§13.4),
 `POST /api/program/<id>/source?force=standby|slate|auto` (§9.5),
 `POST /api/modulator/pause` and `/resume` (§10.1), `POST /api/gpu/calibrate` (§5.6), and
-`GET /guide.xml` (the guide as XMLTV, §7.5; `xmltv.rs`) (`control.rs`). `[control]
-guide_bind` is a second listener that serves `GET /guide.xml` and answers 404 to everything
-else, so a DVR on the network can read the guide while the control API stays on loopback; a
-reload moves it or turns it off as it does the control API's (§13.4, class *beside*), and
-it may not be the control API's own address. **One origin** (2026-12-06): viewing (§13.6)
-is routes of this API, in `control::ROUTES` and the OpenAPI document (tag `viewing`):
-`GET /api/channels`, `GET /stream/{program}` and the player's files under
-`/player/`, so the web UI embeds the player and its streams from its own origin, and one SSH
-tunnel to the API's port reaches all of it. `[tuner] bind`, when given, is a listener that
-serves those routes and nothing else (404 to the rest), for viewers who must not reach the
-API; a reload moves it or turns it off as it does the guide's. **The API that exists is §13.5.8's table** (and the OpenAPI document). The list below is
+`GET /guide.xml` (the guide as XMLTV, §7.5; `xmltv.rs`) (`control.rs`). **One origin**
+(2026-12-06): viewing (§13.6) is routes of this API, in `control::ROUTES` and the OpenAPI
+document (tag `viewing`): `GET /api/channels`, `GET /stream/{program}` and the player's files
+under `/player/`, so the web UI embeds the player and its streams from its own origin. **The API that exists is §13.5.8's table** (and the OpenAPI document). The list below is
 **an old proposal, not the API**: nothing in it but the lines marked [built] is served, and
 its configuration endpoints are replaced by §13.5's. Kept as the record of what live state
 the web UI may need (§13.5.7), not as a reference.
@@ -5641,9 +5653,7 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     old listener is retired (`http::Listener::retire`): it closes its socket at once, and
     each of its connections finishes the request it has and closes (a viewer's stream on
     it ends). A reload asked through the API is such a request, so the reload that moves
-    the API is answered on the connection it came on. The guide's own listener
-    (`guide_bind`) and the viewing listener (`[tuner] bind`, `enabled`; §13.6) move, open
-    and close the same way. An address that
+    the API is answered on the connection it came on. An address that
     cannot be bound is found by the host checks (*invalid*) or, if it was taken since, by
     the bind (*failed*); nothing is applied and the old listener serves on. One limit: the
     new address is bound while the old one is, so another address on the port in use
@@ -6186,9 +6196,9 @@ resolved with its default and why, in `GET /api/config` (the explained plan, §1
 | `modulator.credentials_file` | read (the path) | a credential's place, host plumbing |
 | `modulator.enabled`, `modulator.url`, `modulator.program_table.*` | read | the box's address, and the firmware patch's upkeep: host plumbing |
 | `output.delay_ms`, `output.self_check`, `output.interface[]` (`address`, `modulator_port`, `multicast_ttl`) | read | interfaces and the output's time base: host |
-| `control.*` (`enabled`, `bind`, `guide_bind`, `ui_dir`) | read | listen addresses; an API that moves itself is a reload of the host file |
+| `control.*` (`enabled`, `bind`, `token_file`, `ui_dir`) | read (the token file's path, never the token) | the listen address and the API's credential; an API that moves itself is a reload of the host file |
 | `state.file` | read | host plumbing |
-| `tuner.*` (`enabled`, `bind`, `max_viewers`, `ring_packets`, `player_dir`) | read | a listen address and the host's player files: host (§13.6) |
+| `tuner.*` (`max_viewers`, `ring_packets`, `player_dir`) | read | viewing's limits and the host's player files: host (§13.6) |
 | `telemetry.*` (`enabled`, `logs_url`, `metrics_url`, `log_level`, `service_name`, `instance_name`, `resource`, `headers`) | read, `headers` redacted (§13.2) | telemetry endpoints and their credentials |
 | `gpu.index` | read | the machine |
 | `tuning.*` (every key) | read | restated standards and values measured on one machine: an engineering change, made and reviewed where the host's configuration is kept, not an operator's |
@@ -6457,8 +6467,12 @@ required). The carriers and their programs have typed routes beside `{path}`
 file is `GET /api/lineup.toml` (`?format=toml` is gone: the 400 says where it is). There is
 one error shape, `{error: {code, message}}`, its `code` an enum that a test holds to every
 code the code sends (the dispatch's 404 and 405, and a reload's 503, were text or another
-shape); `servers`, `security: []`, tags, a description and a 4xx (431 at least) on every
-operation. redocly and spectral lint it clean, and the reviewer's client compiles against
+shape); `servers`, tags, a description and a 4xx (431 at least) on every operation. Since
+2026-12-07 the document has a bearer security scheme (`bearer`, HTTP `Bearer`), the default
+`security: [{bearer: []}]`, and on each operation the `security` of its route's access (`[]`
+on an open one) with a 401 `Unauthorized` (its `WWW-Authenticate`) where the token is needed;
+`openapi_check::each_operation_s_security_is_its_route_s` holds them to `control::ROUTES`
+both ways. redocly and spectral lint it clean, and the reviewer's client compiles against
 the types generated from it.
 
 **Why not generated from the code.** Generation (utoipa, schemars) needs a typed struct for
@@ -6476,17 +6490,19 @@ which are checked as sent.
   /api/reload` does.
 - The race of a hand edit inside a write's transaction (§13.5.3) leaves a window of one
   comparison and one rename; it is detected after, not prevented.
-- No authentication, as before (§13.1): the bind address is the access control, and the
-  API can now change the lineup. `file_dirs` and `[listen]` bound what a client can make
-  the server read, write or listen on; an `[[input.hls]]` URL still makes the server fetch
-  any address it reaches.
+- Authentication (§13.1, built 2026-12-07; open until then: the bind address was the access
+  control): every route under `/api/` but `GET /api/channels` and `GET /api/auth`, and every
+  method but `GET` and `HEAD`, needs the server's bearer token, made at the first start in
+  `[control] token_file`. `file_dirs` and `[listen]` still bound what a client with the token
+  can make the server read, write or listen on; an `[[input.hls]]` URL still makes the server
+  fetch any address it reaches. Not proven: the token's secrecy outside the server (a
+  browser's `localStorage`, a shell's history, a copy given to Prometheus); there is one token,
+  with every right, and no expiry: a token is withdrawn by deleting the file and restarting.
+  Plain HTTP: the token crosses the network in the clear, so the listener belongs on a network
+  the operator trusts (a TLS proxy in front, if not).
 - A page of another site in the operator's browser is refused writes (§13.1, 403
-  `cross_origin`). DNS rebinding, open until 2026-12-06, is closed: a request whose `Host` is
-  not the address it reached, loopback's names (on loopback) or a name of `[control] hosts`
-  is 421 on every listener (§13.1). An operator who reaches the API by the host's name adds
-  that name to `[control] hosts`. Not proven: a browser that sends a `Host` other than the
-  name it resolved (none known), and a configured name that an attacker can make resolve to
-  the server (a LAN name served by a DNS server the attacker controls).
+  `cross_origin`) and every route that needs the token (401: it has none). DNS rebinding
+  reaches only the open routes (§13.1, "Any name"); the `Host` check of 2026-12-06 is gone.
 
 - *What the web UI's drafts need beyond this section* (2026-12-06), none built. Covered
   here: writing the configuration with a dry run first (§13.5.3), and the lineup as
@@ -6509,6 +6525,8 @@ which are checked as sent.
 
 The OpenAPI document (`GET /api/openapi.json`, `crates/totalblonder/openapi.json`) is the
 reference; this is its index. Every route is in `control::ROUTES`, and nothing else is served.
+Every route here needs the token (§13.1) but `/healthz`, `/api/auth`, `/guide.xml`, the web
+UI's, `/api/channels`, `/stream/{program}` and the player's; without it, 401 `unauthorized`.
 
 | Method | Path | What | Answers |
 |---|---|---|---|
@@ -6518,6 +6536,7 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | GET | `/api/state` | every series as values, and the parts' documents | 200 JSON |
 | GET | `/api/config` | the plan that runs, explained (the host's keys read-only), with `reload` | 200 JSON |
 | GET | `/api/openapi.json` | the OpenAPI 3.1 document | 200 JSON |
+| GET | `/api/auth` | where the token is: `{token_file}` (open, no token) | 200 JSON |
 | POST | `/api/reload[?dry_run=1\|true]` | reload the host file and its lineup file | 200, 202, 409, 422, 500: the report |
 | POST | `/api/program/{id}/source?force=standby\|slate\|auto` | force a program's source (every program that runs) | 200, 400, 404 JSON |
 | POST | `/api/modulator/pause[?minutes=N]`, `/api/modulator/resume` | the supervisor stops and goes on | 200, 400, 404 text |
@@ -6530,7 +6549,7 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | POST | `/api/alarms/ack[?through=N]`, `/api/alarms/{key}/ack[?seq=N]` | acknowledge all, or one | 200, 404, 409 `changed` |
 | GET | `/api/events[?since=N]` | the event log after an id | 200 |
 | GET | `/`, `/ui`, `/ui/`, `/ui/{path}` | the web UI (§13.8): `/` and `/ui` 308 to `/ui/` | 200 text, 308, 400, 404 |
-| GET | `/api/channels` | the programs on the air (§13.6); `[]` while viewing is off | 200 JSON |
+| GET | `/api/channels` | the programs on the air (§13.6) | 200 JSON |
 | GET | `/stream/{program}` | a program's stream, by its id, as it goes out on the cable (§13.6) | 200 chunked `video/mp2t`, 404, 503 |
 | GET | `/player`, `/player/`, `/player/{path}` | the player's files (§13.6): `/player` 308 to `/player/` | 200, 308, 400, 404 |
 | GET | `/api/lineup` | the whole lineup, JSON | 200 + `ETag` |
@@ -6578,7 +6597,7 @@ port is checked (the loader's order).
 A desktop browser picks a channel of the headend and watches it live. The browser is sent
 the program's transport-stream packets as they go out on the cable, and decodes them itself
 (a WASM MPEG-2 and AC-3 decoder and a JavaScript player, served as static files). The server
-side is routes of the control API (§13.1, one origin), on unless `[tuner] enabled = false`
+side is routes of the control API (§13.1, one origin), always on and open, with no token
 (`tuner.rs`; the tap is
 `tb_output::tap`).
 
@@ -6721,17 +6740,16 @@ program_number 0 (§6.3.1), the MGT the PSIP tables included in it (§1.1.2, §6
 **The routes** (2026-12-06; before, a listener of its own on `[tuner] bind`, port 8092 by
 default, with the player at `/`). Viewing is routes of the control API (§13.1, §13.5.8, the
 OpenAPI document's tag `viewing`), served wherever the API is, by the server's HTTP runtime; a
-viewer takes a task of that runtime, not a thread. No authentication: the bind address is the
-access control, as for the rest of the API, and whoever may use the API may watch. `[tuner]
-bind`, when given, is a listener of these routes alone (the *viewing listener*, 404 to every
-other path), for viewers who must not reach the API. `[tuner]` is a host table (§13.5.1): the
-lineup cannot turn it on or move it.
+viewer takes a task of that runtime, not a thread. Open (§13.1): no token, so whoever reaches
+the listener may watch every channel (the owner's decision, 2026-12-07). The viewing
+listener (`[tuner] bind`) and `[tuner] enabled` are gone since 2026-12-07. `[tuner]` is a
+host table (§13.5.1).
 
 | Request | Answer |
 |---|---|
-| `GET /stream/{program}` | The program whose id (the lineup's `id`, unique across the plant, §13.2) is `{program}`, percent-encoded as one path segment, from the carrier it is on in the plan that runs, as a chunked `video/mp2t` response, from its PAT on; every chunk is whole 188-byte packets. 404 for an id not on the air, or while viewing is off; 503 over `max_viewers` (counted in `tuner_refused_total`) or when the carrier's mux thread is not running |
-| `GET /api/channels` | JSON, one element per program of the plan that runs, in carrier and program order, its keys the lineup's names (as `/api/live` has them): `{"id": <the program's id>, "carrier": <the carrier it is on now>, "number": <program_number>, "virtual_channel": "<major>.<minor>", "short_name": <the VCT's short name>, "url": "/stream/<id>"}` (the schema `Channel`; `virtual_channel` is written as the lineup and the UI write it, `"50.1"`); `[]` while viewing is off |
-| `GET /player/…` | The player's files from `player_dir`: `/player/` is `index.html`, `/player` is 308 to it; `text/html`, `text/javascript` (`.js`, `.mjs`), `application/wasm`, `text/css`, `application/json` and a few image types by extension. Only a regular file whose real path is under the directory's real path: no listing, no `..` or `.` segment, no percent-encoding (refused, 400), no symbolic link out (404). Without a directory, 404 with a message that says the player is not installed; 404 while viewing is off |
+| `GET /stream/{program}` | The program whose id (the lineup's `id`, unique across the plant, §13.2) is `{program}`, percent-encoded as one path segment, from the carrier it is on in the plan that runs, as a chunked `video/mp2t` response, from its PAT on; every chunk is whole 188-byte packets. 404 for an id not on the air; 503 over `max_viewers` (counted in `tuner_refused_total`) or when the carrier's mux thread is not running |
+| `GET /api/channels` | JSON, one element per program of the plan that runs, in carrier and program order, its keys the lineup's names (as `/api/live` has them): `{"id": <the program's id>, "carrier": <the carrier it is on now>, "number": <program_number>, "virtual_channel": "<major>.<minor>", "short_name": <the VCT's short name>, "url": "/stream/<id>"}` (the schema `Channel`; `virtual_channel` is written as the lineup and the UI write it, `"50.1"`) |
+| `GET /player/…` | The player's files from `player_dir`: `/player/` is `index.html`, `/player` is 308 to it; `text/html`, `text/javascript` (`.js`, `.mjs`), `application/wasm`, `text/css`, `application/json` and a few image types by extension. Only a regular file whose real path is under the directory's real path: no listing, no `..` or `.` segment, no percent-encoding (refused, 400), no symbolic link out (404). Without a directory, 404 with a message that says the player is not installed |
 
 They answer as every route of the API (§13.5.6): an error is the API's JSON form with its codes
 (`not_found`, `bad_query`, `bad_request` for a path the player's files refuse, `method`,
@@ -6782,15 +6800,12 @@ another viewer, a request of the API or the mux shares. A viewer whose socket ta
 for 10 s, or whose stream has had nothing for 10 s, is closed.
 The player sees a lost packet as a continuity error and resynchronizes at the next unit.
 
-**Settings.** `[tuner]`: `enabled` (true), `bind` (none; refused when it is the control API's
-or the guide listener's address), `max_viewers` (8, 1 to 256), `ring_packets` (8192, 64 to
+**Settings.** `[tuner]`: `max_viewers` (8, 1 to 256), `ring_packets` (8192, 64 to
 1,048,576: 8192 packets are about 0.6 s of a 19 Mbit/s program, 1.5 MiB), `player_dir`.
-Viewing is on by default (2026-12-06; it was off) because it is the API's: it is served to
-whoever reaches the API, who can already force a program to its slate; it costs nothing
+Viewing is always on (2026-12-07; on by default since 2026-12-06): it costs nothing
 without a viewer (each carrier's mux looks at an empty queue once per pump, the tap
 allocating nothing) and at most `max_viewers` rings with one; and the web UI's viewer needs
-it. A reload changes every key (§13.4): `bind` and `enabled` move, open or close the viewing
-listener (class *beside*), and `enabled`, `max_viewers`, `ring_packets` and `player_dir` are
+it. A reload changes every key (§13.4): `max_viewers`, `ring_packets` and `player_dir` are
 read from the plan that runs at each request (in place: a stream that runs keeps its ring; a
 lower `max_viewers` refuses the next viewer, not those watching). Every carrier has a tap, so
 that a reload can turn viewing on. The listener has no thread of its
@@ -7281,9 +7296,17 @@ given; a change of `ui_dir` needs a restart). A test holds the paths of the API 
 name to `control::ROUTES` (`control::tests::the_ui_calls_only_routes_that_exist`), and the
 flake's check `ui-syntax` parses every module.
 
-**Access.** The UI adds no authentication: it reaches what the control API reaches, from
-wherever the API is bound (§13.1), and whoever reaches it controls the headend. On nixark the
-API is bound to 127.0.0.1:8090; the way in is an SSH tunnel (GUIDE §10).
+**Access** (2026-12-07). The UI's files are open; what it reads and writes is the API, which
+needs the token (§13.1). `api.js` sends `Authorization: Bearer` with the token the browser
+keeps in `localStorage` (key `totalblonder.token`; every access in `try`/`catch`, and the
+token held for the page alone where storage is off). An answer 401 shows a sign-in box in the
+page's style (a box with its gray title bar, above the page): a password field labeled "API
+token", a line that names the token file (from `GET /api/auth`), Save, and "The server refused
+this token." when the server refuses the one given. Polling stops while signed out; after a
+Save the server takes, the page is shown again and polling goes on. "Forget token" at the
+bottom of the tree on the left signs the browser out. The Watch page and its stream need no
+token: the channel list is read when signed out too. The listener is on every address by
+default; no SSH tunnel is needed (GUIDE §10).
 
 **Tested in a browser** (2026-12-06, Chrome on bagel, the server on the RX 7900 XTX from a
 host file and a lineup file with file inputs and a UDP input; the modulator's supervisor
@@ -7308,7 +7331,7 @@ second, A/V offset 0 to 8 ms (mean 3 ms), no underrun, no continuity error; MPEG
 dropped over 10 s, first frame 1.1 s after Watch. After Close `tuner_viewers` was 0; a switch
 kept it at 1.
 
-**Not done, open.** No authentication (§13.5.7). The table edits the keys of the mockup only;
+**Not done, open.** One token with every right, kept in the browser's storage (§13.5.7). The table edits the keys of the mockup only;
 the rest of the lineup is the API's (or the file's). Moving a program to a carrier where its
 number is taken gives it the first free number, said in the pending list. Several pages may
 edit at once: each sends `If-Match`, so the second is 412. The page was not tested with a

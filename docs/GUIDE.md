@@ -149,8 +149,8 @@ picture with the channel's name. §4 adds inputs, sound and more programs.
 | `[gpu]` | Which card (`index`) |
 | `[statmux]` | Sharing a carrier's bit rate between its programs (§8) |
 | `[overload]` | Stepping a program down to a smaller format when the GPU falls behind (§8) |
-| `[control]` | The metrics and health API (§10) |
-| `[tuner]` | Viewing, the virtual tuner: watch a channel in a browser, on the control API (§10) |
+| `[control]` | The server's one listener: the API, the web UI, the guide, viewing; the API's token (§10) |
+| `[tuner]` | Viewing, the virtual tuner: watch a channel in a browser, on the control API's listener (§10) |
 | `[state]` | The state file: table versions and the source ids given out, kept across restarts |
 | `[telemetry]` | OpenTelemetry export of logs and metrics (§10) |
 | `[modulator]`, `[modulator_plan]`, `[[modulator_plan.rf_module]]` | The modulator supervisor (§9.3) |
@@ -966,21 +966,12 @@ The server makes it again on each request from the guide of the last table rebui
 Each channel's `id` is its program id; its names are `20.1 NEWS`, `20.1`, `NEWS` and the
 long name. Plex matches them to the HDHomeRun's channels by number.
 
-The control API listens on `127.0.0.1:8090` by default, and anyone who reaches it can
-reload the server. To serve the guide to another machine without opening the control API,
-give the guide a listener of its own. It serves `GET /guide.xml` and nothing else:
-
-```toml
-[control]
-guide_bind = "0.0.0.0:8091"
-hosts = ["headend.lan"]       # the server's name on the LAN, if Plex uses it (§10)
-```
+The server's one listener (`[control] bind`, `0.0.0.0:8090` by default) serves the guide to
+anyone who reaches it, by its address or by any name, with no token (§10).
 
 In Plex: **Settings → Live TV & DVR → Set up Plex DVR**. Choose the HDHomeRun. When Plex asks
 for a guide, choose **Have an XMLTV guide on your server? Click here to use that instead**,
-enter `http://<server>:8091/guide.xml`, and check that each channel is matched to itself.
-`<server>` is the server's address, or a name listed in `hosts`: the server answers 421 to
-a name it does not know.
+enter `http://<server>:8090/guide.xml`, and check that each channel is matched to itself.
 Plex reads the guide again on its own schedule; **Refresh Guide** in the DVR's settings
 reads it at once.
 
@@ -1183,7 +1174,7 @@ Line-up & modulator) shows why, each value the write meant beside what the box r
 a **Resume writes** button. From a shell, see why:
 
 ```sh
-curl -s http://127.0.0.1:8090/api/state | jq .modulator_writes
+curl -H "$AUTH" -s http://127.0.0.1:8090/api/state | jq .modulator_writes
 ```
 
 `halted` gives the form (`statusedit` or `qamconfig`), the error, and each value the write
@@ -1191,7 +1182,7 @@ meant (`expected`) beside what the box read back (`observed`). Find out what cha
 box (a person at its web UI, another server, a firmware fault), put it right, then resume:
 
 ```sh
-curl -X POST http://127.0.0.1:8090/api/modulator/writes/resume
+curl -H "$AUTH" -X POST http://127.0.0.1:8090/api/modulator/writes/resume
 ```
 
 The supervisor writes again at once, within its limits (one write in 10 minutes, three a
@@ -1226,8 +1217,8 @@ logins would log you out. Pause it first, and let it go on when you are done (it
 itself after the time asked for):
 
 ```sh
-curl -X POST 'http://127.0.0.1:8090/api/modulator/pause?minutes=30'   # 1 to 1440; 30 by default
-curl -X POST http://127.0.0.1:8090/api/modulator/resume
+curl -H "$AUTH" -X POST 'http://127.0.0.1:8090/api/modulator/pause?minutes=30'   # 1 to 1440; 30 by default
+curl -H "$AUTH" -X POST http://127.0.0.1:8090/api/modulator/resume
 ```
 
 While it is paused the supervisor neither reads nor writes, `device_paused` is 1 and
@@ -1309,8 +1300,9 @@ To work on the patch by hand, or to take it out again, use `tools/tablepatch/app
 
 ## 10. Monitoring
 
-**Control API** (`[control]`: `enabled`, default true; `bind`, default `127.0.0.1:8090`;
-read-only, with no authentication):
+**Control API** (`[control]`: `enabled`, default true; `bind`, default `0.0.0.0:8090`, the
+server's one listener). The web UI, the guide, `/healthz` and viewing are open to anyone who
+reaches the listener. The API needs a token (below). The read-only routes:
 
 | Path | What |
 |---|---|
@@ -1322,6 +1314,37 @@ read-only, with no authentication):
 | `/api/alarms`, `/api/events?since=N` | JSON: the alarms, and the last 512 events (below) |
 | `/api/modulator` | JSON: the modulator's 16 slots as the plan wants them and as the box showed them, the drift, the mode, a pause and its time left, why a write is held back (§9.3) |
 
+**The API's token.** Every path under `/api/` except `GET /api/channels` and `GET
+/api/auth`, and every request that is not a `GET` or a `HEAD`, needs the API's token in an
+`Authorization: Bearer` header. Without it, or with a wrong one, the answer is 401
+"unauthorized". The token is the text of a file that the server makes at its first start
+(32 random bytes, 43 characters, readable by the server's user only):
+
+| Where the server runs | The token file | Read it with |
+|---|---|---|
+| NixOS (the module) | `/var/lib/totalblonder/api-token` | `sudo cat /var/lib/totalblonder/api-token` |
+| By hand, as your user | `$XDG_CONFIG_HOME/totalblonder/api-token`, else `~/.config/totalblonder/api-token` | `cat ~/.config/totalblonder/api-token` |
+
+`[control] token_file` names another file. To use your own token, write it in the file
+before the server starts (one line, no spaces). To make a new token, delete the file and
+restart the server: the old token stops working. An empty file stops the server at start,
+with the path in the error. The server logs the file's path, never the token.
+`GET /api/auth` gives the path without a token (the web UI shows it at sign-in).
+
+From a shell, put the header in a variable once:
+
+```sh
+AUTH="Authorization: Bearer $(sudo cat /var/lib/totalblonder/api-token)"   # on nixark
+AUTH="Authorization: Bearer $(cat ~/.config/totalblonder/api-token)"       # a dev machine
+curl -H "$AUTH" http://127.0.0.1:8090/api/state
+```
+
+The curl commands in this guide use `$AUTH`. What needs no token: `/` and the web UI's
+files (`/ui/`), `/guide.xml`, `/healthz`, and viewing (`/api/channels`, `/stream/<id>`,
+`/player/`). Prometheus scrapes `/api/metrics` with the token: give it
+`authorization: { credentials_file: /var/lib/totalblonder/api-token }`, or copy the token
+where it can read it.
+
 **Alarms.** The server raises an alarm when a program airs its standby input (minor) or its
 slate (major) though it has a better input configured, when a program is stepped down, when
 the GPU is at its limit (half the ticks of 10 s at reduced effort, or a picture given up),
@@ -1332,8 +1355,8 @@ condition stands and then goes; one whose condition went before anyone acknowled
 `cleared` until acknowledged. Acknowledge one or all:
 
 ```sh
-curl -X POST http://127.0.0.1:8090/api/alarms/source%3Anews/ack   # one, by its key
-curl -X POST http://127.0.0.1:8090/api/alarms/ack                 # all
+curl -H "$AUTH" -X POST http://127.0.0.1:8090/api/alarms/source%3Anews/ack   # one, by its key
+curl -H "$AUTH" -X POST http://127.0.0.1:8090/api/alarms/ack                 # all
 ```
 
 Alarms are in memory: after a restart, what still stands is raised again as new. The event
@@ -1431,8 +1454,8 @@ instance_name = "plant1"    # default: the host's name
 Set `logs_url`, `metrics_url` or both. `[tuning.telemetry]` sets `metrics_interval_s` (10),
 `summary_interval_s` (10 when logs are exported, else never) and `timeout_s` (5).
 
-**The operator's web UI** (SPEC §13.8) is on the control API's own address:
-`http://127.0.0.1:8090/` (it sends you to `/ui/`). The tree on the left picks the page.
+**The operator's web UI** (SPEC §13.8) is on the server's one listener:
+`http://<server>:8090/` (it sends you to `/ui/`; signing in is below). The tree on the left picks the page.
 *Status* shows the plant, the encoder's load, the alarms (Acknowledge, or Reset for one that
 cleared), each carrier's fill and programs, the inputs and the last events, live; the strip
 under the title says only what is wrong. *Event Log* has the last 200 events. *Line-up* edits
@@ -1453,55 +1476,46 @@ source and rate; and Force, which puts the program on its standby input or the s
 stream. One channel at a time. The browser decodes it: MPEG-2
 in the page, H.264 with the browser's own decoder (see "Watching a channel in a browser", below). If the
 browser holds the sound back, click the picture's "Click for sound". The Watch buttons are
-there only while the server serves viewing (`/api/channels` answers). It has no
-authentication: it reaches exactly what the control API reaches (a page of another site in
-the same browser cannot use it to change anything: the API refuses a write a browser marks as
-from another site, 403 `cross_origin`), from wherever `[control]
-bind` is reachable, and whoever reaches it controls the headend. On nixark the API listens on
-127.0.0.1:8090 only; from your own machine:
+there only while the server serves viewing (`/api/channels` answers).
 
-```sh
-ssh -N -L 8090:127.0.0.1:8090 nixark     # then open http://127.0.0.1:8090/ here
-```
+**Signing in.** Open `http://<server>:8090/` from any machine that reaches the server (the
+module's `openFirewall` opens the port, §11). The first time, the page shows a **Sign in**
+box: paste the token (§10, "The API's token") in **API token** and press **Save**. The box
+says where the token file is. The browser keeps the token (in its local storage for this
+address) and sends it with each request. The page stops asking the server while it is
+signed out; after Save it goes on. If the server refuses the token, the box says "The server
+refused this token." **Forget token**, at the bottom of the tree on the left, signs this
+browser out. The Watch page and its stream need no token, so a browser that is not signed
+in can still watch.
 
-The tunnel carries the Watch panel too: the stream comes from the same address as the page.
+The server answers whatever name you reach it by (`http://nixark:8090/`, an address, a
+tunnel's `127.0.0.1`). A web page of another site cannot use the API through your browser:
+the browser never sends the token by itself, and the API refuses a change that a browser
+marks as from another site (403 `cross_origin`). Such a page can reach only what is open to
+anyone: the UI's files, the guide, `/healthz` and viewing.
 
-The server answers only to the names it knows: the address you reached it at, `localhost`
-and `127.0.0.1` when you reach it on loopback (as through the tunnel above, whatever local
-port you pick), and the names in `[control] hosts`. Any other name gets 421 "Misdirected
-Request". This stops a web page whose name its owner points at 127.0.0.1 (DNS rebinding) from
-reading or changing the headend through your browser. If you reach the server by its LAN name
-(a browser on the LAN, or a DVR that reads `/guide.xml` from the guide's own listener), add
-that name to the host file:
-
-```toml
-[control]
-hosts = ["headend.lan"]   # no port; a reload takes it
-```
+An SSH tunnel still works (`ssh -N -L 8090:127.0.0.1:8090 nixark`, then
+`http://127.0.0.1:8090/`), but it is no longer needed.
 
 The page's files come with the package; `[control] ui_dir` serves another directory
 (a restart takes it).
 
 **Watching a channel in a browser (the virtual tuner).** The server can show any channel to
-a desktop browser, as it goes out on the cable. It is on wherever the control API is, at the
-API's own address: the web UI's Watch buttons use it, and so can any browser or player that
-reaches the API. Open `http://<server>:8090/player/` for the player's own page; it lists the
-channels; pick one. The browser decodes the picture and the sound itself. Anyone who
-reaches the API can watch every channel: there is no password. On nixark that is one SSH
-tunnel to the API's port (above). In the host file (§3.1):
+a desktop browser, as it goes out on the cable. It is always on, on the server's one
+listener: the web UI's Watch buttons use it, and so can any browser or player that reaches
+the server. Open `http://<server>:8090/player/` for the player's own page; it lists the
+channels; pick one. The browser decodes the picture and the sound itself. Viewing needs no
+token: anyone who reaches the listener can watch every channel. In the host file (§3.1):
 
 ```toml
 [tuner]
-# enabled = false        # no channel listed, no stream, no player
-# bind = "0.0.0.0:8092"  # also a listener that serves viewing alone (none by default), for
-                         # viewers who must not reach the API
 max_viewers = 8          # streams at once; one more gets 503
 ```
 
 | Path | What |
 |---|---|
 | `/player/` | The player: its files from the directory the build names (`TB_PLAYER_DIR`), or from `player_dir`. Without either, it answers 404 |
-| `/api/channels` | JSON: each program on the air with its `id`, the `carrier` it is on, its `number`, `virtual_channel` (`20.1`), `short_name` and `url`; `[]` with viewing off |
+| `/api/channels` | JSON: each program on the air with its `id`, the `carrier` it is on, its `number`, `virtual_channel` (`20.1`), `short_name` and `url` |
 | `/stream/<id>` | The program with that `id` in the line-up, as an MPEG transport stream. VLC and ffplay play it too: `vlc http://<server>:8090/stream/wall` |
 
 The stream is the program's packets exactly as they go out on the cable (its PMT, video and
@@ -1512,8 +1526,8 @@ viewers. `ring_packets` (8192, about half a second) is how far a viewer may fall
 before it loses packets. The URL names the program by its `id`, so it stays the same when a
 change of the line-up moves the program to another carrier; a stream that is playing when
 the program moves ends ("The stream ended." in the player), and opening the URL again plays
-it from its new carrier. A reload takes every change of `[tuner]`: `bind` opens, moves or
-closes its listener, and the other keys count from the next request. The metrics are
+it from its new carrier. A reload takes every change of `[tuner]`: each key counts from the
+next request. The metrics are
 `tuner_viewers`, `tuner_refused_total`, and per program `tuner_packets_sent_total` and
 `tuner_packets_dropped_total`. SPEC §13.6 has the details.
 
@@ -1582,8 +1596,8 @@ when the system is evaluated and then treated exactly as `settings`. The lineup'
   the lineup file when that file does not exist. **`nixos-rebuild switch` never changes the
   lineup file.** A changed seed is a reload that leaves the lineup as it is, and its report
   (which the switch prints) says that the seed differs from the lineup in use. To take the
-  seed anyway: `curl -X PUT -H 'Content-Type: application/toml' --data-binary
-  @/etc/totalblonder/lineup-seed.toml http://127.0.0.1:8090/api/lineup`.
+  seed anyway: `curl -H "$AUTH" -X PUT -H 'Content-Type: application/toml' --data-binary
+  @/etc/totalblonder/lineup-seed.toml http://127.0.0.1:8090/api/lineup` (`$AUTH`: §10).
 - **`"nix"`**. The lineup is joined into the one file in `/etc`, as before: the flake owns
   it, every switch reloads it, and the control API reads it and changes nothing.
 
@@ -1631,10 +1645,14 @@ The flake then holds what runs, and the next switch is a reload that changes not
 
 The module runs the server as a confined systemd service with access to the GPU's device
 nodes, and sets `TB_AVWORKER` and `TB_ENCWORKER` (`encoderWorkerPackage`, `null` for a plant
-without H.264 programs). The control API is never opened in the firewall, as it has no
-authentication. `openFirewall` also opens the viewing listener's port when the host file's
-`[tuner]` names a `bind` (and is not turned off; §10). `firewallInterfaces` names the interfaces these ports are opened on:
-set it, so that they are not open toward the modulator's networks.
+without H.264 programs). `openFirewall` also opens the control API's port: the port of the
+host file's `[control] bind` (8090 by default), unless `[control] enabled = false`. That
+listener serves the web UI, the guide and viewing to anyone who reaches it, and the API to
+whoever has its token (§10). The module sets `[control] token_file` to
+`/var/lib/totalblonder/api-token`, in the unit's state directory (the unit has no home
+directory); read it with `sudo cat /var/lib/totalblonder/api-token`. `firewallInterfaces`
+names the interfaces these ports are opened on: set it, so that they are not open toward the
+modulator's networks.
 
 ## 12. Passthrough
 
@@ -2105,7 +2123,7 @@ systemctl start totalblonder
 ```
 
 It refuses while the server answers on its control address. `--calibrate --if-missing` times
-only when no choice is kept. `curl -X POST http://127.0.0.1:8090/api/gpu/calibrate` times
+only when no choice is kept. `curl -H "$AUTH" -X POST http://127.0.0.1:8090/api/gpu/calibrate` times
 them on air instead: **it disturbs every carrier's output for 2 to 5 seconds**, and says so
 in its answer. Use it only when a restart is worse.
 
@@ -2145,8 +2163,8 @@ pays it). Any NVIDIA card from the RTX 20 series on loads the same build.
 **When a channel's input is bad**, force the program off it, then fix the input at leisure:
 
 ```sh
-curl -X POST 'http://127.0.0.1:8090/api/program/news/source?force=standby'  # or force=slate
-curl -X POST 'http://127.0.0.1:8090/api/program/news/source?force=auto'     # give it back
+curl -H "$AUTH" -X POST 'http://127.0.0.1:8090/api/program/news/source?force=standby'  # or force=slate
+curl -H "$AUTH" -X POST 'http://127.0.0.1:8090/api/program/news/source?force=auto'     # give it back
 ```
 
 The program cuts to its standby input (or the slate) within about a second and a half,
@@ -2204,12 +2222,12 @@ cleared, and one for the RF plan. What the box already holds is not written; `to
 `--reload` asks the server that runs FILE. It finds it by the file's path (a Unix socket
 the server names after the path it was started with), not by what the file says, so it also
 works when your edit moves the control API or turns it off. Give it the path the server was
-started with. Who may run it: while the control API is on, any user of the machine (the
-API takes no password, so they could ask it anyway); with `[control] enabled = false`,
-only root and the server's own user, so use `sudo`. Another user is then told `the server
-that runs this file refused this user` and nothing is applied. `sudo totalblonder --config
-FILE --reload` always works. If no server answers for that path at all, `--reload` sends
-`POST /api/reload` to the control address the file names (`[control] bind`). The server reads the
+started with. Who may run it: root and the server's own user (those who can read the API's
+token file), so on NixOS use `sudo`. Another user is told `the server that runs this file
+refused this user` and nothing is applied. `sudo totalblonder --config FILE --reload` always
+works. If no server answers for that path at all, `--reload` sends `POST /api/reload` to the
+control address the file names (`[control] bind`), with the token from the file
+`[control] token_file` names when it can read it. The server reads the
 file again, makes every check `--check` and `--check --env`
 make, and compares it with the plan it runs. Then one of these happens:
 
@@ -2343,7 +2361,8 @@ seconds.
 | Know what a reload will do, in which steps | `--reload --dry-run` |
 | Send logs and metrics somewhere else, or turn them on or off | `[telemetry]`, reload (nothing on air) |
 | Move the control API, or turn it on or off | `[control]`, reload (nothing on air) |
-| Turn the virtual tuner on or off, give it a listener of its own, or change its settings | `[tuner]`, a reload |
+| Change the virtual tuner's settings | `[tuner]`, a reload |
+| Use another token file for the API | `[control] token_file`, a restart |
 | Move the state file | `[state] file`, reload (nothing on air; the old file's content goes with it) |
 | Do several of these with a change that takes steps (a carrier's tsid and the control address in one file) | reload once: the control API, the state file and telemetry change at the first step, the supervisor at the last; `--reload` follows it to the end |
 | Point the supervisor at another box, or change its mode | `[modulator]` `url`, or `[modulator_plan]` `mode`, `--reload --dry-run`, read its modulator lines, reload |
@@ -2372,28 +2391,29 @@ as clients generated from the OpenAPI document do.
 
 ```sh
 API=http://127.0.0.1:8090
-curl $API/api/lineup                                   # the whole lineup, JSON
-curl $API/api/lineup.toml                              # the lineup file itself
-curl $API/api/lineup/carrier/1/program/news            # one program
-curl $API/api/lineup/carrier/1/program/news/audio/1    # its first audio track, if it has its own
-curl "$API/api/lineup/carrier/1/program/news/audio/1?resolved=1"  # the one in force, and from where
+AUTH="Authorization: Bearer $(sudo cat /var/lib/totalblonder/api-token)"   # the API's token (§10)
+curl -H "$AUTH" $API/api/lineup                                   # the whole lineup, JSON
+curl -H "$AUTH" $API/api/lineup.toml                              # the lineup file itself
+curl -H "$AUTH" $API/api/lineup/carrier/1/program/news            # one program
+curl -H "$AUTH" $API/api/lineup/carrier/1/program/news/audio/1    # its first audio track, if it has its own
+curl -H "$AUTH" "$API/api/lineup/carrier/1/program/news/audio/1?resolved=1"  # the one in force, and from where
 
 # change a name (a merge patch: keys you give are set, null removes one)
-curl -X PATCH -d '{"short_name": "NEWS2"}' $API/api/lineup/carrier/1/program/news
+curl -H "$AUTH" -X PATCH -d '{"short_name": "NEWS2"}' $API/api/lineup/carrier/1/program/news
 
 # what it would do, without doing it (dry_run=1 or dry_run=true; anything else is
 # refused with 400, never taken for a write)
-curl -X PATCH -d '{"video": {"format": "1080i"}}' "$API/api/lineup/carrier/1/program/news?dry_run=1"
+curl -H "$AUTH" -X PATCH -d '{"video": {"format": "1080i"}}' "$API/api/lineup/carrier/1/program/news?dry_run=1"
 
 # add a program, replace one, take one off (what takes a program or a carrier off the air,
 # or removes a whole list or an element by its place, needs If-Match: else 428)
-curl -X POST -d @program.json $API/api/lineup/carrier/1/program
-curl -X PUT  -d @program.json $API/api/lineup/carrier/1/program/sports
-ETAG=$(curl -sI $API/api/lineup | sed -n 's/^ETag: //Ip' | tr -d '\r')
-curl -X DELETE -H "If-Match: $ETAG" $API/api/lineup/carrier/1/program/sports
+curl -H "$AUTH" -X POST -d @program.json $API/api/lineup/carrier/1/program
+curl -H "$AUTH" -X PUT  -d @program.json $API/api/lineup/carrier/1/program/sports
+ETAG=$(curl -H "$AUTH" -sI $API/api/lineup | sed -n 's/^ETag: //Ip' | tr -d '\r')
+curl -H "$AUTH" -X DELETE -H "If-Match: $ETAG" $API/api/lineup/carrier/1/program/sports
 
 # one value
-curl -X PUT -d true $API/api/lineup/statmux/enabled
+curl -H "$AUTH" -X PUT -d true $API/api/lineup/statmux/enabled
 ```
 
 The answer is the reload's report with two more members: `etag`, the lineup's new ETag, and
@@ -2424,7 +2444,7 @@ programs and inputs, is one JSON Patch (RFC 6902) of the whole lineup, whose pat
 URL's key paths (`-` after a list appends):
 
 ```sh
-curl -X PATCH -H 'Content-Type: application/json-patch+json' $API/api/lineup -d '[
+curl -H "$AUTH" -X PATCH -H 'Content-Type: application/json-patch+json' $API/api/lineup -d '[
   {"op": "move", "from": "/carrier/1/program/news", "path": "/carrier/2/program/news"},
   {"op": "replace", "path": "/carrier/2/program/news/virtual_channel", "value": "21.1"}
 ]'
@@ -2442,5 +2462,5 @@ writable here: an RTMP input added through the API needs its stream key in the h
 are module options (§11).
 
 **Back into the flake.** `totalblonder --config /etc/totalblonder/config.toml --lineup` (or
-`curl $API/api/lineup.toml`) prints the lineup file the server runs. Save it in your
+`curl -H "$AUTH" $API/api/lineup.toml`) prints the lineup file the server runs. Save it in your
 flake and point `services.totalblonder.lineup.seed` at it (§11).
