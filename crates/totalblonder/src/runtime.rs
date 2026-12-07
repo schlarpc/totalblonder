@@ -4109,6 +4109,162 @@ mod tests {
             .and_then(|s| s.value.get());
         assert!(sent.is_some_and(|v| v > 10), "{sent:?}");
     }
+
+    /// A sink that keeps what it is sent: a file's ([`tb_output::sink::Sink::untimed`]: the
+    /// pacer drops nothing of it for being late), or with `socket` a socket's (sent by the
+    /// pacer thread at its time, at most `max_late` after it, or never).
+    struct Kept {
+        bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        socket: bool,
+    }
+    impl tb_output::sink::Sink for Kept {
+        fn send(&mut self, d: &[u8]) -> std::io::Result<()> {
+            locked(&self.bytes).extend_from_slice(d);
+            Ok(())
+        }
+        fn untimed(&self) -> bool {
+            !self.socket
+        }
+    }
+
+    /// A carrier of the example plant run in real time as the server starts one: its mux
+    /// thread (`carrier::run_realtime`, the self-check on, its tables from the table builder)
+    /// and its pacer, the pacer thread up `pacer_after` after the carrier's first slot is due
+    /// and the mux thread `mux_after` after it. What was sent in the first 1.6 s, and the
+    /// self-check's findings at S1.
+    fn carrier_started_in_order(
+        pacer_after: Duration,
+        mux_after: Duration,
+        socket: bool,
+    ) -> (Vec<u8>, u64) {
+        let mut plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
+        plant.output.self_check = true;
+        let plan = plant.carriers[0].clone();
+        let stc0 = 1_000 * HZ;
+        let (mut c, tx) = carrier_state(&plan, &plant, stc0).unwrap();
+        c.tables = Some(carrier_tables(&plan, &plant));
+        // (its first slot is due at the epoch)
+        let start = c.mux.clock().slot_at_or_after(tb_ts::Stc(stc0));
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (feeder, ctx) = pacer::carrier_output(
+            *c.mux.clock(),
+            Framing::Udp,
+            plant.output.per,
+            Duration::from_millis(plant.output.lead_ms),
+            Box::new(Kept {
+                bytes: bytes.clone(),
+                socket,
+            }),
+            start,
+        );
+        let mut targets = vec![TableTarget {
+            id: plan.id,
+            lineup: plan.lineup.clone(),
+            tx,
+            tables: c.tables.clone().unwrap(),
+            services: plan.programs.iter().map(|p| p.service.clone()).collect(),
+        }];
+        tables::rebuild(
+            &mut targets,
+            &plant.guide,
+            &plant.ratings,
+            plant.leap,
+            1_800_000_000,
+            None,
+            None,
+        );
+        let checker =
+            carrier::self_checker(plan.rate.bps(), plan.lineup.tsid(), StartTimes::of(&plant));
+        let group = crate::control::SeriesGroup::default();
+        let gauges = CarrierGauges::register_in(&group, &plan);
+        let epoch = Instant::now() + Duration::from_millis(5);
+        let stop = Arc::new(AtomicBool::new(false));
+        let wait_until =
+            |t: Instant| std::thread::sleep(t.saturating_duration_since(Instant::now()));
+        let (s1, s2) = (stop.clone(), stop.clone());
+        let mux = std::thread::spawn(move || {
+            wait_until(epoch + mux_after);
+            let clock = RealClock::new(epoch, s1);
+            let (pd, dr) = (AtomicBool::new(false), AtomicBool::new(false));
+            carrier::run_realtime(c, feeder, &clock, gauges, Some(checker), None, &pd, &dr)
+        });
+        let pacer = std::thread::spawn(move || {
+            wait_until(epoch + pacer_after);
+            pacer::run(vec![ctx], epoch, pacer_timing(false, 20), &s2);
+        });
+        wait_until(epoch + Duration::from_millis(1600));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(mux.join().unwrap().is_some());
+        pacer.join().unwrap();
+        // (the gauges are set every half second: the last at 1.5 s)
+        let s1 = group
+            .series()
+            .into_iter()
+            .find(|s| {
+                s.name == "selfcheck_findings_total"
+                    && s.labels.iter().any(|(k, v)| *k == "severity" && v == "S1")
+            })
+            .and_then(|s| s.value.get())
+            .unwrap_or(0);
+        let sent = locked(&bytes).clone();
+        (sent, s1)
+    }
+
+    /// A carrier begins with its tables and PCR on time, whichever of its two threads comes
+    /// up first (SPEC §4.3). From the first packet of the stream the modulator is sent: the
+    /// PAT within 100 ms and again every 100 ms at most (SCTE 54 §7.5; A/53-3 §5.4.1); a PCR
+    /// every 100 ms at most on each PCR_PID, its value moving with its place (H.222.0
+    /// §2.7.2; TR 101 290 §5.2.2 items 2.3a and 2.3b), as `tb-ts-verify` judges the stream.
+    /// And the self-check, which sees the carrier's slots as they go out (SPEC §11.2), finds
+    /// nothing at S1 (PCR-REPETITION and PCR-DISCONTINUITY are S1).
+    ///
+    /// Before the fix: a socket's pacer that came up 150 ms late skipped the mux's first
+    /// blocks, which the self-check had seen, and the mux skipped to where the pacer was: the
+    /// self-check saw no PCR for over 100 ms (S1). A mux that came up 150 ms late was
+    /// preceded by 150 ms of nulls on the wire: no PAT for 150 ms from the first packet. A
+    /// file's pacer that came up 600 ms late sent the mux's first blocks at once and then
+    /// nulls for what the mux had not claimed of its backlog yet: a hole in the file when the
+    /// pacer caught up faster than the mux thread came round (it depends on the two threads'
+    /// speeds; seen in one of three runs).
+    #[test]
+    #[ignore = "finding: a carrier whose threads come up late starts without its PAT and PCR \
+                on time (SCTE 54 §7.5; H.222.0 §2.7.2)"]
+    fn a_carrier_starts_with_its_tables_and_pcr_whichever_thread_comes_up_first() {
+        let ms = Duration::from_millis;
+        let rate = crate::config::load(crate::config::tests::EXAMPLE)
+            .unwrap()
+            .carriers[0]
+            .rate
+            .bps();
+        for (pacer_after, mux_after, socket, case) in [
+            (ms(150), ms(0), true, "a socket, the pacer late"),
+            (ms(0), ms(150), true, "a socket, the mux late"),
+            (ms(600), ms(0), false, "a file, the pacer late"),
+            (ms(0), ms(150), false, "a file, the mux late"),
+        ] {
+            let (wire, s1) = carrier_started_in_order(pacer_after, mux_after, socket);
+            assert!(wire.len() > 1_000_000, "{case}: {} bytes", wire.len());
+            let report = tb_ts_verify::check(
+                &wire,
+                &tb_ts_verify::Options {
+                    rate: Some(rate as f64),
+                    ..tb_ts_verify::Options::default()
+                },
+            );
+            let late: Vec<&str> = [
+                tb_ts_verify::Rule::PatInterval,
+                tb_ts_verify::Rule::PcrRepetition,
+                tb_ts_verify::Rule::PcrDiscontinuity,
+            ]
+            .into_iter()
+            .filter(|r| report.count(*r) > 0)
+            .map(|r| r.info().id)
+            .collect();
+            assert!(late.is_empty(), "{case}: {late:?}\n{}", report.details());
+            assert_eq!(s1, 0, "{case}: the self-check's findings at S1");
+        }
+    }
+
     /// A stand-in for the box that serves the saved pages and takes every form post without
     /// changing anything, so no write reads back. Its address, the request lines (a post
     /// with its form's name), and the flag that ends it.

@@ -1129,31 +1129,7 @@ mod tests {
     fn the_tap_sees_the_slots_that_went_as_nulls() {
         let ms = Duration::from_millis;
         let got = Arc::new(Mutex::new(Vec::new()));
-        // (a program with no input: its PCR-only packets, one per 30 ms, mark their slots)
-        let mut m = Mux::new(tb_mux::MuxConfig {
-            programs: vec![tb_mux::ProgramConfig {
-                key: tb_mux::ProgramKey(0),
-                number: 1,
-                video: tb_mux::VideoConfig {
-                    pid: tb_ts::Pid::new(0x31).unwrap(),
-                    rx_bps: 96_000_000,
-                    rate_bps: 2_000_000,
-                    buffer_delay: 27_000_000 / 2,
-                    es_priority_on_key: false,
-                    codec: tb_mux::VideoCodec::Mpeg2,
-                    mb: None,
-                },
-                audio: vec![],
-                pcr_interval: 27_000 * 30,
-            }],
-            rate: tb_mux::TsRate::new(10_000_000).unwrap(),
-            stc0: tb_ts::Stc(0),
-            periods: tb_mux::Periods::default(),
-            stt: None,
-            queue_limit: 8,
-            token_depth: 2,
-        })
-        .unwrap();
+        let mut m = pcr_mux();
         let (mut feed, tx) = carrier_output(
             *m.clock(),
             Framing::Udp,
@@ -1192,6 +1168,200 @@ mod tests {
             rest == &tapped[..],
             "the tap saw another stream than went out"
         );
+    }
+
+    /// A mux with one program and no input: its PCR-only packets on PID 0x31, one per 30 ms
+    /// (`pcr_interval`), mark their slots.
+    fn pcr_mux() -> Mux {
+        Mux::new(tb_mux::MuxConfig {
+            programs: vec![tb_mux::ProgramConfig {
+                key: tb_mux::ProgramKey(0),
+                number: 1,
+                video: tb_mux::VideoConfig {
+                    pid: tb_ts::Pid::new(0x31).unwrap(),
+                    rx_bps: 96_000_000,
+                    rate_bps: 2_000_000,
+                    buffer_delay: 27_000_000 / 2,
+                    es_priority_on_key: false,
+                    codec: tb_mux::VideoCodec::Mpeg2,
+                    mb: None,
+                },
+                audio: vec![],
+                pcr_interval: 27_000 * 30,
+            }],
+            rate: tb_mux::TsRate::new(10_000_000).unwrap(),
+            stc0: tb_ts::Stc(0),
+            periods: tb_mux::Periods::default(),
+            stt: None,
+            queue_limit: 8,
+            token_depth: 2,
+        })
+        .unwrap()
+    }
+
+    /// Whether `p` carries a PCR on PID 0x31 (H.222.0 §2.4.3.4: adaptation_field_control
+    /// with an adaptation field, of non-zero length, with PCR_flag set).
+    fn has_pcr(p: &[u8]) -> bool {
+        let pid = u16::from_be_bytes([p[1] & 0x1F, p[2]]);
+        pid == 0x31 && p[3] & 0x20 != 0 && p[4] > 0 && p[5] & 0x10 != 0
+    }
+
+    /// The longest wait for a PCR, in slots, from the first packet of `stream` (each packet
+    /// with its slot): to the first PCR, and from each PCR to the next. A stream with no PCR
+    /// waits its whole length.
+    fn longest_pcr_wait(stream: &[(u64, [u8; PACKET_LEN])]) -> u64 {
+        let Some(&(first, _)) = stream.first() else {
+            return 0;
+        };
+        let (mut last, mut longest) = (first, 0);
+        for (slot, p) in stream {
+            if has_pcr(p) {
+                longest = longest.max(slot - last);
+                last = *slot;
+            }
+        }
+        let end = stream.last().map_or(first, |s| s.0);
+        longest.max(end - last)
+    }
+
+    /// The packets of RTP datagrams with their slots counted from the first datagram's
+    /// (sequence number 0; a skipped datagram leaves its slots out, not its time).
+    fn wire_slots(datagrams: &[Vec<u8>]) -> Vec<(u64, [u8; PACKET_LEN])> {
+        let mut out = Vec::new();
+        for d in datagrams {
+            let seq = u64::from(rtp_seq(d));
+            let (packets, _) = d[crate::frame::RTP_HEADER..].as_chunks::<PACKET_LEN>();
+            for (j, p) in packets.iter().enumerate() {
+                out.push((seq * 7 + j as u64, *p));
+            }
+        }
+        out
+    }
+
+    /// One carrier started with its two threads in a given order, as a server starts them:
+    /// the pacer thread comes up `pacer_after` after the carrier's first slot is due, the mux
+    /// thread `mux_after` after it, and the mux keeps its lead for 400 ms. The sink is a
+    /// socket's (sent by the pacer thread at its time, `max_late` at most) or, with
+    /// `untimed`, a file's. Returns the datagrams sent, the packets the tap saw (the
+    /// self-check's view, SPEC §11.2) and the counters.
+    fn start_in_order(
+        pacer_after: Duration,
+        mux_after: Duration,
+        untimed: bool,
+    ) -> (Vec<Vec<u8>>, Vec<[u8; PACKET_LEN]>, Arc<TxStats>) {
+        let ms = Duration::from_millis;
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let mut m = pcr_mux();
+        let sink: Box<dyn Sink> = if untimed {
+            Box::new(Untimed(got.clone()))
+        } else {
+            Box::new(Collect(got.clone()))
+        };
+        let (mut feed, tx) = carrier_output(
+            *m.clock(),
+            Framing::Rtp { ssrc: 1 },
+            PerDatagram::SEVEN,
+            ms(20),
+            sink,
+            0,
+        );
+        let stats = tx.stats.clone();
+        let stop = AtomicBool::new(false);
+        let (g, joiner) = group(vec![tx], PacerTiming::default());
+        drop(joiner);
+        // (slot 0, the carrier's first, is due at the epoch)
+        let epoch = Instant::now() + ms(5);
+        let wait_until =
+            |t: Instant| std::thread::sleep(t.saturating_duration_since(Instant::now()));
+        let mut tapped = Vec::new();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                wait_until(epoch + pacer_after);
+                g.run(epoch, &stop);
+            });
+            wait_until(epoch + mux_after);
+            let end = Instant::now() + ms(400);
+            while Instant::now() < end {
+                feed.pump_tap(&mut m, &mut |p| tapped.push(*p));
+                std::thread::sleep(ms(1));
+            }
+            // the pacer sends what is queued, then takes the carrier out and ends
+            feed.finish();
+        });
+        let sent = got.lock().unwrap().clone();
+        (sent, tapped, stats)
+    }
+
+    /// What the carrier's first packets must be, whichever thread came up first (the
+    /// assertion of the two tests below): from the first packet the modulator is sent, and
+    /// from the first packet the self-check sees, a PCR within 100 ms and every PCR within
+    /// 100 ms of the one before (H.222.0 §2.7.2: "less than or equal to 0.1 s"; TR 101 290
+    /// §5.2.2 item 2.3a, PCR_repetition_error); and the self-check sees what goes out (SPEC
+    /// §11.2), unless the pacer itself stalled past a datagram's window (`skipped`).
+    fn starts_on_time(
+        (sent, tapped, stats): (Vec<Vec<u8>>, Vec<[u8; PACKET_LEN]>, Arc<TxStats>),
+        case: &str,
+    ) {
+        let rate = pcr_mux().clock().rate().bps();
+        let bound = rate / 10 / (PACKET_LEN as u64 * 8);
+        let ms = |slots: u64| slots * PACKET_LEN as u64 * 8 * 1000 / rate;
+        let wire = wire_slots(&sent);
+        assert!(wire.len() > 1000, "{case}: {} packets sent", wire.len());
+        let w = longest_pcr_wait(&wire);
+        assert!(
+            w <= bound,
+            "{case}: the modulator is sent {} ms without a PCR from the carrier's first packet",
+            ms(w)
+        );
+        let tap: Vec<(u64, [u8; PACKET_LEN])> = (0u64..).zip(tapped.iter().copied()).collect();
+        let t = longest_pcr_wait(&tap);
+        assert!(
+            t <= bound,
+            "{case}: the self-check sees {} ms without a PCR from the carrier's first packet",
+            ms(t)
+        );
+        if stats.skipped.load(Ordering::Relaxed) == 0 {
+            let out: Vec<[u8; PACKET_LEN]> = wire.iter().map(|w| w.1).collect();
+            assert!(
+                out == tapped,
+                "{case}: the self-check saw {} packets, {} went out",
+                tapped.len(),
+                out.len()
+            );
+        }
+    }
+
+    /// The pacer thread comes up after the carrier's first slot is due, the mux thread at
+    /// once (the server's start order: on nixark on 2026-12-07 the pacers came up 24 ms after
+    /// it, both carriers skipped 71 datagrams of the mux's first blocks, `skipped`). The
+    /// carrier must still begin with its PCR on time: see `starts_on_time`.
+    ///
+    /// Before the fix a socket's pacer skipped the datagrams whose windows had closed, the
+    /// mux's first blocks with them (the self-check had seen them; the modulator never got
+    /// them), and the mux skipped to where the pacer was: the self-check saw a hole of nulls
+    /// at the carrier's start. A file's pacer sent the backlog at once and gave up what the
+    /// mux had not claimed yet: a hole of nulls in the file (reload_beside's
+    /// `the_state_file_moves`: 50.9 ms between PCRs at 0.088 s, STATUS §1.6zb).
+    #[test]
+    #[ignore = "finding: a carrier whose pacer comes up late starts with a hole (H.222.0 §2.7.2)"]
+    fn a_pacer_that_comes_up_late_starts_the_carrier_with_what_the_mux_made() {
+        let ms = Duration::from_millis;
+        starts_on_time(start_in_order(ms(150), ms(0), false), "a socket");
+        starts_on_time(start_in_order(ms(300), ms(0), true), "a file");
+    }
+
+    /// The mux thread comes up after the carrier's first slot is due, the pacer at once. The
+    /// carrier must still begin with its PCR on time: see `starts_on_time`.
+    ///
+    /// Before the fix the pacer gave up every datagram from the carrier's first as nulls
+    /// until the mux came: the modulator was sent 150 ms of nulls before the first PCR, and
+    /// the self-check, which began with the mux's first slot, saw none of them.
+    #[test]
+    #[ignore = "finding: a carrier whose mux comes up late starts with nulls (H.222.0 §2.7.2)"]
+    fn a_mux_that_comes_up_late_starts_the_carrier_with_what_it_made() {
+        let ms = Duration::from_millis;
+        starts_on_time(start_in_order(ms(0), ms(150), false), "a socket");
+        starts_on_time(start_in_order(ms(0), ms(150), true), "a file");
     }
 
     fn rtp_seq(d: &[u8]) -> u16 {
