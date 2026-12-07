@@ -1,4 +1,5 @@
-// The operator's UI (SPEC §13.8): two screens over the control API of this same server.
+// The operator's UI (SPEC §13.8): two screens over the control API of this same server, and
+// a viewer above them that plays one channel live (viewer.js).
 // GET /api/live is polled about twice a second (one request at a time, If-None-Match); the
 // events are read when its `events_last` moves; the modulator every two seconds while its
 // screen is shown.
@@ -8,6 +9,7 @@ import { esc, clock } from './fmt.js';
 import * as overview from './overview.js';
 import * as lineup from './lineup.js';
 import * as modulator from './modulator.js';
+import * as viewer from './viewer.js';
 
 const $ = (id) => document.getElementById(id);
 const live = new Polled('/api/live');
@@ -18,6 +20,7 @@ let lastEvent = 0;
 let lastLive = null;
 let wasStale = false;
 let started = null; // the server's start, as the live document says it
+let lastGeneration; // the plan's generation the channels were read at
 
 // ---------------------------------------------------------------- tabs, on the URL's hash
 const tabs = { overview: $('tab-overview'), lineup: $('tab-lineup') };
@@ -150,6 +153,11 @@ async function tick() {
       $('log').insertAdjacentHTML('afterbegin', `<li><span class="tm">${clock(d.at_unix_ms)}</span><span class="sev-minor">The server restarted. The events below are from before.</span></li>`);
       lastEvent = 0;
     }
+    // (what can be watched follows the plan that runs: read again when it changes)
+    if (d.started_at_unix_ms !== started || d.generation !== lastGeneration) {
+      lastGeneration = d.generation;
+      viewer.load();
+    }
     started = d.started_at_unix_ms;
     if (d.events_last > lastEvent) await events();
   }
@@ -165,5 +173,10 @@ async function loop() {
 
 lineup.bind();
 modulator.bind(() => lineup.draw());
+viewer.bind(() => {
+  overview.rebuild();
+  if (lastLive) overview.draw(lastLive, wasStale);
+  if (lineup.hasLineup()) lineup.draw();
+});
 show(location.hash.slice(1));
 loop();

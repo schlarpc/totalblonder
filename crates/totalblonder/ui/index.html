@@ -24,6 +24,26 @@
     </nav>
   </header>
 
+  <section class="unit viewer" id="viewer" aria-labelledby="viewer-t" hidden>
+    <div class="unit-head"><h2 id="viewer-t">Watching</h2>
+      <div class="alarm-tools"><button type="button" class="push" id="viewer-close">Close</button></div></div>
+    <div class="viewer-body">
+      <div class="viewer-screen" id="viewer-screen"></div>
+      <div>
+        <dl class="viewer-ro" id="viewer-ro">
+          <dt>Picture</dt><dd id="vr-pic">—</dd>
+          <dt>Frames</dt><dd id="vr-frames">—</dd>
+          <dt>A/V</dt><dd id="vr-av">—</dd>
+          <dt>Audio buffer</dt><dd id="vr-buf">—</dd>
+          <dt>Decode</dt><dd id="vr-dec">—</dd>
+          <dt>Received</dt><dd id="vr-in">—</dd>
+          <dt>Errors</dt><dd id="vr-err">—</dd>
+        </dl>
+        <p class="err" id="viewer-err" role="alert" hidden></p>
+      </div>
+    </div>
+  </section>
+
   <section class="screen" id="overview" role="tabpanel" aria-labelledby="tab-overview">
     <div class="split">
       <div class="unit">

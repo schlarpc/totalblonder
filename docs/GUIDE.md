@@ -1374,7 +1374,15 @@ the lineup (each edit waits under Changes: Check is a dry run with the reload's 
 applies exactly what was checked, with `If-Match`, so a lineup changed meanwhile is refused
 with 412 and Re-read takes it up), forces a program's source at once, and shows the
 modulator's 16 slots, desired against observed, with pause and resume, and, when the box did
-not take a write, why the writes halted and a Resume writes button (§9.3). It has no
+not take a write, why the writes halted and a Resume writes button (§9.3). **Watch** beside
+a program (on *Plant* and in the line-up table) plays that channel live in a panel above the
+screens, picture and sound, as it goes out on the cable, with its picture format and codec,
+frames shown and dropped, the A/V offset, the audio buffer, the decode time, what was
+received and transport errors; Watch on another program switches to it, Close (or Watch
+again on the same program) stops it. One channel at a time. The browser decodes it: MPEG-2
+in the page, H.264 with the browser's own decoder (see "Watching a channel in a browser", below). If the
+browser holds the sound back, click the picture's "Click for sound". The Watch buttons are
+there only while the server serves viewing (`/api/channels` answers). It has no
 authentication: it reaches exactly what the control API reaches (a page of another site in
 the same browser cannot use it to change anything: the API refuses a write a browser marks as
 from another site, 403 `cross_origin`), from wherever `[control]
@@ -1384,6 +1392,8 @@ bind` is reachable, and whoever reaches it controls the headend. On nixark the A
 ```sh
 ssh -N -L 8090:127.0.0.1:8090 nixark     # then open http://127.0.0.1:8090/ here
 ```
+
+The tunnel carries the Watch panel too: the stream comes from the same address as the page.
 
 The page's files come with the package; `[control] ui_dir` serves another directory
 (a restart takes it).

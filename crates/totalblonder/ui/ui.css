@@ -272,3 +272,26 @@ table.slots-t { border-collapse: collapse; width: 100%; font-size: 12px; }
 .car-id dd { overflow-wrap: normal; word-break: break-all; }
 .src-live::before { display: none; }
 .rep-list .sub { display: block; font: 11px/1.4 var(--f-ui); color: var(--ink-2); }
+
+/* ---- the viewer: one channel live, above the screens */
+.prog { grid-template-columns: 12px 3.6em 6.2em minmax(0,1fr) 6.6em 4.6em; }
+.prog .act { justify-self: end; }
+@media (max-width: 560px) {
+  .prog { grid-template-columns: 12px 3.4em 1fr 5.6em; }
+  .prog .act { grid-column: 4; grid-row: 1; justify-self: end; }
+  .prog .rate { grid-row: 2; grid-column: 4; }
+  .prog .ladder { grid-column: 2 / 4; }
+}
+.push.watch { padding: 2px 6px; font-size: 11px; }
+.push.watch[aria-pressed="true"] { padding: 3px 5px 1px 7px; }
+.lineup .c-act { white-space: nowrap; }
+.lineup .c-act .push + button { margin-left: 4px; }
+.viewer-body { display: grid; gap: 8px; grid-template-columns: 1fr; align-items: start; }
+@media (min-width: 900px) { .viewer-body { grid-template-columns: minmax(0, 1fr) 21em; } }
+.viewer-screen { background: var(--window); border: 2px solid; border-color: var(--lo) var(--hi) var(--hi) var(--lo); aspect-ratio: 16 / 9; }
+.viewer-screen iframe { display: block; width: 100%; height: 100%; border: 0; }
+.viewer-ro { margin: 0; display: grid; grid-template-columns: auto 1fr; background: var(--well); border: 1px solid var(--lo); }
+.viewer-ro dt, .viewer-ro dd { padding: 2px 5px; border-bottom: 1px solid var(--face); }
+.viewer-ro dt { font: bold 11px/1.4 var(--f-ui); background: var(--face); }
+.viewer-ro dd { margin: 0; font: 11px/1.4 var(--f-num); font-variant-numeric: tabular-nums; }
+.viewer-ro dd.is-bad { color: #c00000; font-weight: bold; }

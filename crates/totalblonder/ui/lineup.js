@@ -5,6 +5,7 @@
 
 import { call, seg, quoted } from './api.js';
 import { esc, clock } from './fmt.js';
+import * as viewer from './viewer.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -42,6 +43,12 @@ function own(c, p, f) {
   return p[f] != null ? String(p[f]) : '';
 }
 const liveProgram = (id) => S.live?.carriers.flatMap((c) => c.programs).find((p) => p.id === id);
+/** A program's Watch control, by where it is on the air now (not where a change puts it). */
+const watchOf = (id) => {
+  const c = S.live?.carriers.find((k) => k.programs.some((p) => p.id === id));
+  const p = c?.programs.find((x) => x.id === id);
+  return p ? viewer.button(c.id, p.number, `${p.virtual_channel} ${p.short_name}`) : '';
+};
 /** What a program gets when it does not set the field (from the plan that runs). */
 function inherited(id, f) {
   const lp = liveProgram(id);
@@ -199,7 +206,7 @@ export function draw() {
       ${cell(isChanged(id, 'standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOpts(v('standby_input'), `inherit (${inh('standby_input')})`)}</select>`)}
       <td class="c-now"><span class="src src-${lp?.source ?? 'none'}">${esc(nowWord(lp))}</span></td>
       <td><select id="${fid('fo')}" class="f-force" aria-label="${esc(id)} force source (acts now)" data-force="${esc(id)}">${['auto', 'standby', 'slate'].map((f) => opt(f, lp?.forced ?? 'auto')).join('')}</select></td>
-      <td class="c-act">${dirty ? `<button type="button" class="btn-revert" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
+      <td class="c-act">${watchOf(id)}${dirty ? `<button type="button" class="btn-revert" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
     </tr>`;
   }).join('');
   host.innerHTML = `<table class="lineup"><thead><tr>

@@ -1,6 +1,7 @@
 // The plant overview: the GPU, the carriers with their programs, the inputs (GET /api/live).
 
 import { esc, mbps, pct, ladder, light, zone } from './fmt.js';
+import * as viewer from './viewer.js';
 
 const $ = (id) => document.getElementById(id);
 const FILL_SEGS = 64;
@@ -41,7 +42,8 @@ function build(carriers) {
       row.innerHTML = `<span class="src-lamp" role="img"></span><span class="vc">${esc(p.virtual_channel)}</span>
         <span class="nm">${esc(p.short_name)}<small><span class="fmt"></span><span class="tags"></span></small></span>
         <div class="ladder" role="meter" aria-label="${esc(p.short_name)} rate" aria-valuemin="0" aria-valuemax="${Math.round(p.max_bps / 1000)}"></div>
-        <span class="rate"><span class="r">—</span><small>/ ${mbps(p.max_bps, 1)} Mb/s</small><span class="cx"></span></span>`;
+        <span class="rate"><span class="r">—</span><small>/ ${mbps(p.max_bps, 1)} Mb/s</small><span class="cx"></span></span>
+        <span class="act">${viewer.button(c.id, p.number, `${p.virtual_channel} ${p.short_name}`)}</span>`;
       progs.appendChild(row);
       const segs = ladder(row.querySelector('.ladder'), RATE_SEGS, Math.round((p.min_bps / p.max_bps) * RATE_SEGS));
       return { id: p.id, row, segs };
@@ -49,6 +51,11 @@ function build(carriers) {
     host.appendChild(u);
     units.set(c.id, { u, fill: ladder(u.querySelector('.fill-lad'), FILL_SEGS), rows });
   }
+}
+
+/** Draws the carriers again from the last live document (the Watch controls changed). */
+export function rebuild() {
+  shape = '';
 }
 
 /** Draws the live document; `stale` dims the meters. */
@@ -72,7 +79,7 @@ export function draw(live, stale) {
   $('gpu-note').hidden = !note;
   $('gpu-note').textContent = note;
 
-  const sig = JSON.stringify(live.carriers.map((c) => [c.id, c.rf_channel, c.programs.map((p) => [p.id, p.virtual_channel, p.short_name, p.max_bps, p.min_bps])]));
+  const sig = JSON.stringify(live.carriers.map((c) => [c.id, c.rf_channel, c.programs.map((p) => [p.id, p.number, p.virtual_channel, p.short_name, p.max_bps, p.min_bps])]));
   if (sig !== shape) { shape = sig; build(live.carriers); }
   let out = 0;
   for (const c of live.carriers) {

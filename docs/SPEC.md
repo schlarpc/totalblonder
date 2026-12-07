@@ -6526,7 +6526,9 @@ clock: 1080i H.264 at 30 frames shown a second and none dropped over 20 s while 
 period), decoder latency 72 to 87 ms, the worker's time 1.8 to 2.1 ms a frame, first frame
 0.46 to 0.53 s after the start; no continuity error, no underrun. With the window covered
 Chrome gave the page 1 to 45 animation frames a second, and the page dropped the frames it
-had no animation frame for, as it must.
+had no animation frame for, as it must. Embedded in the web UI (§13.8), the window in front,
+40 s of the same program: 1199 frames shown, none dropped, 138 animation frames a second,
+A/V offset 0 to 8 ms (mean 3 ms), no underrun.
 
 **Not done, open.** The listener does not move by a reload. A viewer joins at the next PAT
 (every 90 ms, §7.2); the player skips pictures until an I-picture (`Stats::skipped`), and the
@@ -6723,9 +6725,33 @@ each value the write meant against what the box read back, and a Resume writes b
 (`POST /api/modulator/writes/resume`, disabled while a resume is asked and not yet taken); the
 mode readout says "writes halted".
 
+*The viewer.* A Watch control on each program (on *Plant*, and in the line-up table by where
+the program is on the air now) opens a panel above both screens that plays that channel
+live: the tuner's player (§13.6) in a frame of the UI's own origin,
+`/player/?embed&stream=/stream/<carrier>/<program>`, beside its readouts as the player posts
+them (picture format and codec, frames shown and dropped, the A/V offset against the audio
+clock, or "no sound" while the browser holds the audio, the audio buffer, decode time per
+frame, bytes received, continuity and transport errors, marked only when not none; the
+player's failure or the stream's end as an error line). One channel at a time: Watch on
+another program switches the frame's player by message (its decoder and audio stay open),
+Close or Watch again on the same program removes the frame, and with it the stream. The Watch
+controls are drawn only for the programs `GET /api/channels` lists, read at the start and
+again when the live document's generation or start moves: a server that does not serve
+viewing shows none, and no label names why. *Origin.* The stream, the channel list and the
+player are on the UI's own origin (the control API's listener), so the frame needs no
+address of another listener, no cross-origin rule and nothing more over a tunnel than the
+UI's own port. The player is single-threaded, so neither page needs cross-origin isolation
+(COOP/COEP); the player starts its audio from the click on Watch, which the same-origin frame
+shares (`allow="autoplay"` besides), and offers "Click for sound" when a browser holds it.
+Messages both ways are taken only from a window of the same origin. What the player's files
+need of the listener that serves them: framing by their own origin (`frame-ancestors 'self'`,
+where the UI's own pages have `'none'`), and under a Content-Security-Policy also
+`'wasm-unsafe-eval'` (the module is compiled by `WebAssembly.instantiateStreaming`) and
+`worker-src 'self'`; their style is a file (`player.css`), so `style-src 'self'` holds.
+
 **How it is made** (`crates/totalblonder/ui/`). Plain HTML, CSS and JavaScript modules, no
 framework, no bundler, nothing built: `api.js` (requests, a poll kept with `If-None-Match`),
-`overview.js`, `lineup.js`, `modulator.js`, `main.js`, `fmt.js` (the tabs on the URL's hash, the header,
+`overview.js`, `lineup.js`, `modulator.js`, `viewer.js`, `main.js`, `fmt.js` (the tabs on the URL's hash, the header,
 the alarms, the events, the polling). It polls `GET /api/live` every 500 ms with one request at
 a time, reads `/api/events?since=` when `events_last` moves (and from 0 when
 `started_at_unix_ms` says the server restarted), and `GET /api/modulator` every 2 s while its
@@ -6763,6 +6789,17 @@ alarm, acknowledged from the page, cleared when set back to `auto`; the UDP inpu
 (away, its program to the slate then standby, alarm) and fed again (delivering, back to live,
 the alarm cleared and waiting for a reset); the supervisor paused and resumed; no horizontal
 scroll at 390 px.
+
+*The viewer, tested* (2026-12-06, Chrome on bagel, the server on the RX 7900 XTX with three
+programs from a 1080p59.94 H.264 file input: MPEG-2 1080i, x264 1080i, x264 720p; the UI, the
+API, the stream and the player put on one origin by a small reverse proxy while the control
+listener does not serve the tuner's routes yet): Watch on each program from *Plant* and from
+the line-up table, switching among them and Close. Sound started from the click on Watch. Over
+40 s of the 1080i H.264 program: 1199 frames shown, none dropped, 138 animation frames a
+second, A/V offset 0 to 8 ms (mean 3 ms), no underrun, no continuity error; MPEG-2 1080i
+300 shown, none dropped over 10 s, first frame 1.6 s after Watch; 720p H.264 594 shown, 1
+dropped over 10 s, first frame 1.1 s after Watch. After Close `tuner_viewers` was 0; a switch
+kept it at 1.
 
 **Not done, open.** No authentication (§13.5.7). The table edits the keys of the mockup only;
 the rest of the lineup is the API's (or the file's). Moving a program to a carrier where its
