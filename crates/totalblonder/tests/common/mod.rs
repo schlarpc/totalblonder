@@ -355,3 +355,206 @@ pub fn check_h264(pes: &[Pes]) -> H264Report {
     }
     r
 }
+
+/// A caption service, as a PMT announces it and as a picture carries it: CEA-608 by field
+/// (`Line21(false)` field 1, `Line21(true)` field 2), or a CEA-708 service number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CaptionSvc {
+    Line21(bool),
+    Digital(u8),
+}
+
+/// A PMT's version and its caption services.
+type Announced = (Option<u8>, Vec<CaptionSvc>);
+
+/// One picture of a video PID with what it carries in its captions and what the program's PMT
+/// announced when its first byte went.
+#[derive(Debug, Clone)]
+pub struct CaptionedPicture {
+    /// Its presentation time, 90 kHz.
+    pub pts: i64,
+    /// The services of the PMT in force at its first packet (the video entry's
+    /// caption_service_descriptor, A/65 §6.9.2 Table 6.26), and the PMT's version.
+    pub announced: Vec<CaptionSvc>,
+    pub pmt_version: Option<u8>,
+    /// The services it carries bytes of: a CEA-608 construct with cc_valid 1 on a field; a
+    /// DTVCC packet (CTA-708-E §5) that begins in it, with a service block of the service.
+    pub sent: Vec<CaptionSvc>,
+    /// Its CEA-608 pairs with cc_valid 1, (field 2, the bytes).
+    pub pairs: Vec<(bool, [u8; 2])>,
+    /// It carries cc_data at all.
+    pub has_cc: bool,
+    /// Its constructs.
+    pub constructs: Vec<[u8; 3]>,
+}
+
+/// The caption services of a PMT section's elementary stream `video_pid` (None: not a PMT).
+fn pmt_captions(sec: &[u8], video_pid: u16) -> Option<(u8, Vec<CaptionSvc>)> {
+    if sec.first() != Some(&0x02) || sec.len() < 12 {
+        return None;
+    }
+    let len = (usize::from(sec[1] & 0x0F) << 8) | usize::from(sec[2]);
+    let end = (3 + len).min(sec.len()).saturating_sub(4);
+    let version = (sec[5] >> 1) & 0x1F;
+    let pil = (usize::from(sec[10] & 0x0F) << 8) | usize::from(sec[11]);
+    let mut i = 12 + pil;
+    let mut out = Vec::new();
+    while i + 5 <= end {
+        let pid = (u16::from(sec[i + 1] & 0x1F) << 8) | u16::from(sec[i + 2]);
+        let n = (usize::from(sec[i + 3] & 0x0F) << 8) | usize::from(sec[i + 4]);
+        let ds = &sec[i + 5..(i + 5 + n).min(end)];
+        if pid == video_pid {
+            let mut j = 0;
+            while j + 2 <= ds.len() {
+                let (tag, l) = (ds[j], usize::from(ds[j + 1]));
+                let body = &ds[j + 2..(j + 2 + l).min(ds.len())];
+                if tag == 0x86 && !body.is_empty() {
+                    let count = usize::from(body[0] & 0x1F);
+                    for k in 0..count {
+                        let Some(e) = body.get(1 + 6 * k..7 + 6 * k) else {
+                            break;
+                        };
+                        out.push(if e[3] & 0x80 != 0 {
+                            CaptionSvc::Digital(e[3] & 0x3F)
+                        } else {
+                            CaptionSvc::Line21(e[3] & 0x01 != 0)
+                        });
+                    }
+                }
+                j += 2 + l;
+            }
+        }
+        i += 5 + n;
+    }
+    out.sort();
+    Some((version, out))
+}
+
+/// The cc_data() constructs of an MPEG-2 picture's user data (A/53-4 §6.2.3: user_data_start_code,
+/// 'GA94', user_data_type_code 0x03, then cc_count and the constructs).
+fn mpeg2_cc(es: &[u8]) -> Option<Vec<[u8; 3]>> {
+    let at = es
+        .windows(9)
+        .position(|w| w == [0, 0, 1, 0xB2, b'G', b'A', b'9', b'4', 0x03])?;
+    let b = es.get(at + 9..)?;
+    let n = usize::from(b.first()? & 0x1F);
+    let c = b.get(2..2 + 3 * n)?;
+    Some(c.as_chunks::<3>().0.to_vec())
+}
+
+/// Every picture of `video_pid` (MPEG-2) in display order, with its captions and the caption
+/// services of `pmt_pid`'s PMT in force when it went (a checker of the transport stream,
+/// independent of the server: what a receiver sees).
+pub fn captions_on_air(ts: &[u8], pmt_pid: u16, video_pid: u16) -> Vec<CaptionedPicture> {
+    let mut announced: Announced = (None, Vec::new());
+    let mut pics: Vec<(Vec<u8>, Announced)> = Vec::new();
+    let mut cur: Option<(Vec<u8>, Announced)> = None;
+    for p in ts.as_chunks::<188>().0 {
+        let pid = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
+        let afc = (p[3] >> 4) & 3;
+        if p[0] != 0x47 || afc & 1 == 0 {
+            continue;
+        }
+        let at = if afc & 2 != 0 {
+            5 + usize::from(p[4])
+        } else {
+            4
+        };
+        let Some(payload) = p.get(at..) else { continue };
+        let start = p[1] & 0x40 != 0;
+        if pid == pmt_pid && start {
+            let ptr = usize::from(payload[0]);
+            if let Some((v, s)) = payload
+                .get(1 + ptr..)
+                .and_then(|sec| pmt_captions(sec, video_pid))
+            {
+                announced = (Some(v), s);
+            }
+        } else if pid == video_pid {
+            if start && let Some(c) = cur.replace((Vec::new(), announced.clone())) {
+                pics.push(c);
+            }
+            if let Some((b, _)) = cur.as_mut() {
+                b.extend_from_slice(payload);
+            }
+        }
+    }
+    pics.extend(cur);
+    let mut out: Vec<CaptionedPicture> = pics
+        .into_iter()
+        .filter_map(|(buf, (v, a))| {
+            let h = tb_ts::pes::parse(&buf).ok()?;
+            let es = &buf[h.header_len..];
+            let cc = mpeg2_cc(es);
+            let mut sent = Vec::new();
+            let mut pairs = Vec::new();
+            for c in cc.iter().flatten() {
+                if c[0] & 0x04 != 0 && c[0] & 0x03 < 2 {
+                    let f2 = c[0] & 0x03 == 1;
+                    sent.push(CaptionSvc::Line21(f2));
+                    pairs.push((f2, [c[1], c[2]]));
+                }
+            }
+            Some(CaptionedPicture {
+                pts: h.pts.map_or(-1, |t| t.get() as i64),
+                announced: a,
+                pmt_version: v,
+                sent,
+                pairs,
+                has_cc: cc.is_some(),
+                constructs: cc.unwrap_or_default(),
+            })
+        })
+        .collect();
+    out.sort_by_key(|p| p.pts);
+    // DTVCC packets, in display order: each one's services to the picture it begins in
+    let ccs: Vec<Vec<[u8; 3]>> = out.iter().map(|p| p.constructs.clone()).collect();
+    let mut open: Option<(usize, Vec<u8>, usize)> = None;
+    let mut done: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (k, cs) in ccs.iter().enumerate() {
+        for c in cs {
+            if c[0] & 0x04 == 0 || c[0] & 0x03 < 2 {
+                continue;
+            }
+            if c[0] & 0x03 == 3 {
+                if let Some((s, b, _)) = open.take() {
+                    done.push((s, b));
+                }
+                let code = usize::from(c[1] & 0x3F);
+                open = Some((k, vec![c[1], c[2]], if code == 0 { 128 } else { 2 * code }));
+            } else if let Some((_, b, _)) = open.as_mut() {
+                b.extend_from_slice(&c[1..]);
+            }
+            if open.as_ref().is_some_and(|(_, b, want)| b.len() >= *want)
+                && let Some((s, b, _)) = open.take()
+            {
+                done.push((s, b));
+            }
+        }
+    }
+    for (k, pk) in done {
+        let mut i = 1;
+        while i < pk.len() {
+            let h = pk[i];
+            if h == 0 {
+                break;
+            }
+            let mut sn = h >> 5;
+            let size = usize::from(h & 0x1F);
+            i += 1;
+            if sn == 7 && size != 0 {
+                sn = pk.get(i).map_or(0, |e| e & 0x3F);
+                i += 1;
+            }
+            if let Some(p) = out.get_mut(k) {
+                p.sent.push(CaptionSvc::Digital(sn));
+            }
+            i += size;
+        }
+    }
+    for p in &mut out {
+        p.sent.sort();
+        p.sent.dedup();
+    }
+    out
+}

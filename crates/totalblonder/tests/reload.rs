@@ -735,7 +735,8 @@ fn the_video_entry_switches_at_a_frame() {
         assert!(gap < 110.0, "{name}: a hole of {gap:.1} ms in b's pictures");
         eprintln!("{name}: largest gap between pictures {gap:.1} ms; PMT {after:?}; CVCT {c:?}");
     }
-    // Captions turned on: b's PMT takes the caption service descriptor with its new stream.
+    // Captions turned on: in b's running stream (no new stream), its PMT announcing them
+    // before their first byte.
     let srt = d.join("b.srt");
     std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:05,000\nHello\n").unwrap();
     let base = plant(&gpu, false, "", "A", B480);
@@ -765,7 +766,9 @@ fn the_video_entry_switches_at_a_frame() {
         "captions on: carrier 2"
     );
     clean(&r.ts[0], "captions on");
-    m2v_clean(&r.ts[0], 0x41, 2);
+    m2v_clean(&r.ts[0], 0x41, 1);
+    no_new_stream(&r.ts[0], 0x41, "captions on");
+    captions_announced(&r.ts[0], 0x40, 0x41, "captions on");
     let (before, after) = (
         pmt_versions(&none.ts[0], 0x40),
         pmt_versions(&r.ts[0], 0x40),
@@ -775,6 +778,148 @@ fn the_video_entry_switches_at_a_frame() {
         vec![before[0], (before[0] + 1) % 32],
         "captions: PMT versions"
     );
+}
+
+/// The MPEG-2 stream of `pid` is one encoder session: no sequence_end_code before its last
+/// picture (an encoder switch ends one stream and starts another, `m2v_clean`).
+fn no_new_stream(ts: &[u8], pid: u16, what: &str) {
+    let es: Vec<u8> = demux(ts, pid).into_iter().flat_map(|p| p.data).collect();
+    let ends: Vec<usize> = es
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == [0, 0, 1, 0xB7])
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        ends.iter().all(|&i| i + 4 >= es.len()),
+        "{what}: a sequence end code inside the stream (a new encoder session) at {ends:?} of {}",
+        es.len()
+    );
+}
+
+/// Every picture of `video` carries only caption services that the PMT on `pmt` announced
+/// before its first byte (A/65 §6.9.2; `common::captions_on_air`, which reads the stream as a
+/// receiver does). Returns the pictures.
+fn captions_announced(
+    ts: &[u8],
+    pmt: u16,
+    video: u16,
+    what: &str,
+) -> Vec<common::CaptionedPicture> {
+    let pics = common::captions_on_air(ts, pmt, video);
+    for p in &pics {
+        assert!(
+            p.sent.iter().all(|s| p.announced.contains(s)),
+            "{what}: the picture at {} ms carries {:?}, the PMT (version {:?}) announces {:?}",
+            p.pts / 90,
+            p.sent,
+            p.pmt_version,
+            p.announced
+        );
+    }
+    pics
+}
+
+/// A reload that turns a program's captions off, and one that turns them on again, change
+/// them in its running stream (SPEC "Captions", GUIDE's reload table): no new encoder session,
+/// the captions' erase (EDM then ENM on CC1, each twice) after the last caption, the PMT
+/// without the services after their last byte and with them before their first byte again,
+/// each a new version; the carrier clean for `tb-ts-verify`, the other programs untouched.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn captions_change_in_the_running_stream() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let srt = d.join("b.srt");
+    // a caption every second, each a second long
+    let cues: String = (0..20)
+        .map(|k| {
+            format!(
+                "{}\n00:00:{k:02},100 --> 00:00:{k:02},900\nline {k}\n\n",
+                k + 1
+            )
+        })
+        .collect();
+    std::fs::write(&srt, cues).unwrap();
+    let with = |captions: &str| {
+        plant(
+            &gpu,
+            false,
+            "",
+            "A",
+            &format!("{B480} }}\ncaptions = {{ {captions}"),
+        )
+    };
+    let on = with(&format!("from = \"file\", file = \"{}\"", srt.display()));
+    let off = with("from = \"off\"");
+    let none = run(d, "cc-none", &on, &[], 8.0);
+    let r = run(d, "cc-off-on", &on, &[(2.5, off), (5.0, on.clone())], 8.0);
+    assert_eq!(r.results, vec!["applied", "applied"]);
+    clean(&r.ts[0], "captions off and on");
+    m2v_clean(&r.ts[0], 0x41, 1);
+    no_new_stream(&r.ts[0], 0x41, "captions off and on");
+    // the other programs: not touched (b's PIDs, the tables and the null packets differ)
+    let diff = differing(&pids(&none.ts[0]), &pids(&r.ts[0]));
+    assert!(
+        diff.iter()
+            .all(|p| [0x40, 0x41, 0x1FFF].contains(p) || psip(*p)),
+        "{diff:x?}"
+    );
+    assert_eq!(
+        differing(&pids(&none.ts[1]), &pids(&r.ts[1])),
+        Vec::<u16>::new()
+    );
+    // b's PMT: three versions (with, without, with)
+    let v = pmt_versions(&r.ts[0], 0x40);
+    assert_eq!(v.len(), 3, "PMT versions {v:?}");
+    let pics = captions_announced(&r.ts[0], 0x40, 0x41, "captions off and on");
+    // captions, then none (no cc_data at all), then captions
+    let mut runs: Vec<(bool, usize)> = Vec::new();
+    for p in &pics {
+        let on = p.has_cc;
+        match runs.last_mut() {
+            Some((o, n)) if *o == on => *n += 1,
+            _ => runs.push((on, 1)),
+        }
+    }
+    assert_eq!(
+        runs.iter().map(|(o, _)| *o).collect::<Vec<_>>(),
+        [true, false, true],
+        "{runs:?}"
+    );
+    // the last CEA-608 pairs before the gap: EDM, EDM, ENM, ENM on CC1 (0x14 0x2C and
+    // 0x14 0x2E with odd parity)
+    let last_on = runs[0].1;
+    let tail: Vec<[u8; 2]> = pics[..last_on]
+        .iter()
+        .flat_map(|p| p.pairs.iter().filter(|(f2, _)| !f2).map(|(_, d)| *d))
+        .filter(|d| *d != [0x80, 0x80])
+        .collect();
+    let n = tail.len();
+    assert_eq!(
+        tail[n.saturating_sub(4)..],
+        [[0x94, 0x2C], [0x94, 0x2C], [0x94, 0xAE], [0x94, 0xAE]],
+        "the erase"
+    );
+    // withdrawn: no service announced in the gap (its pictures still in the encoder when the
+    // services came back go out after that PMT, with nothing in them); announced again with
+    // the first picture of the captions after it
+    let gap = &pics[last_on..last_on + runs[1].1];
+    assert!(
+        gap.iter().any(|p| p.announced.is_empty()),
+        "withdrawn in the gap"
+    );
+    let back = &pics[last_on + runs[1].1];
+    assert_eq!(
+        back.announced,
+        [
+            common::CaptionSvc::Line21(false),
+            common::CaptionSvc::Digital(1)
+        ]
+    );
+    let gap_ms = gap.len() as f64 * 1001.0 / 30.0;
+    eprintln!("captions off for {gap_ms:.0} ms of pictures; PMT versions {v:?}");
 }
 
 /// A second reload that changes the video entry again while the first one's switch is still
