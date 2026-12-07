@@ -7331,7 +7331,21 @@ second, A/V offset 0 to 8 ms (mean 3 ms), no underrun, no continuity error; MPEG
 dropped over 10 s, first frame 1.1 s after Watch. After Close `tuner_viewers` was 0; a switch
 kept it at 1.
 
-**Not done, open.** One token with every right, kept in the browser's storage (§13.5.7). The table edits the keys of the mockup only;
+*The sign-in, tested* (2026-12-07, headless Chromium on bagel driven over the DevTools
+protocol, the server on the RX 7900 XTX bound to `0.0.0.0:18090` with a host file, a lineup
+file and a file input): opened by the LAN address, the sign-in box with the token file's path,
+no `/api/live` answered while signed out; a wrong token "The server refused this token." and
+nothing kept; the right one kept and the Status page filled; a short name changed in the
+line-up table, checked (planned) and applied (reload 1, the lineup file changed); Watch;
+Forget token (the box again, the token gone, no polling, the stream playing on). **Found:**
+Watch does not play when the page is reached by a LAN address over plain HTTP: the player's
+audio worklet needs a secure context (`audioWorklet` is undefined, the frame shows
+`TypeError: … 'addModule'`). By `127.0.0.1` (a secure context) it plays (1280×720 59.94p
+MPEG-2, frames shown). Not fixed here: watching from another machine needs HTTPS in front,
+or the tunnel, or a player that starts without the worklet.
+
+**Not done, open.** One token with every right, kept in the browser's storage (§13.5.7). Watch
+from another machine over plain HTTP (above). The table edits the keys of the mockup only;
 the rest of the lineup is the API's (or the file's). Moving a program to a carrier where its
 number is taken gives it the first free number, said in the pending list. Several pages may
 edit at once: each sends `If-Match`, so the second is 412. The page was not tested with a

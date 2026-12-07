@@ -1486,7 +1486,11 @@ address) and sends it with each request. The page stops asking the server while 
 signed out; after Save it goes on. If the server refuses the token, the box says "The server
 refused this token." **Forget token**, at the bottom of the tree on the left, signs this
 browser out. The Watch page and its stream need no token, so a browser that is not signed
-in can still watch.
+in can still watch. **But** the player plays only in what the browser calls a secure context:
+`http://127.0.0.1` or `localhost` (as through an SSH tunnel), or HTTPS. Opened by a LAN
+address over plain HTTP, the picture shows "TypeError: … 'addModule'" and nothing plays; use
+the tunnel to watch from another machine for now. VLC and ffplay play
+`http://<server>:8090/stream/<id>` from anywhere.
 
 The server answers whatever name you reach it by (`http://nixark:8090/`, an address, a
 tunnel's `127.0.0.1`). A web page of another site cannot use the API through your browser:
@@ -1495,7 +1499,7 @@ marks as from another site (403 `cross_origin`). Such a page can reach only what
 anyone: the UI's files, the guide, `/healthz` and viewing.
 
 An SSH tunnel still works (`ssh -N -L 8090:127.0.0.1:8090 nixark`, then
-`http://127.0.0.1:8090/`), but it is no longer needed.
+`http://127.0.0.1:8090/`); it is no longer needed for the API, but Watch needs it from another machine (above).
 
 The page's files come with the package; `[control] ui_dir` serves another directory
 (a restart takes it).
