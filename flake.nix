@@ -214,6 +214,13 @@
               lineup.settings.modulator_plan = devicePlan;
             };
             amd = eval { settings.tuning.gpu.kind = "hip"; };
+            # the token in a file of the host file's own
+            ownToken = eval {
+              settings = {
+                tuning.gpu.kind = "ref";
+                control.token_file = "/etc/tb-token";
+              };
+            };
             tel = eval {
               settings.tuning.gpu.kind = "ref";
               telemetry.logs = "https://192.0.2.2/insert/opentelemetry/v1/logs";
@@ -272,6 +279,8 @@
             ${check (plain.systemd.services.totalblonder.reloadTriggers == [ (conf plain) ]) "a new configuration reloads"}
             echo ${lib.escapeShellArg (svc plain).ExecReload} | grep -q -- '--config /etc/totalblonder/config.toml --reload$'
             echo ${lib.escapeShellArg (svc noControl).ExecReload} | grep -q -- '--config /etc/totalblonder/config.toml --reload$'
+            grep -q 'token_file = "/var/lib/totalblonder/api-token"' ${conf plain}
+            grep -q 'token_file = "/etc/tb-token"' ${conf ownToken}
             grep -q 'credentials_file = "/run/credentials/totalblonder.service/eqam"' ${conf creds}
             grep -q 'credentials_file = "/etc/eqam"' ${conf own}
             ! grep -q credentials_file ${conf plain}

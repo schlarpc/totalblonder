@@ -12,7 +12,11 @@
 //!
 //! Since 2026-12-07 the server has one listener: the requests captured from the guide's own
 //! listener are no longer sent ([`one_listener`]), and those captured from the tuner's are
-//! sent to the control API, which serves the same routes with the same handler.
+//! sent to the control API, which serves the same routes with the same handler. Every request
+//! gives the API's token (SPEC §13.1), read from a token file in the server's own directory,
+//! so each is answered as it was captured; what a request without it is answered is
+//! `control::tests`' (`a_route_that_needs_the_token_is_refused_without_it`,
+//! `the_open_routes_answer_without_a_token`).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -306,8 +310,14 @@ fn servers() -> Servers {
     let taps = crate::tuner::Taps::default();
     let stop = Arc::new(AtomicBool::new(false));
     pumped(&taps, &stop);
-    let reg = Arc::new(registry(ui, player, taps));
-    let control = bound(crate::control::serve(free(), reg).unwrap());
+    let mut reg = registry(ui, player, taps);
+    let file = dirs.path().join("api-token");
+    std::fs::write(&file, format!("{}\n", crate::control::testing::TOKEN)).unwrap();
+    reg.set_auth(crate::control::Auth {
+        token: crate::token::load_or_make(&file).unwrap(),
+        file,
+    });
+    let control = bound(crate::control::serve(free(), Arc::new(reg)).unwrap());
     Servers {
         control,
         stop,
@@ -535,6 +545,8 @@ fn bytes(req: &str) -> Vec<u8> {
     let (first, rest) = out.split_once("\r\n").unwrap_or((out.as_str(), ""));
     let mut h = format!("{first} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
     h.push_str("Connection: close\r\n");
+    h.push_str(crate::control::testing::HEADER);
+    h.push_str("\r\n");
     if !rest.is_empty() {
         h.push_str(rest);
         h.push_str("\r\n");

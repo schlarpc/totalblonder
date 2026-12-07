@@ -195,6 +195,10 @@ pub const KEYS: &[KeyRule] = &[
     r("gpu.index", HARDWARE),
     r("control.enabled", Beside),
     r("control.bind", Beside),
+    r(
+        "control.token_file",
+        Restart("the control API's token is read, or made, at start"),
+    ),
     // (read by every request from the plan that runs)
     r("control.hosts", InPlace),
     r(

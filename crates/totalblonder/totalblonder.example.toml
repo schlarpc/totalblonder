@@ -188,6 +188,13 @@ enabled = true
 bind = "0.0.0.0:8090"         # the server's one listener: the API (/api/...), the web UI (/ui/),
                               # the guide as XMLTV (/guide.xml, for a DVR such as Plex), /healthz,
                               # and viewing (/api/channels, /stream/<id>, /player/)
+# token_file = "/var/lib/totalblonder/api-token"   # the API's bearer token: every /api/ route but
+                              # GET /api/channels and GET /api/auth, and every method but GET and
+                              # HEAD, needs "Authorization: Bearer <the file's text>"; the rest is
+                              # open. Made at the first start (32 random bytes, base64url, mode
+                              # 0600) when the file is missing; an empty one stops the start.
+                              # Default: $XDG_CONFIG_HOME/totalblonder/api-token, else
+                              # $HOME/.config/totalblonder/api-token (a restart takes a change)
 hosts = []                    # names every listener answers to besides the address it is reached
                               # at (and localhost, reached on loopback): a request whose Host is
                               # another name is refused (421), against DNS rebinding. Add the

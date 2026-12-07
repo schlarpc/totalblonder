@@ -358,6 +358,37 @@ fn one_listener_and_its_old_keys_refused() {
     }
 }
 
+/// `[control] token_file` (SPEC §13.1): the file's path as given; by default
+/// `totalblonder/api-token` in the user's configuration directory, said as derived; none
+/// where the host has no such directory (the server then does not start); an empty path is
+/// refused.
+#[test]
+fn the_token_file() {
+    let v = "video = { format = \"480i\", max_kbps = 4000 }";
+    let home = Host {
+        config_home: Some(PathBuf::from("/home/op/.config")),
+        ..Host::default()
+    };
+    let p = load_with(&plant("", &[v], ""), &home).unwrap();
+    assert_eq!(
+        p.token_file,
+        Some(PathBuf::from("/home/op/.config/totalblonder/api-token"))
+    );
+    assert!(p.notes.iter().any(|n| n.key == "control.token_file"));
+    assert_eq!(load(&plant("", &[v], "")).unwrap().token_file, None);
+    let given = plant(
+        "[control]\ntoken_file = \"/var/lib/totalblonder/api-token\"\n",
+        &[v],
+        "",
+    );
+    assert_eq!(
+        load_with(&given, &home).unwrap().token_file,
+        Some(PathBuf::from("/var/lib/totalblonder/api-token"))
+    );
+    let e = load(&plant("[control]\ntoken_file = \"\"\n", &[v], "")).unwrap_err();
+    assert_eq!(e.key, "control.token_file");
+}
+
 /// `[defaults]`, a carrier and a program give the same keys; the nearest wins, tables key by
 /// key, lists whole.
 #[test]

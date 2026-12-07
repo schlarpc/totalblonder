@@ -5884,6 +5884,7 @@ inherited keys are named under `defaults`.
 | `gpu.index` | restart | the GPU and its arenas are set up at start |
 | `control.enabled` | beside |  |
 | `control.bind` | beside |  |
+| `control.token_file` | restart | the control API's token is read, or made, at start |
 | `control.hosts` | in place |  |
 | `control.ui_dir` | restart | the control API serves the UI's directory it was started with |
 | `state.file` | beside |  |

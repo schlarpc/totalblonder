@@ -117,6 +117,7 @@ pub(super) struct GpuKeys {
 pub(super) struct ControlKeys {
     pub enabled: O<bool>,
     pub bind: O<String>,
+    pub token_file: O<String>,
     pub hosts: O<Vec<String>>,
     pub ui_dir: O<String>,
 }

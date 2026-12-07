@@ -70,6 +70,10 @@ let
   apiMode = cfg.lineup.owner == "api";
   # Where the server keeps the lineup in "api" mode: its state directory.
   lineupPath = "/var/lib/totalblonder/lineup.toml";
+  # The control API's token (docs/SPEC.md §13.1): made by the server at its first start, in
+  # the state directory (the unit has no home directory, so the server's default, under
+  # $HOME/.config, is not one). `sudo cat` it to sign in.
+  tokenPath = "/var/lib/totalblonder/api-token";
   # modulator.credentials_file filled in when the credential is given through
   # deviceCredentialsFile and the [modulator] table does not name one.
   withCredentials =
@@ -97,8 +101,12 @@ let
     }
     // lib.optionalAttrs (seedFile != null) { seed = "${seedFile}"; };
   };
+  # (under what the host file says: a `control.token_file` of its own wins)
+  tokenDefault = {
+    control.token_file = tokenPath;
+  };
   settings =
-    lib.recursiveUpdate (lib.recursiveUpdate telemetry withCredentials) hostExtra
+    lib.recursiveUpdate (lib.recursiveUpdate (lib.recursiveUpdate tokenDefault telemetry) withCredentials) hostExtra
     // lib.optionalAttrs (!apiMode) lineupWritten;
   # The file the unit runs, checked at build time: `totalblonder --check` refuses whatever the
   # server would refuse about its values, and depends on nothing but the file (in "api" mode

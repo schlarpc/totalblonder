@@ -23,15 +23,28 @@ const USAGE: &str = "totalblonder --config FILE [--experiment FILE] \
                      totalblonder --bench [--mix [COUNTx]FORMAT[/h264],...]... \
                      [--gpu auto|cuda|hip|ref] [--seconds S]";
 
-/// One request to the control API at `bind`: the status code and the body.
-fn control_request(bind: &str, request: &str) -> anyhow::Result<(String, String)> {
+/// The control API a configuration file names: its address, and the API's token when this
+/// user can read the file it is in.
+struct ControlAt {
+    bind: String,
+    token: Option<String>,
+}
+
+/// One request to the control API at `to`, with its token when there is one: the status code
+/// and the body.
+fn control_request(to: &ControlAt, request: &str) -> anyhow::Result<(String, String)> {
     use std::io::{Read, Write};
+    let bind = &to.bind;
     let mut s =
         std::net::TcpStream::connect(bind).with_context(|| format!("control API {bind}"))?;
     s.set_read_timeout(Some(Duration::from_secs(90)))?;
+    let auth = to
+        .token
+        .as_ref()
+        .map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
     write!(
         s,
-        "{request} HTTP/1.1\r\nHost: {bind}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "{request} HTTP/1.1\r\nHost: {bind}\r\nContent-Length: 0\r\n{auth}Connection: close\r\n\r\n"
     )?;
     let mut out = String::new();
     s.read_to_string(&mut out)?;
@@ -81,7 +94,7 @@ enum Way {
     /// The control address the file names (`[control] bind`): where no server answers on
     /// the socket at all (it was started with another path to the file). Not after a
     /// refusal: a server that refuses this user on its socket has its control API off.
-    Control(String),
+    Control(ControlAt),
 }
 
 impl Way {
@@ -121,9 +134,11 @@ fn refused(why: &str) -> String {
 }
 
 /// The control address the file names, for a server that does not answer on its reload
-/// socket. The address is read from the file as TOML, so a file that does not load still
-/// reaches the server, which reports why.
-fn control_of(text: &str) -> anyhow::Result<String> {
+/// socket, and the API's token from the token file it names (`[control] token_file`, else
+/// the default in this user's configuration directory) when this user can read it. The
+/// address is read from the file as TOML, so a file that does not load still reaches the
+/// server, which reports why.
+fn control_of(text: &str) -> anyhow::Result<ControlAt> {
     // (a file that is not TOML still reaches the server, at the default address: the server
     // reports it invalid, and /healthz says so)
     let t: toml::Table = toml::from_str(text).unwrap_or_else(|e| {
@@ -145,8 +160,31 @@ fn control_of(text: &str) -> anyhow::Result<String> {
         .and_then(|c| c.get("bind"))
         .and_then(toml::Value::as_str)
         .unwrap_or("0.0.0.0:8090");
+    let token_file = match control
+        .and_then(|c| c.get("token_file"))
+        .and_then(toml::Value::as_str)
+    {
+        Some(f) => Some(PathBuf::from(f)),
+        None => config::Host::from_env()
+            .config_home
+            .map(|c| totalblonder::token::default_file(&c)),
+    };
+    let token = token_file.and_then(|f| {
+        let bytes = std::fs::read(&f)
+            .map_err(|e| {
+                eprintln!(
+                    "totalblonder: the control API's token file {}: {e}; asking without the \
+                     token (the server will refuse: run this as the server's user, or with sudo)",
+                    f.display()
+                );
+            })
+            .ok()?;
+        totalblonder::token::Token::of_file(&bytes)
+            .ok()
+            .map(|t| t.secret().to_owned())
+    });
     // (a listener of every address is asked on loopback)
-    Ok(match bind.parse::<std::net::SocketAddr>() {
+    let bind = match bind.parse::<std::net::SocketAddr>() {
         Ok(mut a) if a.ip().is_unspecified() => {
             a.set_ip(if a.is_ipv4() {
                 std::net::Ipv4Addr::LOCALHOST.into()
@@ -156,7 +194,8 @@ fn control_of(text: &str) -> anyhow::Result<String> {
             a.to_string()
         }
         _ => bind.to_owned(),
-    })
+    };
+    Ok(ControlAt { bind, token })
 }
 
 /// `--reload`: asks the server running this configuration to reload it, prints the report,

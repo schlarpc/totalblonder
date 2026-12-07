@@ -836,7 +836,7 @@ mod tests {
                 "{host}"
             );
             assert_eq!(
-                with_host(end, "GET /api/state", &host),
+                with_host(end, "GET /api/channels", &host),
                 "HTTP/1.1 200 OK",
                 "{host}"
             );

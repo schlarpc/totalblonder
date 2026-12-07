@@ -121,11 +121,16 @@ pub fn check_answer(method: &str, template: &str, status: &str, content_type: &s
         responses.get(code).is_some(),
         "{method} {template}: status {code} is not in the document"
     );
+    // (a response of the components, `$ref` to it)
+    let response = match responses[code].get("$ref").and_then(Json::as_str) {
+        Some(r) => &doc["components"]["responses"][r.trim_start_matches("#/components/responses/")],
+        None => &responses[code],
+    };
     // (no body: a 304, a HEAD)
-    if code == "304" || body.is_empty() && responses[code].get("content").is_none() {
+    if code == "304" || body.is_empty() && response.get("content").is_none() {
         return;
     }
-    let content = &responses[code]["content"];
+    let content = &response["content"];
     let key = content
         .as_object()
         .and_then(|c| {
@@ -280,6 +285,50 @@ mod tests {
         );
     }
 
+    /// SPEC §13.1: each operation's `security` is its route's [`crate::control::Access`]: an
+    /// open route `[]`, one that needs the token `[{bearer: []}]` with a 401 `Unauthorized`
+    /// among its answers; the scheme is HTTP bearer. Both ways: no open route is documented
+    /// as needing the token, and none that needs it as open.
+    #[test]
+    fn each_operation_s_security_is_its_route_s() {
+        use crate::control::Access;
+        let doc = doc();
+        assert_eq!(
+            doc["components"]["securitySchemes"]["bearer"]["type"],
+            "http"
+        );
+        assert_eq!(
+            doc["components"]["securitySchemes"]["bearer"]["scheme"],
+            "bearer"
+        );
+        let unauthorized = &doc["components"]["responses"]["Unauthorized"];
+        assert!(unauthorized["headers"]["WWW-Authenticate"].is_object());
+        for r in crate::control::ROUTES {
+            let op = &doc["paths"][r.path][r.method.to_ascii_lowercase()];
+            let at = format!("{} {}", r.method, r.path);
+            match r.access {
+                Access::Open => {
+                    assert_eq!(op["security"], serde_json::json!([]), "{at}");
+                    assert!(
+                        op["responses"].get("401").is_none(),
+                        "{at}: an open route's 401"
+                    );
+                }
+                Access::Token => {
+                    assert_eq!(
+                        op["security"],
+                        serde_json::json!([{ "bearer": [] }]),
+                        "{at}"
+                    );
+                    assert_eq!(
+                        op["responses"]["401"]["$ref"], "#/components/responses/Unauthorized",
+                        "{at}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Finding 17 of the review of 2026-12-06: the document is precise enough for a client
     /// generated from it (the reviewers' openapi-typescript, redocly and spectral): servers,
     /// `security: []`, and tags; every operation described with a 4xx; the lineup's parts as
@@ -290,7 +339,7 @@ mod tests {
     fn the_document_serves_a_generated_client() {
         let doc = doc();
         assert!(doc["servers"].as_array().is_some_and(|s| !s.is_empty()));
-        assert_eq!(doc["security"], serde_json::json!([]));
+        assert_eq!(doc["security"], serde_json::json!([{ "bearer": [] }]));
         assert!(doc["tags"].as_array().is_some_and(|t| !t.is_empty()));
         for (p, item) in doc["paths"].as_object().unwrap() {
             for (m, op) in item.as_object().unwrap() {
@@ -361,6 +410,7 @@ mod tests {
             while let Some(i) = rest
                 .find(" Bad Request\",")
                 .into_iter()
+                .chain(rest.find(" Unauthorized\","))
                 .chain(rest.find(" Not Found\","))
                 .chain(rest.find(" Conflict\","))
                 .chain(rest.find(" Unprocessable Entity\","))

@@ -45,6 +45,8 @@ thiserror.workspace = true
 tracing.workspace = true
 serde.workspace = true
 anyhow = "1"
+# The control API's token, made from the operating system's random source (`token`).
+getrandom = "0.3"
 signal-hook = { version = "0.3", default-features = false }
 toml = { version = "0.9", default-features = false, features = ["display", "parse", "serde", "std"] }
 srt-tokio = "0.4.4"

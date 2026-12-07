@@ -2413,6 +2413,31 @@ pub struct Reloads {
     pub experiment: Option<PathBuf>,
 }
 
+/// The control API's token, read from `[control] token_file` or made there
+/// (`crate::token::load_or_make`), with the file's path; the path is logged. `Err`: the
+/// server does not start (no file named and no directory to put one in, or a file that
+/// holds no token).
+fn api_auth(plant: &Plant) -> anyhow::Result<crate::control::Auth> {
+    let Some(file) = plant.token_file.clone() else {
+        anyhow::bail!(
+            "[control] token_file: none given, and neither $XDG_CONFIG_HOME nor $HOME says \
+             where the control API's token is kept by default: name a file"
+        );
+    };
+    let made = !file.exists();
+    let token = crate::token::load_or_make(&file).map_err(|e| anyhow::anyhow!(e))?;
+    tracing::info!(
+        file = %file.display(),
+        "control API: {}",
+        if made {
+            "a new token was made in its token file"
+        } else {
+            "the token is the token file's"
+        }
+    );
+    Ok(crate::control::Auth { token, file })
+}
+
 /// What the main thread's reload hands the control API: a request, answered with the report.
 type ReloadRequest = (std::sync::mpsc::SyncSender<crate::reload::Report>, bool);
 
@@ -2994,6 +3019,10 @@ pub fn run_with(
                 Some(d) => Some(supervisor_job(d)?),
                 None => None,
             });
+            // The control API's token (SPEC §13.1): read, or made, before anything is
+            // started; a file that is there and holds no token stops the start. Its path is
+            // logged, never the token.
+            let auth = api_auth(&plant)?;
             let stop = Arc::new(AtomicBool::new(false));
             // Every thread below is started through the crew: none ends unnoticed.
             let crew = Crew::default();
@@ -3076,6 +3105,7 @@ pub fn run_with(
                 Arc::new(move || locked(&p).hosts.clone())
             };
             reg.set_hosts(hosts);
+            reg.set_auth(auth);
             let status = crate::reload::SharedStatus::default();
             reg.set_config({
                 let (p, st) = (running.clone(), status.clone());
@@ -4194,6 +4224,7 @@ mod tests {
         let supervision = crate::device::Supervision::new(Some(job));
         let pause = crate::device::DevicePause::default();
         let mut reg = Registry::default();
+        reg.set_auth(crate::control::testing::auth());
         register_device_pause(&mut reg, &pause, &supervision);
         let stop = Arc::new(AtomicBool::new(false));
         let clock = RealClock::new(Instant::now(), stop.clone());
@@ -4208,7 +4239,10 @@ mod tests {
                     method: method.into(),
                     path: path.into(),
                     query: String::new(),
-                    headers: vec![],
+                    headers: vec![(
+                        "authorization".into(),
+                        format!("Bearer {}", crate::control::testing::TOKEN),
+                    )],
                     body: vec![],
                 },
             );

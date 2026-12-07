@@ -451,6 +451,30 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     let (bind, l) = cx.or(&lc.key("bind"), &f.control.bind, "0.0.0.0:8090".to_owned());
     let bind = socket(&l, &bind)?;
     let control = control_on.then_some(bind);
+    // The API's token (SPEC §13.1): read at start, or made there (`crate::token`).
+    let token_file = match &f.control.token_file {
+        Some(t) => {
+            let l = lc.key("token_file").at(t.span());
+            if t.get_ref().is_empty() {
+                return Err(l.err("a path: where the control API's token is kept"));
+            }
+            Some(PathBuf::from(t.get_ref()))
+        }
+        None => {
+            let d = host
+                .config_home
+                .as_ref()
+                .map(|c| crate::token::default_file(c));
+            cx.derived(
+                &lc.key("token_file"),
+                d.as_ref()
+                    .map_or("none".to_owned(), |d| d.display().to_string()),
+                "totalblonder/api-token in $XDG_CONFIG_HOME, else in $HOME/.config; none: the \
+                 server does not start",
+            );
+            d
+        }
+    };
     // The names the listeners answer to besides their own addresses (SPEC §13.1: a `Host`
     // that is none of them is refused, against DNS rebinding)
     let mut hosts = Vec::new();
@@ -988,6 +1012,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         spare_cpu_cores,
         input_clock_locked,
         control,
+        token_file,
         hosts,
         ui_dir,
         tuner,

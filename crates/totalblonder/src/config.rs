@@ -59,6 +59,9 @@ pub struct Host {
     /// The service's state directory (`$STATE_DIRECTORY`, which systemd sets for a unit with
     /// `StateDirectory=`): the state file's default place.
     pub state_directory: Option<PathBuf>,
+    /// The user's configuration directory (`$XDG_CONFIG_HOME`, else `$HOME/.config`): where
+    /// the control API's token file is by default (`[control] token_file`).
+    pub config_home: Option<PathBuf>,
     /// The GPU the host has, when one is seen (`[tuning.gpu] kind = "auto"`).
     pub gpu: Option<GpuKind>,
     /// The host's cores (the default of `[tuning.decode] spare_cpu_cores`).
@@ -69,6 +72,7 @@ impl Default for Host {
     fn default() -> Self {
         Host {
             state_directory: None,
+            config_home: None,
             gpu: None,
             cpus: 8,
         }
@@ -86,7 +90,9 @@ pub enum GpuKind {
 
 impl Host {
     /// This process's host: `$STATE_DIRECTORY` (its first entry, when systemd lists several),
-    /// the GPU by its device node (`/dev/nvidiactl`, else `/dev/kfd`), the cores.
+    /// the user's configuration directory (`$XDG_CONFIG_HOME` when it is an absolute path,
+    /// else `$HOME/.config`), the GPU by its device node (`/dev/nvidiactl`, else `/dev/kfd`),
+    /// the cores.
     pub fn from_env() -> Self {
         let gpu = if std::path::Path::new("/dev/nvidiactl").exists() {
             Some(GpuKind::Cuda)
@@ -99,6 +105,15 @@ impl Host {
             state_directory: std::env::var_os("STATE_DIRECTORY")
                 .and_then(|v| std::env::split_paths(&v).next())
                 .filter(|p| !p.as_os_str().is_empty()),
+            config_home: std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .map(|h| h.join(".config"))
+                }),
             gpu,
             cpus: std::thread::available_parallelism().map_or(8, |n| n.get()),
         }
@@ -1787,6 +1802,11 @@ pub struct Plant {
     pub input_clock_locked: bool,
     /// Control API address.
     pub control: Option<std::net::SocketAddr>,
+    /// The control API's token file (`[control] token_file`, else `totalblonder/api-token` in
+    /// the user's configuration directory, SPEC §13.1; `crate::token`): read at start, or made
+    /// there. `None`: none given and no directory to put one in, and the server does not
+    /// start.
+    pub token_file: Option<PathBuf>,
     /// The names every HTTP listener answers to besides its own addresses and, reached on
     /// loopback, `localhost` (`[control] hosts`, as `crate::http::host_name` writes them;
     /// SPEC §13.1): any other `Host` is 421.

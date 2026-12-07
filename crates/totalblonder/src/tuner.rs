@@ -620,6 +620,10 @@ mod tests {
     struct Bench {
         /// The control API's listener.
         addr: SocketAddr,
+        /// The API's token (viewing takes none; a method other than GET does), made in the
+        /// bench's own directory.
+        token: String,
+        _dir: tempfile::TempDir,
         /// The programs on the air, as the plan that runs lists them.
         list: Arc<Mutex<Vec<Channel>>>,
         group: SeriesGroup,
@@ -696,6 +700,17 @@ mod tests {
         let channels: ChannelsFn = Arc::new(move || l.lock().unwrap().clone());
         let mut reg = crate::control::Registry::default();
         reg.set_viewing(Arc::new(Tuner::new(taps, plan, channels, group.clone())));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("api-token");
+        let t = crate::token::load_or_make(&file).unwrap();
+        reg.set_auth(crate::control::Auth {
+            token: t,
+            file: file.clone(),
+        });
+        let token = std::fs::read_to_string(&file)
+            .unwrap()
+            .trim_end()
+            .to_owned();
         let reg = Arc::new(reg);
         let free = || -> SocketAddr { "127.0.0.1:0".parse().unwrap() };
         let api = crate::control::serve(free(), reg).unwrap();
@@ -703,6 +718,8 @@ mod tests {
         std::mem::forget(api);
         Bench {
             addr,
+            token,
+            _dir: dir,
             list,
             group,
             stop,
@@ -1028,15 +1045,21 @@ mod tests {
         }
         let (status, _, _) = get(b.addr, "/player/../../etc/passwd");
         assert!(status.contains("400"));
-        // POST: refused
-        let mut s = TcpStream::connect(b.addr).unwrap();
-        write!(
-            s,
-            "POST /player/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        // POST: refused, 401 without the API's token (a method other than GET), 405 with it
+        let post = |auth: &str| {
+            let mut s = TcpStream::connect(b.addr).unwrap();
+            write!(
+                s,
+                "POST /player/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}\r\n"
+            )
+            .unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        let out = post("");
+        assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+        let out = post(&format!("Authorization: Bearer {}\r\n", b.token));
         assert!(out.starts_with("HTTP/1.1 405"), "{out}");
         // no directory
         let b = bench(1, None);
@@ -1084,6 +1107,12 @@ mod tests {
         let out = raw("GET /stream/alpha?from=0 HTTP/1.1\r\n\r\n");
         assert_eq!(code(&out), "bad_query");
         let out = raw("DELETE /api/channels HTTP/1.1\r\n\r\n");
+        assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+        assert_eq!(code(&out), "unauthorized");
+        let out = raw(&format!(
+            "DELETE /api/channels HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n",
+            b.token
+        ));
         assert!(out.starts_with("HTTP/1.1 405"), "{out}");
         assert!(out.contains("\r\nAllow: GET, HEAD\r\n"), "{out}");
         assert_eq!(code(&out), "method");

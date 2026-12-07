@@ -21,6 +21,7 @@
 //! | [`live`] | A live input's decoder thread: sandboxed decoder, mapper, to the program |
 //! | [`on_air`] | Streams on air as they differ from the lineup; the tables' versions, shared |
 //! | [`control`] | The control API: its routes, health, Prometheus metrics and state |
+//! | [`token`] | The control API's bearer token: read from its file, or made there |
 //! | [`http`] | The HTTP listeners: hyper on a tokio runtime of their own, beside the stream |
 //! | [`alarms`] | The operator's alarms (ISA-18.2 states) and the event log |
 //! | [`watch`] | The plant as the operator watches it: the live document, the alarms' conditions, events |
@@ -87,6 +88,7 @@ pub mod surface;
 pub mod tables;
 pub mod telemetry;
 pub mod time;
+pub mod token;
 pub mod tuner;
 pub mod video;
 pub mod watch;

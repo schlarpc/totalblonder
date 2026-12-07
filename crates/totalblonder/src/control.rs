@@ -1,6 +1,14 @@
-//! The control API (SPEC §13.1, §13.5): plain HTTP/1.1 on a configured address (the bind
-//! address is the access control). Every route is in [`ROUTES`], which a test holds to the
-//! OpenAPI document ([`OPENAPI`], `GET /api/openapi.json`, the reference of the API).
+//! The control API (SPEC §13.1, §13.5): plain HTTP/1.1 on a configured address, the server's
+//! one listener. Every route is in [`ROUTES`], which a test holds to the OpenAPI document
+//! ([`OPENAPI`], `GET /api/openapi.json`, the reference of the API).
+//!
+//! **Who may ask** ([`Access`], [`needs_token`]): every route under `/api/` but `GET
+//! /api/channels` and `GET /api/auth`, and every method but `GET` and `HEAD` on any path,
+//! needs the API's token in `Authorization: Bearer <token>` (`crate::token`, compared in
+//! constant time); without it, or with another, the answer is 401 `unauthorized` with
+//! `WWW-Authenticate: Bearer`, and nothing says which part was wrong. Open, with no token:
+//! `/`, the web UI's files, `/guide.xml`, `/healthz`, and viewing (`/api/channels`, the
+//! streams, the player). `GET /api/auth` says where the token file is.
 //!
 //! - `GET /api/lineup[/{path}]` and `PUT`, `PATCH`, `POST`, `DELETE` under it: the lineup
 //!   read and changed (SPEC §13.5; `crate::lineup`): a write is a reload made by the main
@@ -179,6 +187,18 @@ pub struct Registry {
     /// The names its listeners answer to besides their addresses and loopback's (`[control]
     /// hosts` of the plan that runs, `crate::http::misdirected`).
     hosts: Option<Hosts>,
+    /// The API's token and its file ([`Registry::set_auth`]); none set: every route that
+    /// needs the token is refused (401).
+    auth: Option<Auth>,
+}
+
+/// The API's token, and the file it was read from (`GET /api/auth` names it).
+#[derive(Debug, Clone)]
+pub struct Auth {
+    /// The token.
+    pub token: crate::token::Token,
+    /// Its file (`[control] token_file`).
+    pub file: std::path::PathBuf,
 }
 
 /// The names the listeners answer to, asked at each request ([`Registry::set_hosts`]).
@@ -261,11 +281,26 @@ pub type Action = Arc<dyn Fn(&Call<'_>) -> (&'static str, String) + Send + Sync>
 pub type LineupWrite =
     Arc<dyn Fn(crate::lineup::Request) -> Result<crate::lineup::Answer, String> + Send + Sync>;
 
-/// One route of the control API: a method and a path template, whose `{path}` is one or more
-/// segments and any other `{name}` (`{id}`, `{carrier}`) one, and the query parameters it
-/// takes.
+/// Who may take a route (SPEC §13.1): every route says, so none is added without a choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Anyone who reaches the listener: the web UI's files, the guide, `/healthz`, viewing,
+    /// and where the token is.
+    Open,
+    /// Only a request with the API's token (`Authorization: Bearer <token>`).
+    Token,
+}
+
+const OPEN: Access = Access::Open;
+const TOKEN: Access = Access::Token;
+
+/// One route of the control API: who may take it, a method and a path template, whose
+/// `{path}` is one or more segments and any other `{name}` (`{id}`, `{carrier}`) one, and the
+/// query parameters it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
+    /// Who may take it.
+    pub access: Access,
     /// The method.
     pub method: &'static str,
     /// The path template.
@@ -284,16 +319,23 @@ pub struct Param {
     pub values: &'static [&'static str],
 }
 
-const fn route(method: &'static str, path: &'static str) -> Route {
+const fn route(access: Access, method: &'static str, path: &'static str) -> Route {
     Route {
+        access,
         method,
         path,
         query: &[],
     }
 }
 
-const fn route_q(method: &'static str, path: &'static str, query: &'static [Param]) -> Route {
+const fn route_q(
+    access: Access,
+    method: &'static str,
+    path: &'static str,
+    query: &'static [Param],
+) -> Route {
     Route {
+        access,
         method,
         path,
         query,
@@ -317,15 +359,18 @@ const FORMAT_JSON: &[Param] = &[Param {
 /// table, a handler registered for a path not in it is refused ([`Registry::add_action`]),
 /// and a test holds it to the OpenAPI document's operations (SPEC §13.5.6).
 pub const ROUTES: &[Route] = &[
-    route("GET", "/healthz"),
-    route("GET", "/api/metrics"),
-    route("GET", "/api/state"),
-    route("GET", "/api/config"),
-    route("GET", "/api/openapi.json"),
-    route_q("POST", "/api/reload", WRITE),
-    route("GET", "/api/reloads"),
-    route("GET", "/api/reloads/{id}"),
+    route(OPEN, "GET", "/healthz"),
+    route(TOKEN, "GET", "/api/metrics"),
+    route(TOKEN, "GET", "/api/state"),
+    route(TOKEN, "GET", "/api/config"),
+    route(TOKEN, "GET", "/api/openapi.json"),
+    // where the token is (SPEC §13.1): the web UI asks it to say so when it signs in
+    route(OPEN, "GET", "/api/auth"),
+    route_q(TOKEN, "POST", "/api/reload", WRITE),
+    route(TOKEN, "GET", "/api/reloads"),
+    route(TOKEN, "GET", "/api/reloads/{id}"),
     route_q(
+        TOKEN,
         "POST",
         "/api/program/{id}/source",
         &[Param {
@@ -334,6 +379,7 @@ pub const ROUTES: &[Route] = &[
         }],
     ),
     route_q(
+        TOKEN,
         "POST",
         "/api/modulator/pause",
         &[Param {
@@ -341,14 +387,15 @@ pub const ROUTES: &[Route] = &[
             values: &[],
         }],
     ),
-    route("POST", "/api/modulator/resume"),
-    route("POST", "/api/modulator/writes/resume"),
-    route("POST", "/api/gpu/calibrate"),
+    route(TOKEN, "POST", "/api/modulator/resume"),
+    route(TOKEN, "POST", "/api/modulator/writes/resume"),
+    route(TOKEN, "POST", "/api/gpu/calibrate"),
     // the operator's view (SPEC §13.7)
-    route("GET", "/api/live"),
-    route("GET", "/api/alarms"),
-    route("GET", "/api/modulator"),
+    route(TOKEN, "GET", "/api/live"),
+    route(TOKEN, "GET", "/api/alarms"),
+    route(TOKEN, "GET", "/api/modulator"),
     route_q(
+        TOKEN,
         "POST",
         "/api/alarms/ack",
         &[Param {
@@ -357,6 +404,7 @@ pub const ROUTES: &[Route] = &[
         }],
     ),
     route_q(
+        TOKEN,
         "POST",
         "/api/alarms/{key}/ack",
         &[Param {
@@ -365,6 +413,7 @@ pub const ROUTES: &[Route] = &[
         }],
     ),
     route_q(
+        TOKEN,
         "GET",
         "/api/events",
         &[Param {
@@ -372,47 +421,62 @@ pub const ROUTES: &[Route] = &[
             values: &[],
         }],
     ),
-    route("GET", "/guide.xml"),
+    route(OPEN, "GET", "/guide.xml"),
     // the web UI (SPEC §13.8): its files, and `/` sent to it
-    route("GET", "/"),
-    route("GET", "/ui"),
-    route("GET", "/ui/"),
-    route("GET", "/ui/{path}"),
-    route_q("GET", "/api/lineup", FORMAT_JSON),
-    route("GET", "/api/lineup.toml"),
-    route_q("PUT", "/api/lineup", WRITE),
-    route_q("PATCH", "/api/lineup", WRITE),
+    route(OPEN, "GET", "/"),
+    route(OPEN, "GET", "/ui"),
+    route(OPEN, "GET", "/ui/"),
+    route(OPEN, "GET", "/ui/{path}"),
+    route_q(TOKEN, "GET", "/api/lineup", FORMAT_JSON),
+    route(TOKEN, "GET", "/api/lineup.toml"),
+    route_q(TOKEN, "PUT", "/api/lineup", WRITE),
+    route_q(TOKEN, "PATCH", "/api/lineup", WRITE),
     // the carriers and their programs, typed (for a client generated from the document);
     // the same resources as their key paths under `{path}`
-    route_q("GET", "/api/lineup/carrier", FORMAT_JSON),
-    route_q("POST", "/api/lineup/carrier", WRITE),
-    route_q("GET", "/api/lineup/carrier/{carrier}", FORMAT_JSON),
-    route_q("PUT", "/api/lineup/carrier/{carrier}", WRITE),
-    route_q("PATCH", "/api/lineup/carrier/{carrier}", WRITE),
-    route_q("DELETE", "/api/lineup/carrier/{carrier}", WRITE),
-    route_q("GET", "/api/lineup/carrier/{carrier}/program", FORMAT_JSON),
-    route_q("POST", "/api/lineup/carrier/{carrier}/program", WRITE),
+    route_q(TOKEN, "GET", "/api/lineup/carrier", FORMAT_JSON),
+    route_q(TOKEN, "POST", "/api/lineup/carrier", WRITE),
+    route_q(TOKEN, "GET", "/api/lineup/carrier/{carrier}", FORMAT_JSON),
+    route_q(TOKEN, "PUT", "/api/lineup/carrier/{carrier}", WRITE),
+    route_q(TOKEN, "PATCH", "/api/lineup/carrier/{carrier}", WRITE),
+    route_q(TOKEN, "DELETE", "/api/lineup/carrier/{carrier}", WRITE),
     route_q(
+        TOKEN,
+        "GET",
+        "/api/lineup/carrier/{carrier}/program",
+        FORMAT_JSON,
+    ),
+    route_q(
+        TOKEN,
+        "POST",
+        "/api/lineup/carrier/{carrier}/program",
+        WRITE,
+    ),
+    route_q(
+        TOKEN,
         "GET",
         "/api/lineup/carrier/{carrier}/program/{program}",
         FORMAT_JSON,
     ),
     route_q(
+        TOKEN,
         "PUT",
         "/api/lineup/carrier/{carrier}/program/{program}",
         WRITE,
     ),
     route_q(
+        TOKEN,
         "PATCH",
         "/api/lineup/carrier/{carrier}/program/{program}",
         WRITE,
     ),
     route_q(
+        TOKEN,
         "DELETE",
         "/api/lineup/carrier/{carrier}/program/{program}",
         WRITE,
     ),
     route_q(
+        TOKEN,
         "GET",
         "/api/lineup/{path}",
         &[
@@ -427,15 +491,15 @@ pub const ROUTES: &[Route] = &[
         ],
     ),
     // viewing (SPEC §13.6): the programs on the air, a program's stream, the player's files
-    route("GET", "/api/channels"),
-    route("GET", "/stream/{program}"),
-    route("GET", "/player"),
-    route("GET", "/player/"),
-    route("GET", "/player/{path}"),
-    route_q("PUT", "/api/lineup/{path}", WRITE),
-    route_q("PATCH", "/api/lineup/{path}", WRITE),
-    route_q("POST", "/api/lineup/{path}", WRITE),
-    route_q("DELETE", "/api/lineup/{path}", WRITE),
+    route(OPEN, "GET", "/api/channels"),
+    route(OPEN, "GET", "/stream/{program}"),
+    route(OPEN, "GET", "/player"),
+    route(OPEN, "GET", "/player/"),
+    route(OPEN, "GET", "/player/{path}"),
+    route_q(TOKEN, "PUT", "/api/lineup/{path}", WRITE),
+    route_q(TOKEN, "PATCH", "/api/lineup/{path}", WRITE),
+    route_q(TOKEN, "POST", "/api/lineup/{path}", WRITE),
+    route_q(TOKEN, "DELETE", "/api/lineup/{path}", WRITE),
 ];
 
 /// The `POST` actions that answer in JSON (the others answer text).
@@ -793,6 +857,12 @@ impl Registry {
         self.hosts = Some(hosts);
     }
 
+    /// Sets the API's token and the file it was read from: the routes that need it take a
+    /// request that gives it ([`needs_token`]).
+    pub fn set_auth(&mut self, auth: Auth) {
+        self.auth = Some(auth);
+    }
+
     /// Sets the modulator's view (`GET /api/modulator`).
     pub fn set_modulator(&mut self, view: crate::device::view::ModulatorView) {
         self.modulator = Some(view);
@@ -1036,6 +1106,9 @@ pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
     if let Some(why) = cross_origin(req) {
         return json_error("403 Forbidden", "cross_origin", &why);
     }
+    if needs_token(method, &req.path) && !authorized(reg, req) {
+        return unauthorized();
+    }
     let mut a = dispatch(reg, req, method);
     // a GET of the lineup, the state or the plan: its ETag, and 304 for `If-None-Match`
     // (RFC 9110 §13.1.2)
@@ -1066,6 +1139,49 @@ pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
             a.body.clear();
         }
     }
+    a
+}
+
+/// Whether a request of `method` (a HEAD as its GET) for `path` needs the API's token (SPEC
+/// §13.1): its route's [`Access`]; for a request that is no route, every method but GET, and
+/// every path under `/api/`, so that what is not open says nothing (not even 404 or 405)
+/// without the token.
+pub fn needs_token(method: &str, path: &str) -> bool {
+    match find_route(method, path) {
+        Ok((r, _)) => r.access == Access::Token,
+        Err(_) => method != "GET" || path == "/api" || path.starts_with("/api/"),
+    }
+}
+
+/// Whether `req` gives the API's token: one `Authorization` field, scheme `Bearer` (in any
+/// case, RFC 9110 §11.1), and the token, compared in constant time. With no token set,
+/// nothing does.
+fn authorized(reg: &Registry, req: &HttpRequest) -> bool {
+    let Some(auth) = &reg.auth else {
+        return false;
+    };
+    let mut given = req.headers.iter().filter(|(n, _)| n == "authorization");
+    let (Some((_, v)), None) = (given.next(), given.next()) else {
+        return false;
+    };
+    let Some((scheme, credentials)) = v.trim().split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer") && auth.token.matches(credentials.trim().as_bytes())
+}
+
+/// The answer to a request that needs the token and did not give it, or gave another: the
+/// same whichever part was wrong (RFC 6750 §3: no `error` attribute for a request with no
+/// token, and none here for one with a wrong token either, so that nothing tells a guess
+/// from no try).
+fn unauthorized() -> HttpAnswer {
+    let mut a = json_error(
+        "401 Unauthorized",
+        "unauthorized",
+        "this needs the API's token: send Authorization: Bearer <token>. The token is in the \
+         server's token file ([control] token_file; GET /api/auth names it)",
+    );
+    a.headers.push(("WWW-Authenticate", "Bearer".to_owned()));
     a
 }
 
@@ -1158,6 +1274,16 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
             None => not_found(),
         },
         ("GET", "/api/openapi.json") => answer("200 OK", "application/json", OPENAPI.to_owned()),
+        ("GET", "/api/auth") => answer(
+            "200 OK",
+            "application/json",
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "token_file": reg.auth.as_ref().map(|a| a.file.display().to_string()),
+                })
+            ),
+        ),
         ("POST", "/api/reload") => {
             let (status, body) = reg.reload(q.dry_run());
             let mut a = answer(status, "application/json", body);
@@ -1778,15 +1904,53 @@ impl ReloadSocket {
     }
 }
 
+/// The token of the tests' registries, and what gives it.
+#[cfg(test)]
+pub(crate) mod testing {
+    /// The token every test's registry takes ([`auth`]).
+    pub(crate) const TOKEN: &str = "test-token-0123456789";
+
+    /// The `Authorization` field a test's request gives.
+    pub(crate) const HEADER: &str = "Authorization: Bearer test-token-0123456789";
+
+    /// The tests' token, as from a file of that name.
+    pub(crate) fn auth() -> super::Auth {
+        super::Auth {
+            token: crate::token::Token::new(TOKEN),
+            file: "/test/api-token".into(),
+        }
+    }
+
+    /// `req` with the tests' token.
+    pub(crate) fn with_token(mut req: super::HttpRequest) -> super::HttpRequest {
+        req.headers
+            .push(("authorization".into(), format!("Bearer {TOKEN}")));
+        req
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testing::{HEADER, with_token};
     use super::*;
     use std::net::TcpStream;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    /// A registry that takes the tests' token ([`testing::auth`]).
+    fn authed() -> Registry {
+        let mut r = Registry::default();
+        r.set_auth(testing::auth());
+        r
+    }
+
+    /// [`handle`] of `req` with the tests' token.
+    fn handle_t(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
+        handle(reg, &with_token(req.clone()))
+    }
+
     #[test]
     fn prometheus_and_http() {
-        let mut r = Registry::default();
+        let mut r = authed();
         let plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
         r.set_config(Arc::new(move || crate::config::explain::json(&plant)));
         let c = r.counter(
@@ -1821,7 +1985,7 @@ mod tests {
             let mut s = TcpStream::connect(addr).unwrap();
             write!(
                 s,
-                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{HEADER}\r\n\r\n"
             )
             .unwrap();
             let mut out = String::new();
@@ -1848,7 +2012,7 @@ mod tests {
     /// and the 413 was a connection reset.
     #[test]
     fn a_request_too_large_is_answered() {
-        let reg = Arc::new(Registry::default());
+        let reg = Arc::new(authed());
         let addr = serve(free_addr(), reg.clone()).unwrap().addr();
         let mut s = TcpStream::connect(addr).unwrap();
         let head = format!(
@@ -1872,14 +2036,14 @@ mod tests {
     /// A page with nothing to serve yet is 503.
     #[test]
     fn a_page_not_ready_is_503() {
-        let mut r = Registry::default();
+        let mut r = authed();
         r.add_page("/guide.xml", "application/xml", Arc::new(|| None));
         let req = HttpRequest {
             method: "GET".into(),
             path: "/guide.xml".into(),
             ..HttpRequest::default()
         };
-        let a = handle(&r, &req);
+        let a = handle_t(&r, &req);
         assert_eq!(
             (a.status, a.body.as_str()),
             ("503 Service Unavailable", "not ready yet\n")
@@ -1891,7 +2055,7 @@ mod tests {
     /// is, and cleared it goes again.
     #[test]
     fn a_reading_with_nothing_measured_is_not_exported() {
-        let mut r = Registry::default();
+        let mut r = authed();
         let m = r.reading("margin_microseconds", vec![("program", "1".into())]);
         r.gauge("count", vec![]).set(0);
         assert_eq!(r.series().len(), 2);
@@ -1915,7 +2079,7 @@ mod tests {
     /// asked each time; a reload that is not set up is not found.
     #[test]
     fn posts_and_changing_health() {
-        let mut r = Registry::default();
+        let mut r = authed();
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let f = flag.clone();
         r.add_action(
@@ -1937,7 +2101,7 @@ mod tests {
             let mut s = TcpStream::connect(addr).unwrap();
             write!(
                 s,
-                "{req} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                "{req} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{HEADER}\r\n\r\n"
             )
             .unwrap();
             let mut out = String::new();
@@ -1958,7 +2122,7 @@ mod tests {
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
         write!(
             s,
-            "{req} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            "{req} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{HEADER}\r\n\r\n"
         )?;
         let mut out = String::new();
         s.read_to_string(&mut out)?;
@@ -1992,7 +2156,7 @@ mod tests {
     fn the_listener_moves_and_answers_the_reload_that_moves_it() {
         let (a, b) = (free_addr(), free_addr());
         let api: Arc<std::sync::Mutex<Option<Api>>> = Arc::default();
-        let mut r = Registry::default();
+        let mut r = authed();
         let moved = api.clone();
         r.set_reload(Arc::new(move |_| {
             // (the main thread's part: the new listener, then the old one retired)
@@ -2091,7 +2255,7 @@ mod tests {
 
     /// A registry whose reload answers `planned` to a dry run and `refused` otherwise.
     fn reload_registry() -> Arc<Registry> {
-        let mut r = Registry::default();
+        let mut r = authed();
         r.set_reload(Arc::new(|dry| {
             let mut rep = crate::reload::Report::no_file(0);
             rep.result = if dry {
@@ -2172,14 +2336,14 @@ mod tests {
     /// followed: `Location: /api/reloads/{id}`.
     #[test]
     fn a_started_reload_says_where_it_is_followed() {
-        let mut r = Registry::default();
+        let mut r = authed();
         r.set_reload(Arc::new(|_| {
             let mut rep = crate::reload::Report::no_file(0);
             rep.result = crate::reload::Outcome::Started;
             rep.id = Some(7);
             Ok(rep)
         }));
-        let a = handle(
+        let a = handle_t(
             &r,
             &HttpRequest {
                 method: "POST".into(),
@@ -2205,7 +2369,7 @@ mod tests {
     #[test]
     fn the_operator_s_routes() {
         use crate::alarms::{Condition, Operator, Severity};
-        let mut r = Registry::default();
+        let mut r = authed();
         let op = Operator::default();
         let live = crate::watch::Live::default();
         r.set_operator(op.clone());
@@ -2230,7 +2394,7 @@ mod tests {
                     .unwrap_or_default(),
                 body: Vec::new(),
             };
-            let a = handle(&r, &req);
+            let a = handle_t(&r, &req);
             let route = route_of(method, path).unwrap();
             crate::openapi_check::check_answer(method, route, a.status, a.content_type, &a.body);
             a
@@ -2281,7 +2445,7 @@ mod tests {
             "503 Service Unavailable"
         );
         live.set_body("{}".into());
-        let a = handle(
+        let a = handle_t(
             &r,
             &HttpRequest {
                 method: "GET".into(),
@@ -2316,10 +2480,10 @@ mod tests {
         std::fs::write(root.join("blob.png"), [0xff, 0xfe, 0x00]).unwrap();
         std::fs::write(d.path().join("secret"), "no").unwrap();
         std::os::unix::fs::symlink(d.path().join("secret"), root.join("out")).unwrap();
-        let mut r = Registry::default();
+        let mut r = authed();
         r.set_ui(Some(root));
         let get = |r: &Registry, path: &str, query: &str| {
-            let a = handle(
+            let a = handle_t(
                 r,
                 &HttpRequest {
                     method: "GET".into(),
@@ -2375,7 +2539,7 @@ mod tests {
             );
             assert_ne!(a.body, "no", "{bad}");
         }
-        let a = get(&Registry::default(), "/ui/", "");
+        let a = get(&authed(), "/ui/", "");
         assert!(
             a.status.starts_with("404") && a.body.contains("ui_dir"),
             "{}",
@@ -2432,7 +2596,7 @@ mod tests {
     #[test]
     fn a_request_from_another_site_changes_nothing() {
         let done = Arc::new(AtomicBool::new(false));
-        let mut r = Registry::default();
+        let mut r = authed();
         let d = done.clone();
         r.add_action(
             "/api/program/{id}/source",
@@ -2449,7 +2613,7 @@ mod tests {
                     .iter()
                     .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
             );
-            let a = handle(
+            let a = handle_t(
                 &r,
                 &HttpRequest {
                     method: "POST".into(),
@@ -2496,7 +2660,7 @@ mod tests {
     #[test]
     fn a_page_by_a_rebound_name_reaches_nothing() {
         let done = Arc::new(AtomicBool::new(false));
-        let mut r = Registry::default();
+        let mut r = authed();
         let d = done.clone();
         r.add_action(
             "/api/program/{id}/source",
@@ -2512,7 +2676,7 @@ mod tests {
             write!(
                 s,
                 "{req} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
-                 Sec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
+                 Sec-Fetch-Site: same-origin\r\nConnection: close\r\n{HEADER}\r\n\r\n"
             )
             .unwrap();
             let mut out = String::new();
@@ -2531,10 +2695,315 @@ mod tests {
         assert!(!done.load(Ordering::Relaxed), "the write changed nothing");
     }
 
+    /// The open routes of SPEC §13.1, as the owner listed them (2026-12-07): every `GET` (and
+    /// so `HEAD`) here, and nothing else.
+    const OPEN_ROUTES: &[&str] = &[
+        "/",
+        "/ui",
+        "/ui/",
+        "/ui/{path}",
+        "/player",
+        "/player/",
+        "/player/{path}",
+        "/stream/{program}",
+        "/api/channels",
+        "/guide.xml",
+        "/healthz",
+        "/api/auth",
+    ];
+
+    /// SPEC §13.1, who may take each route: every route of [`ROUTES`] is open or needs the
+    /// token, by its [`Access`], and exactly one; the open ones are [`OPEN_ROUTES`]' `GET`s, every one
+    /// of which is a route. Stated again from the rule, apart from the table: a route needs
+    /// the token if its method is not GET, or its path is under `/api/` but `/api/channels`
+    /// and `/api/auth`. A route added to the table must say which it is (the field has no
+    /// default), and one added open must be added here.
+    #[test]
+    fn every_route_is_open_or_needs_the_token() {
+        let rule = |r: &Route| {
+            r.method != "GET"
+                || r.path.starts_with("/api/") && r.path != "/api/channels" && r.path != "/api/auth"
+        };
+        for r in ROUTES {
+            let open = r.method == "GET" && OPEN_ROUTES.contains(&r.path);
+            assert_eq!(
+                r.access,
+                if open { Access::Open } else { Access::Token },
+                "{} {}",
+                r.method,
+                r.path
+            );
+            assert_eq!(rule(r), !open, "{} {}: the rule", r.method, r.path);
+            assert_eq!(
+                needs_token(r.method, r.path),
+                !open,
+                "{} {}",
+                r.method,
+                r.path
+            );
+        }
+        for p in OPEN_ROUTES {
+            assert!(
+                ROUTES.iter().any(|r| r.method == "GET" && r.path == *p),
+                "GET {p} is no route"
+            );
+        }
+        // what is no route: every method but GET, and every path under /api/
+        assert!(needs_token("GET", "/api/nothing"));
+        assert!(needs_token("GET", "/api"));
+        assert!(needs_token("GET", "/api/channels/"));
+        assert!(needs_token("DELETE", "/healthz"));
+        assert!(needs_token("POST", "/nothing"));
+        assert!(needs_token("OPTIONS", "/ui/"));
+        assert!(!needs_token("GET", "/nothing"));
+    }
+
+    /// A server with the tests' token, and a request to it: the status line, the head and
+    /// the body.
+    fn ask_with(addr: SocketAddr, head: &str) -> (String, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let (line, rest) = head.split_once("\r\n").unwrap_or((head, ""));
+        let rest = if rest.is_empty() {
+            String::new()
+        } else {
+            format!("{rest}\r\n")
+        };
+        write!(
+            s,
+            "{line} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{rest}\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        let (h, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+        (
+            h.lines().next().unwrap_or("").to_owned(),
+            h.to_owned(),
+            body.to_owned(),
+        )
+    }
+
+    fn served_with_token() -> (SocketAddr, Arc<AtomicBool>) {
+        let done = Arc::new(AtomicBool::new(false));
+        let mut r = authed();
+        r.set_auth(testing::auth());
+        let d = done.clone();
+        r.add_action(
+            "/api/program/{id}/source",
+            Arc::new(move |_: &Call<'_>| {
+                d.store(true, Ordering::Relaxed);
+                ("200 OK", "{}\n".to_owned())
+            }),
+        );
+        r.add_page(
+            "/guide.xml",
+            "application/xml",
+            Arc::new(|| Some("<tv/>".into())),
+        );
+        let addr = serve(free_addr(), Arc::new(r)).unwrap().addr();
+        (addr, done)
+    }
+
+    /// SPEC §13.1: a route that needs the token is refused without it, with a wrong one, and
+    /// with an `Authorization` field that is not `Bearer <token>` (another scheme, no
+    /// credentials, two fields): 401, `WWW-Authenticate: Bearer`, the API's JSON error
+    /// `unauthorized`, the same answer for each, and nothing done. With the token (the
+    /// scheme in any case) it is answered. A path under `/api/` that is no route, and a
+    /// method a path does not take, are 401 too without the token, and 404 and 405 with it.
+    #[test]
+    fn a_route_that_needs_the_token_is_refused_without_it() {
+        let (addr, done) = served_with_token();
+        let t = testing::TOKEN;
+        let mut answers = std::collections::BTreeSet::new();
+        for (req, why) in [
+            ("GET /api/state".to_owned(), "no token"),
+            ("HEAD /api/state".to_owned(), "no token, HEAD"),
+            ("GET /api/openapi.json".to_owned(), "no token"),
+            (
+                "POST /api/program/news/source?force=slate".to_owned(),
+                "no token",
+            ),
+            (
+                "POST /api/program/news/source?force=slate\r\nAuthorization: Bearer nope"
+                    .to_owned(),
+                "a wrong token",
+            ),
+            (
+                format!("GET /api/state\r\nAuthorization: Bearer {t}x"),
+                "the token and more",
+            ),
+            (
+                format!(
+                    "GET /api/state\r\nAuthorization: Bearer {}",
+                    &t[..t.len() - 1]
+                ),
+                "the token less its last character",
+            ),
+            (
+                format!("GET /api/state\r\nAuthorization: Basic {t}"),
+                "another scheme",
+            ),
+            (format!("GET /api/state\r\nAuthorization: {t}"), "no scheme"),
+            (
+                "GET /api/state\r\nAuthorization: Bearer".to_owned(),
+                "no credentials",
+            ),
+            (
+                "GET /api/state\r\nAuthorization: Bearer ".to_owned(),
+                "empty credentials",
+            ),
+            (
+                format!("GET /api/state\r\nAuthorization: Bearer {t}\r\nAuthorization: Bearer {t}"),
+                "two fields",
+            ),
+            (format!("GET /api/state\r\nX-Token: {t}"), "elsewhere"),
+            ("GET /api/nothing".to_owned(), "no route under /api/"),
+            (
+                "DELETE /healthz".to_owned(),
+                "a method the path does not take",
+            ),
+        ] {
+            let (status, head, body) = ask_with(addr, &req);
+            assert_eq!(status, "HTTP/1.1 401 Unauthorized", "{why}: {req}");
+            assert!(
+                head.contains("\r\nWww-Authenticate: Bearer\r\n")
+                    || head.contains("\r\nWWW-Authenticate: Bearer\r\n"),
+                "{why}: {head}"
+            );
+            if !req.starts_with("HEAD ") {
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(v["error"]["code"], "unauthorized", "{why}");
+                answers.insert(body);
+            }
+        }
+        assert_eq!(
+            answers.len(),
+            1,
+            "one answer whatever was wrong: {answers:?}"
+        );
+        let body = answers.into_iter().next().unwrap();
+        assert!(!body.contains(t), "the answer says nothing of the token");
+        crate::openapi_check::check_answer(
+            "GET",
+            "/api/state",
+            "401 Unauthorized",
+            "application/json",
+            &body,
+        );
+        assert!(
+            !done.load(Ordering::Relaxed),
+            "nothing was done without the token"
+        );
+        // with it: answered
+        for (req, want) in [
+            (format!("GET /api/state\r\n{HEADER}"), "200"),
+            (format!("HEAD /api/state\r\n{HEADER}"), "200"),
+            (
+                format!("GET /api/state\r\nAuthorization: bearer {t}"),
+                "200",
+            ),
+            (
+                format!("GET /api/state\r\nAuthorization: BEARER  {t}"),
+                "200",
+            ),
+            (format!("GET /api/openapi.json\r\n{HEADER}"), "200"),
+            (format!("GET /api/nothing\r\n{HEADER}"), "404"),
+            (format!("DELETE /healthz\r\n{HEADER}"), "405"),
+        ] {
+            let (status, _, _) = ask_with(addr, &req);
+            assert!(
+                status.starts_with(&format!("HTTP/1.1 {want}")),
+                "{req}: {status}"
+            );
+        }
+        assert!(!done.load(Ordering::Relaxed));
+        let (status, _, _) = ask_with(
+            addr,
+            &format!("POST /api/program/news/source?force=slate\r\n{HEADER}"),
+        );
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert!(
+            done.load(Ordering::Relaxed),
+            "the write was done with the token"
+        );
+    }
+
+    /// SPEC §13.1: the open routes answer without a token (and a wrong one changes nothing
+    /// for them): the web UI's files, `/`, the guide, `/healthz`, viewing, and where the
+    /// token is, which names the file and never says the token.
+    #[test]
+    fn the_open_routes_answer_without_a_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ui, player) = crate::http_answers::files(dir.path());
+        let mut r = authed();
+        r.set_auth(testing::auth());
+        r.set_ui(Some(ui));
+        r.add_page(
+            "/guide.xml",
+            "application/xml",
+            Arc::new(|| Some("<tv/>".into())),
+        );
+        let taps = crate::tuner::Taps::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        crate::http_answers::pumped(&taps, &stop);
+        let plan = crate::config::TunerPlan {
+            max_viewers: 2,
+            ring_packets: 8192,
+            player_dir: Some(player),
+        };
+        r.set_viewing(Arc::new(crate::tuner::Tuner::new(
+            taps,
+            Arc::new(move || plan.clone()),
+            crate::http_answers::channels(),
+            SeriesGroup::default(),
+        )));
+        let addr = serve(free_addr(), Arc::new(r)).unwrap().addr();
+        for (path, want) in [
+            ("/", "308"),
+            ("/ui", "308"),
+            ("/ui/", "200"),
+            ("/ui/main.js", "200"),
+            ("/player", "308"),
+            ("/player/", "200"),
+            ("/player/player.js", "200"),
+            ("/api/channels", "200"),
+            ("/guide.xml", "200"),
+            ("/healthz", "200"),
+            ("/api/auth", "200"),
+        ] {
+            for extra in ["", "\r\nAuthorization: Bearer wrong"] {
+                for method in ["GET", "HEAD"] {
+                    let (status, _, body) = ask_with(addr, &format!("{method} {path}{extra}"));
+                    assert!(
+                        status.starts_with(&format!("HTTP/1.1 {want}")),
+                        "{method} {path}{extra}: {status}"
+                    );
+                    if path == "/api/auth" && method == "GET" {
+                        assert_eq!(body, "{\"token_file\":\"/test/api-token\"}\n");
+                        crate::openapi_check::check_answer(
+                            "GET",
+                            "/api/auth",
+                            "200 OK",
+                            "application/json",
+                            &body,
+                        );
+                    }
+                }
+            }
+        }
+        // a stream, no token: its head and its first packets
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET /stream/alpha HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut b = [0u8; 15];
+        s.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"HTTP/1.1 200 OK");
+        stop.store(true, Ordering::Relaxed);
+    }
+
     /// `/healthz` says why the server is degraded (an experiment is set).
     #[test]
     fn degraded_health() {
-        let mut r = Registry::default();
+        let mut r = authed();
         assert_eq!(r.health(), "ok\n");
         r.degraded("an experiment is set for e1");
         assert_eq!(r.health(), "degraded: an experiment is set for e1\n");

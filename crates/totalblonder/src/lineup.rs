@@ -1718,6 +1718,8 @@ mod tests {
     /// a lineup file.
     struct Server {
         addr: SocketAddr,
+        /// The API's token, made in the test's own directory as the server makes it.
+        token: String,
         dir: tempfile::TempDir,
         host: PathBuf,
         file: PathBuf,
@@ -1835,6 +1837,16 @@ mod tests {
             r.host = Some(crate::config::Host::default());
         }
         let mut reg = Registry::default();
+        let token_file = dir.path().join("api-token");
+        let token = crate::token::load_or_make(&token_file).unwrap();
+        reg.set_auth(crate::control::Auth {
+            token,
+            file: token_file.clone(),
+        });
+        let token = std::fs::read_to_string(&token_file)
+            .unwrap()
+            .trim_end()
+            .to_owned();
         stats.register(&mut reg);
         reg.set_lineup(r.lineup());
         reg.set_status(status.clone());
@@ -1870,6 +1882,7 @@ mod tests {
         std::mem::forget(serving);
         Server {
             addr,
+            token,
             dir,
             host,
             file,
@@ -1925,8 +1938,9 @@ mod tests {
         fn ask(&self, method: &str, target: &str, headers: &[(&str, &str)], body: &str) -> Got {
             let mut s = TcpStream::connect(self.addr).unwrap();
             let mut req = format!(
-                "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n",
-                body.len()
+                "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\nAuthorization: Bearer {}\r\n",
+                body.len(),
+                self.token
             );
             for (n, v) in headers {
                 req.push_str(&format!("{n}: {v}\r\n"));
