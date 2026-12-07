@@ -2490,7 +2490,7 @@ frames at the live input's display aspect (`Format::frame_for`):
   sequence header's aspect_ratio_information (`video::session_config`), the H.264 sample
   aspect (`ProgramPlan::h264_params`), the fit of a picture into the frame (`devconv::fit`),
   the AFD and bar data (`devconv::active_format`) and the CEA-708 window grid of a subtitle
-  file's captions are each made from the format. A/53 Part 4 Table 6.2 has 704×480 at 4:3
+  file's captions are each made from the format of the frame on air. A/53 Part 4 Table 6.2 has 704×480 at 4:3
   and 16:9, so `raster = "format"` with a 16:9 frame is inside A/53.
 - **The display aspect.** `aspect = "input"` (the default): the frame has the nearer of 4:3
   and 16:9 to the live input's pictures, from their size and sample aspect (no sample aspect:
@@ -6831,7 +6831,11 @@ has one; this project has no H.264 decoder of its own):
   `aspect = "input"` whose input is 16:9 keeps the 4:3 CEA-708 grid its captioner was made
   with (`video::captioner` takes `Format::aspect` of the configured format) while the
   pictures say 16:9, so a receiver places its windows on the 210-column grid by 160-column
-  coordinates (centered windows left of center); not fixed here.
+  coordinates (centered windows left of center). Fixed since: the hub tells the captioner
+  the aspect of each frame it codes, and when it changes (a new stream of the other aspect,
+  §8.2) a new captioner on the other grid goes on from the same point of the cues' clock
+  (`video::Subtitles::picture`; tests `the_708_grid_follows_the_frame_s_aspect`,
+  `without_a_live_input_the_cues_go_on_over_a_grid_change`).
 - **Caption choice.** The services offered are those the pictures carry (a CEA-608 channel
   once a command that starts a caption style, RCL, RU2 to RU4 or RDC, is sent on it,
   CTA-608-E Table 52; a CEA-708 service once a block of it comes, CTA-708-E §6.2) and those

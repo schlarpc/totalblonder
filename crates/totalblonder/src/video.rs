@@ -540,14 +540,41 @@ impl Subtitles {
         wide: bool,
         out: &mut Vec<u8>,
     ) {
-        // (not followed yet: subtitle_tests::the_708_grid_follows_the_frame_s_aspect)
-        let _ = wide;
         // A captioner starts on a CEA-608 field 1. Where the pictures do not say which field
         // is first (progressive), field 1 is every other field period from the program's
         // first: a new captioner waits for one, so the fields keep their turns.
         let on_field_1 = top_first.is_some() || !self.odd;
+        // CEA-708 places windows on the grid of the display's aspect, 210 columns at 16:9 and
+        // 160 at 4:3 (CTA-708-E §8.2, §8.4.5). A 480-line program's frame changes aspect with
+        // its input (SPEC §8.2 "The display aspect"), in a new stream: a new captioner on the
+        // other grid goes on from the same point of the cues' clock.
+        let aspect = if wide {
+            tb_captions::schedule::Aspect::Wide
+        } else {
+            tb_captions::schedule::Aspect::Standard
+        };
+        let now = self
+            .cfg
+            .tracks
+            .iter()
+            .find_map(|t| t.cea708.as_ref().map(|c| c.aspect));
+        if on_field_1 && now.is_some_and(|a| a != aspect) {
+            for t in &mut self.cfg.tracks {
+                if let Some(c) = t.cea708.as_mut() {
+                    c.aspect = aspect;
+                }
+            }
+            tracing::info!(
+                program = self.service,
+                wide,
+                "subtitles: the CEA-708 grid follows the frame's aspect"
+            );
+            let at =
+                (!self.follow || self.run.is_some()).then(|| self.base + self.capt.position().0);
+            self.restart(at);
+        }
+        self.feed();
         if self.follow {
-            self.feed();
             match media {
                 Some(_) | None if !on_field_1 => {}
                 Some(m) => {
@@ -665,6 +692,7 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
     }
     tracing::info!(path = %path.display(), cues = parsed.cues.len(), "subtitles loaded");
     let follow = p.live.is_some();
+    let n_cues = parsed.cues.len();
     Some(Subtitles {
         // with a live input: nothing until its first picture
         capt: if follow {
@@ -682,7 +710,8 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
         run: None,
         base: 0,
         service: p.service.clone(),
-        fed: 0,
+        // (without a live input the captioner was given every cue at once)
+        fed: if follow { 0 } else { n_cues },
         odd: false,
     })
 }
@@ -6316,7 +6345,6 @@ mod subtitle_tests {
     /// 4:3 (the captioner's grid from the configured format) and its frame is 16:9: a centered
     /// caption must be anchored at the 16:9 grid's center (104), not the 4:3 one's (79).
     #[test]
-    #[ignore = "finding: the CEA-708 grid stays the configured format's when the frame switches to 16:9 (SPEC §8.2, CTA-708-E §8.2)"]
     fn the_708_grid_follows_the_frame_s_aspect() {
         use tb_captions::cea708::ServiceNumber;
         use tb_captions::cea708::decode::Decoder;
@@ -6362,6 +6390,48 @@ mod subtitle_tests {
             anchors.iter().all(|&a| a == (false, 104)),
             "anchors: {anchors:?}"
         );
+    }
+
+    /// A program without a live input counts the cues from its own start, and its captioner
+    /// is given them all at once. When its frame changes aspect (a 720p program stepped down to
+    /// a 4:3 480i rung), the captioner on the new grid goes on with the cues after that point,
+    /// also those more than its look-ahead later.
+    #[test]
+    fn without_a_live_input_the_cues_go_on_over_a_grid_change() {
+        use tb_captions::cea708::ServiceNumber;
+        use tb_captions::cea708::decode::Decoder;
+        // a cue at 5 s and one at 30 s (past the 20 s look-ahead from the switch at 2 s)
+        let cues = vec![
+            Cue::plain(Millis(5000), Millis(7000), &["early"]),
+            Cue::plain(Millis(30000), Millis(32000), &["late"]),
+        ];
+        let mut s = subs(cues.clone());
+        s.follow = false;
+        s.capt.add_cues(0, &cues);
+        s.fed = cues.len();
+        let mut d = Decoder::new(ServiceNumber::PRIMARY);
+        let mut out = Vec::new();
+        let mut seen: Vec<(String, u8)> = Vec::new();
+        // 33 s of 30 frame/s pictures, 16:9 for the first 2 s and 4:3 after
+        for k in 0..990u64 {
+            out.clear();
+            s.picture(None, 2, Some(true), k < 60, &mut out);
+            for c in tb_captions::ccdata::constructs(&out) {
+                if matches!(c.ty, 2 | 3) {
+                    d.feed(c.valid, c.ty, c.data);
+                }
+            }
+            for (id, rows) in d.svc.screen() {
+                let text: String = rows.iter().map(|r| r.text()).collect();
+                if let Some(w) = d.svc.window(id)
+                    && !text.is_empty()
+                    && seen.last().is_none_or(|l| l.0 != text)
+                {
+                    seen.push((text, w.ah));
+                }
+            }
+        }
+        assert_eq!(seen, [("early".to_owned(), 79), ("late".to_owned(), 79)]);
     }
 
     #[test]
