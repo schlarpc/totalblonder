@@ -179,7 +179,13 @@ pub struct Registry {
     ui: Option<std::path::PathBuf>,
     /// Viewing (SPEC §13.6): `/api/channels`, the streams, the player.
     viewing: Option<Arc<crate::tuner::Tuner>>,
+    /// The names its listeners answer to besides their addresses and loopback's (`[control]
+    /// hosts` of the plan that runs, `crate::http::misdirected`).
+    hosts: Option<Hosts>,
 }
+
+/// The names the listeners answer to, asked at each request ([`Registry::set_hosts`]).
+pub type Hosts = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 /// Series added and retired while the server runs (an audio track a reload adds or takes
 /// off, SPEC §13.4): the thread that owns what they count changes them, and every reader
@@ -801,6 +807,12 @@ impl Registry {
     /// rest answer 404).
     pub fn set_viewing(&mut self, t: Arc<crate::tuner::Tuner>) {
         self.viewing = Some(t);
+    }
+
+    /// Sets the names its listeners answer to besides their addresses and loopback's
+    /// (`crate::http::misdirected`; none set: those alone).
+    pub fn set_hosts(&mut self, hosts: Hosts) {
+        self.hosts = Some(hosts);
     }
 
     /// Sets the modulator's view (`GET /api/modulator`).
@@ -1563,6 +1575,10 @@ impl crate::http::Site for Registry {
     fn answer(&self, req: &HttpRequest) -> HttpAnswer {
         handle(self, req)
     }
+
+    fn hosts(&self) -> Vec<String> {
+        self.hosts.as_ref().map(|h| h()).unwrap_or_default()
+    }
 }
 
 /// A listener of the control API that is being served ([`crate::http::Listener`]).
@@ -1605,6 +1621,10 @@ impl crate::http::Site for ViewingOnly {
 
     fn answer(&self, req: &HttpRequest) -> HttpAnswer {
         handle_in(&self.0, req, Scope::Viewing)
+    }
+
+    fn hosts(&self) -> Vec<String> {
+        crate::http::Site::hosts(&*self.0)
     }
 }
 
@@ -1883,7 +1903,7 @@ mod tests {
             let mut s = TcpStream::connect(addr).unwrap();
             write!(
                 s,
-                "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
             )
             .unwrap();
             let mut out = String::new();
@@ -1968,7 +1988,11 @@ mod tests {
             ("POST /api/modulator/pause", 404),
         ] {
             let mut s = TcpStream::connect(addr).unwrap();
-            write!(s, "{req} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+            write!(
+                s,
+                "{req} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
             assert!(
@@ -2027,7 +2051,11 @@ mod tests {
         let addr = serve(free_addr(), reg.clone()).unwrap().addr();
         let ask = |req: &str| {
             let mut s = TcpStream::connect(addr).unwrap();
-            write!(s, "{req} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+            write!(
+                s,
+                "{req} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
             out
@@ -2044,7 +2072,10 @@ mod tests {
 
     fn get(addr: SocketAddr, req: &str) -> std::io::Result<String> {
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
-        write!(s, "{req} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?;
+        write!(
+            s,
+            "{req} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )?;
         let mut out = String::new();
         s.read_to_string(&mut out)?;
         Ok(out)
@@ -2579,7 +2610,6 @@ mod tests {
     /// names a server that is not this one (RFC 9110 §7.4: 421 Misdirected Request); a read
     /// (the state, a stream) and a write must both be refused, and the write change nothing.
     #[test]
-    #[ignore = "DNS rebinding (SPEC §13.5.7, RFC 9110 §7.4): a Host this server is not is answered"]
     fn a_page_by_a_rebound_name_reaches_nothing() {
         let done = Arc::new(AtomicBool::new(false));
         let mut r = Registry::default();

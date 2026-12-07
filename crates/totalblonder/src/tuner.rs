@@ -737,7 +737,7 @@ mod tests {
     fn get(addr: SocketAddr, path: &str) -> (String, Vec<(String, String)>, TcpStream) {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
         let mut head = Vec::new();
         let mut b = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") {
@@ -1054,7 +1054,11 @@ mod tests {
         assert!(status.contains("400"));
         // POST: refused
         let mut s = TcpStream::connect(b.addr).unwrap();
-        write!(s, "POST /player/ HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
+        write!(
+            s,
+            "POST /player/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         assert!(out.starts_with("HTTP/1.1 405"), "{out}");
@@ -1074,7 +1078,7 @@ mod tests {
         let raw = |req: &str| {
             let mut s = TcpStream::connect(b.addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let req = req.replacen("\r\n", "\r\nConnection: close\r\n", 1);
+            let req = req.replacen("\r\n", "\r\nHost: 127.0.0.1\r\nConnection: close\r\n", 1);
             s.write_all(req.as_bytes()).unwrap();
             let mut out = Vec::new();
             let _ = s.read_to_end(&mut out);

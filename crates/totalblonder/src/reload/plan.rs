@@ -161,6 +161,9 @@ pub struct Plan {
     /// from the plan that runs, so they are taken once the reload puts the new plan there
     /// (`None` inside: viewing off).
     pub viewing: Option<Option<crate::config::TunerPlan>>,
+    /// The names the HTTP listeners answer to (`[control] hosts`, SPEC §13.1), when they
+    /// change: read by every request from the plan that runs.
+    pub hosts: Option<Vec<String>>,
     /// The tables, when what they are built from changes.
     pub tables: Option<TablesChange>,
     /// The inputs, or the programs' inputs, change (`crate::inputs::InputSet::apply`).
@@ -212,6 +215,7 @@ impl Plan {
             && self.statmux.is_none()
             && self.overload.is_none()
             && self.viewing.is_none()
+            && self.hosts.is_none()
             && self.tables.is_none()
             && !self.inputs
             && !self.gates
@@ -337,6 +341,17 @@ impl Plan {
                 "viewing off: no channel listed, no new stream (streams that run go on)".into(),
             ),
             None => {}
+        }
+        if let Some(h) = &self.hosts {
+            v.push(format!(
+                "the names the HTTP listeners answer to besides their addresses: {} (the next \
+                 request takes them)",
+                if h.is_empty() {
+                    "none".to_owned()
+                } else {
+                    h.join(", ")
+                }
+            ));
         }
         if self.tables.is_some() {
             v.push("tables (names, guide, ratings)".into());
@@ -1018,6 +1033,11 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
     if old.guide_api != new.guide_api {
         m.guide_api = new.guide_api;
         out.beside.guide_api = Some(new.guide_api);
+    }
+    // the names the listeners answer to: read by every request from the plan that runs
+    if old.hosts != new.hosts {
+        m.hosts.clone_from(&new.hosts);
+        out.hosts = Some(new.hosts.clone());
     }
     // viewing (SPEC §13.6): its listener beside the signal path; on or off, and its other
     // settings, are read by the requests from the plan that runs, in place
@@ -1741,6 +1761,22 @@ mod tests {
             // viewing's requests read it; an empty plan would be "unchanged")
             assert!(!p.is_empty());
             assert_eq!(p.viewing, Some(crate::config::load(y).unwrap().tuner));
+        }
+        // the names the listeners answer to: in place, no listener touched, and not empty (an
+        // empty plan would be "unchanged", and never put where the requests read it)
+        let named = a.replace(
+            "[statmux]",
+            "[control]\nhosts = [\"Headend.LAN.\"]\n[statmux]",
+        );
+        for (x, y, want) in [
+            (&a, &named, vec!["headend.lan".to_owned()]),
+            (&named, &a, vec![]),
+        ] {
+            let p = run(x, y).unwrap();
+            assert!(p.beside.is_empty());
+            assert!(!p.is_empty());
+            assert_eq!(p.hosts, Some(want));
+            assert!(p.describe().iter().any(|l| l.contains("answer to")));
         }
         // the same address as the control API's is refused
         let same = a.replace(

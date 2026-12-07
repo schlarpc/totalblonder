@@ -382,7 +382,7 @@ pub(crate) const REQUESTS: &[(To, &str)] = &[
     ),
     (
         To::Control,
-        "POST /api/program/news/source?force=slate\r\nOrigin: http://t\r\nSec-Fetch-Site: same-origin",
+        "POST /api/program/news/source?force=slate\r\nOrigin: http://127.0.0.1\r\nSec-Fetch-Site: same-origin",
     ),
     (
         To::Control,
@@ -551,7 +551,7 @@ fn bytes(req: &str) -> Vec<u8> {
     };
     let mut out = head.replace("{big-head}", &format!("X-Big: {}", "y".repeat(9000)));
     let (first, rest) = out.split_once("\r\n").unwrap_or((out.as_str(), ""));
-    let mut h = format!("{first} HTTP/1.1\r\nHost: t\r\n");
+    let mut h = format!("{first} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
     h.push_str("Connection: close\r\n");
     if !rest.is_empty() {
         h.push_str(rest);
@@ -713,6 +713,19 @@ fn by_id(rest: &str) -> String {
         other => other,
     };
     format!("{id}{q}")
+}
+
+/// The answer `w` as the server gives it since every listener answers only to the names it
+/// has (2026-12-06, against DNS rebinding, `crate::http::misdirected`): the requests give
+/// `Host: 127.0.0.1` where they gave `Host: t`, a name no listener here answers to, which is
+/// 421 now; an answer that quotes the request's own origin says `http://127.0.0.1`.
+fn addressed(mut w: Got) -> Got {
+    if w.body.contains("(http://t)") {
+        w.body = w.body.replace("(http://t)", "(http://127.0.0.1)");
+        let n = w.body.len().to_string();
+        set(&mut w, "content-length", Some(&n));
+    }
+    w
 }
 
 /// The answer `w` (as [`one_origin`] has it) as the server gives it since streams are named
@@ -958,7 +971,13 @@ fn the_answers_are_the_captured_ones() {
     let want: Vec<Got> = captured()
         .into_iter()
         .zip(REQUESTS)
-        .map(|(w, (to, req))| by_identity(*to, req, one_origin(*to, req, intended(req, w))))
+        .map(|(w, (to, req))| {
+            addressed(by_identity(
+                *to,
+                req,
+                one_origin(*to, req, intended(req, w)),
+            ))
+        })
         .collect();
     assert_eq!(want.len(), got.len(), "the requests are the captured ones");
     let got: Vec<Got> = got

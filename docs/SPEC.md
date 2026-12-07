@@ -3837,8 +3837,30 @@ force a program to its slate, start a GPU timing or add a lineup element. A clie
 a browser sends neither header and is answered as before; the web UI (§13.8) is same-origin.
 A `GET` changes nothing and its answer is not readable by another origin (no CORS header).
 DNS rebinding (a name of the attacker's that resolves to 127.0.0.1, whose `Origin` and `Host`
-then agree) is not stopped by this; it is open, §13.5.7. The address, and whether the API is on, change by a reload
-(§13.4).
+then agree) is not stopped by this; the next rule stops it. **Only for its own names**
+(2026-12-06; `http::misdirected`): every request to every listener (the control API, the
+guide's, the viewing listener), reads and streams included, must name in its `Host` (or in an
+absolute-form target's authority, RFC 9112 §3.2.2) a name the server answers to, or it is 421
+Misdirected Request (RFC 9110 §7.4), code `misdirected`, and reaches no handler. The names,
+compared without the port and in any case, a trailing dot dropped: the address the
+connection came to and the listener's bound address, as literals (`127.0.0.1`, `[::1]`, and
+`0.0.0.0` for a listener of every address, which `totalblonder --reload` sends when the file's
+bind is that); `localhost` and every loopback address, when the connection came in on
+loopback; and the names of `[control] hosts` (a list of DNS names or addresses, no port;
+none by default), for a browser or a DVR that reaches the server by the host's LAN name. A
+page of another site whose name was made to resolve to this address sends its own name, which
+is none of them; an address literal cannot be rebound. The port is not compared, so a tunnel
+whose local port is another (`ssh -L 9000:127.0.0.1:8090`) works as `ssh -L
+8090:127.0.0.1:8090` does: the browser sends `Host: 127.0.0.1:9000` or `localhost:9000`, and
+sshd's connection comes in on loopback. An HTTP/1.1 request with no `Host`, or with two, is
+400 (RFC 9112 §3.2); an HTTP/1.0 request with none is answered (no browser sends one).
+`[control] hosts` is read by every request from the plan that runs (a reload changes it in
+place). Pinned by `control::tests::a_page_by_a_rebound_name_reaches_nothing` (the attack's
+exact headers: a read and a write refused, the write not run) and
+`http::tests::a_request_is_answered_only_for_a_name_the_server_has`,
+`it_answers_through_an_ssh_tunnel` (a forwarder in the tunnel's place) and
+`every_listener_answers_only_for_its_names`. The address, and whether the API is on, change
+by a reload (§13.4).
 
 **Who may reload.** A reload has three doors: the API's `POST /api/reload`, `SIGHUP`, and
 the reload socket `totalblonder --reload` asks through (§13.4). The rule is one, and the
@@ -5647,6 +5669,7 @@ inherited keys are named under `defaults`.
 | `control.enabled` | beside |  |
 | `control.bind` | beside |  |
 | `control.guide_bind` | beside |  |
+| `control.hosts` | in place |  |
 | `control.ui_dir` | restart | the control API serves the UI's directory it was started with |
 | `state.file` | beside |  |
 | `lineup.*` | in place |  |
@@ -6228,10 +6251,12 @@ which are checked as sent.
   the server read, write or listen on; an `[[input.hls]]` URL still makes the server fetch
   any address it reaches.
 - A page of another site in the operator's browser is refused writes (§13.1, 403
-  `cross_origin`). DNS rebinding is not: a name that resolves to the server's address gives a
-  page an `Origin` that agrees with its `Host`. Refusing a `Host` that is not an address or
-  `localhost` would close it, and would also refuse an operator who reaches the API by the
-  host's name.
+  `cross_origin`). DNS rebinding, open until 2026-12-06, is closed: a request whose `Host` is
+  not the address it reached, loopback's names (on loopback) or a name of `[control] hosts`
+  is 421 on every listener (§13.1). An operator who reaches the API by the host's name adds
+  that name to `[control] hosts`. Not proven: a browser that sends a `Host` other than the
+  name it resolved (none known), and a configured name that an attacker can make resolve to
+  the server (a LAN name served by a DNS server the attacker controls).
 
 - *What the web UI's drafts need beyond this section* (2026-12-06), none built. Covered
   here: writing the configuration with a dry run first (§13.5.3), and the lineup as

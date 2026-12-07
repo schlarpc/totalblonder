@@ -1925,7 +1925,7 @@ mod tests {
         fn ask(&self, method: &str, target: &str, headers: &[(&str, &str)], body: &str) -> Got {
             let mut s = TcpStream::connect(self.addr).unwrap();
             let mut req = format!(
-                "{method} {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n",
+                "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n",
                 body.len()
             );
             for (n, v) in headers {

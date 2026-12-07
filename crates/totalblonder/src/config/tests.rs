@@ -316,6 +316,23 @@ fn a_program_id_is_unique_across_the_plant() {
     assert_eq!(ids, ["s", "q"]);
 }
 
+/// `[control] hosts`: the names every listener answers to besides its addresses (SPEC
+/// §13.1), as the listeners compare them; none by default; a name with a port is refused.
+#[test]
+fn the_names_the_listeners_answer_to() {
+    let v = "video = { format = \"480i\", max_kbps = 4000 }";
+    assert!(load(&plant("", &[v], "")).unwrap().hosts.is_empty());
+    let named = |h: &str| plant(&format!("[control]\nhosts = {h}\n"), &[v], "");
+    let p = load(&named(
+        "[\"Headend.LAN.\", \"headend.lan\", \"[2001:db8::7]\"]",
+    ))
+    .unwrap();
+    assert_eq!(p.hosts, ["headend.lan", "2001:db8::7"]);
+    let e = load(&named("[\"headend.lan:8090\"]")).unwrap_err();
+    assert_eq!(e.key, "control.hosts");
+    assert!(e.message.contains("no port"), "{e}");
+}
+
 /// `[defaults]`, a carrier and a program give the same keys; the nearest wins, tables key by
 /// key, lists whole.
 #[test]

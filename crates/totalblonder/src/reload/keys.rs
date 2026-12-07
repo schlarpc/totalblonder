@@ -195,6 +195,8 @@ pub const KEYS: &[KeyRule] = &[
     r("control.enabled", Beside),
     r("control.bind", Beside),
     r("control.guide_bind", Beside),
+    // (read by every request from the plan that runs)
+    r("control.hosts", InPlace),
     r(
         "control.ui_dir",
         Restart("the control API serves the UI's directory it was started with"),

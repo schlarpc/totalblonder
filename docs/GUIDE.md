@@ -912,11 +912,14 @@ give the guide a listener of its own. It serves `GET /guide.xml` and nothing els
 ```toml
 [control]
 guide_bind = "0.0.0.0:8091"
+hosts = ["headend.lan"]       # the server's name on the LAN, if Plex uses it (§10)
 ```
 
 In Plex: **Settings → Live TV & DVR → Set up Plex DVR**. Choose the HDHomeRun. When Plex asks
 for a guide, choose **Have an XMLTV guide on your server? Click here to use that instead**,
 enter `http://<server>:8091/guide.xml`, and check that each channel is matched to itself.
+`<server>` is the server's address, or a name listed in `hosts`: the server answers 421 to
+a name it does not know.
 Plex reads the guide again on its own schedule; **Refresh Guide** in the DVR's settings
 reads it at once.
 
@@ -1394,6 +1397,19 @@ ssh -N -L 8090:127.0.0.1:8090 nixark     # then open http://127.0.0.1:8090/ here
 ```
 
 The tunnel carries the Watch panel too: the stream comes from the same address as the page.
+
+The server answers only to the names it knows: the address you reached it at, `localhost`
+and `127.0.0.1` when you reach it on loopback (as through the tunnel above, whatever local
+port you pick), and the names in `[control] hosts`. Any other name gets 421 "Misdirected
+Request". This stops a web page whose name its owner points at 127.0.0.1 (DNS rebinding) from
+reading or changing the headend through your browser. If you reach the server by its LAN name
+(a browser on the LAN, or a DVR that reads `/guide.xml` from the guide's own listener), add
+that name to the host file:
+
+```toml
+[control]
+hosts = ["headend.lan"]   # no port; a reload takes it
+```
 
 The page's files come with the package; `[control] ui_dir` serves another directory
 (a restart takes it).

@@ -184,6 +184,11 @@ bind = "127.0.0.1:8090"       # /healthz, /api/metrics, /api/state, /api/config,
                               # (no authentication: whoever reaches it can reload)
 # guide_bind = "0.0.0.0:8091" # a listener of its own that serves GET /guide.xml (the guide as
                               # XMLTV, for a DVR such as Plex) and nothing else
+hosts = []                    # names every listener answers to besides the address it is reached
+                              # at (and localhost, reached on loopback): a request whose Host is
+                              # another name is refused (421), against DNS rebinding. Add the
+                              # host's LAN name for a DVR or a browser that uses it:
+                              # hosts = ["headend.lan"]
 # ui_dir = "/path/to/ui"      # the web UI's files, served at /ui/ (default: the build's;
                               # none: /ui/ answers 404)
 
