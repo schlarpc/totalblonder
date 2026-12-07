@@ -893,6 +893,15 @@ It is a property of the mux, not of its inputs (`tb_mux` module documentation):
   on an open GOP), an H.264 IDR picture. It must be decoded after the repeats and, in the same
   MPEG-2 sequence, no earlier than the last anchor sent is shown. The pictures before it are
   dropped and counted (`video_resync_dropped_total`). A stream starts at a key frame.
+  **[open 2026-12-06]** This says nothing of H.264's random access interval (SCTE 128-2
+  §6.4.2.3: SRAP pictures at most 1 s apart by DTS, plus less than two pictures). Repeats are
+  P pictures, so an H.264 encoder that delivers nothing in time for more than about 1 s puts
+  its random access points further apart: on bagel under load (x264 `veryfast` starved of
+  CPU) 1.50 s and 2.00 s on two programs of a carrier file, each the span of a run of
+  repeats, its IDR pictures in the run dropped as not following them. Pinned by `tb-mux`'s
+  `h264_srap_interval_holds_through_a_stall` (ignored). Keeping the bound through such a
+  stall needs a random access point the mux makes itself (the last IDR access unit sent
+  again, its captions taken out), or the bound is given up while repeats run: not decided.
 - An end code (`sequence_end_code`, end of sequence) stays at the end of its access unit only
   if the next access unit is sure to start in time; otherwise it is taken off and ends the
   last repeat, the one after which the next sequence is sure to start (H.264's is left out,

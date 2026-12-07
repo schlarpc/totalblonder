@@ -584,6 +584,85 @@ fn h264_stall_is_filled() {
     );
 }
 
+/// SCTE 128-2 §6.4.2.3: the decoding times of successive SRAP pictures are at most 1 s
+/// apart, plus less than two pictures. An H.264 encoder that delivers nothing for 1.4 s (a
+/// worker starved of CPU, or restarted) leaves the PID to the mux's repeats (SPEC §6.6), which
+/// are P pictures: no random access point goes for as long as the stall, and the stream goes
+/// on at the encoder's next IDR picture that follows them.
+///
+/// Seen on bagel under load: random access points 1.50 s and 2.00 s apart on two H.264
+/// programs of a carrier file, each the span of a run of repeats (x264 `veryfast` behind its
+/// slack; its IDR pictures in the run came after repeats with their DTS had gone, and were
+/// dropped with the pictures around them, `video_resync_dropped_total`).
+#[test]
+#[ignore = "finding: an H.264 stall longer than 1 s puts SRAPs more than 1 s apart \
+            (SCTE 128-2 §6.4.2.3); SPEC §6.6 says nothing of the interval under repeats"]
+fn h264_srap_interval_holds_through_a_stall() {
+    let stream = include_bytes!("fixtures/sd_ibbp_hrd.264");
+    let (nals, _) = tb_h264::nal::split_annex_b(stream);
+    let mut asm = tb_h264::au::Assembler::new();
+    let mut units = Vec::new();
+    for n in nals {
+        units.extend(asm.push(tb_h264::nal::Nal::new(n.to_vec()).unwrap()));
+    }
+    units.extend(asm.finish());
+    let mut m = mux(1, 4_000_000);
+    let t = t0(&m);
+    // the fixture over and over, each time from its IDR picture, on one time line
+    let mut aus: Vec<VideoAu> = Vec::new();
+    let mut base = 0i64;
+    for j in 0..150 {
+        let u = &units[j % units.len()];
+        let p = u.picture.as_ref().unwrap();
+        if p.idr {
+            base = j as i64;
+        }
+        let disp = base + p.poc.pic_order_cnt() / 2;
+        let mut data = Vec::new();
+        tb_h264::write::annex_b_access_unit(u.nals.iter().map(|n| n.bytes.as_slice()), &mut data);
+        data.extend_from_slice(&MARK_AVC);
+        aus.push(VideoAu {
+            data,
+            pts: Stc(t + (disp as u64 + 2) * FRAME),
+            dts: Stc(t + j as u64 * FRAME),
+            keyframe: p.idr,
+            max_bps: None,
+            reconfig: None,
+        });
+    }
+    let tstd = tb_mux::VideoTstd::h264(100, 30, None).unwrap();
+    aus[0].reconfig = Some(VideoReconfig::new(
+        &tstd,
+        tb_mux::ts_rate_for(4_000_000, 30_000, 1001, 30),
+        D,
+    ));
+    let keys: Vec<usize> = (0..aus.len()).filter(|&j| aus[j].keyframe).collect();
+    assert!(keys.len() >= 4, "{keys:?}");
+    // nothing from just after the second IDR picture for 42 frame periods (1.4 s)
+    let mut arrive = arrivals(&aus);
+    for a in arrive.iter_mut().skip(keys[1] + 1).take(42) {
+        *a = None;
+    }
+    let pes = run(&mut m, aus, &arrive, 6);
+    assert_never_dry(&pes, "h264");
+    assert_resumes_at_keys(&pes, "h264");
+    // every random access point on the wire, by content (an SPS, a PPS and an IDR picture)
+    let raps: Vec<u64> = pes
+        .iter()
+        .filter(|p| tb_h264::repeat::has_idr(&p.data))
+        .map(|p| p.dts)
+        .collect();
+    assert!(raps.len() >= 3, "{raps:?}");
+    for w in raps.windows(2) {
+        let gap = w[1] - w[0];
+        assert!(
+            gap < 27_000_000 + 2 * FRAME,
+            "random access points {:.3} s apart",
+            gap as f64 / 27e6
+        );
+    }
+}
+
 /// A small generator of random numbers (xorshift), for the property test.
 struct Rng(u64);
 
