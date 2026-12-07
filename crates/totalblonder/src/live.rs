@@ -657,6 +657,66 @@ fn placed(name: &str, seat: &Seat, from: &'static str) {
 /// normal end (its held packets and the gates' latency), after which it ends regardless.
 const DRAIN_MAX: Duration = Duration::from_secs(8);
 
+/// What a decoded picture says of the input's seat (`seat`, its place with the governor
+/// `load`): whether it was decoded where it was admitted (a picture of a stream admitted to
+/// the card that came from software is a fallback: counted, and said once a session, with
+/// `fell_back`), and the input's kind as it really is: admitted again when it is not the
+/// kind it was admitted as (an estimate, or the source changed). Returns the kind the
+/// picture shows, if any, and whether the worker must be told the streams again (the seat's
+/// placement changed: the worker reopens the decoder, pictures again from the next key
+/// frame).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the decoder thread's own state, lent for one picture"
+)]
+fn seat_by_picture(
+    name: &str,
+    st: &mut Seat,
+    load: &mut decode::Place,
+    moved: bool,
+    video_info: Option<&tb_media::StreamInfo>,
+    src: &tb_media::SourcePicture,
+    fell_back: &mut bool,
+    stats: &LiveStats,
+) -> (Option<tb_timeline::admission::InputKind>, bool) {
+    if st.placement() == Placement::Device && src.decoded_on == DecodeOn::Host {
+        stats.fallback_pictures.inc();
+        if !*fell_back {
+            *fell_back = true;
+            tracing::warn!(
+                input = name,
+                // TODO: the governor still counts this input as on the card (its place is where it was
+                // admitted, not where its pictures are decoded): it is no candidate to come down when
+                // the card is full and is one to go up when it has room, and neither means anything
+                // for it. On nixark this is the 10-bit HEVC clip, which the card's decoder never takes.
+                // Its place should be software from the first picture that says so.
+                "admitted to the video decoder, decoded in software: the \
+                 decoder did not take the stream"
+            );
+            let ev = tb_telemetry::wide!(
+                "decode.fallback",
+                input = name,
+                width = src.width,
+                height = src.height
+            );
+            ev.level(tracing::Level::WARN);
+            ev.emit();
+        }
+    }
+    let kind = video_info.and_then(|i| decode::decoded(i, src));
+    let mut again = false;
+    if kind.is_some() && kind != st.kind() {
+        let was = st.placement();
+        st.readmit(kind);
+        if !moved {
+            load.admitted(st.placement(), kind);
+        }
+        placed(name, st, "decoded");
+        again = st.placement() != was;
+    }
+    (kind, again)
+}
+
 /// The decoder thread of one live input, until the clock stops. It feeds the program sides
 /// in `target.taps` (one, or several programs sharing the input), each with its own mapper
 /// session and audio routes. Its clock stopping while the server does not is a detach: an
@@ -1254,47 +1314,20 @@ pub fn run_decoder(
                     }
                     decoded_on_card = src.decoded_on == DecodeOn::Device;
                     if let Some(st) = seat.as_mut() {
-                        if st.placement() == Placement::Device && src.decoded_on == DecodeOn::Host {
-                            stats.fallback_pictures.inc();
-                            if !fell_back {
-                                fell_back = true;
-                                tracing::warn!(
-                                    input = name,
-                                    // TODO: the governor still counts this input as on the card (its place is where it was
-                                    // admitted, not where its pictures are decoded): it is no candidate to come down when
-                                    // the card is full and is one to go up when it has room, and neither means anything
-                                    // for it. On nixark this is the 10-bit HEVC clip, which the card's decoder never takes.
-                                    // Its place should be software from the first picture that says so.
-                                    "admitted to the video decoder, decoded in software: the \
-                                     decoder did not take the stream"
-                                );
-                                let ev = tb_telemetry::wide!(
-                                    "decode.fallback",
-                                    input = name,
-                                    width = src.width,
-                                    height = src.height
-                                );
-                                ev.level(tracing::Level::WARN);
-                                ev.emit();
-                            }
-                        }
-                        // the input as it really is: admitted again when it is not the kind
-                        // it was admitted as (an estimate, or the source changed)
-                        let kind = video_info.as_ref().and_then(|i| decode::decoded(i, &src));
+                        let (kind, again) = seat_by_picture(
+                            name,
+                            st,
+                            &mut load,
+                            moved,
+                            video_info.as_ref(),
+                            &src,
+                            &mut fell_back,
+                            &stats,
+                        );
                         if kind.is_some() {
                             decoded_kind = kind;
                         }
-                        if kind.is_some() && kind != st.kind() {
-                            let was = st.placement();
-                            st.readmit(kind);
-                            if !moved {
-                                load.admitted(st.placement(), kind);
-                            }
-                            placed(name, st, "decoded");
-                            // announced again after this batch (the worker reopens the
-                            // decoder; pictures again from the next key frame)
-                            reannounce |= st.placement() != was;
-                        }
+                        reannounce |= again;
                     }
                     let Some(pts) = pts else { continue };
                     let mut ticks = to_ticks(pts, tb);
