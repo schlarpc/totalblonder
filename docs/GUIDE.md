@@ -1379,14 +1379,18 @@ under the title says only what is wrong. *Event Log* has the last 200 events. *L
 the lineup in a table, or one program at a time with Edit; each edit waits under Pending
 changes: Check is a dry run with the reload's report, Apply applies exactly what was
 checked, with `If-Match`, so a lineup changed meanwhile is refused with 412 and Re-read
-takes it up. The table also forces a program's source at once. *Modulator* shows the box's
+takes it up. *Modulator* shows the box's
 16 slots, desired against observed, with pause and resume, and, when the box did not take a
 write, why the writes halted and a Resume writes button (§9.3). **Watch** beside a program
-(on *Status* and in the line-up table) plays that channel live in a panel above the page,
-picture and sound, as it goes out on the cable, with its picture format and codec,
-frames shown and dropped, the A/V offset, the audio buffer, the decode time, what was
-received and transport errors; Watch on another program switches to it, Close (or Watch
-again on the same program) stops it. One channel at a time. The browser decodes it: MPEG-2
+(on *Status* and in the line-up table) opens the *Watch* page, which plays that channel live,
+picture and sound, as it goes out on the cable. Its toolbar picks the channel (or Prev and
+Next), the audio track (a second language is listed as SAP) and the captions (CC1 to CC4
+and the digital services the program carries; Off at first), and has Full Screen and Stop.
+Beside the picture: its format and codec, frames shown and dropped, the A/V offset, the audio
+buffer, the decode time, what was received and transport errors; the program's format,
+source and rate; and Force, which puts the program on its standby input or the slate at once
+(Automatic gives it back; it is not saved in the lineup). Stop, or another page, ends the
+stream. One channel at a time. The browser decodes it: MPEG-2
 in the page, H.264 with the browser's own decoder (see "Watching a channel in a browser", below). If the
 browser holds the sound back, click the picture's "Click for sound". The Watch buttons are
 there only while the server serves viewing (`/api/channels` answers). It has no

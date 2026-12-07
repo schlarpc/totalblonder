@@ -26,31 +26,12 @@
     <h3>Information</h3>
     <ul><li><a href="#status" data-page="status">Status</a></li><li><a href="#events" data-page="events">Event Log</a></li></ul>
     <h3>Programs</h3>
-    <ul><li><a href="#lineup" data-page="lineup">Line-up</a></li></ul>
+    <ul><li><a href="#lineup" data-page="lineup">Line-up</a></li><li><a href="#watch" data-page="watch">Watch</a></li></ul>
     <h3>Plant</h3>
     <ul><li><a href="#modulator" data-page="modulator">Modulator</a></li></ul>
   </nav>
 
   <main class="main">
-    <section class="console" id="viewer" aria-labelledby="viewer-t" hidden>
-      <div class="ctitle"><b id="viewer-t">Watching</b><button type="button" class="btn" id="viewer-close">Close</button></div>
-      <div class="viewer-body">
-        <div class="viewer-screen" id="viewer-screen"></div>
-        <div class="viewer-side">
-          <table class="kv" id="viewer-ro">
-            <tr><th scope="row">Picture</th><td id="vr-pic">—</td></tr>
-            <tr><th scope="row">Frames</th><td id="vr-frames">—</td></tr>
-            <tr><th scope="row">A/V</th><td id="vr-av">—</td></tr>
-            <tr><th scope="row">Audio buffer</th><td id="vr-buf">—</td></tr>
-            <tr><th scope="row">Decode</th><td id="vr-dec">—</td></tr>
-            <tr><th scope="row">Received</th><td id="vr-in">—</td></tr>
-            <tr><th scope="row">Errors</th><td id="vr-err">—</td></tr>
-          </table>
-          <p class="err" id="viewer-err" role="alert" hidden></p>
-        </div>
-      </div>
-    </section>
-
     <!-- Status -->
     <section class="page" id="page-status" aria-labelledby="h-status">
       <div class="head"><h1 id="h-status">Status</h1></div>
@@ -122,7 +103,6 @@
         <div class="crumb" id="lineup-crumb" hidden></div>
       </div>
       <p class="err" id="lineup-err" role="alert" hidden></p>
-      <p class="note" id="lineup-note" role="status" hidden></p>
       <section class="box" id="lineup-list">
         <h2>Programs</h2>
         <div class="scroll" id="lineup-table" tabindex="0" aria-label="Line-up table (scrolls sideways)"></div>
@@ -141,6 +121,70 @@
       <section class="box">
         <h2>Result</h2>
         <div id="report" class="report" aria-live="polite"><p class="quiet">Nothing checked yet.</p></div>
+      </section>
+    </section>
+
+    <!-- Watch -->
+    <section class="page" id="page-watch" aria-labelledby="viewer-t" hidden>
+      <div class="split">
+        <section class="console" aria-label="Viewer">
+          <div class="ctitle"><h1 id="viewer-t">Watch</h1><span id="viewer-where"></span></div>
+          <div class="menu">
+            <select id="w-ch" aria-label="Channel"></select>
+            <button type="button" class="btn" id="w-prev">Prev</button>
+            <button type="button" class="btn" id="w-next">Next</button>
+            <span class="sep" aria-hidden="true"></span>
+            <label for="w-audio">Audio</label><select id="w-audio" disabled></select>
+            <span class="sep" aria-hidden="true"></span>
+            <label for="w-cc">Captions</label><select id="w-cc" disabled></select>
+            <span class="sep" aria-hidden="true"></span>
+            <button type="button" class="btn" id="w-full" disabled>Full Screen</button>
+            <button type="button" class="btn" id="w-close" disabled>Stop</button>
+          </div>
+          <div class="viewer-screen" id="viewer-screen"><p class="screen-idle" id="w-idle">Pick a channel to watch.</p></div>
+          <div class="sbar" id="w-sbar" role="status" hidden>
+            <span><span class="sq" id="w-lamp" aria-hidden="true"></span><span id="w-state">Tuning</span></span>
+            <span id="vr-pic">—</span><span id="w-atrack">—</span><span id="vr-av">—</span><span id="w-drop">—</span>
+          </div>
+        </section>
+        <div class="side">
+          <section class="box">
+            <h2>Player</h2>
+            <table class="kv" id="viewer-ro">
+              <tr><th scope="row">Frames</th><td id="vr-frames">—</td></tr>
+              <tr><th scope="row">Audio buffer</th><td id="vr-buf">—</td></tr>
+              <tr><th scope="row">Decode</th><td id="vr-dec">—</td></tr>
+              <tr><th scope="row">Received</th><td id="vr-in">—</td></tr>
+              <tr><th scope="row">Errors</th><td id="vr-err">—</td></tr>
+            </table>
+            <p class="err" id="viewer-err" role="alert" hidden></p>
+          </section>
+          <section class="box" id="w-prog" hidden>
+            <h2>Program<span><a id="w-set" href="#lineup">Settings</a></span></h2>
+            <table class="kv">
+              <tr><th scope="row">Format</th><td id="w-fmt">—</td></tr>
+              <tr><th scope="row">Source</th><td id="w-src">—</td></tr>
+              <tr><th scope="row">Rate</th><td id="w-rate">—</td></tr>
+              <tr><th scope="row">Audio</th><td id="w-alist">—</td></tr>
+              <tr><th scope="row">Captions</th><td id="w-clist">—</td></tr>
+            </table>
+            <div class="force">
+              <label for="w-force">Source</label>
+              <select id="w-force"><option value="auto">Automatic</option><option value="standby">Standby</option><option value="slate">Slate</option></select>
+              <button type="button" class="btn" id="w-force-btn">Force</button>
+            </div>
+            <p class="note" id="w-force-msg" role="status" hidden></p>
+          </section>
+        </div>
+      </div>
+      <section class="box" id="w-car-box" hidden>
+        <h2 id="w-car-h">Carrier</h2>
+        <div class="scroll">
+          <table class="t">
+            <thead><tr><th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Format</th><th scope="col">Source</th><th scope="col" class="n">Rate Mb/s</th><th scope="col"><span class="vh">Watch</span></th></tr></thead>
+            <tbody id="w-car"></tbody>
+          </table>
+        </div>
       </section>
     </section>
 

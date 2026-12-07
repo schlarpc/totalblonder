@@ -7004,10 +7004,11 @@ on the left; the page in white boxes with gray title bars. The pages, on the URL
   the rate's tooltip), the ceiling (the floor in its tooltip), Watch; the inputs; the last
   five events.
 - *Event Log* (`#events`): the last 200 events, newest first.
+- *Watch* (`#watch`): one channel live (below).
 - *Line-up* (`#lineup`): the programs from `GET /api/lineup` in an editable table (channel,
   name, carrier, format, max rate in Mb/s, live and standby input; a key the program does not
   set shows its default in gray, or `Default (…)` in a select), the source on the air when it
-  is not live, the force, Edit and Watch. Edit opens one program's form (`#lineup/<id>`):
+  is not live, Edit and Watch. Edit opens one program's form (`#lineup/<id>`):
   sections Identity, Placement, Video and Sources with their labels on the left, a help
   column on the right, a changed field on a pale yellow row with what it was. The table and
   the form edit the same pending changes. Under them: the pending changes as a table
@@ -7019,8 +7020,7 @@ on the left; the page in white boxes with gray title bars. The pages, on the URL
   until it is no longer in flight; Cancel Changes; Re-read (the pending changes stay, to be
   checked again). The page says when the line-up changed under pending changes, by the live
   document's generation and the server's start (`started_at_unix_ms`): another client's
-  write, or a restart. The source force (`POST /api/program/{id}/source`) acts at once from
-  the table: it is not part of the file.
+  write, or a restart. The source force is on the Watch page.
 - *Modulator* (`#modulator`): its mode (or paused, or unreachable), the drift count while
   there is drift, the last read's age when it is late; its 16 slots in one table by RF
   module, the plan against the box, each marked only when it drifts (being corrected, or
@@ -7046,28 +7046,35 @@ slowly, a slot whose drift is being corrected flashes its mark (one held back do
 rates are shown exact, as the 2 s averages the server gives, not gliding between polls: a
 number in motion blurs the reading an operator compares with a limit.
 
-*The viewer.* A Watch control on each program (on *Status*, and in the line-up table by where
-the program is on the air now) opens a panel above the page that plays that channel
-live: the tuner's player (§13.6) in a frame of the UI's own origin,
-`/player/?embed&stream=/stream/<id>`, beside its readouts as the player posts
-them (picture format and codec, frames shown and dropped, the A/V offset against the audio
-clock, or "no sound" while the browser holds the audio, the audio buffer, decode time per
-frame, bytes received, continuity and transport errors, marked only when not none, or
-"video not shown" when the browser cannot show the video; the player's failure, "This browser
-can't show this channel's video.", or the stream's end as an error line). The player's
-readouts also list the program's audio tracks and caption services and the choices, and the
-player takes a choice of each by message (§13.6); the viewer does not offer them yet (the UI
-is being redesigned), so it plays the main audio with captions off. One channel at a time: Watch on
-another program switches the frame's player by message (its decoder and audio stay open),
-Close or Watch again on the same program removes the frame, and with it the stream. The Watch
-controls are drawn only for the programs `GET /api/channels` lists, read at the start and
-again when the live document's generation or start moves: a server that does not serve
-viewing shows none, and no label names why. *Origin.* The stream, the channel list and the
+*Watch* (`#watch/<id>`). A Watch link on each program (on *Status*, and in the line-up table
+by where the program is on the air now) opens the Watch page, which plays that channel live
+in a console window: a title bar (the channel, its carrier, RF channel and program number);
+a toolbar with the channel (a select of every program `GET /api/channels` lists, and Prev
+and Next through them), the audio track and the caption service (as the player's readouts
+list them: every AC-3 and E-AC-3 track, captions Off by default; §13.6), Full Screen and
+Stop; the picture, the tuner's player (§13.6) in a frame of the UI's own origin,
+`/player/?embed&stream=/stream/<id>`; and a status bar (playing, tuning or stopped, the
+picture format and codec, the audio track, the A/V offset against the audio clock or "no
+sound" while the browser holds the audio, the frames dropped). Beside it, the player's
+readouts as it posts them (frames shown and dropped, the audio buffer, decode time per
+frame, bytes received, continuity and transport errors, marked only when not none, or "video
+not shown" when the browser cannot show the video; the player's failure, "This browser can't
+show this channel's video.", or the stream's end as an error line) and the program as the
+live document says it (format, with a step-down marked; the source and the input it comes
+from; the rate against the ceiling; its audio tracks and caption services; Settings opens
+its line-up form), with the source force (`POST /api/program/{id}/source`, at once: Automatic,
+Standby or Slate, then Force; it is not part of the file). Under them, the other programs of
+its carrier, each with Watch. One channel at a time: another channel switches the frame's
+player by message (its decoder and audio stay open); Stop, or leaving the page, removes the
+frame, and with it the stream. The Watch links are drawn only for the programs `GET
+/api/channels` lists, read at the start and again when the live document's generation or
+start moves: a server that does not serve viewing shows none, and no label names why.
+*Origin.* The stream, the channel list and the
 player are on the UI's own origin (the control API's listener), so the frame needs no
 address of another listener, no cross-origin rule and nothing more over a tunnel than the
 UI's own port. The player is single-threaded, so neither page needs cross-origin isolation
 (COOP/COEP); the player starts its audio from the click on Watch, which the same-origin frame
-shares (`allow="autoplay"` besides), and offers "Click for sound" when a browser holds it.
+shares (`allow="autoplay; fullscreen"` besides), and offers "Click for sound" when a browser holds it.
 Messages both ways are taken only from a window of the same origin. What the player's files
 need of the listener that serves them: framing by their own origin (`frame-ancestors 'self'`,
 where the UI's own pages have `'none'`), and under a Content-Security-Policy also

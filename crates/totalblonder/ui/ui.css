@@ -120,7 +120,6 @@ table.car { table-layout: fixed; min-width: 700px; }
 .seg { display: inline-flex; }
 .seg .btn + .btn { border-left: 0; }
 .watch { font-size: 11px; }
-.watch[aria-pressed="true"] { font-weight: bold; }
 
 /* ---- the line-up */
 .lineup { min-width: 1080px; }
@@ -171,12 +170,23 @@ table.pend { table-layout: fixed; min-width: 520px; }
 #drift summary { cursor: pointer; color: var(--warn); font-weight: bold; }
 .drift-list { margin: 4px 0 0; padding-left: 20px; }
 
-/* ---- the viewer: a console window */
-.console { border: 1px solid #4a5560; background: #2a2f36; min-width: 0; }
-.ctitle { background: var(--navh); color: var(--band-ink); font-size: 11px; padding: 3px 4px 3px 8px; display: flex; flex-wrap: wrap;
-  align-items: center; justify-content: space-between; gap: 2px 12px; }
-.ctitle b { font-size: 12px; }
-.viewer-body { display: flex; flex-wrap: wrap; background: var(--panel); }
-.viewer-screen { flex: 999 1 480px; min-width: 0; background: #000000; aspect-ratio: 16 / 9; }
+/* ---- Watch: the picture in a console window, the readouts and the program beside it */
+.split { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; }
+.side { flex: 1 1 260px; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.console { flex: 999 1 520px; min-width: 0; border: 1px solid #4a5560; background: #2a2f36; }
+.ctitle { background: var(--navh); color: var(--band-ink); font-size: 11px; padding: 3px 8px; display: flex; flex-wrap: wrap;
+  align-items: baseline; justify-content: space-between; gap: 2px 12px; }
+.ctitle h1 { margin: 0; font-size: 12px; }
+.menu { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 3px 6px; background: var(--boxh); border-bottom: 1px solid #4a5560; font-size: 11px; }
+.menu select { font: 11px var(--f-ui); padding: 0 2px; border: 1px solid #7d8996; background: var(--panel); color: var(--ink); border-radius: 0; max-width: 14em; }
+.menu .sep { width: 1px; height: 16px; background: var(--line); margin: 0 3px; }
+.viewer-screen { background: #000000; aspect-ratio: 16 / 9; display: flex; align-items: center; justify-content: center; }
 .viewer-screen iframe { display: block; width: 100%; height: 100%; border: 0; }
-.viewer-side { flex: 1 1 240px; min-width: 0; border-left: 1px solid var(--line); }
+.screen-idle { margin: 0; color: #8c96a0; }
+.sbar { display: flex; flex-wrap: wrap; background: var(--boxh); border-top: 1px solid #4a5560; font-size: 11px; line-height: 18px; }
+.sbar > span { padding: 0 9px; border-right: 1px solid var(--line); }
+.sbar > span:last-child { border-right: 0; }
+.force { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 5px 8px; border-top: 1px solid var(--rule); font-size: 11px; }
+.force select { font: 11px var(--f-ui); border: 1px solid #7d8996; background: var(--panel); border-radius: 0; }
+.t tbody tr.on td { background: var(--nav-on); font-weight: bold; }
+.watch[aria-current] { font-weight: bold; }

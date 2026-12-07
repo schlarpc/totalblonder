@@ -1,8 +1,7 @@
 // The line-up editor (SPEC §13.5): the programs from GET /api/lineup, edits staged as pending
 // changes, Check (a dry run of one JSON Patch), Apply (the same patch with If-Match, a reload
 // in steps followed through /api/reloads/{id}), Cancel Changes. Shown as a table of every program,
-// or as one program's form (#lineup/<id>). Force (POST /api/program/{id}/source)
-// acts at once: it is not part of the line-up file.
+// or as one program's form (#lineup/<id>). The source force is on the Watch page (viewer.js).
 
 import { call, seg, quoted } from './api.js';
 import { esc, clock } from './fmt.js';
@@ -234,13 +233,12 @@ function drawTable() {
       ${cell(isChanged(id, 'live_input'), `<select id="${fid('li')}" aria-label="${esc(id)} live input" data-f="live_input">${inputOpts(v('live_input'), 'None')}</select>`)}
       ${cell(isChanged(id, 'standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOpts(v('standby_input'), `Default (${inh('standby_input')})`)}</select>`)}
       <td class="c-now"><span class="src ${lp?.source === 'slate' ? 'is-bad' : 'is-warn'}">${esc(nowWord(lp))}</span></td>
-      <td><select id="${fid('fo')}" class="f-force" aria-label="${esc(id)} force source (acts now)" data-force="${esc(id)}">${['auto', 'standby', 'slate'].map((f) => opt(f, lp?.forced ?? 'auto')).join('')}</select></td>
       <td class="c-act"><a href="#lineup/${encodeURIComponent(id)}">Edit</a> ${watchOf(id)}${dirty ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
     </tr>`;
   }).join('');
   host.innerHTML = `<table class="t lineup"><thead><tr>
-    <th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Carrier</th><th scope="col">Format</th><th scope="col">Max Mb/s</th><th scope="col">Live input</th><th scope="col">Standby</th><th scope="col">On air</th><th scope="col">Force</th><th scope="col"><span class="vh">Actions</span></th>
-    </tr></thead><tbody>${rows || '<tr><td colspan="10">No programs.</td></tr>'}</tbody></table>`;
+    <th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Carrier</th><th scope="col">Format</th><th scope="col">Max Mb/s</th><th scope="col">Live input</th><th scope="col">Standby</th><th scope="col">On air</th><th scope="col"><span class="vh">Actions</span></th>
+    </tr></thead><tbody>${rows || '<tr><td colspan="9">No programs.</td></tr>'}</tbody></table>`;
   if (focus) document.getElementById(focus)?.focus();
 }
 
@@ -300,8 +298,6 @@ function updateNow() {
     const lp = liveProgram(tr.dataset.id);
     const el = tr.querySelector('.src');
     if (lp && el && el.textContent !== nowWord(lp)) { el.className = `src ${lp.source === 'slate' ? 'is-bad' : 'is-warn'}`; el.textContent = nowWord(lp); }
-    const f = tr.querySelector('[data-force]');
-    if (lp && f && document.activeElement !== f && f.value !== lp.forced) f.value = lp.forced;
   });
 }
 
@@ -444,15 +440,6 @@ async function follow(loc, first) {
   }
 }
 
-async function force(id, to, sel) {
-  sel.disabled = true;
-  const a = await call('POST', `/api/program/${encodeURIComponent(id)}/source?force=${to}`);
-  sel.disabled = false;
-  const note = a.ok ? $('lineup-note') : $('lineup-err');
-  note.hidden = false;
-  note.textContent = a.ok ? `${programLabel(id)}: forced ${a.body.force}. ${a.body.note}` : `Force ${programLabel(id)}: ${a.error}`;
-}
-
 export function stageMode(mode) {
   const now = S.lineup?.modulator_plan?.mode ?? '';
   if (mode === now) S.drafts.delete('@mode');
@@ -466,7 +453,6 @@ export function bind() {
   const page = $('page-lineup');
   page.addEventListener('change', (e) => {
     const t = e.target;
-    if (t.dataset.force) { force(t.dataset.force, t.value, t); return; }
     const f = t.dataset.f;
     if (!f) return;
     const id = t.closest('[data-id]')?.dataset.id;

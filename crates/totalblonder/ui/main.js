@@ -1,8 +1,8 @@
 // The operator's UI (SPEC §13.8): pages over the control API of this same server, chosen in the
-// tree on the left (the URL's hash), and a viewer above them that plays one channel live
-// (viewer.js). GET /api/live is polled about twice a second (one request at a time,
-// If-None-Match); the events are read when its `events_last` moves; the modulator every two
-// seconds (the Status page says its mode).
+// tree on the left (the URL's hash); Watch (viewer.js) plays one channel live. GET /api/live
+// is polled about twice a second (one request at a time, If-None-Match); the events are read
+// when its `events_last` moves; the modulator every two seconds (the Status page says its
+// mode).
 
 import { Polled, call } from './api.js';
 import { esc, clock, duration } from './fmt.js';
@@ -24,7 +24,7 @@ let started = null; // the server's start, as the live document says it
 let lastGeneration; // the plan's generation the channels were read at
 
 // ---------------------------------------------------------------- pages, on the URL's hash
-const PAGES = ['status', 'events', 'lineup', 'modulator'];
+const PAGES = ['status', 'events', 'lineup', 'watch', 'modulator'];
 function show(hash) {
   const [name, ...rest] = hash.split('/');
   const page = PAGES.includes(name) ? name : 'status';
@@ -33,7 +33,10 @@ function show(hash) {
     if (a.dataset.page === page) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   }
-  if (page === 'lineup') lineup.open(rest.length ? decodeURIComponent(rest.join('/')) : null);
+  const id = rest.length ? decodeURIComponent(rest.join('/')) : null;
+  if (page === 'lineup') lineup.open(id);
+  // (one channel plays while its page is shown; leaving the page stops it)
+  if (page === 'watch') viewer.open(id); else viewer.close();
   if (page === 'modulator') modulator.poll();
 }
 addEventListener('hashchange', () => show(location.hash.slice(1)));
@@ -158,6 +161,7 @@ async function tick() {
       overview.draw(d, stale);
       alarms(d.alarms);
       lineup.onLive(d);
+      viewer.onLive(d);
       lastLive = d;
     }
     if (d.events_last < lastEvent || (started && d.started_at_unix_ms !== started)) {
