@@ -6729,10 +6729,72 @@ has one; this project has no H.264 decoder of its own):
   less the PTS of each frame as it is first shown), the video and audio buffers, audio
   underruns, continuity and transport errors, concealed macroblocks, syntax errors,
   re-anchors.
+- **Captions** **[built 2026-12-06]**. The module decodes every CEA-608 channel (CC1 to
+  CC4) and every CEA-708 service the program's pictures carry, with `tb-captions`' decoders
+  (`tb-player/src/captions.rs`): the `cc_data()` of MPEG-2 picture user data (A/53 Part 4
+  §6.2.3, 'GA94' type 0x03; `tb-m2v-decode` hands each frame its picture's constructs,
+  `Frame::cc_data`) and of H.264 `user_data_registered_itu_t_t35` SEI (SCTE 128-1 §8,
+  `tb-h264`'s parser). A `cc_data()` with `process_cc_data_flag` 0 is discarded (CTA-708-E
+  §4.3). The constructs are taken in display order (CTA-708-E §4.3.3 NOTE): MPEG-2 frames
+  leave the decoder in that order; H.264 access units arrive in decoding order and wait,
+  sorted by PTS, until the DTS of the access unit being decoded reaches their PTS (H.222.0
+  §2.4.3.7: nothing decoded later can be shown earlier), or, with no DTS, while more than 17
+  wait. Each change of the chosen service's screen goes to the page with the PTS of the
+  picture that made it, and the page draws it when the frame on screen reaches that PTS: the
+  captions follow the frame displayed, not their arrival. Drawn over the picture in the
+  safe-title area (the middle 80 %, CTA-708-E §8.2): CEA-608 rows 1 to 15 of 32 columns in
+  pop-on, roll-up and paint-on (the decoder's two memories); CEA-708 visible windows at their
+  anchor point and position on the 210 by 75 grid (160 by 75 at 4:3) or in percent, their
+  rows and columns, the pen's place in them and the window priority (§8.4.2 to §8.4.6);
+  white on black with italics and underline. Not drawn, because `tb-captions`' decoders do not
+  model them: colors and opacity, borders, fonts and pen sizes, justification, flashing,
+  smooth scrolling, the 708 Delay command, CEA-608 text mode and XDS.
+- **Caption choice.** The services offered are those the pictures carry (a CEA-608 channel
+  once a command that starts a caption style, RCL, RU2 to RU4 or RDC, is sent on it,
+  CTA-608-E Table 52; a CEA-708 service once a block of it comes, CTA-708-E §6.2) and those
+  the PMT's `caption_service_descriptor` announces (the video's descriptor loop, A/65
+  §6.9.2; a CEA-608 entry stands for CC1 until the pictures name the channels). A CEA-708
+  service takes the descriptor's language and easy reader ("Service 1 (English)"); a CEA-608
+  channel takes no language, because A/65 §6.9.2 says the language of a `digital_cc` 0 entry
+  "has no meaning" and CTA-708-E §4.5 signals at most one CEA-608 data stream, whose channels
+  the data itself names (the server writes "eng" there, which a receiver ignores). Off by
+  default; the page's own choice stays across channels where the new one has the service.
+- **Audio tracks** **[built 2026-12-06]**. Every AC-3 and E-AC-3 stream of the PMT is a
+  track, in PMT order; the first is played at the start, as before. Named by its language
+  (the AC-3 or E-AC-3 descriptor's `language`, A/52 Table A4.1 and Table G.1, else the ISO
+  639 descriptor's) and its role: the AC-3 descriptor's `bsmod` (A/52 Table 5.7) or the
+  E-AC-3 descriptor's `audio_service_type` (Table G.2), which A/53 Part 3 §5.8.1.2 tells
+  receivers to use, else the ISO 639 descriptor's `audio_type` (H.222.0 Table 2-60). So the
+  described-video track the server labels both ways (bsmod 2 and audio_type 0x03, standards
+  digest §4.3) is "English (described video)", and a track whose two descriptors disagree
+  goes by `bsmod`. A complete main track after the first is a second audio program
+  ("Spanish (SAP)", A/53 Part 5 §7.1.1). A `component_name_descriptor` (A/65 §6.9.7, the
+  lineup's `label`) is the name when there is one; equal names are numbered. Another track
+  is chosen while playing: the module's audio decoder takes the new PID from its next PES
+  packet and drops what it held of the old one; the page lets the audio already queued play
+  out and cuts the new track's first PCM to follow on by its PTS (the tracks are
+  frame-synchronous, SCTE 54 §7.7.1), so the clock keeps its anchor and the video is not
+  restarted. A track that leaves the PMT gives way to the first one.
 - **Embedded** (`?embed&stream=/stream/<id>`, in a frame of the web UI,
   §13.8): the picture alone, played at once; the page posts its readouts to the window that
-  embeds it twice a second and takes `{type: "watch", url}` and `{type: "stop"}` from it,
-  both only with a window of its own origin.
+  embeds it twice a second and takes `{type: "watch", url}`, `{type: "stop"}`,
+  `{type: "audio-track", pid}` and `{type: "captions", service}` (`"cc1"` to `"cc4"`, `"s1"`
+  to `"s63"`, or null for off) from it, both ways only with a window of its own origin. The
+  readouts carry `audioTracks` (`{pid, codec, language, role, label}`), `audioTrack` (the
+  PID playing), `captionServices` (`{id, kind, label, language, present, announced,
+  easyReader, wide}`) and `captions` (the service shown, or null). The tuner page
+  (`index.html`) has the two choices under the picture.
+- **Captions and tracks, measured** (bagel, 2026-12-06, Chromium, a local plant: a 480i
+  MPEG-2 and an H.264 program from one file input with an English 440 Hz and a Spanish 1 kHz
+  audio stream, captions from a SubRip file): CC1 and service 1 drawn on both; the change from
+  English to Spanish heard as 440 Hz to 1 kHz in the PCM with no re-anchor, underrun or
+  dropped frame; the embedded messages and readouts both ways. The core's tests run two of
+  these viewer streams (`tb-player/src/testdata/server_*_captions.ts`): the same cue appears
+  and goes at the same PTS through CC1 and service 1 of both programs, each a picture's PTS.
+  Not done: CEA-708 pen and window styles (colors, borders, sizes, fonts, justification);
+  the operator UI's controls for the choices; Firefox and Safari not tried for captions. A
+  viewer that joins while a pop-on caption is loading shows what of it arrived, as a TV
+  does.
 
 Decode speed, measured in Chromium 158 (headless, one thread, SIMD128; video and AC-3 decoded,
 nothing drawn; `bench.html`) on ffmpeg-made 10 s streams: 480i at 5 Mbit/s 860 frames/s,
@@ -6992,7 +7054,10 @@ them (picture format and codec, frames shown and dropped, the A/V offset against
 clock, or "no sound" while the browser holds the audio, the audio buffer, decode time per
 frame, bytes received, continuity and transport errors, marked only when not none, or
 "video not shown" when the browser cannot show the video; the player's failure, "This browser
-can't show this channel's video.", or the stream's end as an error line). One channel at a time: Watch on
+can't show this channel's video.", or the stream's end as an error line). The player's
+readouts also list the program's audio tracks and caption services and the choices, and the
+player takes a choice of each by message (§13.6); the viewer does not offer them yet (the UI
+is being redesigned), so it plays the main audio with captions off. One channel at a time: Watch on
 another program switches the frame's player by message (its decoder and audio stay open),
 Close or Watch again on the same program removes the frame, and with it the stream. The Watch
 controls are drawn only for the programs `GET /api/channels` lists, read at the start and
