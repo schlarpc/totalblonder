@@ -725,8 +725,182 @@ pub extern "C" fn tb_caption_info() -> u32 {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 mod tests {
     use super::*;
+
+    // The server's own viewer streams (`/stream/<id>` of a local plant on bagel, 2026-12-06,
+    // cut at a PAT, about 2.8 s each): one file input with two audio streams, English a 440 Hz
+    // tone and Spanish a 1 kHz tone, made into a 480i MPEG-2 program and a 480i H.264 one
+    // (x264, MBAFF), each with two AC-3 tracks (eng, spa) and captions from a SubRip file of
+    // a 0.6 s cue every 1.2 s ("Cue N", "<i>at T ms</i>"), sent as CC1 and CEA-708 service 1.
+    const MPEG2_TS: &[u8] = include_bytes!("testdata/server_mpeg2_captions.ts");
+    const H264_TS: &[u8] = include_bytes!("testdata/server_h264_captions.ts");
+
+    /// What a session gives out for a stream: the frames' PTS (decoded MPEG-2 frames or H.264
+    /// access units), the caption updates (PTS, JSON), the audio's tone per PES packet decoded
+    /// (Hz, by zero crossings of the left channel) and the tracks' JSON at the end.
+    struct Run {
+        frames: Vec<f64>,
+        captions: Vec<(f64, String)>,
+        tones: Vec<f64>,
+        tracks: String,
+    }
+
+    /// Plays `ts` through a session in pieces as the worker does, choosing caption service
+    /// `captions` once the PMT is in, and audio PID `switch` from the middle of the stream.
+    fn play(ts: &[u8], captions: u32, switch: Option<(u32, &mut usize)>) -> Run {
+        let mut s = Session::new(0);
+        let mut r = Run {
+            frames: Vec::new(),
+            captions: Vec::new(),
+            tones: Vec::new(),
+            tracks: String::new(),
+        };
+        let mut chosen = false;
+        let mut switch = switch;
+        let pieces: Vec<&[u8]> = ts.chunks(188 * 32).collect();
+        for (k, c) in pieces.iter().enumerate() {
+            if k == pieces.len() / 2
+                && let Some((pid, at)) = switch.as_mut()
+            {
+                assert!(s.select_audio(*pid));
+                **at = r.tones.len();
+            }
+            s.input = c.to_vec();
+            s.push(c.len());
+            if !chosen && s.demux.pmt().is_some() {
+                assert!(s.select_captions(captions));
+                chosen = true;
+            }
+            while s.video_next() {
+                r.frames.push(s.info[FrameInfo::Pts as usize]);
+            }
+            while s.au_next() > 0 {
+                r.frames
+                    .push(s.unit.as_ref().unwrap().info[h264::AuInfo::Pts as usize]);
+            }
+            while s.audio_next() > 0 {
+                let rate = s.audio_info[0];
+                let left: Vec<f32> = s.audio_out.iter().step_by(2).copied().collect();
+                let z = left
+                    .windows(2)
+                    .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+                    .count();
+                r.tones.push(z as f64 / 2.0 / (left.len() as f64 / rate));
+            }
+            while s.caption_next() > 0 {
+                let text = String::from_utf8(s.caption_out.clone()).unwrap();
+                r.captions.push((s.caption_info[0], text));
+            }
+        }
+        r.tracks = s.tracks.clone();
+        r
+    }
+
+    /// The text of a caption screen's JSON (spans joined, rows by `|`).
+    fn text(screen: &str) -> String {
+        let mut rows = Vec::new();
+        for row in screen.split(r#"{"row":"#).skip(1) {
+            let mut line = String::new();
+            for span in row.split(r#"{"t":""#).skip(1) {
+                line.push_str(&span[..span.find('"').unwrap()]);
+            }
+            rows.push(line.trim().to_owned());
+        }
+        rows.join("|")
+    }
+
+    fn median(v: &[f64]) -> f64 {
+        let mut v = v.to_vec();
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    }
+
+    /// Both programs name their tracks from the PMT the server writes: the two AC-3 tracks by
+    /// language, the second a second audio program; CC1 (announced, no language: A/65 §6.9.2)
+    /// and service 1 (English), both carried.
+    #[test]
+    fn the_servers_programs_name_their_tracks() {
+        for (ts, pids) in [(MPEG2_TS, (52, 53)), (H264_TS, (68, 69))] {
+            let r = play(ts, 0, None);
+            let want = format!(
+                concat!(
+                    r#"{{"audio":[{{"pid":{},"codec":"AC-3","language":"eng","role":"main","label":"English"}},"#,
+                    r#"{{"pid":{},"codec":"AC-3","language":"spa","role":"second-audio","label":"Spanish (SAP)"}}],"#,
+                    r#""audioSelected":{},"captions":[{{"id":"cc1","kind":"608","label":"CC1","language":null,"#,
+                    r#""present":true,"announced":true,"easyReader":false,"wide":false}},"#,
+                    r#"{{"id":"s1","kind":"708","label":"Service 1 (English)","language":"eng","#,
+                    r#""present":true,"announced":true,"easyReader":false,"wide":true}}],"captionSelected":null}}"#
+                ),
+                pids.0, pids.1, pids.0
+            );
+            assert_eq!(r.tracks, want);
+        }
+    }
+
+    /// The captions follow the pictures: in both programs, through CC1 and through service 1,
+    /// the cue of 7.2 s appears with one picture and goes 0.6 s later (18 frame periods of
+    /// 29.97 Hz, CTA-608-E B.11.2), each update carrying the PTS of a picture the session gives
+    /// out, and the four agree on those times.
+    #[test]
+    fn the_servers_captions_change_with_their_pictures() {
+        let mut times = Vec::new();
+        for ts in [MPEG2_TS, H264_TS] {
+            for service in [1, 0x101] {
+                let r = play(ts, service, None);
+                let shown = r
+                    .captions
+                    .iter()
+                    .position(|(_, s)| text(s) == "Cue 7|at 7200 ms")
+                    .unwrap_or_else(|| panic!("{service:#x}: {:?}", r.captions));
+                let (on, _) = r.captions[shown];
+                let (off, gone) = &r.captions[shown + 1];
+                assert_eq!(text(gone), "", "{service:#x}");
+                assert_eq!(off - on, 18.0 * 3003.0, "{service:#x}");
+                for t in [on, *off] {
+                    assert!(
+                        r.frames.contains(&t),
+                        "{service:#x}: {t} is a picture's PTS"
+                    );
+                }
+                let screen = &r.captions[shown].1;
+                let italic = if service == 1 {
+                    r#"{"t":" at 7200 ms","i":true"#
+                } else {
+                    r#"{"t":"at 7200 ms","i":true"#
+                };
+                assert!(screen.contains(italic), "{screen}");
+                times.push((on, *off));
+            }
+        }
+        assert!(times.windows(2).all(|w| w[0] == w[1]), "{times:?}");
+    }
+
+    /// Another audio track mid-stream: the tone changes from the English track's 440 Hz to
+    /// the Spanish track's 1 kHz, and the pictures given out are those of a run without the
+    /// switch.
+    #[test]
+    fn the_audio_track_switches_without_touching_the_video() {
+        for (ts, spa) in [(MPEG2_TS, 53), (H264_TS, 69)] {
+            let plain = play(ts, 0, None);
+            let mut at = 0;
+            let r = play(ts, 0, Some((spa, &mut at)));
+            assert_eq!(r.frames, plain.frames);
+            assert!(
+                at > 10 && r.tones.len() > at + 10,
+                "{at} of {}",
+                r.tones.len()
+            );
+            let before = median(&r.tones[..at]);
+            let after = median(&r.tones[at..]);
+            assert!((before - 440.0).abs() < 15.0, "{before}");
+            assert!((after - 1000.0).abs() < 15.0, "{after}");
+            assert!(r.tracks.contains(&format!(r#""audioSelected":{spa},"#)));
+            // the PMT has no such PID: refused
+            assert!(!Session::new(0).select_audio(spa));
+        }
+    }
 
     #[test]
     fn a_session_decodes_a_transport_stream() {
