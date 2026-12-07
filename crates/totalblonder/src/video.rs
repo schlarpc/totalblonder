@@ -4300,6 +4300,7 @@ pub fn run<D: SurfaceDevice>(
                 )
             });
             let began = Instant::now();
+            let waited_began = waited.now();
             if let Some((j, since)) = turn_at.take() {
                 let d = began.duration_since(since);
                 if longest_turn.is_none_or(|(l, _)| d > l) {
@@ -4348,11 +4349,13 @@ pub fn run<D: SurfaceDevice>(
                     work_period / 27,
                 );
             }
-            // (the time the thread waited for a CPU in the tick)
-            let waited_tick = match (waited_woke, waited.now()) {
+            // (the time the thread waited for a CPU in the tick, and in its coding)
+            let waited_ended = waited.now();
+            let since = |a: Option<Duration>| match (a, waited_ended) {
                 (Some(a), Some(b)) => b.saturating_sub(a),
                 _ => Duration::ZERO,
             };
+            let (waited_tick, waited_coding) = (since(waited_woke), since(waited_began));
             // What the overload governor counts as work that did not fit (SPEC §12.1):
             // the tick as measured, from the thread's wake to the tick's end, and what the
             // deadline policy planned it with.
@@ -4366,6 +4369,8 @@ pub fn run<D: SurfaceDevice>(
                     waited: t27(waited_tick),
                     safety: shed_safety,
                     plan: eng.enc().tick_stats().budget,
+                    coded: eng.enc().tick_stats().mbs,
+                    coding: t27(ended.duration_since(began).saturating_sub(waited_coding)),
                 };
                 // (pictures given up for the tick's late start are no work that did not
                 // fit: the encoders count them apart)

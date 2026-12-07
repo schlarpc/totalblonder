@@ -992,8 +992,10 @@ fn a_step_up_waits_for_room_that_lasts() {
 const PERIOD: u64 = S * 1001 / 60_000;
 
 /// The hub tick by tick, as it counts for the governor (`video::run`): each tick's pictures
-/// planned by a model of the deadline policy, coded by a device of a given throughput, and
-/// counted by [`Ticks::count`]; the pictures given up in a tick whose count says they are
+/// planned by a model of the deadline policy (with the device's throughput, or, `wall`, as
+/// the policy measures it: the best of the last three ticks that coded something, in wall
+/// time, a tick's time with the thread's waits for a CPU in it), coded by a device of a
+/// given throughput, and counted by [`Ticks::count`]; the pictures given up in a tick whose count says they are
 /// not work that did not fit are not given to the governor. Once a second, the counters to
 /// the governor and its step made at once.
 struct Hub {
@@ -1014,6 +1016,10 @@ struct Hub {
     held: Vec<(u64, u64)>,
     /// Of every tick, the time the thread waits for a CPU in it.
     waits: u64,
+    /// The policy plans with its throughput in wall time, `rates`: the last three ticks
+    /// that coded something, macroblocks per second (else with `capacity`).
+    wall: bool,
+    rates: [f64; 3],
     steps: Vec<(u64, Step)>,
 }
 
@@ -1037,6 +1043,8 @@ impl Hub {
             late: 0,
             held: Vec::new(),
             waits: 0,
+            wall: false,
+            rates: [capacity as f64; 3],
             steps: Vec::new(),
         }
     }
@@ -1051,8 +1059,12 @@ impl Hub {
             .collect();
         let mbs: u64 = due.iter().map(|&i| self.c[i].mb_per_picture).sum();
         let left = TICK_BUDGET as f64 - self.late as f64;
+        let rate = match self.wall {
+            true => self.rates.iter().copied().fold(0.0, f64::max),
+            false => self.capacity as f64,
+        };
         let allowed = if left > 0.0 {
-            self.capacity as f64 * left / S as f64 / safety
+            rate * left / S as f64 / safety
         } else {
             0.0
         };
@@ -1073,7 +1085,9 @@ impl Hub {
             .iter()
             .find(|(k, _)| *k == self.k)
             .map_or(0, |h| h.1);
-        let took = (rest.max(0.0) as u64) * S / self.capacity.max(1) + held + self.waits;
+        let coded = rest.max(0.0) as u64;
+        let device = coded * S / self.capacity.max(1) + held;
+        let took = device + self.waits;
         let t = Tick {
             budget: TICK_BUDGET,
             took,
@@ -1082,14 +1096,23 @@ impl Hub {
             safety,
             plan: Some(tb_m2v_encoder::shed::Budget {
                 budget: left / S as f64,
-                rate: self.capacity as f64,
+                rate,
                 allowed,
                 mbs: mbs as f64,
                 pass: 0.0,
                 pass_cost: 0.0,
                 effort: tb_m2v_encoder::shed::Effort::Full,
             }),
+            coded: coded as f64,
+            coding: device,
         };
+        if coded > 0 {
+            self.rates = [
+                coded as f64 * S as f64 / took as f64,
+                self.rates[0],
+                self.rates[1],
+            ];
+        }
         let counted = self.ticks.count(&t);
         for &i in &due {
             self.counters[i].1 += 1;
@@ -1193,6 +1216,8 @@ fn a_late_start_counts_what_would_not_have_fitted_on_time() {
             pass_cost: 0.0,
             effort: tb_m2v_encoder::shed::Effort::Full,
         }),
+        coded: 0.0,
+        coding: 0,
     };
     // (on time, at a million macroblocks a second, 12,895 fit in a tick)
     let mut t = Ticks::default();
@@ -1248,6 +1273,8 @@ fn time_waited_for_a_cpu_is_not_overrun() {
         waited,
         safety: 1.1,
         plan: None,
+        coded: 0.0,
+        coding: 0,
     };
     t.count(&tick(TICK_BUDGET + 3 * ms, 4 * ms));
     assert_eq!((t.over, t.over_time), (0, 0));
@@ -1294,4 +1321,58 @@ fn a_burst_is_not_sustained_overload() {
     h.run(60);
     assert!(!h.steps.is_empty());
     assert!(h.steps.iter().all(|(_, st)| matches!(st, Step::Down(..))));
+}
+
+/// The deadline policy plans with its throughput in wall time (`tb_m2v_encoder::shed`):
+/// where the thread waits for a CPU, it reads the device as slower than it is and gives up
+/// pictures the device had time for. That is the policy's job (the tick must end by its
+/// deadline, waits and all), but those pictures are no work that did not fit (SPEC §12.1:
+/// the time waited for a CPU is not the device's). CPU contention, every tick waiting 6 ms,
+/// the device's heaviest tick at half the budget: the policy gives a 480i picture up in
+/// every heavy tick, a fifth of all pictures, steadily, and the governor stepped the HD
+/// programs down (as on bagel, 2026-12-06, 16 busy loops: `steps decided deficit=12575
+/// overrun=0 seconds=6`, the 1080i program to 480i).
+#[test]
+#[ignore = "SPEC §12.1 Work that did not fit: pictures given up for a wait for a CPU are counted"]
+fn pictures_given_up_for_a_wait_for_a_cpu_are_not_work_that_did_not_fit() {
+    let ms = S / 1000;
+    // one tick, both ways: a tick that coded 14,400 macroblocks in 7 ms of the device's (a
+    // throughput of 2 million a second), then one the policy planned at 1.1 million (its
+    // wall time) and gave pictures up in
+    let tick = |coded: f64, coding: u64, rate: f64| Tick {
+        budget: TICK_BUDGET,
+        took: TICK_BUDGET / 2,
+        late: 0,
+        waited: 0,
+        safety: 1.1,
+        plan: Some(tb_m2v_encoder::shed::Budget {
+            budget: TICK_BUDGET as f64 / S as f64,
+            rate,
+            allowed: rate * TICK_BUDGET as f64 / S as f64 / 1.1,
+            mbs: 14_400.0,
+            pass: 0.0,
+            pass_cost: 0.0,
+            effort: tb_m2v_encoder::shed::Effort::Full,
+        }),
+        coded,
+        coding,
+    };
+    let mut t = Ticks::default();
+    t.count(&tick(14_400.0, 7 * ms, 2_000_000.0));
+    assert!(
+        !t.count(&tick(13_080.0, 7 * ms, 1_100_000.0)),
+        "it would have fitted at the device's throughput"
+    );
+    // (where the device itself is that slow, they are counted)
+    let mut t = Ticks::default();
+    t.count(&tick(14_400.0, 13 * ms, 1_100_000.0));
+    assert!(t.count(&tick(13_080.0, 12 * ms, 1_100_000.0)));
+
+    let mut h = Hub::new(bagel(), bagel_tick() * S / (TICK_BUDGET / 2));
+    h.wall = true;
+    h.waits = 6 * ms;
+    h.run(120);
+    assert!(h.steps.is_empty(), "{:?}", h.steps);
+    assert_eq!(h.ticks.over, 0);
+    assert!(h.counters.iter().all(|k| k.0 == 0), "{:?}", h.counters);
 }

@@ -152,6 +152,11 @@ pub struct Tick {
     /// the throughput and the work of the tick's pictures (`None`: it did not, the tick
     /// had no deadline, no candidate or no measured throughput yet).
     pub plan: Option<tb_m2v_encoder::shed::Budget>,
+    /// The macroblocks the device coded in the tick.
+    pub coded: f64,
+    /// The time the tick's coding took (from the conversions' submit to their end, the
+    /// encoder's tick between), less the time the thread waited for a CPU in it.
+    pub coding: u64,
 }
 
 impl Ticks {
