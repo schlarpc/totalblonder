@@ -529,6 +529,29 @@ pub struct Subtitles {
     /// With a subtitle track of the live input: the track, where its cues come, and those
     /// taken that the captioner does not have yet.
     track: Option<TrackCues>,
+    /// An SCC or MCC file's caption bytes and their times, in time order: sent as they are
+    /// (`tb_captions::bytes`), not laid out.
+    raw: Vec<(tb_subtitles::Millis, tb_captions::bytes::Item)>,
+    /// The bytes before this index are with the captioner (or past).
+    raw_fed: usize,
+}
+
+/// Gives one item of an SCC or MCC file to the captioner at `at` of its clock; how late it
+/// went (frames for CEA-608, DTVCC slots for a packet).
+fn give_raw(
+    c: &mut tb_captions::Captioner,
+    at: tb_subtitles::Millis,
+    item: &tb_captions::bytes::Item,
+) -> u64 {
+    use tb_captions::bytes::Item;
+    use tb_captions::cea608::Field;
+    match item {
+        Item::Pairs { field, pairs } => {
+            let f = if *field == 0 { Field::One } else { Field::Two };
+            c.add_608(f, at, pairs)
+        }
+        Item::Dtvcc(k) => c.add_dtvcc(at, k.clone()) / 9,
+    }
 }
 
 /// The cues of a subtitle track of the live input ([`Subtitles::track`]).
@@ -595,7 +618,8 @@ impl Subtitles {
             .tracks
             .iter()
             .find_map(|t| t.cea708.as_ref().map(|c| c.aspect));
-        if on_field_1 && now.is_some_and(|a| a != aspect) {
+        // (caption bytes from an SCC or MCC file place their own windows: nothing to move)
+        if on_field_1 && self.raw.is_empty() && now.is_some_and(|a| a != aspect) {
             for t in &mut self.cfg.tracks {
                 if let Some(c) = t.cea708.as_mut() {
                     c.aspect = aspect;
@@ -656,11 +680,13 @@ impl Subtitles {
             Some(t0) => {
                 self.base = t0;
                 self.fed = self.cues.partition_point(|c| c.end.0 <= t0);
+                self.raw_fed = self.raw.partition_point(|(t, _)| t.0 < t0);
                 self.feed();
             }
             None => {
                 self.base = 0;
                 self.fed = self.cues.len();
+                self.raw_fed = self.raw.len();
             }
         }
     }
@@ -701,6 +727,20 @@ impl Subtitles {
     fn feed(&mut self) {
         use tb_subtitles::cue::Millis;
         let until = self.base + self.capt.position().0 + Self::AHEAD_MS;
+        if !self.raw.is_empty() {
+            // an SCC or MCC file's bytes, as they are
+            let n = self.raw[self.raw_fed..].partition_point(|(t, _)| t.0 < until);
+            let t0 = self.base;
+            let mut late = 0;
+            for (at, item) in &self.raw[self.raw_fed..self.raw_fed + n] {
+                late = late.max(give_raw(&mut self.capt, Millis(at.0 - t0), item));
+            }
+            if late > 0 {
+                tracing::debug!(program = self.service, frames = late, "caption bytes late");
+            }
+            self.raw_fed += n;
+            return;
+        }
         if let Some(t) = self.track.as_mut() {
             // a track's cues: those of the run the captioner is on, older runs' dropped
             let Some(run) = self.run else {
@@ -782,6 +822,8 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
                 inbox: None,
                 pending: Vec::new(),
             }),
+            raw: Vec::new(),
+            raw_fed: 0,
         });
     }
     let path = p.subtitles.as_ref()?;
@@ -792,6 +834,61 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
             return None;
         }
     };
+    let follow = p.live.is_some();
+    // SCC or MCC: caption bytes, sent as they are
+    if let Some(b) = tb_captions::bytes::parse(&text) {
+        let mut tracks = vec![Track::primary(Presentation::PopOn)];
+        if b.has_608[1] {
+            tracks.push(Track::secondary(Presentation::PopOn));
+        }
+        for t in &mut tracks {
+            // (no CEA-708 in the file: the captioner sends none, not even its erasures)
+            if !b.has_dtvcc {
+                t.cea708 = None;
+            }
+            if let Some(t) = t.cea708.as_mut()
+                && p.format.aspect() == crate::config::DisplayAspect::FourByThree
+            {
+                t.aspect = Aspect::Standard;
+            }
+        }
+        let mut cfg = CaptionerCfg::new(tracks);
+        cfg.rate = rate;
+        for e in &b.errors {
+            tracing::warn!(path = %path.display(), "captions: {e}");
+        }
+        tracing::info!(
+            path = %path.display(),
+            items = b.items.len(),
+            cea608_field_1 = b.has_608[0],
+            cea608_field_2 = b.has_608[1],
+            cea708 = b.has_dtvcc,
+            "caption bytes loaded"
+        );
+        let mut raw = b.items;
+        raw.sort_by_key(|(t, _)| *t);
+        let mut c = tb_captions::Captioner::new(cfg.clone()).ok()?;
+        if !follow {
+            for (at, item) in &raw {
+                give_raw(&mut c, *at, item);
+            }
+        }
+        let n = raw.len();
+        return Some(Subtitles {
+            capt: c,
+            cues: Vec::new(),
+            cfg,
+            follow,
+            run: None,
+            base: 0,
+            service: p.service.clone(),
+            fed: 0,
+            odd: false,
+            track: None,
+            raw,
+            raw_fed: if follow { 0 } else { n },
+        });
+    }
     // SubRip, WebVTT or ASS/SSA, by the content
     let parsed = tb_subtitles::parse(&text);
     let d = parsed.dropped;
@@ -824,7 +921,6 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
         tracing::info!(path = %path.display(), "subtitle cue sent without its colors: {l:?}");
     }
     tracing::info!(path = %path.display(), cues = parsed.cues.len(), "subtitles loaded");
-    let follow = p.live.is_some();
     let n_cues = parsed.cues.len();
     Some(Subtitles {
         // with a live input: nothing until its first picture
@@ -847,6 +943,8 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
         fed: if follow { 0 } else { n_cues },
         odd: false,
         track: None,
+        raw: Vec::new(),
+        raw_fed: 0,
     })
 }
 
@@ -6436,6 +6534,8 @@ mod subtitle_tests {
             fed: 0,
             odd: false,
             track: None,
+            raw: Vec::new(),
+            raw_fed: 0,
         }
     }
 
@@ -6617,6 +6717,91 @@ mod subtitle_tests {
                 assert!(g.abs_diff(*w) <= 4, "{fields}: {at:?} {want:?}");
             }
         }
+    }
+
+    /// An SCC file through the server's captioner: its pairs go as they are at their time
+    /// codes on the live input's clock (a pop-on caption at 2 s of the input, shown again on
+    /// the input's next run), and the program announces CC1 alone.
+    #[test]
+    fn an_scc_file_follows_the_input() {
+        use tb_captions::cea608::Pair;
+        let w = |v: &[(u8, u8)]| {
+            v.iter()
+                .map(|&(a, b)| {
+                    let [x, y] = Pair::new(a, b).bytes();
+                    format!("{x:02x}{y:02x}")
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let load = w(&[
+            (0x14, 0x20),
+            (0x14, 0x20),
+            (0x14, 0x70),
+            (0x14, 0x70),
+            (b'H', b'I'),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("show.cap");
+        std::fs::write(
+            &path,
+            format!(
+                "Scenarist_SCC V1.0\n\n00:00:01;00\t{load}\n\n00:00:02;00\t{}\n\n\
+                 00:00:03;00\t{}\n",
+                w(&[(0x14, 0x2F), (0x14, 0x2F)]),
+                w(&[(0x14, 0x2C), (0x14, 0x2C)])
+            ),
+        )
+        .unwrap();
+        let t = crate::config::tests::plant(
+            "[[input.udp]]\nid = \"in\"\nbind = \"127.0.0.1:5000\"\n",
+            &[&format!(
+                "live_input = \"in\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\n\
+                 audio = [ {{ language = \"eng\" }} ]\n\
+                 captions = {{ from = \"file\", file = \"{}\" }}",
+                path.display()
+            )],
+            "",
+        );
+        let plant = crate::config::load(&t).unwrap();
+        let p = &plant.carriers[0].programs[0];
+        assert_eq!(p.psip.video.captions.len(), 1, "CC1 alone");
+        let mut s = captioner(p).unwrap();
+        // run 1 from picture 30, run 2 from picture 200
+        let media = |k: u64| match k {
+            0..30 => None,
+            30..200 => Some(MediaAt {
+                run: 1,
+                ms: ((k - 30) * 2 * 1001 / 60) as i64,
+            }),
+            _ => Some(MediaAt {
+                run: 2,
+                ms: ((k - 200) * 2 * 1001 / 60) as i64,
+            }),
+        };
+        let mut dec = tb_captions::cea608::decode::Decoder::new(tb_captions::cea608::Channel::Cc1);
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        for k in 0..320u64 {
+            s.picture(media(k), 2, Some(true), true, &mut out);
+            tb_m2v_syntax::captions::validate_shown(&out, 4, 2, 2).unwrap();
+            for c in tb_captions::ccdata::constructs(&out) {
+                if c.valid && c.ty == 0 {
+                    dec.feed(c.data);
+                }
+            }
+            let shown = dec.text().trim() == "HI";
+            if seen.last().is_none_or(|(_, v)| *v != shown) {
+                seen.push((k, shown));
+            }
+        }
+        // shown at 2.002 s of each run (60 pictures), cleared at 3.003 s (90)
+        let at: Vec<(u64, bool)> = seen.into_iter().skip(1).collect();
+        assert_eq!(
+            at,
+            vec![(90, true), (120, false), (260, true), (290, false)],
+            "picture, shown"
+        );
     }
 
     /// A subtitle track's cues come as the input's packets arrive, a second or so before

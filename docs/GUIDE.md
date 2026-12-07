@@ -410,6 +410,13 @@ captions = { from = "file", file = "/srv/subs/show.srt", language = "eng" }
   italics, underline, alignment, `\pos` and `\r`; drawings, karaoke timing and animation
   (`\t`, `\move`, `\fad`) are dropped, and the server logs how many events had them.
   Fonts, sizes, outlines, shadows and rotation have no counterpart in captions.
+  The file may also be caption bytes already: an SCC file (Scenarist, CEA-608 byte pairs)
+  or an MCC file (MacCaption, CEA-708 caption data with its CEA-608). These are sent as they
+  are, not laid out again: SCC on CC1 (the program announces CC1 only), MCC on whatever
+  services it carries (CC1, CC3, CEA-708 service 1 and others). Their time codes count
+  frames at 29.97 Hz (SCC; a `;` before the frames is drop-frame, which reads as the clock)
+  or at MCC's `Time Code Rate`, and they are on the live input's clock like any caption
+  file's times.
 - `language` is an ISO 639-2 code (default `eng`): the caption service's, as the PMT
   announces it.
 

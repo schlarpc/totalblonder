@@ -16,6 +16,9 @@
 //! ```
 //!
 //! - [`rate`]: the output's [`FieldRate`], and cue times converted to its field periods.
+//! - [`bytes`]: SCC and MCC files, which are caption bytes already: parsed with their time
+//!   codes, and given to the captioner as they are ([`Captioner::add_608`],
+//!   [`Captioner::add_dtvcc`]), bypassing the layout.
 //! - [`layout`]: what is on the screen when, as rows of at most 32 cells on rows 1 to 15, at
 //!   most four rows (the rules are in the module).
 //! - [`cea608`]: odd-parity bytes, codes, the character sets, rows encoded into control
@@ -33,6 +36,7 @@
 //!   (ATSC A/65 §6.9.2).
 #![forbid(unsafe_code)]
 
+pub mod bytes;
 pub mod ccdata;
 pub mod cea608;
 pub mod cea708;

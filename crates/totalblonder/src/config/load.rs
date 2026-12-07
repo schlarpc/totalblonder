@@ -1813,7 +1813,9 @@ fn program(
     let subtitles = match (from, cfile) {
         ("file", Some((s, _))) => Some(PathBuf::from(s.get_ref())),
         ("file", None) => {
-            return Err(cloc.err("\"file\" needs captions.file, a SubRip, WebVTT or ASS/SSA file"));
+            return Err(
+                cloc.err("\"file\" needs captions.file: SubRip, WebVTT, ASS/SSA, SCC or MCC")
+            );
         }
         (_, Some(_)) => {
             return Err(inherited(ploc, "captions.file", cfile).err(format!(
@@ -1857,23 +1859,36 @@ fn program(
         }
         _ => None,
     };
+    // An SCC file is CEA-608 alone (field 1): its program announces CC1 only. Told by the
+    // file's first line, as the captioner tells it; a file not readable now is announced as
+    // any subtitle file (the check of the paths says it cannot be read).
+    let scc_only = subtitles.as_ref().is_some_and(|p| {
+        use std::io::Read;
+        let mut head = [0u8; 64];
+        let n = std::fs::File::open(p)
+            .and_then(|mut f| f.read(&mut head))
+            .unwrap_or(0);
+        tb_captions::bytes::sniff(&String::from_utf8_lossy(&head[..n]))
+            == Some(tb_captions::bytes::Format::Scc)
+    });
     let captions = if from != "off" {
-        vec![
-            CaptionService {
-                lang: caption_lang,
-                kind: CaptionKind::Line21 { field2: false },
-                easy_reader: false,
-                wide: true,
-            },
-            CaptionService {
+        let mut v = vec![CaptionService {
+            lang: caption_lang,
+            kind: CaptionKind::Line21 { field2: false },
+            easy_reader: false,
+            wide: true,
+        }];
+        if !scc_only {
+            v.push(CaptionService {
                 lang: caption_lang,
                 kind: CaptionKind::Digital(
                     ServiceNumber::new(1).ok_or_else(|| ploc.err("caption service 1"))?,
                 ),
                 easy_reader: false,
                 wide: true,
-            },
-        ]
+            });
+        }
+        v
     } else {
         Vec::new()
     };

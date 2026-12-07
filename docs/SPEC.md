@@ -1366,6 +1366,25 @@ section boundary. A PMT change tied to an access unit is sent at once, outside t
     `\ko`), animation (`\t`, `\move`, `\fad`, `\fade`, `Effect`). Dropped silently:
     fonts, sizes, spacing, scaling, rotation, outline, shadow, blur, the other colors,
     alpha, `\org`, `\clip`, `\b`, `\s`, `Layer`.
+  - **SCC and MCC** (2026-12-06), `captions.file` told by its first line
+    (`Scenarist_SCC`, `File Format=MacCaption_MCC`): caption bytes, sent as they are by
+    `tb_captions::bytes`, bypassing the layout. SCC: each line's hex words are field-1 pairs
+    with their parity bits, one a frame from its time code (pairs of even parity reported
+    and not sent). MCC (V1.0, V2.0): each line's SMPTE 291 packet (DID 0x61, SDID 0x01) with
+    the format's compression letters expanded, its CDP's `cc_data` section (SMPTE 334-2,
+    CTA-708-E §11) giving the frame's CEA-608 pairs of both fields and its DTVCC constructs,
+    joined into caption channel packets (CTA-708-E §5) placed at the frame where they begin.
+    Time codes: `HH:MM:SS:FF` non-drop and `;` (also `.`, `,`) drop-frame (SMPTE 12M: two
+    frame numbers dropped each minute but every tenth, four at 60 Hz), at 29.97 Hz for SCC
+    and at MCC's `Time Code Rate` (`24`, `23.98`, `25`, `30`, `30DF`, `60`, `60DF`; `30` is
+    taken as exactly 30 Hz, `30DF` as 29.97). `Captioner::add_608` puts each pair in the next
+    free slot of its field from the time's slot (one pair a field a frame), `add_dtvcc` each
+    packet in the first free run of DTVCC slots from the time's field period (nine a field
+    period): the per-field budget of CTA-708-E §4.3.6 holds and every picture is what
+    `validate_shown` accepts. The program's `caption_service_descriptor` names CC1 alone for
+    an SCC file (read at load from its first line), CC1 and service 1 for MCC as for text.
+    Not done: a translation of SCC's CEA-608 into a CEA-708 service; MCC services other
+    than 1 and CC3 are sent but not announced; `tb-m2venc --cc-text` takes text formats only.
 - Multi-audio: SAP and described-video signaling per standards-digest §4.3, including the
   unresolved labeling conflict noted there.
 - AFD and bar data **[built]**: every picture carries an Active Format Description (`DTG1`

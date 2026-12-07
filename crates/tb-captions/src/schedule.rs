@@ -542,6 +542,42 @@ impl Captioner {
         }
     }
 
+    // ---- caption bytes as they are (SCC, MCC: `crate::bytes`) ----
+
+    /// CEA-608 pairs of field `field` sent as they are, bypassing the layout: one a frame from
+    /// the field's slot of time `at` (slot `p / 2` of field period `p`), each in the first slot
+    /// of that field free at or after the one before, so that the field's budget of one pair a
+    /// frame holds. Returns how many frames the last pair went after its own (0: in time).
+    /// Nothing is sent when the configuration has no track on that field.
+    pub fn add_608(&mut self, field: cea608::Field, at: Millis, pairs: &[Pair]) -> u64 {
+        let first = self.period(at) / 2;
+        let now = self.fslot[field.index()];
+        let Some(plan) = self.f608[field.index()].as_mut() else {
+            return 0;
+        };
+        if pairs.is_empty() {
+            return 0;
+        }
+        let mut c = first.max(now);
+        for p in pairs {
+            while plan.occ.contains_key(&c) {
+                c += 1;
+            }
+            plan.occ.insert(c, *p);
+            c += 1;
+        }
+        (c - 1).saturating_sub(first + pairs.len() as u64 - 1)
+    }
+
+    /// A DTVCC caption channel packet sent as it is, bypassing the layout, in the first run
+    /// of free DTVCC slots from field period of `at` (slot `9p`; packets are not split, the rule
+    /// of `tb_timeline::captions`). Returns how many slots after `9p` it begins.
+    pub fn add_dtvcc(&mut self, at: Millis, p: Packet) -> u64 {
+        let want = 9 * self.period(at);
+        let from = want.max(self.dslot);
+        self.place_fixed(from, p) - want
+    }
+
     // ---- CEA-708 planning ----
 
     /// The first free run of DTVCC slots at or after `c`: `(start, end)`.
