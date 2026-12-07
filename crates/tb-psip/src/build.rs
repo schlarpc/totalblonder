@@ -894,6 +894,109 @@ mod tests {
         assert!(!has(&get(&e, TableKind::Eit(1)).unwrap(), &d2));
     }
 
+    /// One program's caption services change on a carrier of three. What steps is what A/65
+    /// and H.222.0 version, and nothing else:
+    ///
+    /// - its PMT, alone of the PMTs (H.222.0 §2.4.4.9: the version "refers to the definition
+    ///   of a single program");
+    /// - every EIT-k, as one table (A/65 §6.5: "the version number of EIT-i [...] shall be
+    ///   incremented by 1 modulo 32 when any field in the EIT-i changes [...] identical to
+    ///   that of the corresponding entry in the MGT"): every instance on its PID takes the
+    ///   new version, the other programs' with their content as it was, byte for byte but
+    ///   the version_number and the CRC;
+    /// - the MGT, whose EIT-k entries carry those versions (§6.2: "incremented by 1 modulo
+    ///   32 when any field in the table_types defined in the loop [...] changes"; the
+    ///   table_type_version_number "shall be the same as the version_number [...] in the
+    ///   actual EIT-3").
+    ///
+    /// The PAT and the CVCT, which do not carry captions, keep theirs; so does every table at
+    /// a build with the same state after.
+    #[test]
+    fn a_caption_change_steps_its_pmt_every_eit_and_the_mgt() {
+        use crate::descriptor::{CaptionKind, CaptionService};
+        use crate::text::Lang;
+        let c = carrier();
+        let c = Carrier::new(c.tsid(), c.programs()[..3].to_vec()).unwrap();
+        let cfg = GuideConfig::default();
+        let cc1 = CaptionService {
+            lang: Lang::ENG,
+            kind: CaptionKind::Line21 { field2: false },
+            easy_reader: false,
+            wide: true,
+        };
+        let air = |caps0: Vec<CaptionService>| {
+            let none = OnAir {
+                captions: Some(vec![]),
+                ..OnAir::default()
+            };
+            vec![
+                OnAir {
+                    captions: Some(caps0),
+                    ..OnAir::default()
+                },
+                none.clone(),
+                none,
+            ]
+        };
+        let mut v = Versions::new();
+        let a = build_on_air(&c, &air(vec![]), &[], &cfg, &[], now(), LEAP, &mut v).unwrap();
+        let b = build_on_air(&c, &air(vec![cc1]), &[], &cfg, &[], now(), LEAP, &mut v).unwrap();
+        let again = build_on_air(&c, &air(vec![cc1]), &[], &cfg, &[], now(), LEAP, &mut v).unwrap();
+        assert_eq!(again, b, "the same state steps nothing");
+        fn get(s: &TableSet, k: TableKind) -> &Table {
+            s.tables.iter().find(|t| t.kind == k).unwrap()
+        }
+        let src0 = c.programs()[0].channel.source_id.get();
+        let mut eits = 0;
+        for t in &a.tables {
+            let u = get(&b, t.kind);
+            match t.kind {
+                TableKind::Pmt(n) if n == c.programs()[0].number => {
+                    assert_eq!(u.version.get(), t.version.get() + 1, "{:?}", t.kind);
+                }
+                TableKind::Eit(_) => {
+                    eits += 1;
+                    assert_eq!(u.version.get(), t.version.get() + 1, "{:?}", t.kind);
+                    assert_eq!(u.sections.len(), t.sections.len());
+                    for (x, y) in t.sections.iter().zip(&u.sections) {
+                        let (x, y) = (
+                            Parsed::parse(x.bytes()).unwrap(),
+                            Parsed::parse(y.bytes()).unwrap(),
+                        );
+                        assert_eq!(
+                            y.header.version, u.version,
+                            "every instance of {:?}",
+                            t.kind
+                        );
+                        assert_eq!(x.header.extension, y.header.extension);
+                        if x.header.extension == src0 {
+                            assert_ne!(x.body, y.body, "{:?} of the program changed", t.kind);
+                        } else {
+                            assert_eq!(x.body, y.body, "{:?} of a program that did not", t.kind);
+                        }
+                    }
+                }
+                TableKind::Mgt => {
+                    assert_eq!(u.version.get(), t.version.get() + 1, "{:?}", t.kind);
+                }
+                _ => assert_eq!(u, t, "{:?}", t.kind),
+            }
+        }
+        assert_eq!(eits, cfg.windows);
+        // the MGT's entries are the versions of the tables built
+        let mgt = Parsed::parse(get(&b, TableKind::Mgt).sections[0].bytes()).unwrap();
+        let n = usize::from(u16::from_be_bytes([mgt.body[1], mgt.body[2]]));
+        for e in mgt.body[3..3 + 11 * n].chunks(11) {
+            let pid = u16::from_be_bytes([e[2] & 0x1F, e[3]]);
+            let t = b
+                .tables
+                .iter()
+                .find(|t| t.pid.get() == pid && t.kind != TableKind::Mgt)
+                .unwrap();
+            assert_eq!(e[4] & 0x1F, t.version.get(), "{:?}", t.kind);
+        }
+    }
+
     /// A stream's state on air changes the PMT alone: a switch's PMT made by `pmt_table` gets
     /// the next version, a build with the same state afterwards makes the same table with
     /// that version, and the EIT, the CVCT and the MGT keep theirs (the EIT describes the
