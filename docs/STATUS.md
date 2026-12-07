@@ -3020,11 +3020,12 @@ random access points 1.5 s and 2.0 s apart around 15 to 16 s.
   have, and did not see the lost packets that the wire had. That is the "PCR drift on two
   carriers at once" of reload_beside's `the_state_file_moves`. Now the tap shows a null for
   each skipped slot (SPEC §11.2).
-- **SRAPs further than 1 s apart [open].** The IDR pictures stay on their 0.5 s grid; the
-  gap is a run of the mux's repeats (P pictures) while an encoder behind its slack delivers
-  nothing in time, and its IDR pictures in that run are dropped as not following the repeats.
-  SPEC §6.6 does not say what the interval is under repeats; pinned by `tb-mux`'s
-  `h264_srap_interval_holds_through_a_stall` (ignored), SPEC §6.6 "[open 2026-12-06]".
+- **SRAPs further than 1 s apart [decided: an exception].** The IDR pictures stay on their
+  0.5 s grid; the gap is a run of the mux's repeats (P pictures) while an encoder behind its
+  slack delivers nothing in time, and its IDR pictures in that run are dropped as not
+  following the repeats. Decided 2026-12-06: the 1 s bound is given up while repeats run
+  (SPEC §6.6, with the reasons and the way to keep it if wanted); `tb-mux`'s
+  `h264_srap_interval_holds_but_through_a_run_of_repeats` holds the exception.
 
 Measured on bagel (RX 7900 XTX host, the configuration of the capture: `[tuning.gpu] kind =
 "ref"`, one MPEG-2 file input decoded on the CPU, programs 480i, 720p, 1080i, 1080p at

@@ -893,15 +893,26 @@ It is a property of the mux, not of its inputs (`tb_mux` module documentation):
   on an open GOP), an H.264 IDR picture. It must be decoded after the repeats and, in the same
   MPEG-2 sequence, no earlier than the last anchor sent is shown. The pictures before it are
   dropped and counted (`video_resync_dropped_total`). A stream starts at a key frame.
-  **[open 2026-12-06]** This says nothing of H.264's random access interval (SCTE 128-2
-  §6.4.2.3: SRAP pictures at most 1 s apart by DTS, plus less than two pictures). Repeats are
-  P pictures, so an H.264 encoder that delivers nothing in time for more than about 1 s puts
-  its random access points further apart: on bagel under load (x264 `veryfast` starved of
-  CPU) 1.50 s and 2.00 s on two programs of a carrier file, each the span of a run of
-  repeats, its IDR pictures in the run dropped as not following them. Pinned by `tb-mux`'s
-  `h264_srap_interval_holds_through_a_stall` (ignored). Keeping the bound through such a
-  stall needs a random access point the mux makes itself (the last IDR access unit sent
-  again, its captions taken out), or the bound is given up while repeats run: not decided.
+  **H.264's random access interval through a stall [decided 2026-12-06].** SCTE 128-2
+  §6.4.2.3 puts SRAP pictures at most 1 s apart by DTS, plus less than two pictures. That
+  holds except through a run of repeats: repeats are P pictures, so an H.264 encoder that
+  delivers nothing in time for more than about 1 s puts its random access points further
+  apart by as long as the run lasts, and the gap ends at the first access unit after the run
+  (an IDR picture, as above). On bagel under load (x264 `veryfast` starved of CPU) 1.50 s and
+  2.00 s on two programs of a carrier file, each the span of a run of repeats, its IDR
+  pictures in the run dropped as not following them. The owner's decision: the bound is
+  given up while repeats run, as an exception stated here, not hidden. Reasons: a viewer
+  already watching sees a freeze either way, and only a receiver that joins or recovers inside
+  the stall waits longer; the stall is an overload the governor steps away from (§12.1) and
+  an alarm says. Not chosen: a random access point the mux makes by sending the last IDR
+  access unit again (its captions taken out), which shows every viewer a picture up to a GOP
+  older than the one frozen and puts the stream's largest access unit through the buffers at
+  the worst moment. A better way, if the bound is wanted back: send the late IDR picture
+  after the repeats with its times and HRD timing set anew, rather than dropping it, so the
+  random access point shows the newest picture (not built). `tb-mux`'s
+  `h264_srap_interval_holds_but_through_a_run_of_repeats` holds the exception: a gap past the
+  bound has a run of repeats in it, ends at the first access unit after the run, and is past
+  the bound by no more than the run lasts.
 - An end code (`sequence_end_code`, end of sequence) stays at the end of its access unit only
   if the next access unit is sure to start in time; otherwise it is taken off and ends the
   last repeat, the one after which the next sequence is sure to start (H.264's is left out,

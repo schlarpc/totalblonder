@@ -585,19 +585,19 @@ fn h264_stall_is_filled() {
 }
 
 /// SCTE 128-2 §6.4.2.3: the decoding times of successive SRAP pictures are at most 1 s
-/// apart, plus less than two pictures. An H.264 encoder that delivers nothing for 1.4 s (a
-/// worker starved of CPU, or restarted) leaves the PID to the mux's repeats (SPEC §6.6), which
-/// are P pictures: no random access point goes for as long as the stall, and the stream goes
-/// on at the encoder's next IDR picture that follows them.
+/// apart, plus less than two pictures; SPEC §6.6 keeps that bound except through a run of
+/// repeats. An H.264 encoder that delivers nothing for 1.4 s (a worker starved of CPU, or
+/// restarted) leaves the PID to the mux's repeats, which are P pictures: no random access
+/// point goes while they run, and the stream goes on at the encoder's next IDR picture that
+/// follows them. So a gap past the bound has a run of repeats in it, ends at the first access
+/// unit after that run, and is past the bound by no more than the run lasts.
 ///
 /// Seen on bagel under load: random access points 1.50 s and 2.00 s apart on two H.264
 /// programs of a carrier file, each the span of a run of repeats (x264 `veryfast` behind its
 /// slack; its IDR pictures in the run came after repeats with their DTS had gone, and were
 /// dropped with the pictures around them, `video_resync_dropped_total`).
 #[test]
-#[ignore = "finding: an H.264 stall longer than 1 s puts SRAPs more than 1 s apart \
-            (SCTE 128-2 §6.4.2.3); SPEC §6.6 says nothing of the interval under repeats"]
-fn h264_srap_interval_holds_through_a_stall() {
+fn h264_srap_interval_holds_but_through_a_run_of_repeats() {
     let stream = include_bytes!("fixtures/sd_ibbp_hrd.264");
     let (nals, _) = tb_h264::nal::split_annex_b(stream);
     let mut asm = tb_h264::au::Assembler::new();
@@ -647,20 +647,40 @@ fn h264_srap_interval_holds_through_a_stall() {
     assert_never_dry(&pes, "h264");
     assert_resumes_at_keys(&pes, "h264");
     // every random access point on the wire, by content (an SPS, a PPS and an IDR picture)
-    let raps: Vec<u64> = pes
-        .iter()
-        .filter(|p| tb_h264::repeat::has_idr(&p.data))
-        .map(|p| p.dts)
+    let raps: Vec<usize> = (0..pes.len())
+        .filter(|&i| tb_h264::repeat::has_idr(&pes[i].data))
         .collect();
     assert!(raps.len() >= 3, "{raps:?}");
+    let bound = 27_000_000 + 2 * FRAME;
+    let mut past = 0;
     for w in raps.windows(2) {
-        let gap = w[1] - w[0];
+        let (a, b) = (w[0], w[1]);
+        let gap = pes[b].dts - pes[a].dts;
+        if gap < bound {
+            continue;
+        }
+        past += 1;
+        let secs = gap as f64 / 27e6;
+        // a run of repeats in it, and the gap ends at the first access unit after the run
+        let reps: Vec<usize> = (a + 1..b).filter(|&i| !pes[i].real()).collect();
+        let (Some(&first), Some(&last)) = (reps.first(), reps.last()) else {
+            panic!("random access points {secs:.3} s apart with no repeat between");
+        };
+        assert_eq!(
+            last + 1,
+            b,
+            "a gap of {secs:.3} s goes on after its repeats without a random access point"
+        );
+        // past the bound by no more than the run of repeats lasts
+        let run = pes[last].dts - pes[first].dts + FRAME;
         assert!(
-            gap < 27_000_000 + 2 * FRAME,
-            "random access points {:.3} s apart",
-            gap as f64 / 27e6
+            gap - run < bound,
+            "random access points {secs:.3} s apart, {:.3} s of it repeats",
+            run as f64 / 27e6
         );
     }
+    // (the stall is longer than the bound: one gap is past it)
+    assert_eq!(past, 1, "{raps:?}");
 }
 
 /// A small generator of random numbers (xorshift), for the property test.
