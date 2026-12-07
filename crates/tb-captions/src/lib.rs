@@ -32,6 +32,11 @@
 //! - [`ccdata`]: constructs, the parser of a source's `cc_data()`
 //!   (`tb_media::VideoFrameDesc::cc_data`), and the [`ccdata::Merger`]: a source's captions win
 //!   per service while it sends any, ours fill the rest.
+//! - [`switch`]: a program's caption source changed in a running stream: whether a source
+//!   carries captions ([`switch::Presence`]), its captions passed with only the services
+//!   announced ([`switch::Relay`]), and each picture written across the change
+//!   ([`switch::Splicer`]: the outgoing source's packet ended, its screen erased, one
+//!   sequence of packet numbers).
 //! - [`descriptor`]: the `caption_service_descriptor()` entries that announce the services
 //!   (ATSC A/65 §6.9.2).
 #![forbid(unsafe_code)]
@@ -44,6 +49,7 @@ pub mod descriptor;
 pub mod layout;
 pub mod rate;
 pub mod schedule;
+pub mod switch;
 
 pub use rate::FieldRate;
 pub use schedule::{Captioner, CaptionerCfg, Presentation, Track};
