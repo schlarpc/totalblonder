@@ -235,7 +235,8 @@ pub enum Color {
 }
 
 impl Color {
-    const ALL: [Self; 7] = [
+    /// The seven, in code order.
+    pub const ALL: [Self; 7] = [
         Self::White,
         Self::Green,
         Self::Blue,
@@ -244,6 +245,65 @@ impl Color {
         Self::Yellow,
         Self::Magenta,
     ];
+}
+
+/// The colors of the background and foreground attribute codes (§6.2 Table 3, p.17): the
+/// seven of PACs and mid-row codes in the same code order, then black ("Because B ... is
+/// reserved for the color Blue, Black is represented by A").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AttrColor {
+    /// White.
+    White,
+    /// Green.
+    Green,
+    /// Blue.
+    Blue,
+    /// Cyan.
+    Cyan,
+    /// Red.
+    Red,
+    /// Yellow.
+    Yellow,
+    /// Magenta.
+    Magenta,
+    /// Black: a background color, and the foreground of the FA and FAU codes.
+    Black,
+}
+
+impl AttrColor {
+    /// The eight, in code order.
+    pub const ALL: [Self; 8] = [
+        Self::White,
+        Self::Green,
+        Self::Blue,
+        Self::Cyan,
+        Self::Red,
+        Self::Yellow,
+        Self::Magenta,
+        Self::Black,
+    ];
+
+    /// The CTA-708-E color of the same name (Table 30, p.91, the "Minimum Color List": the
+    /// seven of CEA-608 and black at intensity 2 of §8.8), as `(r, g, b)`, each 0 to 3. A
+    /// receiver that shows both services draws the two alike.
+    pub const fn rgb2(self) -> (u8, u8, u8) {
+        match self {
+            Self::White => (2, 2, 2),
+            Self::Green => (0, 2, 0),
+            Self::Blue => (0, 0, 2),
+            Self::Cyan => (0, 2, 2),
+            Self::Red => (2, 0, 0),
+            Self::Yellow => (2, 2, 0),
+            Self::Magenta => (2, 0, 2),
+            Self::Black => (0, 0, 0),
+        }
+    }
+}
+
+impl From<Color> for AttrColor {
+    fn from(c: Color) -> Self {
+        Self::ALL[c as usize]
+    }
 }
 
 /// What a PAC sets besides the row (Table 53).
@@ -344,6 +404,22 @@ pub enum Code {
     Misc(Misc),
     /// Tab offset by 1 to 3 columns (Table 52, TO1 to TO3).
     Tab(u8),
+    /// A background attribute code (§6.2 Table 3, p.17): BWO to BAS. It shows as a space in
+    /// the new background, over the cell before it (its automatic backspace).
+    Background {
+        /// The color.
+        color: AttrColor,
+        /// Semi-transparent rather than opaque.
+        semi: bool,
+    },
+    /// BT, background transparent (Table 3).
+    BackgroundTransparent,
+    /// FA and FAU, foreground black (Table 3): italics and flash off, underline as given;
+    /// a space over the cell before it, like the background codes.
+    ForegroundBlack {
+        /// Underline.
+        underline: bool,
+    },
     /// A special or extended character.
     Char(Char608),
 }
@@ -410,6 +486,9 @@ impl Code {
                 [a, m as u8]
             }
             Self::Tab(n) => [0x17, 0x20 + n.clamp(1, 3)],
+            Self::Background { color, semi } => [0x10, 0x20 | (2 * color as u8) | u8::from(semi)],
+            Self::BackgroundTransparent => [0x17, 0x2D],
+            Self::ForegroundBlack { underline } => [0x17, 0x2E | u8::from(underline)],
             Self::Char(c) => match c.coding() {
                 Coding::Code(x) => x,
                 // a standard character is not a code; never made by this crate
@@ -463,6 +542,14 @@ impl Code {
             }
             (0x14 | 0x15, 0x20..=0x2F) => Self::Misc(Misc::from_code(b)?),
             (0x17, 0x21..=0x23) => Self::Tab(b - 0x20),
+            (0x10, 0x20..=0x2F) => Self::Background {
+                color: AttrColor::ALL[usize::from((b - 0x20) / 2)],
+                semi: b & 1 != 0,
+            },
+            (0x17, 0x2D) => Self::BackgroundTransparent,
+            (0x17, 0x2E | 0x2F) => Self::ForegroundBlack {
+                underline: b & 1 != 0,
+            },
             _ => return None,
         };
         Some((dc2, code))
@@ -686,6 +773,10 @@ mod tests {
         );
     }
 
+    fn bg(color: AttrColor, semi: bool) -> Code {
+        Code::Background { color, semi }
+    }
+
     #[test]
     fn codes_follow_the_tables() {
         // Table 52 and B.11.6: 14 / 1C on field 1, 15 / 1D on field 2
@@ -741,8 +832,47 @@ mod tests {
             [0x19, 0x28]
         );
         assert_eq!(v(Code::Tab(3), Channel::Cc1), [0x17, 0x23]);
+        // Table 3: every row of the table, both data channels
+        let table3: [(u8, u8, Code); 19] = [
+            (0x10, 0x20, bg(AttrColor::White, false)),
+            (0x10, 0x21, bg(AttrColor::White, true)),
+            (0x10, 0x22, bg(AttrColor::Green, false)),
+            (0x10, 0x23, bg(AttrColor::Green, true)),
+            (0x10, 0x24, bg(AttrColor::Blue, false)),
+            (0x10, 0x25, bg(AttrColor::Blue, true)),
+            (0x10, 0x26, bg(AttrColor::Cyan, false)),
+            (0x10, 0x27, bg(AttrColor::Cyan, true)),
+            (0x10, 0x28, bg(AttrColor::Red, false)),
+            (0x10, 0x29, bg(AttrColor::Red, true)),
+            (0x10, 0x2A, bg(AttrColor::Yellow, false)),
+            (0x10, 0x2B, bg(AttrColor::Yellow, true)),
+            (0x10, 0x2C, bg(AttrColor::Magenta, false)),
+            (0x10, 0x2D, bg(AttrColor::Magenta, true)),
+            (0x10, 0x2E, bg(AttrColor::Black, false)),
+            (0x10, 0x2F, bg(AttrColor::Black, true)),
+            (0x17, 0x2D, Code::BackgroundTransparent),
+            (0x17, 0x2E, Code::ForegroundBlack { underline: false }),
+            (0x17, 0x2F, Code::ForegroundBlack { underline: true }),
+        ];
+        for (a, b, code) in table3 {
+            assert_eq!(v(code, Channel::Cc1), [a, b], "{code:?}");
+            assert_eq!(v(code, Channel::Cc2), [a | 0x08, b], "{code:?}");
+            assert_eq!(v(code, Channel::Cc3), [a, b], "{code:?} on field 2");
+        }
         // every code parses back, on every channel
-        let mut codes = vec![Code::Tab(1), Code::Tab(2), Code::Tab(3)];
+        let mut codes = vec![
+            Code::Tab(1),
+            Code::Tab(2),
+            Code::Tab(3),
+            Code::BackgroundTransparent,
+            Code::ForegroundBlack { underline: false },
+            Code::ForegroundBlack { underline: true },
+        ];
+        for color in AttrColor::ALL {
+            for semi in [false, true] {
+                codes.push(Code::Background { color, semi });
+            }
+        }
         for r in 1..=15 {
             for ul in [false, true] {
                 for c in Color::ALL {

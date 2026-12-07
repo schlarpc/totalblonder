@@ -1,21 +1,99 @@
-//! A small CEA-608 caption decoder for one channel: displayed and non-displayed memory, pop-on,
+//! A CEA-608 caption decoder for one channel: displayed and non-displayed memory, pop-on,
 //! roll-up and paint-on styles, PACs, mid-row codes, tab offsets, special and extended
-//! characters, backspace, the erase commands. It is written from CTA-608-E's receiver rules
-//! (C.7 PACs, C.10 style switching, C.12 acting on the first of a redundant pair, C.13 the
-//! right margin; §6.4.2 the extended characters' backspace) to read our own output back in
-//! tests and to monitor a channel's captions; it is not a renderer (no colors, flashing,
-//! smooth scrolling or Text mode).
+//! characters, backspace, the erase commands, and every display attribute of a cell. It is
+//! written from CTA-608-E's receiver rules (C.7 PACs, C.10 style switching, C.12 acting on the
+//! first of a redundant pair, C.13 the right margin, C.14 the default attributes; §6.4.2 the
+//! extended characters' backspace; §6.2 the background and foreground attribute codes) and
+//! the FCC's (47 CFR 79.101(h): the four attributes and their priorities). It reads our own
+//! output back in tests, monitors a channel, and is what the browser player draws.
+//!
+//! **Attributes** ([`Attrs`]) are set by codes and kept by the cursor until a code changes
+//! them or the row ends (79.101(h)(1)):
+//! - a PAC sets the color (white for an indenting PAC, white italics for 0x4E/0x4F) and
+//!   underline, italics as it says, flash off; it starts a row, so the background is the
+//!   default again (§6.2 p.16: a background "shall remain in effect until the end of the
+//!   row");
+//! - a mid-row code is a space in its new attributes: a color turns italics off, italics keeps
+//!   the color; both set underline from the last bit and turn flash off (79.101(h)(1)(ii),
+//!   (iii));
+//! - Flash On is a space with flash on, the rest kept (79.101(h)(1)(i), (iii));
+//! - a background attribute code (Table 3) and BT set the background color and opacity, FA
+//!   and FAU black characters (italics and flash off, underline from the last bit); each backs
+//!   over the cell before it and shows there as a space in its attributes (§6.2 p.16, "an
+//!   extended decoder shall also display the space, but upon receipt of the ... Code,
+//!   backspace and then display a space");
+//! - a transparent space (0x11 0x39) is a cell with nothing drawn, the attributes kept
+//!   (79.101(h)(1)); a cell inside a row that nothing was written to is the same.
+//!
+//! Not modeled: C.7's rule that a character takes the attributes of a character already to
+//! its left (for an indenting PAC into the middle of a row; this decoder keeps the PAC's),
+//! smooth scrolling (C.3), Text mode and XDS.
 
-use super::{Channel, Code, Field, MidRowAttr, Misc, OddByte, PacAttr, Pair};
-use crate::cue::SpanStyle;
+use super::{AttrColor, Channel, Code, Field, MidRowAttr, Misc, OddByte, PacAttr, Pair};
+
+/// The opacity of a cell's background (§6.2: opaque, the default, and the extended codes'
+/// semi-transparent and transparent).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BgOpacity {
+    /// Opaque: the background box hides the picture.
+    #[default]
+    Opaque,
+    /// Semi-transparent: the box and the picture mixed.
+    SemiTransparent,
+    /// Transparent: no box (BT, transparent spaces and cells never written).
+    Transparent,
+}
+
+/// The display attributes of a cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Attrs {
+    /// The character color: one of the seven of PACs and mid-row codes, or black (FA).
+    pub fg: AttrColor,
+    /// Italics.
+    pub italic: bool,
+    /// Underline (drawn in the character's color, 79.101(h)(2)).
+    pub underline: bool,
+    /// Flash: the character blinks "at least once per second" (79.101(h)(2)).
+    pub flash: bool,
+    /// The background color (black unless a background attribute code set another).
+    pub bg: AttrColor,
+    /// The background opacity.
+    pub bg_opacity: BgOpacity,
+}
+
+impl Default for Attrs {
+    /// "White, non-underlined, non-italicized, and non-flashing" (C.14) on opaque black.
+    fn default() -> Self {
+        Self {
+            fg: AttrColor::White,
+            italic: false,
+            underline: false,
+            flash: false,
+            bg: AttrColor::Black,
+            bg_opacity: BgOpacity::Opaque,
+        }
+    }
+}
+
+impl Attrs {
+    /// A cell with nothing drawn: a transparent space, or a cell never written.
+    pub const CLEAR: Self = Self {
+        fg: AttrColor::White,
+        italic: false,
+        underline: false,
+        flash: false,
+        bg: AttrColor::Black,
+        bg_opacity: BgOpacity::Transparent,
+    };
+}
 
 /// A cell of caption memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
-    /// The character (a mid-row code shows as a space).
+    /// The character (a mid-row or attribute code shows as a space).
     pub ch: char,
-    /// Its style.
-    pub style: SpanStyle,
+    /// Its attributes.
+    pub style: Attrs,
 }
 
 type Memory = [[Option<Cell>; 32]; 15];
@@ -41,7 +119,7 @@ pub struct ScreenRow {
     /// Column of the first cell that holds something.
     pub col: u8,
     /// The cells from there to the last one that holds something (empty cells inside are
-    /// spaces).
+    /// spaces with [`Attrs::CLEAR`]).
     pub cells: Vec<Cell>,
 }
 
@@ -64,7 +142,7 @@ pub struct Decoder {
     row: u8,
     col: u8,
     base: u8,
-    style: SpanStyle,
+    style: Attrs,
     last_code: Option<Pair>,
     ours: bool,
     /// Bytes with even parity seen (their pairs are dropped).
@@ -84,7 +162,7 @@ impl Decoder {
             row: 15,
             col: 0,
             base: 15,
-            style: SpanStyle::default(),
+            style: Attrs::default(),
             last_code: None,
             ours: !ch.second_data_channel(),
             parity_errors: 0,
@@ -215,21 +293,62 @@ impl Decoder {
                     PacAttr::Indent(n) => 4 * n,
                     _ => 0,
                 };
-                self.style = SpanStyle {
+                self.style = Attrs {
+                    fg: match attr {
+                        PacAttr::Color(c) => c.into(),
+                        _ => AttrColor::White,
+                    },
                     italic: attr == PacAttr::Italics,
                     underline,
+                    ..Attrs::default()
                 };
             }
             Code::MidRow { attr, underline } => {
-                self.style = SpanStyle {
-                    italic: attr == MidRowAttr::Italics,
-                    underline,
-                };
+                match attr {
+                    MidRowAttr::Color(c) => {
+                        self.style.fg = c.into();
+                        self.style.italic = false;
+                    }
+                    MidRowAttr::Italics => self.style.italic = true,
+                }
+                self.style.underline = underline;
+                self.style.flash = false;
                 self.put(' ');
             }
             Code::Tab(n) => self.col = (self.col + n).min(31),
+            Code::Background { color, semi } => {
+                self.style.bg = color;
+                self.style.bg_opacity = if semi {
+                    BgOpacity::SemiTransparent
+                } else {
+                    BgOpacity::Opaque
+                };
+                self.attribute_space();
+            }
+            Code::BackgroundTransparent => {
+                self.style.bg_opacity = BgOpacity::Transparent;
+                self.attribute_space();
+            }
+            Code::ForegroundBlack { underline } => {
+                self.style.fg = AttrColor::Black;
+                self.style.italic = false;
+                self.style.flash = false;
+                self.style.underline = underline;
+                self.attribute_space();
+            }
             Code::Char(c) => {
                 if self.mode == Mode::Text {
+                    return;
+                }
+                if c == super::Char608::TRANSPARENT_SPACE {
+                    let (r, k) = (usize::from(self.row - 1), usize::from(self.col));
+                    self.target()[r][k] = Some(Cell {
+                        ch: ' ',
+                        style: Attrs::CLEAR,
+                    });
+                    if self.col < 31 {
+                        self.col += 1;
+                    }
                     return;
                 }
                 if c.is_extended() && self.col > 0 {
@@ -241,6 +360,16 @@ impl Decoder {
                 self.put(c.to_char());
             }
         }
+    }
+
+    /// The space of a background or foreground attribute code: over the cell before the
+    /// cursor (the code's automatic backspace, §6.2), in the attributes just set.
+    fn attribute_space(&mut self) {
+        if self.mode == Mode::Text {
+            return;
+        }
+        self.col = self.col.saturating_sub(1);
+        self.put(' ');
     }
 
     fn misc(&mut self, m: Misc) {
@@ -288,7 +417,7 @@ impl Decoder {
                     }
                     self.row = self.base;
                     self.col = 0;
-                    self.style = SpanStyle::default();
+                    self.style = Attrs::default();
                 }
             }
             Misc::Bs => {
@@ -304,7 +433,13 @@ impl Decoder {
                     self.target()[r][k] = None;
                 }
             }
-            Misc::Fon => {}
+            Misc::Fon => {
+                // a spacing attribute: a space, then flashing (79.101(h)(1)(i), (iii))
+                if self.mode != Mode::Text {
+                    self.style.flash = true;
+                    self.put(' ');
+                }
+            }
         }
     }
 
@@ -325,7 +460,7 @@ impl Decoder {
                     .map(|c| {
                         c.unwrap_or(Cell {
                             ch: ' ',
-                            style: SpanStyle::default(),
+                            style: Attrs::CLEAR,
                         })
                     })
                     .collect(),
@@ -351,8 +486,9 @@ pub fn has_odd_parity(b: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Char608, Redundancy, Row, Units, push_row};
+    use super::super::{Char608, Color, Redundancy, Row, Units, push_row};
     use super::*;
+    use crate::cue::SpanStyle;
 
     fn feed_units(d: &mut Decoder, units: &[super::super::Unit]) {
         for u in units {
@@ -393,10 +529,182 @@ mod tests {
             assert_eq!(s[0].row, 14);
             assert_eq!(s[0].col + start as u8, 2);
             for c in &s[0].cells[start..] {
-                assert_eq!(c.style, style);
+                assert_eq!(
+                    c.style,
+                    Attrs {
+                        italic: style.italic,
+                        underline: style.underline,
+                        ..Attrs::default()
+                    }
+                );
             }
             assert_eq!(d.parity_errors, 0);
         }
+    }
+
+    /// Paint-on codes and characters on CC1, each code once (a null pair after it, so the
+    /// next equal code is not taken for its copy); the row as displayed.
+    fn paint(items: &[Result<Code, &str>]) -> Vec<Cell> {
+        let mut d = Decoder::new(Channel::Cc1);
+        let mut feed = |p: Pair| {
+            d.feed(p.bytes());
+            d.feed(Pair::NULL.bytes());
+        };
+        feed(Code::Misc(Misc::Rdc).pair(Channel::Cc1));
+        for it in items {
+            match it {
+                Ok(c) => feed(c.pair(Channel::Cc1)),
+                Err(t) => {
+                    for ch in t.bytes() {
+                        feed(Pair::new(ch, 0));
+                    }
+                }
+            }
+        }
+        d.screen().into_iter().flat_map(|r| r.cells).collect()
+    }
+
+    /// The attributes of Tables 51 and 53 and of 47 CFR 79.101(h)(1): a PAC sets color,
+    /// italics and underline (an indenting PAC white); a color mid-row code turns italics off,
+    /// an italics one keeps the color; Flash On is a space and keeps the rest; any mid-row code
+    /// turns flash off.
+    #[test]
+    fn pacs_mid_row_codes_and_flash() {
+        let row = Row::new(5).unwrap();
+        let pac = |attr, underline| Code::Pac {
+            row,
+            attr,
+            underline,
+        };
+        let mrc = |attr, underline| Code::MidRow { attr, underline };
+        let a = |fg: AttrColor, italic, underline, flash| Attrs {
+            fg,
+            italic,
+            underline,
+            flash,
+            ..Attrs::default()
+        };
+        // every PAC attribute of Table 53
+        for (attr, fg, italic) in Color::ALL
+            .iter()
+            .map(|&c| (PacAttr::Color(c), AttrColor::from(c), false))
+            .chain([(PacAttr::Italics, AttrColor::White, true)])
+            .chain((0..8).map(|n| (PacAttr::Indent(n), AttrColor::White, false)))
+        {
+            for underline in [false, true] {
+                let cells = paint(&[Ok(pac(attr, underline)), Err("x")]);
+                let x = cells.iter().find(|c| c.ch == 'x').unwrap();
+                assert_eq!(x.style, a(fg, italic, underline, false), "{attr:?}");
+            }
+        }
+        // every mid-row code of Table 51, after a red PAC and Flash On
+        for (attr, fg, italic) in Color::ALL
+            .iter()
+            .map(|&c| (MidRowAttr::Color(c), AttrColor::from(c), false))
+            .chain([(MidRowAttr::Italics, AttrColor::Red, true)])
+        {
+            for underline in [false, true] {
+                let cells = paint(&[
+                    Ok(pac(PacAttr::Color(Color::Red), false)),
+                    Ok(Code::Misc(Misc::Fon)),
+                    Err("f"),
+                    Ok(mrc(attr, underline)),
+                    Err("x"),
+                ]);
+                let t: String = cells.iter().map(|c| c.ch).collect();
+                assert_eq!(t, " f x", "Flash On and the mid-row code are spaces");
+                assert_eq!(cells[1].style, a(AttrColor::Red, false, false, true));
+                assert_eq!(cells[3].style, a(fg, italic, underline, false), "{attr:?}");
+                assert_eq!(cells[2].style, cells[3].style, "the code's space");
+            }
+        }
+        // red, then italics with underline, then flash: "a red, italicized, underlined,
+        // flashing character" (79.101(h)(1)(iv))
+        let cells = paint(&[
+            Ok(pac(PacAttr::Color(Color::Red), false)),
+            Ok(mrc(MidRowAttr::Italics, true)),
+            Ok(Code::Misc(Misc::Fon)),
+            Err("x"),
+        ]);
+        assert_eq!(cells[2].style, a(AttrColor::Red, true, true, true));
+    }
+
+    /// Table 3 (§6.2): each background code backs over the space before it and shows a space
+    /// in its color and opacity, kept to the end of the row and reset by the next PAC; BT is
+    /// a transparent background; FA and FAU are black characters, italics and flash off; a
+    /// transparent space draws nothing and changes no attribute.
+    #[test]
+    fn background_and_foreground_attribute_codes() {
+        let pac = |r| Code::Pac {
+            row: Row::new(r).unwrap(),
+            attr: PacAttr::Color(Color::Green),
+            underline: false,
+        };
+        for color in AttrColor::ALL {
+            for semi in [false, true] {
+                let cells = paint(&[
+                    Ok(pac(3)),
+                    Err("a "),
+                    Ok(Code::Background { color, semi }),
+                    Err("b"),
+                    Ok(pac(4)),
+                    Err("c"),
+                ]);
+                let t: String = cells.iter().map(|c| c.ch).collect();
+                assert_eq!(t, "a bc", "one space for the standard space and the code");
+                let want = if semi {
+                    BgOpacity::SemiTransparent
+                } else {
+                    BgOpacity::Opaque
+                };
+                assert_eq!(
+                    (cells[0].style.bg, cells[0].style.bg_opacity),
+                    (AttrColor::Black, BgOpacity::Opaque)
+                );
+                for c in &cells[1..3] {
+                    assert_eq!((c.style.bg, c.style.bg_opacity), (color, want), "{color:?}");
+                    assert_eq!(c.style.fg, AttrColor::Green);
+                }
+                assert_eq!(
+                    cells[3].style,
+                    Attrs {
+                        fg: AttrColor::Green,
+                        ..Attrs::default()
+                    },
+                    "a new row"
+                );
+            }
+        }
+        let cells = paint(&[
+            Ok(pac(3)),
+            Ok(Code::MidRow {
+                attr: MidRowAttr::Italics,
+                underline: false,
+            }),
+            Ok(Code::Misc(Misc::Fon)),
+            Err("a "),
+            Ok(Code::BackgroundTransparent),
+            Err(" "),
+            Ok(Code::ForegroundBlack { underline: true }),
+            Err("b"),
+            Ok(Code::Char(Char608::TRANSPARENT_SPACE)),
+            Err("c"),
+        ]);
+        let t: String = cells.iter().map(|c| c.ch).collect();
+        assert_eq!(t, "  a  b c");
+        assert_eq!(cells[3].style.bg_opacity, BgOpacity::Transparent);
+        let black = Attrs {
+            fg: AttrColor::Black,
+            underline: true,
+            bg_opacity: BgOpacity::Transparent,
+            ..Attrs::default()
+        };
+        assert_eq!(
+            cells[5].style, black,
+            "FAU: black, underlined, italics and flash off"
+        );
+        assert_eq!(cells[6].style, Attrs::CLEAR, "the transparent space");
+        assert_eq!(cells[7].style, black, "attributes not affected by it");
     }
 
     #[test]

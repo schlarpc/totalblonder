@@ -29,7 +29,9 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
 }
 
 fn digest(tracks: Vec<Track>, cues: &[Vec<tb_captions::Cue>], pictures: usize) -> u64 {
-    let mut c = Captioner::new(CaptionerCfg::new(tracks)).unwrap();
+    let Ok(mut c) = Captioner::new(CaptionerCfg::new(tracks)) else {
+        panic!("the tracks are a valid configuration");
+    };
     for (i, cs) in cues.iter().enumerate() {
         let _ = c.add_cues(i, cs);
     }
@@ -61,7 +63,10 @@ fn plain_subtitles_keep_their_bytes() {
         t.aspect = Aspect::Standard;
     }
     let roll = digest(
-        vec![narrow, Track::secondary(Presentation::RollUp(RollUpRows::Two))],
+        vec![
+            narrow,
+            Track::secondary(Presentation::RollUp(RollUpRows::Two)),
+        ],
         &[srt, vtt],
         700,
     );

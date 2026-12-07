@@ -302,7 +302,26 @@ impl Captions {
                             r#"{{"id":{id},"priority":{},"anchor":{},"av":{},"ah":{},"relative":{},"rows":{},"cols":{},"lines":["#,
                             w.priority, w.anchor as u8, w.av, w.ah, w.relative, w.rows, w.cols
                         );
-                        rows_json(&mut s, rows);
+                        let rows: Vec<ScreenRow> = rows
+                            .iter()
+                            .map(|r| ScreenRow {
+                                row: r.row,
+                                col: r.col,
+                                cells: r
+                                    .cells
+                                    .iter()
+                                    .map(|c| tb_captions::cea608::decode::Cell {
+                                        ch: c.ch,
+                                        style: tb_captions::cea608::decode::Attrs {
+                                            italic: c.pen.attrs.italics,
+                                            underline: c.pen.attrs.underline,
+                                            ..Default::default()
+                                        },
+                                    })
+                                    .collect(),
+                            })
+                            .collect();
+                        rows_json(&mut s, &rows);
                         s.push_str("]}");
                     }
                 }
