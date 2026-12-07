@@ -43,7 +43,7 @@ function build(carriers) {
         <span class="nm">${esc(p.short_name)}<small><span class="fmt"></span><span class="tags"></span></small></span>
         <div class="ladder" role="meter" aria-label="${esc(p.short_name)} rate" aria-valuemin="0" aria-valuemax="${Math.round(p.max_bps / 1000)}"></div>
         <span class="rate"><span class="r">—</span><small>/ ${mbps(p.max_bps, 1)} Mb/s</small><span class="cx"></span></span>
-        <span class="act">${viewer.button(c.id, p.number, `${p.virtual_channel} ${p.short_name}`)}</span>`;
+        <span class="act">${viewer.button(p.id, `${p.virtual_channel} ${p.short_name}`)}</span>`;
       progs.appendChild(row);
       const segs = ladder(row.querySelector('.ladder'), RATE_SEGS, Math.round((p.min_bps / p.max_bps) * RATE_SEGS));
       return { id: p.id, row, segs };

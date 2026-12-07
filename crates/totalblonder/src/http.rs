@@ -616,7 +616,7 @@ mod tests {
         });
         // a viewer that never reads (the head read, then nothing)
         let mut v = std::net::TcpStream::connect(addr).unwrap();
-        v.write_all(b"GET /stream/1/1 HTTP/1.1\r\nHost: t\r\n\r\n")
+        v.write_all(b"GET /stream/alpha HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .unwrap();
         let mut b = [0u8; 64];
         v.read_exact(&mut b).unwrap();

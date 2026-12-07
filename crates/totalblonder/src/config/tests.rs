@@ -290,6 +290,32 @@ fn errors_carry_their_place() {
     assert!(e.message.contains("bogus"), "{e}");
 }
 
+/// A program's id names it across the plant (its stream's URL is `/stream/{id}`, SPEC
+/// §13.6): the same id on two carriers is refused, as on one; distinct ids on two carriers
+/// load.
+#[test]
+fn a_program_id_is_unique_across_the_plant() {
+    let v = "video = { format = \"480i\", max_kbps = 4000 }";
+    let second = |id: &str| {
+        format!(
+            "[[carrier]]\nid = 2\ndestination = \"udp://239.1.1.2:5000\"\n\
+             [[carrier.program]]\nnumber = 1\nid = \"{id}\"\nshort_name = \"Q\"\n\
+             virtual_channel = \"21.1\"\nsource_id = 9\n{v}\n"
+        )
+    };
+    let e = load(&plant("", &[v], &second("s"))).unwrap_err();
+    assert_eq!(e.key, "carrier.2.program.1.id");
+    assert!(e.message.contains("this program id is used twice"), "{e}");
+    let p = load(&plant("", &[v], &second("q"))).unwrap();
+    let ids: Vec<&str> = p
+        .carriers
+        .iter()
+        .flat_map(|c| &c.programs)
+        .map(|p| p.service.as_str())
+        .collect();
+    assert_eq!(ids, ["s", "q"]);
+}
+
 /// `[defaults]`, a carrier and a program give the same keys; the nearest wins, tables key by
 /// key, lists whole.
 #[test]

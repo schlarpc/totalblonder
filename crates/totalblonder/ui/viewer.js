@@ -1,6 +1,6 @@
 // The viewer (SPEC §13.8): one channel at a time, live, in a panel above the screens. The
 // picture is the tuner's player (/player/, SPEC §13.6) in a frame of this same origin,
-// playing /stream/<carrier>/<program>; it posts its readouts here twice a second, and takes
+// playing /stream/<program id>; it posts its readouts here twice a second, and takes
 // another channel or a stop by message. Watch controls are drawn only for the programs
 // GET /api/channels lists: a server that does not serve viewing has none.
 
@@ -8,7 +8,7 @@ import { call } from './api.js';
 import { esc } from './fmt.js';
 
 const $ = (id) => document.getElementById(id);
-let channels = null;   // [{carrier, program, url}], or null: viewing is not served
+let channels = null;   // [{id, carrier, number, url, …}], or null: viewing is not served
 let watching = null;   // {url, label}
 let frame = null;      // the player's frame while a channel is watched
 let onChange = () => {};
@@ -23,14 +23,14 @@ export async function load() {
   }
 }
 
-/** Where program `number` of carrier `carrier` is watched, or null. */
-export function urlOf(carrier, number) {
-  return channels?.find((c) => c.carrier === carrier && c.program === number)?.url ?? null;
+/** Where the program with id `id` is watched (wherever it is on the air), or null. */
+export function urlOf(id) {
+  return channels?.find((c) => c.id === id)?.url ?? null;
 }
 
-/** A Watch button for a program (empty when it cannot be watched here). */
-export function button(carrier, number, label) {
-  const url = urlOf(carrier, number);
+/** A Watch button for the program with id `id` (empty when it cannot be watched here). */
+export function button(id, label) {
+  const url = urlOf(id);
   if (!url) return '';
   const on = watching?.url === url;
   return `<button type="button" class="push watch" data-watch="${esc(url)}" data-label="${esc(label)}" aria-pressed="${on}" aria-label="Watch ${esc(label)}">Watch</button>`;

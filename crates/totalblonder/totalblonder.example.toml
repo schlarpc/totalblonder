@@ -188,7 +188,7 @@ bind = "127.0.0.1:8090"       # /healthz, /api/metrics, /api/state, /api/config,
                               # none: /ui/ answers 404)
 
 [tuner]                       # viewing, the virtual tuner: watch a channel in a browser (SPEC §13.6),
-                              # served by the control API: /api/channels, /stream/<carrier>/<program>,
+                              # served by the control API: /api/channels, /stream/<program id>,
                               # the player at /player/ (no authentication: whoever reaches the API can
                               # watch every channel)
 enabled = true                # false: no channel listed, no stream, no player

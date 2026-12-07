@@ -3988,9 +3988,8 @@ mod tests {
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         write!(
             s,
-            "GET /stream/{}/{} HTTP/1.1\r\n\r\n",
-            plan.id.get(),
-            p.number.get()
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            crate::tuner::stream_url(&plan.programs[0].service)
         )
         .unwrap();
         // read for four seconds of the carrier (its start preamble of tables and PCR is 1.5 s,

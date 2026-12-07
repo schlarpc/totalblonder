@@ -7,9 +7,13 @@
 //! - [`Tuner`]: viewing, as routes of the control API (`crate::control::ROUTES`, its
 //!   OpenAPI document; served on `[control] bind`, and on `[tuner] bind` when one is given, a
 //!   listener that serves these routes alone):
-//!   - `GET /stream/{carrier}/{program}`: the program as a chunked `video/mp2t` response,
-//!     from its single-program PAT on, every chunk whole packets; at most `max_viewers` at
-//!     once (503 over it). [`pump`] moves the viewer's ring into the response as the
+//!   - `GET /stream/{program}`: the program named by its id (the lineup's `id`, unique across
+//!     the plant) as a chunked `video/mp2t` response, from its single-program PAT on, every
+//!     chunk whole packets; at most `max_viewers` at once (503 over it). The id is looked up
+//!     in the plan that runs at each request, so a program moved to another carrier keeps its
+//!     URL; a stream that runs across the move ends ([`pump`]: its program is no longer at
+//!     the carrier and number it was joined at), and the next request finds it where it is
+//!     now. [`pump`] moves the viewer's ring into the response as the
 //!     connection takes it: a viewer that does not read fast enough loses packets in its ring
 //!     (counted); nothing else waits for it. A viewer takes a task of the HTTP runtime, not
 //!     a thread.
@@ -45,6 +49,11 @@ const POLL: Duration = Duration::from_millis(10);
 
 /// The most packets in one chunk of a stream.
 const CHUNK_PACKETS: usize = 512;
+
+/// How often a stream asks whether its program is still where it joined it: at most this long
+/// after a reload puts a plan that moves the program, or another program in its place, the
+/// stream ends.
+const MOVED: Duration = Duration::from_millis(100);
 
 /// A stream that has had nothing for this long ends (its carrier's thread waits for a start
 /// that never comes, or the program is not on the wire).
@@ -99,38 +108,52 @@ impl Taps {
     }
 }
 
-/// One program on the air, as `GET /api/channels` lists it. The shape is a contract with the
-/// player: fields may be added, none changed.
+/// One program on the air, as `GET /api/channels` lists it: its keys are the lineup's (and
+/// `/api/live`'s) names for the same things.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Channel {
-    /// The carrier's id.
+    /// The program's id (the lineup's `id`, unique across the plant): what names it in its
+    /// stream's URL, wherever it is on the air.
+    pub id: String,
+    /// The carrier it is on now.
     pub carrier: u8,
-    /// The program's `program_number`.
-    pub program: u16,
-    /// Its virtual channel, `major-minor`.
-    pub channel: Option<String>,
-    /// Its short name (the CVCT's).
-    pub name: Option<String>,
-    /// Where it is watched: `/stream/<carrier>/<program>`.
+    /// Its `program_number` on that carrier.
+    pub number: u16,
+    /// Its virtual channel as the lineup writes it, `major.minor` (`"50.1"`).
+    pub virtual_channel: String,
+    /// Its short name (the VCT's).
+    pub short_name: String,
+    /// Where it is watched: `/stream/<id>`, the id percent-encoded as a path segment.
     pub url: String,
+}
+
+/// The path of program `id`'s stream: `/stream/` and the id as one path segment, every byte
+/// outside RFC 3986's unreserved characters percent-encoded (the router decodes it,
+/// `crate::control`).
+pub fn stream_url(id: &str) -> String {
+    let mut out = String::from("/stream/");
+    for b in id.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// The programs of `plant`, in carrier and program order.
 pub fn channels(plant: &Plant) -> Vec<Channel> {
     let mut out = Vec::new();
     for c in &plant.carriers {
-        for p in c.lineup.programs() {
-            let (carrier, program) = (c.id.get(), p.number.get());
+        for p in &c.programs {
             out.push(Channel {
-                carrier,
-                program,
-                channel: Some(format!(
-                    "{}-{}",
-                    p.channel.number.major(),
-                    p.channel.number.minor()
-                )),
-                name: Some(p.channel.short_name.text()),
-                url: format!("/stream/{carrier}/{program}"),
+                id: p.service.clone(),
+                carrier: c.id.get(),
+                number: p.psip.number.get(),
+                virtual_channel: p.psip.channel.number.to_string(),
+                short_name: p.psip.channel.short_name.text(),
+                url: stream_url(&p.service),
             });
         }
     }
@@ -302,21 +325,21 @@ impl Tuner {
         a
     }
 
-    /// `GET /stream/{carrier}/{program}` (`head_only`: its HEAD, which takes no viewer).
-    pub fn stream(&self, carrier: &str, program: &str, head_only: bool) -> HttpAnswer {
+    /// `GET /stream/{program}`: program `id`'s stream, from the carrier it is on now
+    /// (`head_only`: its HEAD, which takes no viewer).
+    pub fn stream(&self, id: &str, head_only: bool) -> HttpAnswer {
         let Some(plan) = (self.plan)() else {
             return not_found(OFF);
         };
-        let parsed = carrier.parse::<u8>().ok().zip(program.parse::<u16>().ok());
-        let Some((carrier, program)) = parsed else {
-            return not_found("no such stream: /stream/<carrier>/<program_number>");
-        };
-        if !(self.channels)()
+        let Some((carrier, program)) = (self.channels)()
             .iter()
-            .any(|c| (c.carrier, c.program) == (carrier, program))
-        {
-            return not_found("no such program on the air (GET /api/channels lists them)");
-        }
+            .find(|c| c.id == id)
+            .map(|c| (c.carrier, c.number))
+        else {
+            return not_found(&format!(
+                "no program {id:?} on the air (GET /api/channels lists them)"
+            ));
+        };
         let mut a = answer("200 OK", "video/mp2t", String::new());
         a.headers.push(("Cache-Control", "no-store".to_owned()));
         if head_only {
@@ -334,14 +357,25 @@ impl Tuner {
         self.metrics
             .viewers
             .set(self.viewers.load(Ordering::Acquire) as u64);
-        tracing::info!(carrier, program, "tuner: a viewer");
+        tracing::info!(id, carrier, program, "tuner: a viewer");
         let (sent, dropped) = self.metrics.stream(carrier, program);
+        // (the stream is of this program while the plan that runs has it at this carrier and
+        // number; a reload that moves it, renumbers it or puts another program there ends it)
+        let still = {
+            let (channels, id) = (self.channels.clone(), id.to_owned());
+            Box::new(move || {
+                channels()
+                    .iter()
+                    .any(|c| c.id == id && (c.carrier, c.number) == (carrier, program))
+            })
+        };
         a.other = Some(Box::new(Payload::Stream(Watching {
             ring,
             sent,
             dropped,
             held,
             gauge: self.metrics.viewers.clone(),
+            still,
             carrier,
             program,
         })));
@@ -402,9 +436,15 @@ pub struct Watching {
     dropped: Counter,
     held: Held,
     gauge: Gauge,
+    /// Whether the program is still where the stream was joined (asked every [`MOVED`]).
+    still: Box<dyn Fn() -> bool + Send + Sync>,
     carrier: u8,
     program: u16,
 }
+
+/// Why a stream ends when its program moves.
+const MOVED_AWAY: &str =
+    "the program moved, or left the plan that runs (its URL leads to where it is now)";
 
 /// A stream's socket send buffer: what a viewer falls behind by in the kernel before its ring
 /// fills. Small, so that falling behind shows in the ring's drop count (and the kernel holds
@@ -414,7 +454,13 @@ pub const SEND_BUFFER: usize = 256 << 10;
 /// Moves a viewer's ring into its response's body (`out`, of one chunk) until the stream
 /// ends, the viewer goes, or the listener is retired. A chunk is at most [`CHUNK_PACKETS`]
 /// whole packets; while the body has no room (the viewer is behind) nothing is taken from
-/// the ring, which fills and drops, and the drops are counted every [`POLL`].
+/// the ring, which fills and drops, and the drops are counted every [`POLL`]. The stream ends,
+/// its body closed whole, when the plan that runs no longer has its program at the carrier
+/// and number it joined (asked every [`MOVED`]): the program moved to another carrier, was
+/// renumbered, or another program took its place, whose packets would otherwise go on under
+/// this program's URL. It does not follow the program: the new place's packets are another
+/// transport stream (its own PAT, continuity counters and time base), and a client asks the
+/// same URL again to get them.
 pub async fn pump(w: Watching, out: mpsc::Sender<Bytes>, mut retire: watch::Receiver<bool>) {
     let Watching {
         mut ring,
@@ -422,9 +468,20 @@ pub async fn pump(w: Watching, out: mpsc::Sender<Bytes>, mut retire: watch::Rece
         dropped,
         held,
         gauge,
+        still,
         carrier,
         program,
     } = w;
+    let mut asked = Instant::now();
+    // (whether the program has left the carrier and number the stream joined, asked at most
+    // every MOVED)
+    let mut moved = || {
+        if asked.elapsed() < MOVED {
+            return false;
+        }
+        asked = Instant::now();
+        !still()
+    };
     let mut seen_dropped = 0;
     let mut count_drops = |ring: &Consumer| {
         let d = ring.dropped();
@@ -442,7 +499,12 @@ pub async fn pump(w: Watching, out: mpsc::Sender<Bytes>, mut retire: watch::Rece
                     Ok(p) => break p,
                     Err(_) => break 'stream "the viewer closed",
                 },
-                _ = tick.tick() => count_drops(&ring),
+                _ = tick.tick() => {
+                    count_drops(&ring);
+                    if moved() {
+                        break 'stream MOVED_AWAY;
+                    }
+                }
                 r = retire.wait_for(|r| *r) => if r.is_ok() {
                     break 'stream "the listener was retired";
                 },
@@ -451,6 +513,9 @@ pub async fn pump(w: Watching, out: mpsc::Sender<Bytes>, mut retire: watch::Rece
         // a chunk
         let mut buf = Vec::with_capacity(CHUNK_PACKETS * 188);
         loop {
+            if moved() {
+                break 'stream MOVED_AWAY;
+            }
             let n = ring.pop(&mut buf, CHUNK_PACKETS);
             count_drops(&ring);
             if n > 0 {
@@ -532,11 +597,12 @@ mod tests {
         p
     }
 
-    /// Carrier 1's packets: programs 1 (PMT 0x30, video 0x31) and 2 (PMT 0x40, video 0x41).
-    /// (ten video packets of each program a millisecond: about 15 Mbit/s each)
-    fn carrier_packets(cc: u8) -> Vec<[u8; 188]> {
+    /// A carrier's packets: its PAT (transport_stream_id `tsid`), programs 1 (PMT 0x30, video
+    /// 0x31) and 2 (PMT 0x40, video 0x41). (ten video packets of each program a millisecond:
+    /// about 15 Mbit/s each)
+    fn carrier_packets(tsid: u16, cc: u8) -> Vec<[u8; 188]> {
         let mut v = vec![
-            psi(0, 0x00, 7, &[0, 1, 0xE0, 0x30, 0, 2, 0xE0, 0x40]),
+            psi(0, 0x00, tsid, &[0, 1, 0xE0, 0x30, 0, 2, 0xE0, 0x40]),
             psi(
                 0x30,
                 0x02,
@@ -561,7 +627,9 @@ mod tests {
     }
 
     /// A tuner on 127.0.0.1 with carrier 1 running (a thread that pumps its tap as a mux
-    /// thread does, every millisecond, until `stop`).
+    /// thread does, every millisecond, until `stop`; its transport_stream_id is 7), and
+    /// carrier 2 too (tsid 8) when asked. The programs listed are [`listed`] at first; a
+    /// test may change them, as a reload does the plan that runs.
     struct Bench {
         /// The control API's listener.
         addr: SocketAddr,
@@ -569,8 +637,30 @@ mod tests {
         viewing: SocketAddr,
         /// Viewing is on (`[tuner] enabled`), as the plan that runs says.
         on: Arc<std::sync::atomic::AtomicBool>,
+        /// The programs on the air, as the plan that runs lists them.
+        list: Arc<Mutex<Vec<Channel>>>,
         group: SeriesGroup,
         stop: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    fn channel(id: &str, carrier: u8, number: u16, name: &str) -> Channel {
+        Channel {
+            id: id.into(),
+            carrier,
+            number,
+            virtual_channel: format!("20.{number}"),
+            short_name: name.into(),
+            url: stream_url(id),
+        }
+    }
+
+    /// alpha (carrier 1, program 1), beta (1, 2), gamma (2, 1).
+    fn listed() -> Vec<Channel> {
+        vec![
+            channel("alpha", 1, 1, "Alpha"),
+            channel("beta", 1, 2, "Beta"),
+            channel("gamma", 2, 1, "Gamma"),
+        ]
     }
 
     impl Drop for Bench {
@@ -584,22 +674,33 @@ mod tests {
     }
 
     fn bench_with_ring(max_viewers: u16, player_dir: Option<PathBuf>, ring_packets: u32) -> Bench {
+        bench_of(max_viewers, player_dir, ring_packets, &[1])
+    }
+
+    fn bench_of(
+        max_viewers: u16,
+        player_dir: Option<PathBuf>,
+        ring_packets: u32,
+        carriers: &[u8],
+    ) -> Bench {
         let taps = Taps::default();
-        let mut port = taps.port(CarrierId::new(1));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let s = stop.clone();
-        std::thread::spawn(move || {
-            let mut cc = 0u8;
-            while !s.load(Ordering::Relaxed) {
-                if port.poll() {
-                    for p in carrier_packets(cc) {
-                        port.feed(&p);
+        for &c in carriers {
+            let mut port = taps.port(CarrierId::new(c));
+            let s = stop.clone();
+            std::thread::spawn(move || {
+                let mut cc = 0u8;
+                while !s.load(Ordering::Relaxed) {
+                    if port.poll() {
+                        for p in carrier_packets(6 + u16::from(c), cc) {
+                            port.feed(&p);
+                        }
+                        cc = cc.wrapping_add(1);
                     }
-                    cc = cc.wrapping_add(1);
+                    std::thread::sleep(Duration::from_millis(1));
                 }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        });
+            });
+        }
         let group = SeriesGroup::default();
         let plan = TunerPlan {
             bind: None,
@@ -610,20 +711,11 @@ mod tests {
         let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let o = on.clone();
         let plan: PlanFn = Arc::new(move || o.load(Ordering::Relaxed).then(|| plan.clone()));
-        let list: ChannelsFn = Arc::new(|| {
-            [(1, 1, "Alpha"), (1, 2, "Beta"), (2, 1, "Gamma")]
-                .into_iter()
-                .map(|(c, p, n)| Channel {
-                    carrier: c,
-                    program: p,
-                    channel: Some(format!("20-{p}")),
-                    name: Some(n.into()),
-                    url: format!("/stream/{c}/{p}"),
-                })
-                .collect()
-        });
+        let list = Arc::new(Mutex::new(listed()));
+        let l = list.clone();
+        let channels: ChannelsFn = Arc::new(move || l.lock().unwrap().clone());
         let mut reg = crate::control::Registry::default();
-        reg.set_viewing(Arc::new(Tuner::new(taps, plan, list, group.clone())));
+        reg.set_viewing(Arc::new(Tuner::new(taps, plan, channels, group.clone())));
         let reg = Arc::new(reg);
         let free = || -> SocketAddr { "127.0.0.1:0".parse().unwrap() };
         let api = crate::control::serve(free(), reg.clone()).unwrap();
@@ -635,6 +727,7 @@ mod tests {
             addr,
             viewing: v,
             on,
+            list,
             group,
             stop,
         }
@@ -725,8 +818,9 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&body(&h, s)).unwrap();
         assert_eq!(
             v[1],
-            serde_json::json!({"carrier": 1, "program": 2, "channel": "20-2", "name": "Beta",
-                               "url": "/stream/1/2"})
+            serde_json::json!({"id": "beta", "carrier": 1, "number": 2,
+                               "virtual_channel": "20.2", "short_name": "Beta",
+                               "url": "/stream/beta"})
         );
         assert_eq!(v.as_array().unwrap().len(), 3);
     }
@@ -736,7 +830,7 @@ mod tests {
     #[test]
     fn a_stream_is_whole_packets_of_its_program() {
         let b = bench(2, None);
-        let (status, h, mut s) = get(b.addr, "/stream/1/2");
+        let (status, h, mut s) = get(b.addr, "/stream/beta");
         assert_eq!(status, "HTTP/1.1 200 OK");
         assert_eq!(header(&h, "content-type"), Some("video/mp2t"));
         assert_eq!(header(&h, "transfer-encoding"), Some("chunked"));
@@ -775,32 +869,93 @@ mod tests {
         assert!(series(&b.group, "tuner_packets_dropped_total", &labels).is_some());
     }
 
+    /// The PAT a stream begins with: its transport_stream_id and the one program it lists.
+    fn first_pat(s: &mut TcpStream) -> (u16, u16) {
+        let c = chunk(s);
+        assert_eq!(c[..3], [0x47, 0x40, 0x00], "a stream begins with its PAT");
+        (
+            u16::from_be_bytes([c[8], c[9]]),
+            u16::from_be_bytes([c[13], c[14]]),
+        )
+    }
+
+    /// A stream's URL names the program, not its place (SPEC §13.6): a reload that moves
+    /// beta from carrier 1 to carrier 2, and puts delta at beta's old number on carrier 1,
+    /// ends the stream of beta that runs across it (its body closed whole), even though
+    /// carrier 1 goes on carrying a program 2, which is delta's now; the same URL then gives
+    /// beta from carrier 2, and delta has its own. A stream whose program stays (alpha) goes
+    /// on. An id is one path segment, percent-encoded.
+    #[test]
+    fn a_program_that_moves_keeps_its_url() {
+        let b = bench_of(4, None, 8192, &[1, 2]);
+        let (status, _, mut alpha) = get(b.addr, "/stream/alpha");
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let (status, _, mut beta) = get(b.addr, "/stream/beta");
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(first_pat(&mut beta), (7, 2), "carrier 1's program 2");
+        // the reload
+        {
+            let mut l = b.list.lock().unwrap();
+            l[1] = channel("beta", 2, 2, "Beta");
+            l.push(channel("delta", 1, 2, "Delta"));
+        }
+        let t = Instant::now();
+        loop {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "the moved program's stream ends"
+            );
+            if chunk(&mut beta).is_empty() {
+                break;
+            }
+        }
+        let (status, _, mut beta) = get(b.addr, "/stream/beta");
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(first_pat(&mut beta), (8, 2), "carrier 2's program 2");
+        let (status, _, mut delta) = get(b.addr, "/stream/delta");
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(first_pat(&mut delta), (7, 2));
+        // alpha did not move: its stream goes on
+        for _ in 0..20 {
+            assert!(!chunk(&mut alpha).is_empty(), "alpha's stream goes on");
+        }
+        // an id that is not a path segment as it is
+        assert_eq!(stream_url("news/2 ü"), "/stream/news%2F2%20%C3%BC");
+        b.list
+            .lock()
+            .unwrap()
+            .push(channel("news/2 ü", 2, 1, "News"));
+        let (status, _, mut news) = get(b.addr, &stream_url("news/2 ü"));
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(first_pat(&mut news), (8, 1));
+    }
+
     /// Over `max_viewers`, 503 and counted; a viewer that leaves makes room. A program not on
     /// the air, or a carrier not running, is not served.
     #[test]
     fn the_viewer_limit() {
         let b = bench(1, None);
-        let (status, h, mut first) = get(b.addr, "/stream/1/1");
+        let (status, h, mut first) = get(b.addr, "/stream/alpha");
         assert_eq!(status, "HTTP/1.1 200 OK");
         let _ = chunk(&mut first);
         assert_eq!(series(&b.group, "tuner_viewers", &[]), Some(1));
-        let (status, _, _) = get(b.addr, "/stream/1/2");
+        let (status, _, _) = get(b.addr, "/stream/beta");
         assert_eq!(status, "HTTP/1.1 503 Service Unavailable");
         assert_eq!(series(&b.group, "tuner_refused_total", &[]), Some(1));
         drop((h, first));
         // the first viewer's thread sees its socket closed at its next write
         let t = Instant::now();
         loop {
-            let (status, _, _) = get(b.addr, "/stream/1/2");
+            let (status, _, _) = get(b.addr, "/stream/beta");
             if status == "HTTP/1.1 200 OK" {
                 break;
             }
             assert!(t.elapsed() < Duration::from_secs(10), "no room made");
             std::thread::sleep(Duration::from_millis(50));
         }
-        let (status, _, _) = get(b.addr, "/stream/1/9");
+        let (status, _, _) = get(b.addr, "/stream/nine");
         assert_eq!(status, "HTTP/1.1 404 Not Found");
-        let (status, _, _) = get(b.addr, "/stream/2/1");
+        let (status, _, _) = get(b.addr, "/stream/gamma");
         assert_eq!(
             status, "HTTP/1.1 503 Service Unavailable",
             "carrier 2 has no tap"
@@ -816,10 +971,10 @@ mod tests {
         // milliseconds on a loaded builder (nix flake check: 20 dropped). The stuck viewer fills
         // any ring, since the bench feeds faster than real time.
         let b = bench_with_ring(2, None, 8192);
-        let (_, _, stuck) = get(b.addr, "/stream/1/1");
+        let (_, _, stuck) = get(b.addr, "/stream/alpha");
         // (a small receive window, so the socket's buffers hold little)
         rustix::net::sockopt::set_socket_recv_buffer_size(&stuck, 4096).unwrap();
-        let (_, _, mut reader) = get(b.addr, "/stream/1/2");
+        let (_, _, mut reader) = get(b.addr, "/stream/beta");
         let mut n = 0;
         // (the stuck viewer's socket buffers fill, then its ring)
         let labels = [("carrier", "1"), ("program", "1")];
@@ -940,13 +1095,13 @@ mod tests {
                 .join("\n")
         };
         // errors: the API's shape and codes
-        let out = raw("GET /stream/1/9 HTTP/1.1\r\n\r\n");
+        let out = raw("GET /stream/nine HTTP/1.1\r\n\r\n");
         assert!(out.starts_with("HTTP/1.1 404"), "{out}");
         assert_eq!(code(&out), "not_found");
         let out = raw("GET /api/channels?x=1 HTTP/1.1\r\n\r\n");
         assert!(out.starts_with("HTTP/1.1 400"), "{out}");
         assert_eq!(code(&out), "bad_query");
-        let out = raw("GET /stream/1/1?from=0 HTTP/1.1\r\n\r\n");
+        let out = raw("GET /stream/alpha?from=0 HTTP/1.1\r\n\r\n");
         assert_eq!(code(&out), "bad_query");
         let out = raw("DELETE /api/channels HTTP/1.1\r\n\r\n");
         assert!(out.starts_with("HTTP/1.1 405"), "{out}");
@@ -966,14 +1121,14 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(head.ends_with("\r\n\r\n"), "{head}");
         assert_eq!(undated(&head), undated(&got));
-        let head = raw("HEAD /stream/1/1 HTTP/1.1\r\n\r\n");
+        let head = raw("HEAD /stream/alpha HTTP/1.1\r\n\r\n");
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(head.contains("Content-Type: video/mp2t"), "{head}");
         assert!(head.ends_with("\r\n\r\n"), "{head}");
         assert_eq!(series(&b.group, "tuner_refused_total", &[]), Some(0));
-        let (status, _, _) = get(b.addr, "/stream/1/1");
+        let (status, _, _) = get(b.addr, "/stream/alpha");
         assert_eq!(status, "HTTP/1.1 200 OK", "the HEAD held no viewer");
-        let head = raw("HEAD /stream/1/9 HTTP/1.1\r\n\r\n");
+        let head = raw("HEAD /stream/nine HTTP/1.1\r\n\r\n");
         assert!(
             head.starts_with("HTTP/1.1 404") && head.ends_with("\r\n\r\n"),
             "{head}"
@@ -992,7 +1147,7 @@ mod tests {
             assert_eq!(status, "HTTP/1.1 200 OK");
             let v: serde_json::Value = serde_json::from_slice(&body(&h, s)).unwrap();
             assert_eq!(v.as_array().unwrap().len(), 3);
-            let (status, _, mut s) = get(addr, "/stream/1/2");
+            let (status, _, mut s) = get(addr, "/stream/beta");
             assert_eq!(status, "HTTP/1.1 200 OK");
             assert_eq!(chunk(&mut s).len() % 188, 0);
         }
@@ -1007,13 +1162,13 @@ mod tests {
         let (status, h, s) = get(b.addr, "/api/channels");
         assert_eq!(status, "HTTP/1.1 200 OK");
         assert_eq!(body(&h, s), b"[]");
-        for path in ["/stream/1/1", "/player/"] {
+        for path in ["/stream/alpha", "/player/"] {
             let (status, h, s) = get(b.addr, path);
             assert_eq!(status, "HTTP/1.1 404 Not Found", "{path}");
             let text = String::from_utf8(body(&h, s)).unwrap();
             assert!(text.contains("viewing is off"), "{text}");
         }
         b.on.store(true, Ordering::Relaxed);
-        assert_eq!(get(b.addr, "/stream/1/1").0, "HTTP/1.1 200 OK");
+        assert_eq!(get(b.addr, "/stream/alpha").0, "HTTP/1.1 200 OK");
     }
 }

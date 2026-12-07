@@ -47,7 +47,7 @@ const liveProgram = (id) => S.live?.carriers.flatMap((c) => c.programs).find((p)
 const watchOf = (id) => {
   const c = S.live?.carriers.find((k) => k.programs.some((p) => p.id === id));
   const p = c?.programs.find((x) => x.id === id);
-  return p ? viewer.button(c.id, p.number, `${p.virtual_channel} ${p.short_name}`) : '';
+  return p ? viewer.button(p.id, `${p.virtual_channel} ${p.short_name}`) : '';
 };
 /** What a program gets when it does not set the field (from the plan that runs). */
 function inherited(id, f) {

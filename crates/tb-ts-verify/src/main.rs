@@ -28,7 +28,7 @@ options:
   --no-buffer-model   do not run the T-STD and PSIP smoothing-buffer model
   --partial           the stream is a partial transport stream (EN 300 468 §7.0): packets
                       filtered out of another, such as one program of a carrier (the
-                      virtual tuner's /stream/C/P). Its byte positions are not its delivery
+                      virtual tuner's /stream/ID). Its byte positions are not its delivery
                       schedule, so the rules that measure arrival times (the T-STD, table and
                       PCR intervals, PCR accuracy, rates) are not evaluated; the PAT must list
                       exactly the programs present and every PID be one the tables reference.

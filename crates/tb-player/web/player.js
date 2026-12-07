@@ -387,7 +387,7 @@ async function lineup(player) {
   list.innerHTML = "";
   for (const c of channels) {
     const b = document.createElement("button");
-    b.textContent = `${c.channel ?? `${c.carrier}/${c.program}`} ${c.name ?? ""}`;
+    b.textContent = `${c.virtual_channel} ${c.short_name}`;
     b.onclick = () => {
       status(`tuning ${b.textContent}`);
       player.start(c.url);

@@ -3875,7 +3875,7 @@ else, so a DVR on the network can read the guide while the control API stays on 
 reload moves it or turns it off as it does the control API's (§13.4, class *beside*), and
 it may not be the control API's own address. **One origin** (2026-12-06): viewing (§13.6)
 is routes of this API, in `control::ROUTES` and the OpenAPI document (tag `viewing`):
-`GET /api/channels`, `GET /stream/{carrier}/{program}` and the player's files under
+`GET /api/channels`, `GET /stream/{program}` and the player's files under
 `/player/`, so the web UI embeds the player and its streams from its own origin, and one SSH
 tunnel to the API's port reaches all of it. `[tuner] bind`, when given, is a listener that
 serves those routes and nothing else (404 to the rest), for viewers who must not reach the
@@ -3954,8 +3954,9 @@ resolved plan: every derived value and default with why, each carrier's budget l
 secrets redacted by their types. The configuration is read at start, and again by a reload
 (§13.4), which applies what it can live and refuses, whole, what needs a restart.
 
-Validation at load, all fatal: unique TSIDs, channel numbers, source ids, program ids, input
-ids and destinations; at most 6 programs per carrier and 3 audio streams per program; PIDs
+Validation at load, all fatal: unique TSIDs, channel numbers, source ids, program ids (across
+the plant, not per carrier: a stream's URL is its program's id, §13.6), input ids and
+destinations; at most 6 programs per carrier and 3 audio streams per program; PIDs
 inside 0x0030–0x1FEF; the sum of the video rates (floors with the statmux, ceilings without)
 plus audio, tables and the null floor within the carrier rate; the carrier rate within its RF
 module's payload; video formats legal for the codec (§8.2) and `max_kbps` within the codec's
@@ -6275,7 +6276,7 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | GET | `/api/events[?since=N]` | the event log after an id | 200 |
 | GET | `/`, `/ui`, `/ui/`, `/ui/{path}` | the web UI (§13.8): `/` and `/ui` 308 to `/ui/` | 200 text, 308, 400, 404 |
 | GET | `/api/channels` | the programs on the air (§13.6); `[]` while viewing is off | 200 JSON |
-| GET | `/stream/{carrier}/{program}` | a program's stream as it goes out on the cable (§13.6) | 200 chunked `video/mp2t`, 404, 503 |
+| GET | `/stream/{program}` | a program's stream, by its id, as it goes out on the cable (§13.6) | 200 chunked `video/mp2t`, 404, 503 |
 | GET | `/player`, `/player/`, `/player/{path}` | the player's files (§13.6): `/player` 308 to `/player/` | 200, 308, 400, 404 |
 | GET | `/api/lineup` | the whole lineup, JSON | 200 + `ETag` |
 | GET | `/api/lineup.toml` | the lineup file as it is (TOML) | 200 + `ETag` |
@@ -6473,8 +6474,8 @@ lineup cannot turn it on or move it.
 
 | Request | Answer |
 |---|---|
-| `GET /stream/{carrier}/{program}` | The program as a chunked `video/mp2t` response, from its PAT on; every chunk is whole 188-byte packets. 404 for a program not on the air, or while viewing is off; 503 over `max_viewers` (counted in `tuner_refused_total`) or when the carrier's mux thread is not running |
-| `GET /api/channels` | JSON, one element per program of the plan that runs: `{"carrier": <id>, "program": <program_number>, "channel": "<major>-<minor>" or null, "name": <short name or null>, "url": "/stream/<carrier>/<program_number>"}` (the schema `Channel`); `[]` while viewing is off. The player is written against this shape: fields may be added, none changed |
+| `GET /stream/{program}` | The program whose id (the lineup's `id`, unique across the plant, §13.2) is `{program}`, percent-encoded as one path segment, from the carrier it is on in the plan that runs, as a chunked `video/mp2t` response, from its PAT on; every chunk is whole 188-byte packets. 404 for an id not on the air, or while viewing is off; 503 over `max_viewers` (counted in `tuner_refused_total`) or when the carrier's mux thread is not running |
+| `GET /api/channels` | JSON, one element per program of the plan that runs, in carrier and program order, its keys the lineup's names (as `/api/live` has them): `{"id": <the program's id>, "carrier": <the carrier it is on now>, "number": <program_number>, "virtual_channel": "<major>.<minor>", "short_name": <the VCT's short name>, "url": "/stream/<id>"}` (the schema `Channel`; `virtual_channel` is written as the lineup and the UI write it, `"50.1"`); `[]` while viewing is off |
 | `GET /player/…` | The player's files from `player_dir`: `/player/` is `index.html`, `/player` is 308 to it; `text/html`, `text/javascript` (`.js`, `.mjs`), `application/wasm`, `text/css`, `application/json` and a few image types by extension. Only a regular file whose real path is under the directory's real path: no listing, no `..` or `.` segment, no percent-encoding (refused, 400), no symbolic link out (404). Without a directory, 404 with a message that says the player is not installed; 404 while viewing is off |
 
 They answer as every route of the API (§13.5.6): an error is the API's JSON form with its codes
@@ -6482,7 +6483,7 @@ They answer as every route of the API (§13.5.6): an error is the API's JSON for
 `too_large`, `busy` for every 503); `HEAD` is a `GET`'s head (a stream's `HEAD` checks the
 program and takes no viewer); a query on `/api/channels` or a stream is refused (400
 `bad_query`), never ignored, while a player file takes any (the page reads its own,
-`?embed&stream=/stream/C/P`, `bench.html?file=…`); another method is 405 with `Allow: GET,
+`?embed&stream=/stream/<id>`, `bench.html?file=…`); another method is 405 with `Allow: GET,
 HEAD`; the limits are the API's (§13.1).
 
 The player's files have `Content-Security-Policy: default-src 'self'; script-src 'self'
@@ -6495,6 +6496,26 @@ only by its own origin, which the web UI's viewer is), `X-Content-Type-Options: 
 cross-origin isolated page; the player is single-threaded and uses no shared memory, and
 isolation would stop the UI from framing it, so they are gone. `player_dir` is the build's
 `TB_PLAYER_DIR` (read at compile time, for the Nix package to set) unless the file names one.
+
+**A stream names its program, not its place** (2026-12-06; before, `/stream/{carrier}/{program_number}`).
+The URL is the program's id, looked up in the plan that runs at each request, so a program
+that a reload moves to another carrier, or gives another number, keeps its URL. A stream
+that runs across such a reload **ends**: every 100 ms it asks whether the plan that runs
+still has its program at the carrier and number it joined, and when not, its body is closed
+whole (the last chunk, then the chunked body's end) and the log says why. It ends too when
+another program takes its place (the same carrier and number, another id), whose packets
+would otherwise go on under this program's URL: the carrier's PAT then lists that number
+throughout, so the tap (which ends a viewer when the PAT stops listing its number) does not
+see it. A client asks the same URL again and gets the program from its new carrier. The
+stream does not follow the program in place: the new carrier's packets are another transport
+stream (its own PAT version and transport_stream_id, continuity counters and PCR time base,
+and the program's PIDs, which follow its number), which a player would see as errors
+mid-stream without a `discontinuity_indicator` the tap cannot add byte for byte. The plan
+that runs is replaced when a reload's step is applied, before the mux threads take it, so a
+stream ends at most 100 ms after its program's move is decided, and a reload that holds the
+program on the wire a while (§13.4) ends it early, never late by more than that.
+(`tuner::tests::a_program_that_moves_keeps_its_url`.) The web UI's viewer and the player
+then say "The stream ended."; Watch again plays the program from its new place.
 
 **A slow viewer.** The viewer's stream is the response's body, fed by a task of its own
 (`tuner::pump`): while the body has room for a chunk, it takes what the ring holds as one
@@ -6600,7 +6621,7 @@ has one; this project has no H.264 decoder of its own):
   less the PTS of each frame as it is first shown), the video and audio buffers, audio
   underruns, continuity and transport errors, concealed macroblocks, syntax errors,
   re-anchors.
-- **Embedded** (`?embed&stream=/stream/<carrier>/<program>`, in a frame of the web UI,
+- **Embedded** (`?embed&stream=/stream/<id>`, in a frame of the web UI,
   §13.8): the picture alone, played at once; the page posts its readouts to the window that
   embeds it twice a second and takes `{type: "watch", url}` and `{type: "stop"}` from it,
   both only with a window of its own origin.
@@ -6836,7 +6857,7 @@ mode readout says "writes halted".
 *The viewer.* A Watch control on each program (on *Plant*, and in the line-up table by where
 the program is on the air now) opens a panel above both screens that plays that channel
 live: the tuner's player (§13.6) in a frame of the UI's own origin,
-`/player/?embed&stream=/stream/<carrier>/<program>`, beside its readouts as the player posts
+`/player/?embed&stream=/stream/<id>`, beside its readouts as the player posts
 them (picture format and codec, frames shown and dropped, the A/V offset against the audio
 clock, or "no sound" while the browser holds the audio, the audio buffer, decode time per
 frame, bytes received, continuity and transport errors, marked only when not none, or

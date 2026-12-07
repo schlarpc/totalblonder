@@ -6,7 +6,7 @@
 //!   read and changed (SPEC §13.5; `crate::lineup`): a write is a reload made by the main
 //!   thread, written to the lineup file when it is accepted
 //! - `GET /api/openapi.json` → the OpenAPI document
-//! - `GET /api/channels`, `GET /stream/{carrier}/{program}`, `GET /player/…` → viewing
+//! - `GET /api/channels`, `GET /stream/{program}`, `GET /player/…` → viewing
 //!   (SPEC §13.6, `crate::tuner`): one origin with the API and the web UI; [`ViewingOnly`]
 //!   serves these alone (`[tuner] bind`)
 //!
@@ -425,7 +425,7 @@ pub const ROUTES: &[Route] = &[
     ),
     // viewing (SPEC §13.6): the programs on the air, a program's stream, the player's files
     route("GET", "/api/channels"),
-    route("GET", "/stream/{carrier}/{program}"),
+    route("GET", "/stream/{program}"),
     route("GET", "/player"),
     route("GET", "/player/"),
     route("GET", "/player/{path}"),
@@ -456,7 +456,7 @@ const QUERY_IGNORED: &[&str] = &[
 /// serves.
 pub const VIEWING: &[&str] = &[
     "/api/channels",
-    "/stream/{carrier}/{program}",
+    "/stream/{program}",
     "/player",
     "/player/",
     "/player/{path}",
@@ -1264,24 +1264,22 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str, scope: Scope) -> Ht
             a.headers.push(("Location", "/player/".to_owned()));
             a
         }
-        (
-            "GET",
-            "/api/channels" | "/stream/{carrier}/{program}" | "/player/" | "/player/{path}",
-        ) => match (&reg.viewing, r.path) {
-            (Some(t), "/api/channels") => t.channels(),
-            (Some(t), "/stream/{carrier}/{program}") => t.stream(
-                segs.first().map_or("", String::as_str),
-                segs.get(1).map_or("", String::as_str),
-                req.method == "HEAD",
-            ),
-            (Some(t), _) => t.player(&req.path),
-            (None, "/api/channels") => answer("200 OK", "application/json", "[]".to_owned()),
-            (None, _) => json_error(
-                "404 Not Found",
-                "not_found",
-                "viewing is off ([tuner] enabled = false)",
-            ),
-        },
+        ("GET", "/api/channels" | "/stream/{program}" | "/player/" | "/player/{path}") => {
+            match (&reg.viewing, r.path) {
+                (Some(t), "/api/channels") => t.channels(),
+                (Some(t), "/stream/{program}") => t.stream(
+                    segs.first().map_or("", String::as_str),
+                    req.method == "HEAD",
+                ),
+                (Some(t), _) => t.player(&req.path),
+                (None, "/api/channels") => answer("200 OK", "application/json", "[]".to_owned()),
+                (None, _) => json_error(
+                    "404 Not Found",
+                    "not_found",
+                    "viewing is off ([tuner] enabled = false)",
+                ),
+            }
+        }
         ("GET", "/api/modulator") => match reg.modulator.as_ref().and_then(|m| m.doc()) {
             Some(doc) => answer("200 OK", "application/json", format!("{doc}\n")),
             None => json_error(

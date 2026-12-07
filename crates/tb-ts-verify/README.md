@@ -74,7 +74,7 @@ its PCRs restamped): give that rate, or none and let the PCRs set it.
 ## Partial transport streams (`--partial`)
 
 A stream of packets filtered out of another, such as one program of a carrier with the other
-programs and the null packets taken out (the virtual tuner's `/stream/<carrier>/<program>`,
+programs and the null packets taken out (the virtual tuner's `/stream/<id>`,
 SPEC §13.6), is a *partial transport stream* (ETSI EN 300 468 §7.0: a subset of the data
 streams of the original, which may have temporal discontinuities). Its byte positions are not
 the schedule it was delivered on. H.222.0 defines the arrival time of every byte from the
@@ -114,7 +114,7 @@ PID, typically) and the interval rules, although the carrier it came from passes
 
 How to check a viewer stream of the virtual tuner:
 
-    curl -s --max-time 20 -o view.ts http://HOST:8092/stream/1/1
+    curl -s --max-time 20 -o view.ts http://HOST:8090/stream/wall
     tb-ts-verify --partial --fail-on S3 view.ts
 
 ## Library

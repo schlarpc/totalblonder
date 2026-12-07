@@ -201,16 +201,21 @@ pub(crate) fn files(d: &std::path::Path) -> (PathBuf, PathBuf) {
 /// The programs the tuner lists.
 pub(crate) fn channels() -> crate::tuner::ChannelsFn {
     Arc::new(|| {
-        [(1, 1, "Alpha"), (1, 2, "Beta"), (2, 1, "Gamma")]
-            .into_iter()
-            .map(|(c, p, n)| crate::tuner::Channel {
-                carrier: c,
-                program: p,
-                channel: Some(format!("20-{p}")),
-                name: Some(n.into()),
-                url: format!("/stream/{c}/{p}"),
-            })
-            .collect()
+        [
+            ("alpha", 1, 1, "Alpha"),
+            ("beta", 1, 2, "Beta"),
+            ("gamma", 2, 1, "Gamma"),
+        ]
+        .into_iter()
+        .map(|(id, c, p, n)| crate::tuner::Channel {
+            id: id.into(),
+            carrier: c,
+            number: p,
+            virtual_channel: format!("20.{p}"),
+            short_name: n.into(),
+            url: crate::tuner::stream_url(id),
+        })
+        .collect()
     })
 }
 
@@ -686,10 +691,80 @@ fn moved(to: To, req: &str) -> String {
     let Some((method, rest)) = req.split_once(' ') else {
         return req.to_owned();
     };
-    if to != To::Tuner || rest.starts_with("/api/") || rest.starts_with("/stream/") {
+    if let Some(r) = rest.strip_prefix("/stream/") {
+        return format!("{method} /stream/{}", by_id(r));
+    }
+    if to != To::Tuner || rest.starts_with("/api/") {
         return req.to_owned();
     }
     format!("{method} /player{rest}")
+}
+
+/// A stream's path as it was captured, `{carrier}/{program_number}…`, as it is now, the
+/// program's id (2026-12-06, stream URLs by identity): the programs of [`channels`], and
+/// `nine` for the program 9 no carrier has. A path that is no program's (`x/1`) is kept.
+fn by_id(rest: &str) -> String {
+    let (place, q) = rest.split_at(rest.find('?').unwrap_or(rest.len()));
+    let id = match place {
+        "1/1" => "alpha",
+        "1/2" => "beta",
+        "2/1" => "gamma",
+        "1/9" => "nine",
+        other => other,
+    };
+    format!("{id}{q}")
+}
+
+/// The answer `w` (as [`one_origin`] has it) as the server gives it since streams are named
+/// by their program's id (SPEC §13.6), not by carrier and program number. Every difference,
+/// and why:
+///
+/// - `GET /api/channels` is the new shape: the program's `id`, `number` (was `program`),
+///   `virtual_channel` written `major.minor` as the lineup writes it (was `channel`,
+///   `major-minor`), `short_name` (was `name`), and `url` `/stream/{id}`;
+/// - a stream of no program on the air names the id asked;
+/// - `/stream/x/1`, two segments, is no route now (404 `not_found`, the router's words);
+/// - the route in the query's refusal is `/stream/{program}`.
+fn by_identity(to: To, req: &str, mut w: Got) -> Got {
+    if to != To::Tuner {
+        return w;
+    }
+    let error = |w: &mut Got, code: &str, message: &str| {
+        let body = format!(
+            "{}\n",
+            serde_json::json!({ "error": { "code": code, "message": message } })
+        );
+        let n = body.len().to_string();
+        set(w, "content-length", Some(&n));
+        w.body = if req.starts_with("HEAD ") {
+            String::new()
+        } else {
+            body
+        };
+    };
+    match req {
+        "GET /api/channels" | "HEAD /api/channels" => {
+            let body = serde_json::to_string(&channels()()).unwrap();
+            let n = body.len().to_string();
+            set(&mut w, "content-length", Some(&n));
+            if req.starts_with("GET ") {
+                w.body = body;
+            }
+        }
+        "GET /stream/1/9" | "HEAD /stream/1/9" => error(
+            &mut w,
+            "not_found",
+            "no program \"nine\" on the air (GET /api/channels lists them)",
+        ),
+        "GET /stream/x/1" => error(&mut w, "not_found", "GET /stream/x/1: not found"),
+        "GET /stream/1/1?from=0" => error(
+            &mut w,
+            "bad_query",
+            "?from=0: no parameter \"from\": GET /stream/{program} takes no query",
+        ),
+        _ => {}
+    }
+    w
 }
 
 fn golden() -> PathBuf {
@@ -883,7 +958,7 @@ fn the_answers_are_the_captured_ones() {
     let want: Vec<Got> = captured()
         .into_iter()
         .zip(REQUESTS)
-        .map(|(w, (to, req))| one_origin(*to, req, intended(req, w)))
+        .map(|(w, (to, req))| by_identity(*to, req, one_origin(*to, req, intended(req, w))))
         .collect();
     assert_eq!(want.len(), got.len(), "the requests are the captured ones");
     let got: Vec<Got> = got

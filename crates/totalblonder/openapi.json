@@ -5732,17 +5732,8 @@
     ]
    }
   },
-  "/stream/{carrier}/{program}": {
+  "/stream/{program}": {
    "parameters": [
-    {
-     "name": "carrier",
-     "in": "path",
-     "required": true,
-     "schema": {
-      "type": "string"
-     },
-     "description": "The carrier's id."
-    },
     {
      "name": "program",
      "in": "path",
@@ -5750,16 +5741,16 @@
      "schema": {
       "type": "string"
      },
-     "description": "The program's program_number."
+     "description": "The program's id (the lineup's `id`, unique across the plant), percent-encoded as one path segment: the `url` of GET /api/channels. A program moved to another carrier keeps it."
     }
    ],
    "get": {
     "operationId": "stream",
     "summary": "A program's stream",
-    "description": "SPEC \u00a713.6: the program as it goes out on the cable, as a chunked MPEG transport stream from its own single-program PAT on, every chunk whole 188-byte packets, with PSIP made for this channel alone. A viewer that does not read fast enough loses packets (tuner_packets_dropped_total); one that takes nothing for 10 s is cut off. HEAD checks the program and takes no viewer.",
+    "description": "SPEC \u00a713.6: the program as it goes out on the cable, from the carrier it is on now, as a chunked MPEG transport stream from its own single-program PAT on, every chunk whole 188-byte packets, with PSIP made for this channel alone. A viewer that does not read fast enough loses packets (tuner_packets_dropped_total); one that takes nothing for 10 s is cut off. A reload that moves the program to another carrier, renumbers it, or puts another program at its place ends the stream within 0.1 s (its body closed whole); the same URL then gives the program where it is now. HEAD checks the program and takes no viewer.",
     "responses": {
      "200": {
-      "description": "The stream, until the program or its carrier ends, or the client goes.",
+      "description": "The stream, until the program or its carrier ends, the program moves, or the client goes.",
       "content": {
        "video/mp2t": {
         "schema": {
@@ -5780,7 +5771,7 @@
       }
      },
      "404": {
-      "description": "`not_found`: no such program on the air, or viewing is off.",
+      "description": "`not_found`: no program with this id on the air, or viewing is off.",
       "content": {
        "application/json": {
         "schema": {
@@ -5855,7 +5846,7 @@
    "get": {
     "operationId": "playerIndex",
     "summary": "The player",
-    "description": "SPEC \u00a713.6: index.html of the player's directory ([tuner] player_dir, else the build's). The page reads its own query (?embed&stream=/stream/C/P); the server does not look at it.",
+    "description": "SPEC \u00a713.6: index.html of the player's directory ([tuner] player_dir, else the build's). The page reads its own query (?embed&stream=/stream/{id}); the server does not look at it.",
     "responses": {
      "200": {
       "description": "The file, by its extension's type. Content-Security-Policy: its own scripts and WebAssembly ('wasm-unsafe-eval'), its own worker, framed only by its own origin (frame-ancestors 'self'); X-Content-Type-Options nosniff; Cache-Control no-cache.",
@@ -9387,43 +9378,42 @@
     "type": "object",
     "additionalProperties": false,
     "required": [
+     "id",
      "carrier",
-     "program",
-     "channel",
-     "name",
+     "number",
+     "virtual_channel",
+     "short_name",
      "url"
     ],
-    "description": "A program on the air. The player is written against this shape: fields may be added, none changed.",
+    "description": "A program on the air, by the lineup's names for its keys (as /api/live has them).",
     "properties": {
+     "id": {
+      "type": "string",
+      "description": "The program's id (the lineup's `id`, unique across the plant): what names it in its stream's URL."
+     },
      "carrier": {
       "type": "integer",
       "minimum": 1,
       "maximum": 255,
-      "description": "The carrier's id."
+      "description": "The carrier it is on now."
      },
-     "program": {
+     "number": {
       "type": "integer",
       "minimum": 1,
       "maximum": 65535,
-      "description": "Its program_number."
+      "description": "Its program_number on that carrier."
      },
-     "channel": {
-      "type": [
-       "string",
-       "null"
-      ],
-      "description": "Its virtual channel, major-minor."
+     "virtual_channel": {
+      "type": "string",
+      "description": "Its virtual channel, major.minor (\"50.1\"), as the lineup writes it."
      },
-     "name": {
-      "type": [
-       "string",
-       "null"
-      ],
+     "short_name": {
+      "type": "string",
       "description": "Its short name (the VCT's)."
      },
      "url": {
       "type": "string",
-      "description": "Where it is watched: /stream/{carrier}/{program}."
+      "description": "Where it is watched: /stream/{id}, the id percent-encoded as one path segment."
      }
     }
    }

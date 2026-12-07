@@ -1417,15 +1417,18 @@ max_viewers = 8          # streams at once; one more gets 503
 | Path | What |
 |---|---|
 | `/player/` | The player: its files from the directory the build names (`TB_PLAYER_DIR`), or from `player_dir`. Without either, it answers 404 |
-| `/api/channels` | JSON: each program on the air with its carrier, `program` number, `channel` (`20-1`), `name` and `url`; `[]` with viewing off |
-| `/stream/<carrier>/<program>` | The program as an MPEG transport stream. VLC and ffplay play it too: `vlc http://<server>:8090/stream/1/1` |
+| `/api/channels` | JSON: each program on the air with its `id`, the `carrier` it is on, its `number`, `virtual_channel` (`20.1`), `short_name` and `url`; `[]` with viewing off |
+| `/stream/<id>` | The program with that `id` in the line-up, as an MPEG transport stream. VLC and ffplay play it too: `vlc http://<server>:8090/stream/wall` |
 
 The stream is the program's packets exactly as they go out on the cable (its PMT, video and
 audio), with a PAT that lists this program alone and PSIP that describes this channel alone
 (its name, the time, and 12 hours of its guide). A viewer whose network is too
 slow loses packets (a glitch in the picture), and never slows the cable or the other
 viewers. `ring_packets` (8192, about half a second) is how far a viewer may fall behind
-before it loses packets. A reload takes every change of `[tuner]`: `bind` opens, moves or
+before it loses packets. The URL names the program by its `id`, so it stays the same when a
+change of the line-up moves the program to another carrier; a stream that is playing when
+the program moves ends ("The stream ended." in the player), and opening the URL again plays
+it from its new carrier. A reload takes every change of `[tuner]`: `bind` opens, moves or
 closes its listener, and the other keys count from the next request. The metrics are
 `tuner_viewers`, `tuner_refused_total`, and per program `tuner_packets_sent_total` and
 `tuner_packets_dropped_total`. SPEC §13.6 has the details.
@@ -1438,7 +1441,7 @@ have. Check a viewer's stream as a partial transport stream instead, which leave
 checks of arrival time and keeps the checks of content:
 
 ```sh
-curl -s --max-time 20 -o view.ts http://<server>:8090/stream/1/1
+curl -s --max-time 20 -o view.ts http://<server>:8090/stream/wall
 tb-ts-verify --partial --fail-on S3 view.ts
 ```
 
