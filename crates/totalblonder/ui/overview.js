@@ -1,7 +1,7 @@
 // The Status page: the plant, the encoder, each carrier with its programs, the inputs
 // (GET /api/live). The alarms and the events are main.js's.
 
-import { esc, mbps, pct } from './fmt.js';
+import { captionsWord, esc, mbps, pct } from './fmt.js';
 import * as viewer from './viewer.js';
 
 const $ = (id) => document.getElementById(id);
@@ -31,8 +31,8 @@ function build(carriers) {
       <div class="bar" role="img"></div>
       <div class="legend">${key}<span><span class="sq kx" aria-hidden="true"></span>audio + tables <b class="f-aux">—</b></span><span><span class="sq k0" aria-hidden="true"></span>null <b class="f-null">—</b></span><span class="f-pool"></span></div>
       <div class="scroll"><table class="t car">
-        <colgroup><col class="c-ch"><col class="c-nm"><col class="c-fm"><col class="c-src"><col class="c-r"><col class="c-g"><col class="c-mx"><col></colgroup>
-        <thead><tr><th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Format</th><th scope="col">Source</th><th scope="col" class="n">Rate Mb/s</th><th scope="col" class="n">Granted</th><th scope="col" class="n">Max</th><th scope="col"><span class="vh">Watch</span></th></tr></thead>
+        <colgroup><col class="c-ch"><col class="c-nm"><col class="c-fm"><col class="c-src"><col class="c-cc"><col class="c-r"><col class="c-g"><col class="c-mx"><col></colgroup>
+        <thead><tr><th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Format</th><th scope="col">Source</th><th scope="col">Captions</th><th scope="col" class="n">Rate Mb/s</th><th scope="col" class="n">Granted</th><th scope="col" class="n">Max</th><th scope="col"><span class="vh">Watch</span></th></tr></thead>
         <tbody></tbody></table></div>`;
     const bar = u.querySelector('.bar');
     const segs = c.programs.map((p, i) => {
@@ -48,7 +48,7 @@ function build(carriers) {
     const rows = c.programs.map((p, i) => {
       const tr = document.createElement('tr');
       tr.innerHTML = `<td><span class="sq k${(i % KEYS) + 1}" aria-hidden="true"></span>${esc(p.virtual_channel)}</td><td>${esc(p.short_name)}</td>
-        <td class="fmt"></td><td class="src"></td><td class="n r num-live"></td><td class="n g num-live"></td>
+        <td class="fmt"></td><td class="src"></td><td class="cc"></td><td class="n r num-live"></td><td class="n g num-live"></td>
         <td class="n" title="floor ${mbps(p.min_bps)} Mb/s">${mbps(p.max_bps)}</td><td>${viewer.button(p.id, `${p.virtual_channel} ${p.short_name}`)}</td>`;
       body.appendChild(tr);
       return { id: p.id, tr };
@@ -137,6 +137,9 @@ export function draw(live) {
       const cls = `src${p.source === 'slate' ? ' is-bad' : p.source === 'standby' || p.forced !== 'auto' ? ' is-warn' : ''}`;
       if (src.textContent !== word) src.textContent = word;
       if (src.className !== cls) src.className = cls;
+      const cc = r.tr.querySelector('.cc');
+      const cw = captionsWord(p, true);
+      if (cc.textContent !== cw) cc.textContent = cw;
       const rate = p.produced_bps ?? p.granted_bps;
       const rc = r.tr.querySelector('.r');
       rc.textContent = mbps(rate);

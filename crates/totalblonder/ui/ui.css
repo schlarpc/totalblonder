@@ -105,7 +105,7 @@ table.kv { width: 100%; border-collapse: collapse; }
 
 /* ---- a carrier's programs: the same columns on every carrier */
 table.car { table-layout: fixed; min-width: 700px; }
-.car col.c-ch { width: 80px; } .car col.c-nm { width: 110px; } .car col.c-fm { width: 130px; } .car col.c-src { width: 130px; }
+.car col.c-ch { width: 80px; } .car col.c-nm { width: 110px; } .car col.c-fm { width: 130px; } .car col.c-src { width: 130px; } .car col.c-cc { width: 110px; }
 .car col.c-r { width: 100px; } .car col.c-g { width: 90px; } .car col.c-mx { width: 80px; }
 
 /* ---- buttons */

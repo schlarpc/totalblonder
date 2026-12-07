@@ -8688,6 +8688,9 @@
      "complexity",
      "source",
      "forced",
+     "captions",
+     "captions_language",
+     "captions_from",
      "live_input",
      "standby_input"
     ],
@@ -8773,6 +8776,37 @@
        "standby",
        "slate"
       ]
+     },
+     "captions": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "input",
+       "input_subtitles",
+       "file",
+       null
+      ],
+      "description": "The caption source whose bytes the program sends now: the input's own CEA-608/708, a text subtitle track of the input, or a caption file; null: no captions are sent (none set, none to be had now, or a change of source in progress)."
+     },
+     "captions_language": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "The language the caption services are announced in (ISO 639-2), while captions are sent."
+     },
+     "captions_from": {
+      "type": "string",
+      "enum": [
+       "auto",
+       "off",
+       "input",
+       "input_subtitles",
+       "file"
+      ],
+      "description": "The setting (captions.from)."
      },
      "live_input": {
       "type": [

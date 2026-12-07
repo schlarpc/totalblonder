@@ -8,7 +8,7 @@
 // server that does not serve viewing has none.
 
 import { call } from './api.js';
-import { esc, mbps } from './fmt.js';
+import { captionsWord, esc, mbps } from './fmt.js';
 
 const $ = (id) => document.getElementById(id);
 let channels = null;   // [{id, carrier, number, url, …}], or null: viewing is not served
@@ -130,6 +130,7 @@ function draw() {
   const input = p.source === 'live' ? p.live_input : p.source === 'standby' ? p.standby_input : null;
   setHTML('w-src', `<span class="${p.source === 'slate' ? 'is-bad' : p.source === 'standby' || p.forced !== 'auto' ? 'is-warn' : ''}">${esc(src)}</span>${input ? ` <span class="dim">(${esc(input)})</span>` : ''}`);
   setHTML('w-rate', `${mbps(p.produced_bps ?? p.granted_bps)} of ${mbps(p.max_bps)} Mb/s`);
+  setHTML('w-csrc', esc(captionsWord(p, false)));
   const f = $('w-force');
   if (document.activeElement !== f && f.dataset.id !== id) { f.value = p.forced; f.dataset.id = id; }
   $('w-car-h').textContent = `Carrier ${c.id}`;

@@ -1358,9 +1358,11 @@ fn session_series(s: &HubSession) -> Vec<crate::control::Series> {
     );
     reg.add(
         "video_format_switches_total",
-        l,
+        l.clone(),
         Value::Counter(s.switches.clone()),
     );
+    // (the caption source sending: `captions::Source::code`, 0 none)
+    reg.add("program_captions", l, Value::Gauge(s.captions.gauge()));
     reg.handle().series()
 }
 

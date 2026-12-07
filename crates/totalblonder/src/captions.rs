@@ -60,6 +60,25 @@ impl Source {
             Source::File => "file",
         }
     }
+
+    /// Its code in the series `program_captions` (0: none).
+    pub fn code(self) -> u64 {
+        match self {
+            Source::Input => 1,
+            Source::InputSubtitles => 2,
+            Source::File => 3,
+        }
+    }
+
+    /// The source of a code of the series `program_captions`.
+    pub fn of_code(code: u64) -> Option<Source> {
+        match code {
+            1 => Some(Source::Input),
+            2 => Some(Source::InputSubtitles),
+            3 => Some(Source::File),
+            _ => None,
+        }
+    }
 }
 
 /// The caption services a program announces at its start (`tb_psip::build::OnAir::captions`,
@@ -156,6 +175,8 @@ pub struct Feed {
     scratch: Vec<u8>,
     input_cc: Vec<u8>,
     template: Vec<u8>,
+    /// The source sending, as the series `program_captions` has it ([`Source::code`]).
+    gauge: crate::metrics::Gauge,
 }
 
 impl Feed {
@@ -203,6 +224,7 @@ impl Feed {
             scratch: Vec::new(),
             input_cc: Vec::new(),
             template: Vec::new(),
+            gauge: crate::metrics::Gauge::default(),
         };
         f.set_ours(ours);
         f
@@ -259,6 +281,11 @@ impl Feed {
     /// The setting (`captions.from`).
     pub fn from(&self) -> CaptionsFrom {
         self.from
+    }
+
+    /// The series of the source sending ([`Source::code`]; 0: none), for the live document.
+    pub fn gauge(&self) -> crate::metrics::Gauge {
+        self.gauge.clone()
     }
 
     /// What the hub's scene of process time `t` (27 MHz) brought: the input's captions of
@@ -498,6 +525,7 @@ impl Feed {
             _ => {}
         }
         self.scratch = ours_cc;
+        self.gauge.set(self.status().0.map_or(0, Source::code));
         self.was_live = self.live;
         self.abs += u64::from(fields);
     }

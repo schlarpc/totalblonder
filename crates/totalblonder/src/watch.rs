@@ -62,6 +62,7 @@ const READ: &[&str] = &[
     "decoder_card_use_percent",
     "program_source",
     "program_source_forced",
+    "program_captions",
     "video_format_rung",
     "statmux_complexity",
     "statmux_pool_bps",
@@ -465,6 +466,15 @@ impl Watch {
                 );
                 let source = self.now("program_source", &pw);
                 let forced = self.now("program_source_forced", &pw).unwrap_or(0);
+                let captions = self
+                    .now("program_captions", &pw)
+                    .and_then(crate::captions::Source::of_code);
+                let caption_lang = p
+                    .psip
+                    .video
+                    .captions
+                    .first()
+                    .map(|c| String::from_utf8_lossy(&c.lang.bytes()).into_owned());
                 let rung = p.rung.get().min(p.ladder.len().saturating_sub(1));
                 let fmt = |r: usize| p.ladder.get(r).map_or("?", |f| f.name());
                 // (a program with no input shows the slate: that is its plan)
@@ -547,6 +557,11 @@ impl Watch {
                     "complexity": self.now("statmux_complexity", &pw),
                     "source": source_name(code),
                     "forced": crate::source::Force::of(forced).name(),
+                    // the caption source sending now (none: no captions are sent, also
+                    // while a source is being switched), its language, and the setting
+                    "captions": captions.map(crate::captions::Source::name),
+                    "captions_language": captions.and(caption_lang),
+                    "captions_from": p.captions_from.name(),
                     "live_input": p.live,
                     "standby_input": p.standby,
                 }));

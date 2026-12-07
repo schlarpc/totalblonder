@@ -15,3 +15,17 @@ export const duration = (s) => {
   if (s < 172800) return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
   return `${Math.floor(s / 86400)} d ${Math.floor((s % 86400) / 3600)} h`;
 };
+/**
+ * A program's captions as sent now (the live document's `captions`, its language, and the
+ * setting): the source in a word, or "none" when captions are set and none are sent (a
+ * state, not an alarm: the input has none to give), or "off". `short` for a table cell.
+ */
+export const captionsWord = (p, short) => {
+  const lang = p.captions_language ? ` (${p.captions_language})` : '';
+  switch (p.captions) {
+    case 'input': return `${short ? 'input' : "the input's own"}${lang}`;
+    case 'input_subtitles': return `${short ? 'subtitles' : "the input's subtitle track"}${lang}`;
+    case 'file': return `${short ? 'file' : 'caption file'}${lang}`;
+    default: return p.captions_from === 'off' ? 'off' : short ? 'none' : 'none now';
+  }
+};
