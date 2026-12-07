@@ -197,6 +197,7 @@ impl Admission {
             late: 0,
             last: Instant::now(),
             need_key: false,
+            refused: false,
             behind: false,
             skipped: 0,
         }
@@ -274,6 +275,9 @@ pub struct Place {
     last: Instant,
     /// Leaving key frames only: the decoder gets nothing until the next key frame.
     need_key: bool,
+    /// The card's decoder did not take the input's stream ([`Place::decoded_in_software`]):
+    /// the governor has it in software, and never above.
+    refused: bool,
     /// The decoder delivers with no time to spare: video packets are not given to it
     /// ([`Place::slack`]).
     behind: bool,
@@ -335,7 +339,7 @@ impl Place {
         match self.id {
             Some(id) => g.set_cost(id, cost),
             None => {
-                let top = if self.card {
+                let top = if self.card && !self.refused {
                     Level::Card
                 } else {
                     Level::Software
@@ -369,7 +373,42 @@ impl Place {
                 .governor
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            g.set_top(id, if on { Level::Card } else { Level::Software });
+            g.set_top(
+                id,
+                if on && !self.refused {
+                    Level::Card
+                } else {
+                    Level::Software
+                },
+            );
+        }
+    }
+
+    /// The input's pictures come from software though it was admitted to the card: the
+    /// card's decoder did not take its stream (its profile, its size, no decoder session
+    /// left), and libav decodes it on the host (the worker says so in every picture). From
+    /// here on the governor counts it in software, where its pictures are made: its late
+    /// pictures are a software decoder's (late by itself, it goes to key frames), never the
+    /// card's, and it is not moved up to the card again while its thread runs (a reload that
+    /// changes the input starts another). Its place here is moved with it, so that no move
+    /// is read into it: the worker goes on decoding as it does. (Until 2026-12-06 such an
+    /// input stayed a card input for the governor: on bagel a relayed MPEG-2 stream that
+    /// VA-API refuses, late in software under load, read as "the card's decoder is behind",
+    /// and the clips of two other programs were moved off the card, one every 4 s.)
+    pub fn decoded_in_software(&mut self) {
+        if self.refused {
+            return;
+        }
+        self.refused = true;
+        if let Some(id) = self.id {
+            let mut g = self
+                .admission
+                .governor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.set_top(id, Level::Software);
+            self.level = g.level(id);
+            self.admission.publish_levels(&g);
         }
     }
 

@@ -681,17 +681,14 @@ fn seat_by_picture(
 ) -> (Option<tb_timeline::admission::InputKind>, bool) {
     if st.placement() == Placement::Device && src.decoded_on == DecodeOn::Host {
         stats.fallback_pictures.inc();
+        // (the governor counts it where its pictures are made, from the first that says so)
+        load.decoded_in_software();
         if !*fell_back {
             *fell_back = true;
             tracing::warn!(
                 input = name,
-                // TODO: the governor still counts this input as on the card (its place is where it was
-                // admitted, not where its pictures are decoded): it is no candidate to come down when
-                // the card is full and is one to go up when it has room, and neither means anything
-                // for it. On nixark this is the 10-bit HEVC clip, which the card's decoder never takes.
-                // Its place should be software from the first picture that says so.
                 "admitted to the video decoder, decoded in software: the \
-                 decoder did not take the stream"
+                 decoder did not take the stream; the governor counts it in software"
             );
             let ev = tb_telemetry::wide!(
                 "decode.fallback",
@@ -1929,8 +1926,6 @@ mod tests {
     /// behind" and moved the clips of two other programs off the card, one every 4 s, each
     /// time reopening their decoders: one of them, on the other carrier, went to its slate.)
     #[test]
-    #[ignore = "FAILS: SPEC §10.7: an input decoded in software by the fallback is counted on \
-                the card, and its late pictures move the other inputs off the card"]
     fn a_stream_the_card_does_not_take_is_counted_in_software() {
         use crate::decode::{Admission, AdmissionGauges, Priority};
         use crate::placement::Level;

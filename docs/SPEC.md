@@ -3242,6 +3242,17 @@ delivering. `decode::tests::a_move_between_the_card_and_software_waits_for_a_key
 The program then shows the input's last picture until the key frame: a freeze of up to a
 key-frame interval, not the slate.
 
+An input admitted to the card whose stream the card's decoder does not take (its profile, its
+size, no decoder session left) is decoded in software by libav's fallback, which the worker
+says in every picture. The governor counts it in software from the first such picture
+(`decode::Place::decoded_in_software`): its late pictures are a software decoder's, so late
+by itself it goes to key frames, and it is not moved up to the card again while its input
+runs. (Until 2026-12-06 it stayed a card input for the governor. On bagel a relayed MPEG-2
+stream that VA-API refuses (profile 4), late in software under load, read as "the card's
+decoder is behind", and the governor moved the clips of other programs off the card, one
+every 4 s, each a reopened decoder and a wait for a key frame; one program on another
+carrier went to its slate. `live::tests::a_stream_the_card_does_not_take_is_counted_in_software`.)
+
 Measured on nixark, 50 inputs on looping clips (a third of 1080 lines), eight to a worker: all
 start on the card, whose decoder is at 100 %; after 90 s and 15 moves 36 are on the card and
 14 in software, none at key frames, the decoder at 75 %, and no picture is decoded late after
