@@ -142,6 +142,15 @@ pub struct Frame {
     pub concealed: u32,
     /// temporal_reference of its (first) picture.
     pub temporal_reference: u16,
+    /// The caption constructs its picture user data carried (ATSC A/53 Part 4 §6.2.3:
+    /// `user_data_identifier` 'GA94', `user_data_type_code` 0x03, then `cc_data()`), three
+    /// bytes each as CTA-708-E §4.3 Table 2 has them (`cc_valid` and `cc_type` in the low
+    /// three bits of the first); a frame of two field pictures has the first field's, then the
+    /// second's. Empty when it had none, or when `process_cc_data_flag` was 0 ("decoders
+    /// shall discard", CTA-708-E §4.3). Decoded pictures give them in display order, as a
+    /// caption decoder takes them (CTA-708-E §4.3.3 NOTE: cc_data() is reordered with its
+    /// picture); a picture that is not decoded (skipped for a missing reference) gives none.
+    pub cc_data: Vec<u8>,
 }
 
 /// Counters.
@@ -199,6 +208,8 @@ struct Pic {
     pts: Option<i64>,
     /// Decision taken at the first slice: decode (true) or skip.
     state: PicState,
+    /// Its caption constructs ([`Frame::cc_data`]).
+    cc: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +233,8 @@ struct Building {
     rff: bool,
     progressive_frame: bool,
     temporal_reference: u16,
+    /// The caption constructs of its picture or pictures.
+    cc: Vec<u8>,
     concealed: u32,
     /// Macroblocks of the current picture decoded.
     done: Vec<bool>,
@@ -268,6 +281,26 @@ const SEQUENCE_HEADER: u8 = 0xB3;
 const EXTENSION: u8 = 0xB5;
 const SEQUENCE_END: u8 = 0xB7;
 const GROUP: u8 = 0xB8;
+const USER_DATA: u8 = 0xB2;
+
+/// The `cc_data()` constructs of one picture user_data() (the bytes after its start code), if
+/// it is ATSC caption data: A/53 Part 4 §6.2.3 Table 6.7, `user_data_identifier` 'GA94'
+/// (0x47413934) and `user_data_type_code` 0x03 (Table 6.9), then `cc_data()` (CTA-708-E §4.3
+/// Table 2: reserved, `process_cc_data_flag`, `zero_bit`, `cc_count` in one byte, a reserved
+/// byte, `cc_count` constructs of three bytes). None for other user data, for
+/// `process_cc_data_flag` 0, and for constructs cut short.
+fn atsc_cc_data(ud: &[u8]) -> Option<&[u8]> {
+    let (head, rest) = ud.split_at_checked(5)?;
+    if head != [0x47, 0x41, 0x39, 0x34, 0x03] {
+        return None;
+    }
+    let flags = *rest.first()?;
+    if flags & 0x40 == 0 {
+        return None;
+    }
+    let n = usize::from(flags & 0x1F);
+    rest.get(2..2 + 3 * n)
+}
 
 /// The most input held while waiting for the end of a unit; a unit larger than this (no
 /// start code in 4 MiB) is dropped.
@@ -447,6 +480,7 @@ impl Decoder {
                         ext: None,
                         pts,
                         state: PicState::Headers,
+                        cc: Vec::new(),
                     });
                 }
             }
@@ -468,6 +502,15 @@ impl Decoder {
                 }
             }
             EXTENSION => self.extension(payload),
+            USER_DATA => {
+                // picture user data: after the picture header, before its first slice
+                if let Some(p) = self.pic.as_mut()
+                    && p.state == PicState::Headers
+                    && let Some(cc) = atsc_cc_data(payload)
+                {
+                    p.cc.extend_from_slice(cc);
+                }
+            }
             GROUP => {
                 self.finish_picture();
                 if let Some(g) = GopHeader::read(payload) {
@@ -651,6 +694,7 @@ impl Decoder {
                 rff: !field && ext.repeat_first_field,
                 progressive_frame: ext.progressive_frame,
                 temporal_reference: pic.hdr.temporal_reference,
+                cc: pic.cc.clone(),
                 concealed: 0,
                 done: vec![false; mb_count],
             });
@@ -659,6 +703,7 @@ impl Decoder {
             // a copy of the first field for the second field of a P frame to predict from
             self.snapshot = (ptype == P).then(|| Arc::new((*b.planes).clone()));
             b.done.fill(false);
+            b.cc.extend_from_slice(&pic.cc);
         }
         true
     }
@@ -839,6 +884,7 @@ impl Decoder {
             colour: seq.display.and_then(|d| d.colour),
             concealed: b.concealed,
             temporal_reference: b.temporal_reference,
+            cc_data: b.cc,
         };
         let low_delay = seq.ext.low_delay;
         if b.ptype == B {

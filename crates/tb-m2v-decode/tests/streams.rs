@@ -84,6 +84,35 @@ fn golden_streams_match_ffmpeg() {
     }
 }
 
+/// The caption constructs of each picture's user data (A/53 Part 4 §6.2.3) come out with its
+/// frame, in display order: the encoder's golden cases with captions, whose frame `disp` was
+/// submitted with the constructs `cc` (their first CEA-608 pair counts the frames), coded
+/// with B-pictures (reordered) and, in `interlaced`, as interlaced frames.
+#[test]
+fn caption_data_comes_with_its_frame_in_display_order() {
+    for case in ["cbr", "interlaced"] {
+        let records = tb_golden::case(case).unwrap();
+        let mut es = Vec::new();
+        let mut submitted = Vec::new();
+        for r in &records {
+            match r.kind() {
+                "au" if r.has("data") => es.extend(r.bytes("data").unwrap()),
+                "submit" => {
+                    let disp = usize::try_from(r.int("disp").unwrap()).unwrap();
+                    assert_eq!(disp, submitted.len(), "{case}: frames submitted in order");
+                    submitted.push(r.bytes("cc").unwrap());
+                }
+                _ => {}
+            }
+        }
+        let (frames, st) = decode(&es, 1000);
+        assert_eq!(st.skipped, 0);
+        let got: Vec<Vec<u8>> = frames.into_iter().map(|f| f.cc_data).collect();
+        assert!(submitted.iter().all(|c| !c.is_empty()), "{case}");
+        assert_eq!(got, submitted, "{case}");
+    }
+}
+
 const DVD: &[u8] = tb_golden::DVD_LIKE;
 
 #[test]
