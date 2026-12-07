@@ -704,13 +704,16 @@ fn by_id(rest: &str) -> String {
     format!("{id}{q}")
 }
 
-/// The answer `w` as the server gives it since every listener answers only to the names it
-/// has (2026-12-06, against DNS rebinding, `crate::http::misdirected`): the requests give
-/// `Host: 127.0.0.1` where they gave `Host: t`, a name no listener here answers to, which is
-/// 421 now; an answer that quotes the request's own origin says `http://127.0.0.1`.
+/// The answer `w` as the server gives it now: the requests give `Host: 127.0.0.1` where they
+/// gave `Host: t`, so an answer that quotes the request's own origins (the cross-origin
+/// refusal, `control::cross_origin`, which names `http://` and `https://` and the `Host`) says
+/// `127.0.0.1`.
 fn addressed(mut w: Got) -> Got {
-    if w.body.contains("(http://t)") {
-        w.body = w.body.replace("(http://t)", "(http://127.0.0.1)");
+    if w.body.contains("(http://t or https://t)") {
+        w.body = w.body.replace(
+            "(http://t or https://t)",
+            "(http://127.0.0.1 or https://127.0.0.1)",
+        );
         let n = w.body.len().to_string();
         set(&mut w, "content-length", Some(&n));
     }

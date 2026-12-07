@@ -485,7 +485,7 @@
         "close"
       ]
     ],
-    "body": "{\"error\":{\"code\":\"cross_origin\",\"message\":\"POST /api/program/news/source: Origin http://evil.example is not this server's (http://t): the control API takes changes only from its own pages and from clients that are not browsers\"}}\n"
+    "body": "{\"error\":{\"code\":\"cross_origin\",\"message\":\"POST /api/program/news/source: Origin http://evil.example is not this server's (http://t or https://t): the control API takes changes only from its own pages and from clients that are not browsers\"}}\n"
   },
   {
     "request": "control POST /api/program/news/source?force=slate",
@@ -542,7 +542,7 @@
         "close"
       ]
     ],
-    "body": "{\"error\":{\"code\":\"cross_origin\",\"message\":\"POST /api/program/news/source: Origin null is not this server's (http://t): the control API takes changes only from its own pages and from clients that are not browsers\"}}\n"
+    "body": "{\"error\":{\"code\":\"cross_origin\",\"message\":\"POST /api/program/news/source: Origin null is not this server's (http://t or https://t): the control API takes changes only from its own pages and from clients that are not browsers\"}}\n"
   },
   {
     "request": "control POST /api/modulator/pause?minutes=5",

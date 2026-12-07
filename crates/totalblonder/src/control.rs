@@ -1206,7 +1206,7 @@ fn cross_origin(req: &HttpRequest) -> Option<String> {
             .any(|scheme| origin.eq_ignore_ascii_case(&format!("{scheme}://{host}")));
     (!own).then(|| {
         format!(
-            "{} {}: Origin {origin} is not this server's (http:// or https://{host}): the control API takes \
+            "{} {}: Origin {origin} is not this server's (http://{host} or https://{host}): the control API takes \
              changes only from its own pages and from clients that are not browsers",
             req.method, req.path
         )
