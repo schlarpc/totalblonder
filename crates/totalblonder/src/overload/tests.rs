@@ -1388,7 +1388,6 @@ fn pictures_given_up_for_a_wait_for_a_cpu_are_not_work_that_did_not_fit() {
 /// seconds of ten, and the 720p program stepped (`steps decided deficit=32975
 /// overrun=8845 seconds=5`) with the fixes before.
 #[test]
-#[ignore = "SPEC §12.1 Work that did not fit: pictures given up for a wait for a CPU before the coding are counted"]
 fn a_wait_for_a_cpu_before_the_coding_is_a_late_start() {
     let ms = S / 1000;
     let tick = |waited_before: u64, mbs: f64| Tick {

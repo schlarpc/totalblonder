@@ -3608,7 +3608,11 @@ the tick begins past its deadline. No step gives that time back. The pictures gi
 tick that began late are not counted as work that did not fit when the tick's pictures
 would have fitted had it begun on time (`overload::Ticks::count`: the policy's own test, the
 tick's macroblocks against its throughput times the time it had plus the lateness, over the
-safety factor); where they would not have fitted either, they are counted, as before. They
+safety factor); where they would not have fitted either, they are counted, as before. The
+lateness is the late wake and the time the thread waited for a CPU after it, before the
+tick's coding began (`Tick::waited_before`, in the hub's preparation of the tick: on bagel at
+a start with every CPU busy, preparations of 14.6 ms with 19.6 ms waited; test
+`a_wait_for_a_cpu_before_the_coding_is_a_late_start`). They
 stay in `encoder_shed_total` (the viewer lost them) and are counted apart for the governor
 (`Counters::late_start`). The tick that ran into the next one's time is counted as having
 run over, by its own time. (This section said of the ticks that ran over that a late wake

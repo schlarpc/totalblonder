@@ -195,8 +195,11 @@ impl Ticks {
         // does in the time the tick would have had on time, at the better of the throughput
         // the policy planned with and the device's own in the last three ticks.
         let device = self.rates.iter().copied().max().unwrap_or(0) as f64;
+        // (the time it would have had: what was left when the policy planned, and what the
+        // late wake and the thread's waits for a CPU before the coding took of it)
         let fitted = t.plan.is_some_and(|p| {
-            let left = p.budget + t.late as f64 / HZ as f64;
+            let lost = t.late + t.waited_before.min(t.waited);
+            let left = p.budget + lost as f64 / HZ as f64;
             let rate = p.rate.max(device);
             rate > 0.0 && left > 0.0 && p.mbs <= rate * left / t.safety.max(1.0)
         });
