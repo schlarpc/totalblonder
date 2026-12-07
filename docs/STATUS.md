@@ -3060,6 +3060,59 @@ self-check now sees. The two failures before at the same moment (t = 0.084 s) we
 CC-ERROR on the PSIP PID: the stale race at the carrier's start, where the mux's first blocks
 are due at once.
 
+### 1.6zc A carrier's start: whichever thread comes up first (2026-12-07) **[the start fixed and measured on bagel; the plant's findings of that start have a second cause, open]**
+
+The plant's first start of the build with §1.6zb's fixes (nixark, 2026-12-07 17:27:21) logged
+on carrier 1, all within 0.25 s of its first slot: PAT-INTERVAL (none for 109.4 ms, t =
+0.199 s), PCR-REPETITION on PIDs 0x31 and 0x41 (t = 0.239 s), 121.6 ms and 114.9 ms between
+PCRs with PCR-DISCONTINUITY on both (t = 0.248 s), and the major alarm "Carrier 1: the
+self-check finds faults". The theory was that the mux thread came up after the pacer's first
+due slots. The journal and the running server's counters said otherwise; two things happened:
+
+- **The pacers came up late [fixed].** The carriers' first slot was due at 17:27:21.805
+  (`first_datagram_ms` 580.5); the pacer threads were made at 21.830, after the extent 0
+  lock of 53 ms (`extent made … lock_us=53073`), which holds the main thread while it makes
+  threads. Each pacer skipped what was more than `max_late` late: `skipped_datagrams_total` 71
+  on both carriers (19.3 ms), the mux's first blocks with the carrier's first PAT, PMT and
+  PCRs. The self-check had seen them; the modulator never got them. On a file the same order
+  sends the backlog at once and nulls for what the mux has not claimed (reload_beside's
+  50.9 ms between PCRs at 0.088 s, §1.6zb); a mux that comes up after the pacer is preceded
+  on the wire by nulls the self-check never sees. Now a carrier starts at its mux's first
+  block (SPEC §4.3): the mux claims nothing until the pacer has opened the carrier, at its
+  first turn, at the start given or the lead after that turn if later, and the pacer moves
+  the start on, without sending anything, while the first datagram comes due unclaimed.
+- **Carrier 1's mux thread made nothing for 118 ms [open].** `mux_underrun_slots_total` 3045
+  on carrier 1 and 336 on carrier 9 (13 ms), no more `skipped` than the start's 71: the mux
+  threads, not the pacers, stopped, 0.14 s to 0.25 s into the carriers, while extent 2 was
+  locked for 189 ms (`lock_us=188855`, ended 22.048) and the video hub's tick woke 142 ms
+  late. These are the self-check's findings; they are a mux late after the start, which the
+  pacer covers with nulls as SPEC §4.3 says, and the fix of the start does not change them.
+  Two earlier starts had extent locks as long (196 ms on 01:48, 222 ms on 04:23) and no
+  finding, so the mux thread is held only when it needs the process's memory map while a
+  lock runs (a page fault or an arena's growth waiting behind the lock). Not yet done: the
+  extents' host slabs locked before the carriers start, or locked without holding the
+  threads that keep the stream's time.
+
+Reproduced on bagel with the release build (two carriers into files, a 480i program each,
+the RX 7900 XTX, 4 s a start, 10 starts a row) and the server's own self-check. "Held" is
+every thread's creation delayed 40 ms (`strace -f --seccomp-bpf -e inject=clone3:delay_enter=40000`),
+as the extent lock held the main thread on nixark; "load" is 48 busy loops on the 16 CPUs
+(no real-time scheduling on bagel):
+
+| | Before: starts with findings in the first second | Before: findings | After: starts | After: findings |
+|---|---|---|---|---|
+| Plain | 0 of 10 | 0 | 0 of 10 | 0 |
+| Load | 1 of 10 (S3 1, S4 2) | 25 in all | 2 of 10 (S3 2, S4 6) | 15 in all |
+| Held | 10 of 10 (S1 56, S3 49, S4 76) | 181 | 0 of 10 | 0 |
+
+Held, before: the pacer came to the carriers after their first slot, sent the mux's first
+blocks and then nulls (436 to 1,200 underruns a carrier), and the self-check found the
+production's lines (PAT none for 109.4 ms at t = 0.199 s, PCR-REPETITION, PCR-DISCONTINUITY,
+MGT-INTERVAL). After: no underrun, the first datagram 846 to 906 ms after the process start
+(470 to 575 before): the start waits for the pacer and gives the mux its lead. Under load,
+before and after alike, the findings are a mux starved after its start (75 ms between PCRs at
+0.29 s, underruns on both carriers), not the start: nothing at S1.
+
 ### 1.7 The modulator
 
 | Item | State |

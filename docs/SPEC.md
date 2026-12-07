@@ -262,6 +262,33 @@ continuity counters and PCRs the mux had counted as sent: on bagel under load (n
 scheduling) a carrier file lost 14 packets of a video PID and two programs' PCR-only packets
 (62 ms between PCRs) in 4 stale blocks.
 
+**[fixed 2026-12-07]** A carrier's output starts with what its mux has made, whichever of its
+two threads comes up first: its first datagram is the mux's first block, and nothing is sent
+before it. The mux claims nothing until the pacer has opened the carrier, at the pacer's
+first turn for it: at the start slot the carrier was given, or, when the pacer comes to it
+later than the mux's lead before that slot, at the first datagram due the lead (and the
+release margin) after that turn. Until the mux claims the first datagram the pacer neither
+sends nor gives up anything of the carrier: when that datagram comes to its release
+unclaimed, the start moves on by the lead, by compare-and-swap on the same ledger, so it is
+either claimed by the mux or moved, once. From the first claim on, everything above holds
+unchanged: a mux late after the start costs nulls, a pacer stalled past a window `skipped`.
+What the modulator sees at a start: no datagram, then the carrier's first datagram at its
+due time `epoch + n·1504/R` for the first slot `n` the mux made (RTP sequence number 0, the
+timestamp of that slot), beginning with the PAT (§5.6), then one datagram every
+`7 · 1504 / R` (271.3 µs at 38.8 Mbit/s). A carrier that a reload adds, or makes anew
+(§13.4), joins its pacer and starts the same way, without touching the carriers that run.
+Before, the start slot was fixed before the threads ran and the pacer decided every slot
+from it on. A pacer that came up late skipped the mux's first blocks, with the first PAT,
+PMT and PCRs (on nixark on 2026-12-07 both pacers came up 24 ms after their carriers' first
+slot, the extent 0 lock of 53 ms in between, and skipped 71 datagrams each), which the
+self-check had seen; or, later than the lead and `max_late`, the mux skipped to where the
+pacer was and the self-check saw a hole of nulls. On a file the pacer sent its backlog at
+once and nulls for what the mux had not claimed (50.9 ms between PCRs at a start, STATUS
+§1.6zb). A mux that came up late was preceded on the wire by nulls the self-check never
+saw. Tests: `tb_output::pacer` `a_pacer_that_comes_up_late_starts_the_carrier_with_what_the_mux_made`
+and `a_mux_that_comes_up_late_starts_the_carrier_with_what_it_made`; `runtime`
+`a_carrier_starts_with_its_tables_and_pcr_whichever_thread_comes_up_first`.
+
 A send error is counted and logged and the datagram is skipped. The socket is reopened after
 `n` consecutive errors. Time is never made up by bursting: a datagram is sent inside a
 window around its own due time (5 ms after it at most) or never. After a stall of the pacer
@@ -476,7 +503,10 @@ continues the old one: each carrier's STC offset comes from the Unix time at the
 3. The transform kernel's thread blocks, from the state file (below): no timing.
 4. The time base (the epoch, 60 ms ahead: `runtime::EPOCH_LEAD`), then the carriers,
    inputs, audio, tables, the hub's sessions, the muxes and the pacers; `running`. The
-   carriers' first datagrams go at the epoch, 30 to 40 ms after `running`.
+   carriers' first datagrams go at the epoch, 30 to 40 ms after `running`, or later when a
+   pacer comes to its carrier later than the mux's lead before that: each carrier starts at
+   its mux's first block (§4.3), and its preamble, which ends at its time, is that much
+   shorter.
 
 **The start preamble [built 2026-12-01].** On resumption the modulator always discards the
 first ~19 ms of its input (the first I and P pictures; the screen then waits for the next key
@@ -3551,7 +3581,10 @@ pacer sent nulls there (§4.3), so the checker sees the slot stream as it goes o
 a stall of the pacer thread itself leaves out, `skipped_datagrams_total`, is still shown with
 the mux's content). Before, the skipped slots were missing from what it saw, and after every
 skip it reported PCRs off their byte positions by hundreds of µs (`PCR-ACCURACY`) that the
-written stream did not have.
+written stream did not have. **[fixed 2026-12-07]** The checker and the wire begin at the
+same slot, the mux's first (§4.3: a carrier starts with its mux's first block). Before,
+the checker began there while the wire began with the nulls the pacer gave up before the
+mux came, or after the mux's first blocks, which a pacer that came up late skipped.
 
 ### 11.3 Metrics and logs
 
