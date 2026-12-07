@@ -1263,3 +1263,36 @@ fn time_waited_for_a_cpu_is_not_overrun() {
     assert!(h.steps.is_empty(), "{:?}", h.steps);
     assert_eq!(h.ticks.over, 0);
 }
+
+/// A step is made for sustained overload (SPEC §12.1), a loss that is steady, whether or
+/// not it is the threshold's share: a burst of a second or two is over by the time a step
+/// is made, and a step a viewer sees lasts `recover` at least. The plant with its ticks at a
+/// quarter of their limit, the device slowed by 12 ms a tick (held by somebody else) for
+/// two seconds of every ten: the heavy ticks run over, a tenth of the window's ticks, over
+/// the threshold. Before, that stepped the 720p program to 480i (on bagel, 2026-12-06, a
+/// burst of slow ticks in two to four seconds, `seconds=4 load=99`, the usual second's
+/// longest tick at a tenth of the limit). In six seconds of ten it is steady, and the
+/// governor steps.
+#[test]
+#[ignore = "SPEC §12.1 Step-down under sustained overload: a burst of two seconds steps a program"]
+fn a_burst_is_not_sustained_overload() {
+    let cap = bagel_tick() * S / (TICK_LIMIT / 4);
+    let slow = |secs: &dyn Fn(u64) -> bool| -> Vec<(u64, u64)> {
+        (0..120 * 60)
+            .filter(|k| secs(k / 60))
+            .map(|k| (k, 12 * S / 1000))
+            .collect()
+    };
+    let mut h = Hub::new(bagel(), cap);
+    h.held = slow(&|s| s % 10 == 3 || s % 10 == 4);
+    h.run(120);
+    assert!(h.steps.is_empty(), "{:?}", h.steps);
+    // (the heavy ticks of the slow seconds ran over: a tenth of all)
+    assert_eq!(h.ticks.over, 12 * 60);
+    // steady: the governor steps
+    let mut h = Hub::new(bagel(), cap);
+    h.held = slow(&|s| s % 10 < 6);
+    h.run(60);
+    assert!(!h.steps.is_empty());
+    assert!(h.steps.iter().all(|(_, st)| matches!(st, Step::Down(..))));
+}
