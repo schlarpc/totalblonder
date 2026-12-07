@@ -67,6 +67,33 @@
 //! go to the kernel ahead of time ([`PacerTiming::ahead`]) takes only a carrier whose sink
 //! is timed too: [`Joiner::join`] gives an untimed one back, so it can never be sent early.
 //!
+//! # A carrier's start
+//!
+//! A carrier's first datagram is the first block its mux made, whichever of the two threads
+//! comes up first; nothing is sent before it. Its time line begins at its first slot that
+//! the mux claims:
+//!
+//! - The mux claims nothing until the pacer has *opened* the carrier, at its first turn. The
+//!   pacer opens it at the start it was given (`carrier_output`'s `start`), or, when it comes
+//!   to the carrier later than `lead` before that start, at the first datagram due `lead`
+//!   (and the release margin, `batch` or `ahead`) after the clock then: the mux has its whole
+//!   lead to make the first blocks, as it has for every block after.
+//! - Until the mux claims the carrier's first datagram, the pacer neither sends nor gives up
+//!   anything of it: when that datagram comes to its release unclaimed, the start moves on,
+//!   by compare-and-swap on [`Position`]'s ledger, to the datagram due `lead` later. The mux
+//!   then starts there ([`Mux::start_at`]); its first slot carries its tables and PCR.
+//! - Once the first datagram is claimed the carrier has started, and all is as above: a mux
+//!   late after that costs nulls (`underruns`), a pacer stalled past a window `skipped`.
+//!
+//! So a carrier's first datagram is due at `epoch + clock.nanos(first)` for the first slot its
+//! mux made, its RTP sequence number is 0, and its datagrams follow one period apart from
+//! there. Before, the start was fixed before the threads ran and the pacer decided every slot
+//! from it on: a pacer that came up late skipped the mux's first blocks (on nixark on
+//! 2026-12-07 both pacers came up 24 ms after their carriers' first slot, 71 datagrams each,
+//! with the first PAT, PMT and PCRs), or, on a file, sent nulls for the backlog the mux had
+//! not claimed; a mux that came up late was preceded by nulls. A carrier that joins a running
+//! pacer (a reload adds it, or restarts it as a new carrier) starts the same way.
+//!
 //! RTP: the sequence number is a function of the datagram's index (`k` minus the first index,
 //! modulo 2¹⁶), so it advances over skipped datagrams and the receiver sees the loss as a gap.
 //! The timestamp is the STC of the datagram's first slot, as always (RFC 2250 §2); a skip
@@ -109,13 +136,37 @@ pub struct Block {
 /// (every slot below it is decided), by compare-and-swap, so a datagram the pacer gave up is
 /// never made and a datagram the mux claimed is never replaced by nulls: a packet the mux
 /// made is lost only when the pacer itself stalls past its window (`skipped`).
+///
+/// Before the carrier's start (module documentation, "A carrier's start") the mux claims
+/// nothing until the pacer has opened the carrier, and the pacer gives up nothing: it moves
+/// the start, the first undecided slot, by compare-and-swap from the slot the mux may be
+/// claiming, so the start is either claimed by the mux or moved, once.
 #[derive(Debug, Default)]
 pub struct Position {
     next: AtomicU64,
     decided: AtomicU64,
+    open: AtomicBool,
 }
 
 impl Position {
+    /// The pacer has opened the carrier: the mux may claim.
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+    /// The pacer opens the carrier at slot `first`, before which nothing is decided or sent.
+    /// (Nothing is claimed before it is open.)
+    fn open_at(&self, first: u64) {
+        self.decided.fetch_max(first, Ordering::AcqRel);
+        self.set(first);
+        self.open.store(true, Ordering::Release);
+    }
+    /// The pacer moves the carrier's start from `from` to `to`: false if the mux has claimed
+    /// the datagram at `from` (the carrier has started).
+    fn move_start(&self, from: u64, to: u64) -> bool {
+        self.decided
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
     /// The next slot the pacer will send.
     pub fn get(&self) -> u64 {
         self.next.load(Ordering::Acquire)
@@ -205,6 +256,12 @@ pub struct CarrierTx {
     /// An instant and the kernel's clock then (`CLOCK_MONOTONIC`, ns), when datagrams are
     /// sent ahead with their transmit time ([`PacerTiming::ahead`]).
     txtime: Option<(Instant, u64)>,
+    /// How far ahead of the pacer the mux keeps the queue filled: at the carrier's start, how
+    /// long before its first datagram is due the mux may claim it.
+    lead: Duration,
+    /// The mux has claimed the carrier's first datagram (module documentation, "A carrier's
+    /// start").
+    started: bool,
 }
 
 impl CarrierTx {
@@ -212,6 +269,39 @@ impl CarrierTx {
     /// ([`Sink::timed`]).
     pub fn timed(&self) -> bool {
         self.sink.timed()
+    }
+
+    /// Before the carrier has started, at clock reading `now`: opens it at its first turn,
+    /// and moves its start on while its first datagram comes to its release unclaimed (module
+    /// documentation, "A carrier's start"). Sends nothing and gives up nothing.
+    fn start_line(&mut self, epoch: Instant, now: Instant, timing: PacerTiming) {
+        let release = timing.batch.max(timing.ahead);
+        // the first datagram due `lead` after now, past the release margin, or the start
+        // given, whichever is later
+        let at = (now + self.lead + release).saturating_duration_since(epoch);
+        let later = self.schedule.first_due_at_or_after(at.as_nanos());
+        if !self.pos.is_open() {
+            self.schedule.start = later;
+            self.schedule.next = later;
+            self.pos.open_at(later);
+            return;
+        }
+        let start = self.schedule.start;
+        if self.pos.decided() > start {
+            self.started = true;
+            return;
+        }
+        if self.schedule.due(epoch, start) > now + release {
+            return;
+        }
+        if self.pos.move_start(start, later) {
+            self.schedule.start = later;
+            self.schedule.next = later;
+            self.pos.set(later);
+        } else {
+            // (the mux claimed it just now)
+            self.started = true;
+        }
     }
 
     /// Its mux side is done: the [`Feeder`] is gone and every block it queued has been taken.
@@ -276,6 +366,8 @@ pub fn carrier_output(
             stats,
             null: [Packet::null().0; 7],
             txtime: None,
+            lead,
+            started: false,
         },
     )
 }
@@ -299,6 +391,10 @@ impl Feeder {
     pub fn pump_tap(&mut self, mux: &mut Mux, tap: &mut dyn FnMut(&[u8; PACKET_LEN])) -> usize {
         let per = self.per as u64;
         let mut made = 0;
+        // (nothing before the pacer has opened the carrier: its start is the pacer's)
+        if !self.pos.is_open() {
+            return 0;
+        }
         loop {
             // The datagrams the pacer gave up went out as nulls: the mux skips their slots.
             // (The mux stays aligned on datagram boundaries.)
@@ -496,6 +592,9 @@ impl CarrierTx {
         if self.sink.untimed() {
             // (no datagram of a file is too late to write)
             timing.max_late = Duration::MAX;
+        }
+        if !self.started {
+            self.start_line(epoch, now, timing);
         }
         let (skipped, turn) = self.schedule.turn(epoch, now, timing);
         if skipped > 0 {
@@ -888,12 +987,13 @@ mod tests {
             b_stats.underruns.load(Ordering::Relaxed),
         );
         // every datagram of B from its start to its last queued slot, sent or skipped once
-        // (the first datagram starts at `start` rounded down to a datagram)
-        assert_eq!(
-            sent_b + sk,
-            (queued_to - start / 7 * 7) / 7,
-            "{un} underruns"
-        );
+        // (its first datagram is its mux's first block: at `start` rounded down to a
+        // datagram, or later when the pacer came to it later than the lead before that)
+        let first = mb.stats().first_slot.unwrap();
+        assert!(first >= start / 7 * 7 && (first - start / 7 * 7).is_multiple_of(7));
+        assert_eq!(sent_b + sk, (queued_to - first) / 7, "{un} underruns");
+        // nothing before its first block: the modulator gets the mux's first block first
+        assert_eq!(un, 0);
         assert!(
             b_stats.sent.load(Ordering::Relaxed) + un == sent_b,
             "sent {sent_b}"
@@ -1019,8 +1119,12 @@ mod tests {
         let epoch = Instant::now();
         let s2 = stop.clone();
         let h = std::thread::spawn(move || run(vec![tx], epoch, PacerTiming::default(), &s2));
-        // The mux thread fills the queue once, then stalls for 50 ms.
-        feed.pump(&mut m);
+        // The mux thread fills the queue once the carrier has started (the pacer has opened
+        // it and the mux has claimed its first datagram), then stalls for 50 ms: a mux late
+        // after the start.
+        while feed.pump(&mut m) == 0 {
+            std::thread::sleep(Duration::from_micros(100));
+        }
         std::thread::sleep(Duration::from_millis(50));
         // The pump skipped the mux to where the pacer is (the pacer keeps moving, so only the
         // counter is a stable witness).
@@ -1240,7 +1344,8 @@ mod tests {
 
     /// One carrier started with its two threads in a given order, as a server starts them:
     /// the pacer thread comes up `pacer_after` after the carrier's first slot is due, the mux
-    /// thread `mux_after` after it, and the mux keeps its lead for 400 ms. The sink is a
+    /// thread `mux_after` after it, and the mux keeps its lead until 400 ms after both are
+    /// up. The sink is a
     /// socket's (sent by the pacer thread at its time, `max_late` at most) or, with
     /// `untimed`, a file's. Returns the datagrams sent, the packets the tap saw (the
     /// self-check's view, SPEC §11.2) and the counters.
@@ -1280,7 +1385,7 @@ mod tests {
                 g.run(epoch, &stop);
             });
             wait_until(epoch + mux_after);
-            let end = Instant::now() + ms(400);
+            let end = epoch + pacer_after.max(mux_after) + ms(400);
             while Instant::now() < end {
                 feed.pump_tap(&mut m, &mut |p| tapped.push(*p));
                 std::thread::sleep(ms(1));
@@ -1343,7 +1448,6 @@ mod tests {
     /// mux had not claimed yet: a hole of nulls in the file (reload_beside's
     /// `the_state_file_moves`: 50.9 ms between PCRs at 0.088 s, STATUS §1.6zb).
     #[test]
-    #[ignore = "finding: a carrier whose pacer comes up late starts with a hole (H.222.0 §2.7.2)"]
     fn a_pacer_that_comes_up_late_starts_the_carrier_with_what_the_mux_made() {
         let ms = Duration::from_millis;
         starts_on_time(start_in_order(ms(150), ms(0), false), "a socket");
@@ -1357,7 +1461,6 @@ mod tests {
     /// until the mux came: the modulator was sent 150 ms of nulls before the first PCR, and
     /// the self-check, which began with the mux's first slot, saw none of them.
     #[test]
-    #[ignore = "finding: a carrier whose mux comes up late starts with nulls (H.222.0 §2.7.2)"]
     fn a_mux_that_comes_up_late_starts_the_carrier_with_what_it_made() {
         let ms = Duration::from_millis;
         starts_on_time(start_in_order(ms(0), ms(150), false), "a socket");
@@ -1481,10 +1584,17 @@ mod tests {
                 .collect()
         }
 
-        /// The due time, in ns of simulated time, of the datagram with RTP sequence number
-        /// `seq` (no wrap: the tests send fewer than 2¹⁶).
-        fn due(&self, seq: u16) -> u64 {
-            let since_epoch = self.clock.nanos(u64::from(seq) * 7) as u64;
+        /// The first slot of the datagram of `carrier` with RTP sequence number `seq` (no
+        /// wrap: the tests send fewer than 2¹⁶): sequence number 0 is the carrier's first
+        /// datagram, its start.
+        fn slot(&self, carrier: usize, seq: u16) -> u64 {
+            self.carriers[carrier].schedule.start + u64::from(seq) * 7
+        }
+
+        /// The due time, in ns of simulated time, of the datagram of `carrier` with RTP
+        /// sequence number `seq`.
+        fn due(&self, carrier: usize, seq: u16) -> u64 {
+            let since_epoch = self.clock.nanos(self.slot(carrier, seq)) as u64;
             (self.epoch - self.base).as_nanos() as u64 + since_epoch
         }
     }
@@ -1543,9 +1653,9 @@ mod tests {
                 timing.max_late.as_nanos() as u64,
             );
             for (t, d) in &sends {
-                let due = sim.due(rtp_seq(d));
+                let due = sim.due(carrier, rtp_seq(d));
                 assert!(*t + early >= due && *t <= due + late, "sent {t}, due {due}");
-                let stc = sim.clock.stc(u64::from(rtp_seq(d)) * 7).0;
+                let stc = sim.clock.stc(sim.slot(carrier, rtp_seq(d))).0;
                 assert_eq!(rtp_ts(d), (stc / 300) as u32);
             }
 
@@ -1599,7 +1709,8 @@ mod tests {
     fn a_refused_send_is_counted_and_not_sent_again() {
         // The socket refuses every third datagram (a full transmit queue).
         let mut sim = Sim::new(1, |call| call % 3 == 0);
-        sim.run(PacerTiming::default(), 100 * MS, &[]);
+        // (the carrier starts the mux's lead, 20 ms, after the pacer's first turn)
+        sim.run(PacerTiming::default(), 120 * MS, &[]);
         let sends = sim.sends(0);
         assert!(sends.len() > 300, "{}", sends.len());
         // Every datagram was offered to the sink once, in order: none came back later.
@@ -1612,8 +1723,9 @@ mod tests {
             sends.len() as u64 / 3
         );
         assert_eq!(stats.skipped.load(Ordering::Relaxed), 0);
-        // And the pace is the nominal one.
-        assert!(sends.len() as u64 <= bound(100 * MS, PacerTiming::default()));
+        // And the pace is the nominal one, from the first send to the last.
+        let span = sends.last().unwrap().0 - sends[0].0;
+        assert!(sends.len() as u64 <= bound(span, PacerTiming::default()));
     }
 
     #[test]

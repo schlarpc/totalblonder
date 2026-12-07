@@ -2204,8 +2204,9 @@ impl crate::reload::CarrierFactory for RtCarriers {
         let tables = carrier_tables(&empty, plant);
         c.tables = Some(tables.clone());
         let (sink, framing) = carrier_sink(plan, plant).map_err(e)?;
-        // (its first datagram 100 ms from now: the mux fills its lead before; then its
-        // start preamble, SPEC §5.6)
+        // (its first datagram 100 ms from now, or later if its pacer comes to it later than
+        // the lead before that (SPEC §4.3): the mux fills its lead before; then its start
+        // preamble, SPEC §5.6)
         let now = (self.epoch.elapsed().as_nanos() * 27 / 1000) as u64;
         let start = c
             .mux
@@ -3378,7 +3379,10 @@ pub fn run_with(
             let mut muxes = Vec::new();
             let mut tx_stats = Vec::new();
             // (at the epoch, or as soon as the muxes can fill their lead if making all of
-            // the above took longer: then the preamble is that much shorter)
+            // the above took longer: then the preamble is that much shorter; and later still
+            // if a pacer comes to its carrier later than the lead before this, as the pacer
+            // starts each carrier at its mux's first block: tb_output::pacer, "A carrier's
+            // start", SPEC §4.3)
             let ready = Instant::now() + Duration::from_millis(plant.output.lead_ms);
             let late = ready.saturating_duration_since(epoch);
             let out_at = out_start + (late.as_nanos() * 27 / 1000) as u64;
@@ -4227,8 +4231,6 @@ mod tests {
     /// pacer caught up faster than the mux thread came round (it depends on the two threads'
     /// speeds; seen in one of three runs).
     #[test]
-    #[ignore = "finding: a carrier whose threads come up late starts without its PAT and PCR \
-                on time (SCTE 54 §7.5; H.222.0 §2.7.2)"]
     fn a_carrier_starts_with_its_tables_and_pcr_whichever_thread_comes_up_first() {
         let ms = Duration::from_millis;
         let rate = crate::config::load(crate::config::tests::EXAMPLE)
