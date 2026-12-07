@@ -319,13 +319,24 @@ impl HostRange {
     }
     /// Has the system put pages under the whole range now (zeros where nothing was written;
     /// what is there stays). Before [`ExtentMaker::pin`], so that the lock finds its pages
-    /// and the runtime's call is the shorter for it. `false`: the system refused (an older
-    /// kernel): the lock brings the pages in itself.
-    pub fn populate(&self) -> bool {
+    /// and the runtime's call is the shorter for it.
+    ///
+    /// Without holding up the process's other threads: the pages come in by a write to each,
+    /// one fault at a time, each under the lock of the range's own mapping only (the
+    /// kernel's per-VMA lock). Not by `MADV_POPULATE_WRITE`, which holds the process's
+    /// memory map (`mmap_lock`) for reading for its whole run: up to 276 ms for a slab on
+    /// nixark where each huge page had to be compacted first, while a thread that changed
+    /// the map (an allocator growing its heap) waited for all of it and the faults of every
+    /// other thread queued behind that one (STATUS §1.6zc; pinned by
+    /// `tests::populating_a_range_does_not_hold_up_the_memory_map`).
+    ///
+    /// Where the system has no page to give, the fault is the system's out-of-memory
+    /// handling, as for any page of the process's heap (the madvise returned `ENOMEM`).
+    pub fn populate(&self) {
         // SAFETY: whole pages of a private anonymous mapping that the range keeps alive.
         // `MADV_HUGEPAGE` (for a range of whole huge pages, on a runtime that is the better
-        // for them) asks for huge pages where the system has them; `MADV_POPULATE_WRITE` (Linux 5.14) faults the pages in as if
-        // each were written. Neither changes a byte.
+        // for them) asks for huge pages where the system has them; it changes the mapping's
+        // flags (a short hold of the map for writing) and no byte.
         unsafe {
             if self.map.huge
                 && self.ptr().addr().is_multiple_of(HUGE)
@@ -333,7 +344,26 @@ impl HostRange {
             {
                 libc::madvise(self.ptr(), self.len, libc::MADV_HUGEPAGE);
             }
-            libc::madvise(self.ptr(), self.len, libc::MADV_POPULATE_WRITE) == 0
+        }
+        let base = self.ptr().cast::<u8>();
+        for off in (0..self.len).step_by(PAGE) {
+            // SAFETY: `off < len`, inside the range, which lies in a live mapping that is
+            // readable and writable. The byte is reached as an atomic, so whoever else
+            // reads or writes it meanwhile (nobody should: the range is coming into use)
+            // races with nothing. A compare-and-swap of 0 for 0 changes no byte, and it
+            // writes whenever the byte is 0, which it is where no page is there yet; so the
+            // fault is a write fault, which puts a page of the process's own there (a huge one
+            // where the mapping asks for them), not the shared zero page a read would map. A
+            // byte that is not 0 is on such a page already.
+            unsafe {
+                let b = std::sync::atomic::AtomicU8::from_ptr(base.add(off));
+                let _ = b.compare_exchange(
+                    0,
+                    0,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
         }
     }
 
@@ -2191,8 +2221,6 @@ mod tests {
     /// populate of 128 MiB: it must get on with it while the pages come in, and the range
     /// must have its pages afterwards.
     #[test]
-    #[ignore = "finding: HostRange::populate holds the memory map for its whole run \
-                (SPEC §13.4; H.222.0 §2.7.2)"]
     fn populating_a_range_does_not_hold_up_the_memory_map() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
@@ -2230,7 +2258,7 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(20));
         let from = base.elapsed();
-        assert!(r.populate());
+        r.populate();
         let to = base.elapsed();
         stop.store(true, Ordering::Relaxed);
         let done = writer.join().unwrap();

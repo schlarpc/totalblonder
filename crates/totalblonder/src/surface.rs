@@ -471,7 +471,9 @@ impl<R: Runtime + Send> ExtentSource for CardExtents<R> {
         // Pages first, huge ones where the range is whole huge pages (a slab is): the
         // runtime's lock holds up the encoder's plans while it runs, and on the plant's
         // card it took 8 to 11 ms for a slab of small pages it had to bring in itself,
-        // 0.6 to 2.3 ms for one of huge pages that were there (SPEC §13.4).
+        // 0.6 to 2.3 ms for one of huge pages that were there (SPEC §13.4). Brought in a
+        // page at a time, so that no thread that keeps the stream's time waits for them
+        // (`HostRange::populate`).
         r.populate();
         self.0.pin(r).map_err(|e| e.to_string())
     }
