@@ -2571,6 +2571,52 @@ mod tests {
         }
     }
 
+    /// Finding (SPEC §13.5.7, open since the cross-origin check): DNS rebinding. A page of
+    /// `http://evil.example:PORT`, whose name its owner then makes resolve to 127.0.0.1, is
+    /// same-origin to the browser with the API on 127.0.0.1:PORT: its requests carry `Host:
+    /// evil.example:PORT`, an `Origin` that agrees with it and `Sec-Fetch-Site: same-origin`,
+    /// so the cross-origin check passes them, and the page reads every answer. Its `Host`
+    /// names a server that is not this one (RFC 9110 §7.4: 421 Misdirected Request); a read
+    /// (the state, a stream) and a write must both be refused, and the write change nothing.
+    #[test]
+    #[ignore = "DNS rebinding (SPEC §13.5.7, RFC 9110 §7.4): a Host this server is not is answered"]
+    fn a_page_by_a_rebound_name_reaches_nothing() {
+        let done = Arc::new(AtomicBool::new(false));
+        let mut r = Registry::default();
+        let d = done.clone();
+        r.add_action(
+            "/api/program/{id}/source",
+            Arc::new(move |_: &Call<'_>| {
+                d.store(true, Ordering::Relaxed);
+                ("200 OK", "{}\n".to_owned())
+            }),
+        );
+        let addr = serve(free_addr(), Arc::new(r)).unwrap().addr();
+        let ask = |req: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let host = format!("evil.example:{}", addr.port());
+            write!(
+                s,
+                "{req} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
+                 Sec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        for req in [
+            "GET /healthz",
+            "GET /api/state",
+            "POST /api/program/news/source?force=slate",
+        ] {
+            let out = ask(req);
+            assert!(out.starts_with("HTTP/1.1 421"), "{req}: {out}");
+            assert!(out.contains("\"code\":\"misdirected\""), "{req}: {out}");
+        }
+        assert!(!done.load(Ordering::Relaxed), "the write changed nothing");
+    }
+
     /// `/healthz` says why the server is degraded (an experiment is set).
     #[test]
     fn degraded_health() {
