@@ -742,7 +742,11 @@ mod tests {
             assert!(n < 60, "never moved off the card");
         };
         assert_eq!(down, Level::Software);
-        assert_eq!(p.pass(false), Pass::No, "a packet before the key frame, moved down");
+        assert_eq!(
+            p.pass(false),
+            Pass::No,
+            "a packet before the key frame, moved down"
+        );
         assert_eq!((p.pass(true), p.pass(false)), (Pass::Yes, Pass::Yes));
         // on time in software: once its hold is over, back up to the card
         let up = loop {
@@ -756,7 +760,11 @@ mod tests {
             assert!(n < 400, "never moved back up");
         };
         assert_eq!(up, Level::Card);
-        assert_eq!(p.pass(false), Pass::No, "a packet before the key frame, moved up");
+        assert_eq!(
+            p.pass(false),
+            Pass::No,
+            "a packet before the key frame, moved up"
+        );
         assert_eq!((p.pass(true), p.pass(false)), (Pass::Yes, Pass::Yes));
     }
 

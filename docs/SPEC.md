@@ -3227,7 +3227,16 @@ thread says so (`LiveEvent::Sparse`), and the fallback chain (§9.5) then takes 
 stays for a healthy source, where a second of repeats otherwise means the input is gone.
 Without that word an input with key frames more than a second apart went to its slate, and
 its sound with it, each time its decoder was spared packets. An input that stops altogether
-ends its session as before, and that ends the allowance.
+ends the allowance when it has sent nothing for 0.6 s (`live::AWAY`, the packet hold; the
+thread says `LiveEvent::Away`, and says the input is sparse again once packets come): its
+program then moves down the chain after `hold` and at the next GOP, as for any input that
+stops (§9.5). An input at key frames only still sends every packet (only its decoder is
+spared them), so a gap of arrivals is the input's own. (Until 2026-12-06 the allowance ended
+with the input's session, which a transport ends only after its idle timeout: 5 s for UDP and
+RTP, then the packet hold. The sentence here said "an input that stops altogether ends its
+session as before, and that ends the allowance", which did not say when; on bagel a relay
+stopped under load, at key frames only, kept its program on the frozen picture for 7.2 s
+before it moved to its standby. `source::tests::an_input_at_key_frames_only_that_stops_gives_way_within_hold`.)
 
 The wait after a move is every move that changes where the input is decoded (the card or
 software, either way) and every time the worker is told the streams again within a session

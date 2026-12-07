@@ -611,6 +611,15 @@ impl TrackFormat {
 /// The card then holds 50 inputs' pictures where it held 16.
 pub const HOLD: Duration = Duration::from_millis(600);
 
+/// How long an input has sent nothing when its programs are told it is away
+/// (`LiveEvent::Away`): what its decoder was given before is then not the input as it is,
+/// and the allowance of an input at key frames only (`LiveEvent::Sparse`) ends, so that the
+/// fallback chain moves down after its `hold`, as for any input that stops (SPEC §9.5,
+/// §10.7). An input at key frames only still sends every packet (only its decoder is spared
+/// them), so a gap of arrivals is the input's own. The packet hold's length: the packets that
+/// arrived before the gap are all with the decoder by then.
+pub const AWAY: Duration = HOLD;
+
 /// 27 MHz ticks a second, signed.
 const HZ_I64: i64 = 27_000_000;
 
@@ -932,6 +941,8 @@ pub fn run_decoder(
     // Detached while the program passes through: until when the gates may take to end.
     let mut draining: Option<Instant> = None;
     let mut idle_since: Option<Instant> = None;
+    // When the socket's thread last handed anything over (`AWAY`).
+    let mut arrived_last = Instant::now();
     loop {
         if clock.stopping() {
             if !detached() || pass.is_none() {
@@ -1030,6 +1041,7 @@ pub fn run_decoder(
             match rx.try_recv() {
                 Ok((mut ev, loss)) => {
                     let arrived = Instant::now();
+                    arrived_last = arrived;
                     let now = clock.now();
                     match &mut ev {
                         InputEvent::Streams(s) if arr_open && arr_streams.as_ref() == Some(s) => {}
@@ -1076,6 +1088,9 @@ pub fn run_decoder(
                 }
             }
         }
+        // The input has sent nothing for `AWAY`: its programs are not told it is sparse, and
+        // one that was is told it is away (below).
+        let quiet = arrived_last.elapsed() >= AWAY;
         if let Some(p) = pass.as_mut() {
             // (an input with passthrough feeds its program alone: the first tap)
             if let Some(t0) = taps.first_mut() {
@@ -1221,7 +1236,7 @@ pub fn run_decoder(
                         {
                             let pass = load.pass(p.keyframe);
                             sparse = pass != decode::Pass::Yes;
-                            if sparse {
+                            if sparse && !quiet {
                                 // before the gap, not after it
                                 for t in taps.iter_mut().filter(|t| !t.sparse_told) {
                                     t.sparse_told =
@@ -1248,8 +1263,20 @@ pub fn run_decoder(
                 None => break,
             }
         }
-        for t in taps.iter_mut().filter(|t| t.sparse_told != sparse) {
-            if t.t.video.try_send(LiveEvent::Sparse(sparse)).is_ok() {
+        for t in &mut taps {
+            if quiet {
+                // An input at key frames only that stops altogether: its last picture is no
+                // longer the input as it is. Until 2026-12-06 the allowance lasted until the
+                // session ended, after the transport's idle timeout (5 s for UDP and RTP) and
+                // the packet hold: on bagel a relay stopped under load left its program on
+                // the frozen picture for 7 s before it moved to its standby. Told again once
+                // packets come.
+                if t.sparse_told && t.t.video.try_send(LiveEvent::Away).is_ok() {
+                    t.sparse_told = false;
+                }
+            } else if t.sparse_told != sparse
+                && t.t.video.try_send(LiveEvent::Sparse(sparse)).is_ok()
+            {
                 t.sparse_told = sparse;
             }
         }

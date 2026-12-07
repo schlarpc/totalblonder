@@ -46,6 +46,10 @@ pub enum LiveEvent {
     /// again, the input must bring pictures as any input, or the chain moves down after
     /// `hold` (SPEC §9.5).
     Paused(bool),
+    /// The input has sent nothing for `live::AWAY`: the allowance of [`LiveEvent::Sparse`]
+    /// ends (a picture that stays is no longer the input as it is), until the input's thread
+    /// says it is sparse again, once packets come. Pictures still on their way are shown.
+    Away,
 }
 
 /// Counters of a program's source.
@@ -320,6 +324,7 @@ impl Feed {
                     }
                 }
                 Ok(LiveEvent::Paused(p)) => self.paused = p,
+                Ok(LiveEvent::Away) => self.sparse = None,
                 Ok(LiveEvent::Closed) => {
                     self.sparse = None;
                     self.paused = false;
@@ -1011,13 +1016,12 @@ mod tests {
     /// has, but only while it is there. When it stops altogether, its program moves to its
     /// standby within `hold` and a GOP of the input's last picture, as for any input. Here
     /// the decoder thread's words as they come for a UDP input whose sender stops while it is
-    /// given key frames only: the pictures end, and the session's end (`Closed`) follows only
+    /// given key frames only: the pictures end, the thread says the input is away once it
+    /// has sent nothing for `live::AWAY` (0.6 s), and the session's end (`Closed`) follows
     /// after the transport's idle timeout (5 s) and the packet hold (0.6 s). (Seen on bagel,
-    /// 2026-12-06: a relay stopped under load; its program stayed on the frozen picture for
-    /// 7 s before it moved down.)
+    /// 2026-12-06, before `Away`: a relay stopped under load; its program stayed on the
+    /// frozen picture for 7 s before it moved down.)
     #[test]
-    #[ignore = "FAILS: SPEC §9.5 (hold, then the next GOP): a key-frames-only input that stops \
-                keeps its program until the session's end, 5.6 s later"]
     fn an_input_at_key_frames_only_that_stops_gives_way_within_hold() {
         let (live_tx, live_rx) = channel();
         let (standby_tx, standby_rx) = channel();
@@ -1043,8 +1047,9 @@ mod tests {
             at: k * P + 27_000_000,
             pic: picture(n),
         };
-        // the input stops at frame period 600, the session's end follows 5.6 s later
+        // the input stops at frame period 600: away 0.6 s later, the session's end 5.6 s later
         let stop = 600u64;
+        let away = stop + 18;
         let closed = stop + 168;
         let mut on = Vec::new();
         for k in 0..1200u64 {
@@ -1054,6 +1059,9 @@ mod tests {
             }
             if k < 300 || (300..stop).contains(&k) && k % 60 == 0 {
                 live_tx.send(frame(k, 1)).unwrap();
+            }
+            if k == away {
+                live_tx.send(LiveEvent::Away).unwrap();
             }
             if k == closed {
                 live_tx.send(LiveEvent::Closed).unwrap();
