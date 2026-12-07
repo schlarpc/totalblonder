@@ -2999,6 +2999,66 @@ Not measured: genuine overload on the card in a live server (the governor's test
 player showed at 853×480i in §1.6z was not looked at (its encoder is on the CPU, where CPU
 contention is that program's own load; a burst no longer steps it).
 
+### 1.6zb A carrier under load: lost packets, the self-check's view, SRAPs (2026-12-06) **[two causes fixed and measured on bagel; one open]**
+
+A carrier file written on bagel under load (four H.264 programs at x264 `veryfast` with CPU
+decoding, beside other agents' builds; no real-time scheduling there: `LimitRTPRIO` 0, the
+server says so at its start) failed `tb-ts-verify`: 14 packets missing on program 1's video
+PID at 4.65 s (CC-ERROR), 62 ms between PCRs on two other programs at the same moment, and
+random access points 1.5 s and 2.0 s apart around 15 to 16 s.
+
+- **Lost packets: the mux's blocks thrown away as stale [fixed].** The file's PCRs are on one
+  line against the packet index (within 20 ns): nothing was lost on the way to the file. The
+  hole starts at a datagram boundary and holds nulls; the counters said 32 null datagrams =
+  28 the mux skipped + 4 stale blocks, and those 4 blocks were the lost video packets and
+  the PCR-only packets. The mux read the pacer's position once per fill; a mux thread
+  stopped in between made blocks for slots the pacer had sent as nulls, and the pacer threw
+  them away. Now each datagram is claimed by the mux or given up by the pacer, once, by
+  compare-and-swap (SPEC §4.3, `tb_output::pacer::Position`).
+- **The self-check's view [fixed].** It sat before the pacer and never saw the slots the mux
+  skipped: it reported PCRs off their byte position (`PCR-ACCURACY`, S2) that the wire did not
+  have, and did not see the lost packets that the wire had. That is the "PCR drift on two
+  carriers at once" of reload_beside's `the_state_file_moves`. Now the tap shows a null for
+  each skipped slot (SPEC §11.2).
+- **SRAPs further than 1 s apart [open].** The IDR pictures stay on their 0.5 s grid; the
+  gap is a run of the mux's repeats (P pictures) while an encoder behind its slack delivers
+  nothing in time, and its IDR pictures in that run are dropped as not following the repeats.
+  SPEC §6.6 does not say what the interval is under repeats; pinned by `tb-mux`'s
+  `h264_srap_interval_holds_through_a_stall` (ignored), SPEC §6.6 "[open 2026-12-06]".
+
+Measured on bagel (RX 7900 XTX host, the configuration of the capture: `[tuning.gpu] kind =
+"ref"`, one MPEG-2 file input decoded on the CPU, programs 480i, 720p, 1080i, 1080p at
+x264 `veryfast`, file output), each run under 12 busy loops, two x264 1080p encodes
+(`ffmpeg … -preset veryfast`) and a `cargo build`, with the machine's load from other work
+at 40 to 60:
+
+| Build | Mux lead | Seconds | CC-ERROR | `stale` | Max PCR interval | S1 / S2 |
+|---|---|---|---|---|---|---|
+| before (1bda78ee) | 20 ms | 121 | 27 | 221 | 146.7 ms | 48 / 0 |
+| before | 20 ms | 181 | 5 | 40 | 59.5 ms | 5 / 1 |
+| after | 20 ms | 301 | 0 | 0 | 203.4 ms | 24 / 0 |
+| after | 20 ms | 181 | 0 | 0 | 74.1 ms | 4 / 1 |
+| after | 250 ms | 181 | 0 | 0 | 29.8 ms | 0 / 4 |
+
+After the fix no packet is lost (no CC error, no stale block). What is left at the default
+lead are whole-carrier gaps: every program's PCR and the tables at once (PCR-REPETITION,
+PAT-INTERVAL, EQAM-VIDEO-DRY on all four programs at the same packet), the mux thread off the
+CPU for longer than its 20 ms lead (`mux_underrun_slots_total`). The pacer then sends nulls,
+as SPEC §4.3 says; the remedy is the real-time scheduling the plant has (SPEC §4.3,
+`RT_MUX`), which bagel does not give. With `mux_lead_ms = 250` the same load leaves no
+underrun, no PCR interval over 29.8 ms and no S1; its S2 is PTS-REPETITION at 3.0 s, the
+first pictures under load later than `--stream-start-s 3`. SRAP-INTERVAL findings (S3) are in
+every run (the open item above). The self-check's findings now match the file's: in the
+301 s run PCR-REPETITION, the table intervals and SRAP-INTERVAL, and no PCR-ACCURACY (before:
+10 PCR-ACCURACY lines on a file whose PCRs were exact, and none of its 27 CC errors).
+
+reload_beside's `the_state_file_moves` on HIP, 5 runs (load 41 to 12): 4 passed; the first,
+at load 41, wrote both carrier files clean (tb-ts-verify S1-S3: 0) and failed on the server's
+own findings: a 50.9 ms PCR interval (S4) on carrier 2 at 0.088 s, the start, which the
+self-check now sees. The two failures before at the same moment (t = 0.084 s) were a
+CC-ERROR on the PSIP PID: the stale race at the carrier's start, where the mux's first blocks
+are due at once.
+
 ### 1.7 The modulator
 
 | Item | State |
