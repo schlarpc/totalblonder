@@ -181,6 +181,9 @@ function readouts(r) {
   // (the video against the audio it is timed by; without sound, against the page's clock)
   set('vr-av', r.avOffsetMs == null ? 'A/V —' : r.clock === 'audio' ? `A/V ${r.avOffsetMs >= 0 ? '+' : ''}${r.avOffsetMs.toFixed(0)} ms` : 'no sound');
   set('vr-buf', ms(r.audioBufferMs), r.underruns > 0);
+  // (a page that is not a secure context, plain HTTP by a LAN address, has no AudioWorklet:
+  // the player plays through a ScriptProcessorNode, later by its buffer; SPEC §13.6)
+  set('vr-apath', { worklet: 'AudioWorklet', script: 'ScriptProcessor (plain HTTP)' }[r.audioPath] ?? '—');
   set('vr-dec', r.decodeMsPerFrame == null ? '—' : `${r.decodeMsPerFrame.toFixed(1)} ms per frame`);
   set('vr-in', `${(r.bytes / 1e6).toFixed(1)} MB`);
   const errs = r.ccErrors + r.transportErrors;
