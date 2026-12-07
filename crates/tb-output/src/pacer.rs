@@ -1106,6 +1106,88 @@ mod tests {
         );
     }
 
+    /// The tap sees the carrier's slot stream as it goes out (SPEC §11.2: the self-check runs
+    /// "on a tap of every carrier's slot stream" and checks "PCR value against slot index"):
+    /// a slot the pacer sent as nulls because the mux was late is a null packet there too.
+    /// Here the mux thread stops for 30 ms between two fills, the pacer sends nulls in
+    /// the meantime and the mux skips those slots.
+    ///
+    /// Before the fix the tap never saw the skipped slots, so the self-check took the packets
+    /// after a skip for earlier ones: it reported PCRs off their byte position by hundreds of
+    /// µs (`PCR-ACCURACY`, S2) on streams the independent check of the written file found
+    /// exact (reload_beside's `the_state_file_moves` on bagel, "PCR drift on two carriers at
+    /// once").
+    #[test]
+    #[ignore = "finding: the self-check's tap does not see the slots the mux skipped \
+                (SPEC §11.2)"]
+    fn the_tap_sees_the_slots_that_went_as_nulls() {
+        let ms = Duration::from_millis;
+        let got = Arc::new(Mutex::new(Vec::new()));
+        // (a program with no input: its PCR-only packets, one per 30 ms, mark their slots)
+        let mut m = Mux::new(tb_mux::MuxConfig {
+            programs: vec![tb_mux::ProgramConfig {
+                key: tb_mux::ProgramKey(0),
+                number: 1,
+                video: tb_mux::VideoConfig {
+                    pid: tb_ts::Pid::new(0x31).unwrap(),
+                    rx_bps: 96_000_000,
+                    rate_bps: 2_000_000,
+                    buffer_delay: 27_000_000 / 2,
+                    es_priority_on_key: false,
+                    codec: tb_mux::VideoCodec::Mpeg2,
+                    mb: None,
+                },
+                audio: vec![],
+                pcr_interval: 27_000 * 30,
+            }],
+            rate: tb_mux::TsRate::new(10_000_000).unwrap(),
+            stc0: tb_ts::Stc(0),
+            periods: tb_mux::Periods::default(),
+            stt: None,
+            queue_limit: 8,
+            token_depth: 2,
+        })
+        .unwrap();
+        let (mut feed, tx) = carrier_output(
+            *m.clock(),
+            Framing::Udp,
+            PerDatagram::SEVEN,
+            ms(5),
+            Box::new(Untimed(got.clone())),
+            0,
+        );
+        let stats = tx.stats.clone();
+        let stop = AtomicBool::new(false);
+        let (g, joiner) = group(vec![tx], PacerTiming::default());
+        drop(joiner);
+        let epoch = Instant::now() + ms(5);
+        let mut tapped: Vec<u8> = Vec::new();
+        std::thread::scope(|s| {
+            s.spawn(|| g.run(epoch, &stop));
+            for i in 0..150 {
+                feed.pump_tap(&mut m, &mut |p| tapped.extend_from_slice(p));
+                std::thread::sleep(ms(if i == 50 { 30 } else { 1 }));
+            }
+            feed.finish();
+        });
+        assert!(m.stats().skipped > 0, "the mux did not skip");
+        assert!(stats.underruns.load(Ordering::Relaxed) > 0);
+        let sent: Vec<u8> = got.lock().unwrap().concat();
+        // (before the mux's first fill the pacer may have sent nulls already)
+        assert!(
+            sent.len() >= tapped.len(),
+            "{} {}",
+            sent.len(),
+            tapped.len()
+        );
+        let (before, rest) = sent.split_at(sent.len() - tapped.len());
+        assert!(before.chunks(PACKET_LEN).all(|p| p == Packet::null().0));
+        assert!(
+            rest == &tapped[..],
+            "the tap saw another stream than went out"
+        );
+    }
+
     fn rtp_seq(d: &[u8]) -> u16 {
         u16::from_be_bytes([d[2], d[3]])
     }
