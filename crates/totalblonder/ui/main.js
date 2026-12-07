@@ -2,9 +2,11 @@
 // tree on the left (the URL's hash); Watch (viewer.js) plays one channel live. GET /api/live
 // is polled about twice a second (one request at a time, If-None-Match); the events are read
 // when its `events_last` moves; the modulator every two seconds (the Status page says its
-// mode).
+// mode). An answer 401 (no token, or one the server refuses, SPEC §13.1) shows the sign-in
+// box and stops the polling until a token is saved that the server takes; Watch and its
+// stream need none.
 
-import { Polled, call } from './api.js';
+import { Polled, call, token, saveToken, forgetToken, onRefused } from './api.js';
 import { esc, clock, duration } from './fmt.js';
 import * as overview from './overview.js';
 import * as lineup from './lineup.js';
@@ -139,9 +141,68 @@ async function events() {
   lastEvent = a.body.last;
 }
 
+// ---------------------------------------------------------------- signing in
+let signedOut = false;
+let polling = false; // a turn of the loop is due
+const refusedMsg = (on) => {
+  $('signin-err').hidden = !on;
+  $('signin-err').textContent = on ? 'The server refused this token.' : '';
+};
+async function signOut(refused) {
+  const first = !signedOut;
+  signedOut = true;
+  $('signin').hidden = false;
+  $('conn').hidden = true;
+  $('forget-li').hidden = !token();
+  if (refused) refusedMsg(true);
+  if (!first) return;
+  $('signin-token').focus();
+  const a = await call('GET', '/api/auth');
+  const file = a.ok ? a.body?.token_file : null;
+  $('signin-where').innerHTML = file
+    ? `The token is the text of <code>${esc(file)}</code> on the server.`
+    : 'The token is the text of the server\u2019s token file.';
+  // (the Watch page needs no token: what can be watched is read all the same)
+  viewer.load();
+}
+onRefused(() => signOut(token() != null));
+$('signin').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const t = $('signin-token').value.trim();
+  if (!t) return;
+  saveToken(t);
+  $('signin-save').disabled = true;
+  const a = await call('GET', '/api/live');
+  $('signin-save').disabled = false;
+  if (a.status === 401) {
+    forgetToken();
+    $('forget-li').hidden = true;
+    refusedMsg(true);
+    return;
+  }
+  signedOut = false;
+  $('signin').hidden = true;
+  $('signin-token').value = '';
+  refusedMsg(false);
+  $('forget-li').hidden = false;
+  live.tag = null;
+  devTimer = -Infinity;
+  show(location.hash.slice(1));
+  if (!polling) loop();
+});
+$('forget').addEventListener('click', (e) => {
+  e.preventDefault();
+  forgetToken();
+  refusedMsg(false);
+  signOut(false);
+  $('forget-li').hidden = true;
+});
+$('forget-li').hidden = !token();
+
 // ---------------------------------------------------------------- polling
 async function tick() {
   const a = await live.poll();
+  if (signedOut) return;
   const stale = performance.now() - live.at > STALE_AFTER;
   const conn = $('conn');
   if (a && !a.ok && a.status !== 304) {
@@ -181,12 +242,16 @@ async function tick() {
 
 let devTimer = -Infinity;
 async function loop() {
+  // (signed out: no polling, until a token is saved)
+  polling = !signedOut;
+  if (signedOut) return;
   const t = performance.now();
   await tick();
   if (t - devTimer > 2000) {
     devTimer = t;
     modulator.poll().then(() => overview.modulatorSaid(modulator.summary()));
   }
+  if (signedOut) { polling = false; return; }
   setTimeout(loop, Math.max(0, LIVE_EVERY - (performance.now() - t)));
 }
 

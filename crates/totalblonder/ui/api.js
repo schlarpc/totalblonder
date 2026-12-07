@@ -1,5 +1,31 @@
 // The control API as the UI uses it (SPEC §13.5, §13.7; GET /api/openapi.json is the
-// reference). Same origin: every path is absolute on this server.
+// reference). Same origin: every path is absolute on this server. Every request gives the
+// API's token (SPEC §13.1) when the browser keeps one; an answer 401 says it has none, or one
+// the server refuses, to whoever listens (`onRefused`).
+
+const TOKEN_KEY = 'totalblonder.token';
+const refusedBy = [];
+let held = null; // the token for this page alone, where the browser's storage is off
+
+/** The token this browser keeps (or this page holds), or null. */
+export function token() {
+  try { return localStorage.getItem(TOKEN_KEY) || held; } catch { return held; }
+}
+
+/** Keeps `t` as this browser's token (for this page alone where storage is off). */
+export function saveToken(t) {
+  held = t;
+  try { localStorage.setItem(TOKEN_KEY, t); } catch { /* this page only */ }
+}
+
+/** Forgets this browser's token. */
+export function forgetToken() {
+  held = null;
+  try { localStorage.removeItem(TOKEN_KEY); } catch { /* nothing kept */ }
+}
+
+/** `f(answer)` is called at each answer 401: the request needed the token. */
+export function onRefused(f) { refusedBy.push(f); }
 
 /** An answer: the status, the body (parsed JSON, or text), the headers. */
 export class Answer {
@@ -21,6 +47,8 @@ export class Answer {
 /** Sends a request; never throws for an HTTP status (a network failure is status 0). */
 export async function call(method, path, { body, type, headers = {}, signal } = {}) {
   const h = { ...headers };
+  const t = token();
+  if (t && !('Authorization' in h)) h.Authorization = `Bearer ${t}`;
   let data;
   if (body !== undefined) {
     h['Content-Type'] = type || 'application/json';
@@ -37,7 +65,9 @@ export async function call(method, path, { body, type, headers = {}, signal } = 
   if ((res.headers.get('Content-Type') || '').startsWith('application/json') && text) {
     try { parsed = JSON.parse(text); } catch { /* left as text */ }
   }
-  return new Answer(res.status, parsed, res.headers);
+  const a = new Answer(res.status, parsed, res.headers);
+  if (a.status === 401) for (const f of refusedBy) f(a);
+  return a;
 }
 
 /** A GET kept current with If-None-Match: `get()` answers the last body (304 keeps it). */

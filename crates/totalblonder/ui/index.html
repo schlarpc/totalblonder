@@ -29,9 +29,19 @@
     <ul><li><a href="#lineup" data-page="lineup">Line-up</a></li><li><a href="#watch" data-page="watch">Watch</a></li></ul>
     <h3>Plant</h3>
     <ul><li><a href="#modulator" data-page="modulator">Modulator</a></li></ul>
+    <ul class="nav-end" id="forget-li" hidden><li><a href="#" id="forget">Forget token</a></li></ul>
   </nav>
 
   <main class="main">
+    <!-- Sign in: shown when the API refuses this browser (no token, or another) -->
+    <form class="box signin" id="signin" aria-labelledby="signin-h" hidden>
+      <h2 id="signin-h">Sign in</h2>
+      <div class="row"><label for="signin-token">API token</label><input type="password" id="signin-token" autocomplete="current-password" spellcheck="false" required></div>
+      <p class="note" id="signin-where"></p>
+      <p class="err" id="signin-err" role="alert" hidden></p>
+      <div class="actions left"><button type="submit" class="btn pri" id="signin-save">Save</button></div>
+    </form>
+
     <!-- Status -->
     <section class="page" id="page-status" aria-labelledby="h-status">
       <div class="head"><h1 id="h-status">Status</h1></div>
