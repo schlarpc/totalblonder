@@ -14,13 +14,17 @@
 //!   [`Millis`]); malformed input is reported per block, never a panic.
 //! - [`cue`]: the model: [`Cue`], [`Line`], [`Span`] and their styles, and
 //!   [`Cue::from_text_packet`] for a [`tb_media::CodecId::Text`] packet.
+//! - [`stream`]: a text subtitle track inside an input ([`TextStream`]): its packets read as
+//!   SubRip, WebVTT or ASS by what its extradata says.
 #![forbid(unsafe_code)]
 
 pub mod cue;
 pub mod markup;
 pub mod srt;
+pub mod stream;
 pub mod vtt;
 
 pub use cue::{
     Align, Cue, CueStyle, Line, LinePos, Millis, Position, Rgba, Span, SpanStyle, Vertical,
 };
+pub use stream::{TextFormat, TextStream};

@@ -391,19 +391,37 @@ while the frame on air is 16:9 and 0 while it is 4:3.
 
 ```toml
 captions = { from = "input" }                                      # the input's own captions
+captions = { from = "input_subtitles", language = "spa" }          # the input's Spanish subtitles
+captions = { from = "input_subtitles", input_track = 2 }           # its second subtitle track
 captions = { from = "file", file = "/srv/subs/show.srt", language = "eng" }
 ```
 
 - `from = "off"` (the default): no captions.
-- `from = "input"`: the captions that the live input itself carries.
+- `from = "input"`: the captions that the live input itself carries (CEA-608 and CEA-708 in
+  its video).
+- `from = "input_subtitles"`: a text subtitle track of the live input, sent as CEA-608 (CC1)
+  and CEA-708 (service 1) captions. The track is the input's first text subtitle track in
+  `language`; `input_track = N` takes its *N*-th text subtitle track instead, whatever its
+  language. Without such a track the first one is taken, and the server logs it. The program
+  must have a `live_input`.
 - `from = "file"`: a SubRip or WebVTT file, sent as CEA-608 (CC1) and CEA-708 (service 1)
-  captions. `language` is an ISO 639-2 code (default `eng`).
+  captions.
+- `language` is an ISO 639-2 code (default `eng`): the caption service's, as the PMT
+  announces it.
+
+Text subtitle tracks are read from file inputs (§5, "Files"): SubRip, WebVTT and ASS/SSA tracks
+in Matroska (`.mkv`, `.webm`), and `mov_text` (3GPP timed text) and WebVTT tracks in MP4. An
+MPEG-TS input carries no text subtitles that the server reads. **Bitmap subtitles are not
+read**: PGS (Blu-ray), VobSub (DVD) and DVB subtitles are pictures, and captions are text. A
+file input logs each bitmap track it leaves out, and a program whose input has no text
+subtitle track logs that it has no captions.
 
 The times in a subtitle file are the live input's own: a cue at 10 s appears with the picture
 10 s after the input's first one, and again each time a file input plays from its start. So
 the text stays with its pictures when the input starts late or stalls. Nothing is shown over
 the standby input or the slate. A program without a live input counts the times from its own
-start.
+start. A subtitle track's cues are on the same clock: each is shown with the picture of its
+time in the input.
 
 ## 5. Inputs
 
@@ -556,9 +574,14 @@ id = "loop"
 path = "/srv/totalblonder/standby.ts"
 ```
 
-An MPEG-TS file is played in a loop, paced by its own time stamps. This is useful as a
-standby source, and one file may be the standby input of every program. Like every input it
-is decoded by the decoder worker (`TB_AVWORKER`, §2). With a lineup file (§3.1) the path must
+A file is played in a loop, paced by its own time stamps. This is useful as a standby source,
+and one file may be the standby input of every program. The file may be MPEG-TS, Matroska
+(`.mkv`, `.webm`) or MP4 (`.mp4`, `.mov`, `.m4v`); the server tells them by their first
+bytes, not by the name. Matroska and MP4 are read by the server itself, in Rust: H.264, HEVC,
+MPEG-2 video, AV1 and VP9; AAC, AC-3, E-AC-3, MPEG audio and Opus; and their text subtitle
+tracks, which a program may caption ("Captions" in §4). Other tracks are left out and logged.
+Like every input its pictures and sound are decoded by the decoder worker (`TB_AVWORKER`,
+§2). With a lineup file (§3.1) the path must
 be inside a directory of the host file's `[lineup] file_dirs` (none by default):
 
 ```toml

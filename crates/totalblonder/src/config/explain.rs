@@ -135,8 +135,22 @@ fn program(p: &ProgramPlan, pcr_ms: u64) -> Value {
             })),
         },
         "audio": audio,
-        "captions": if p.subtitles.is_some() { "file" } else if p.source_captions { "input" } else { "off" },
+        "captions": if p.subtitles.is_some() {
+            "file"
+        } else if p.input_subtitles.is_some() {
+            "input_subtitles"
+        } else if p.source_captions {
+            "input"
+        } else {
+            "off"
+        },
         "caption_file": p.subtitles.as_ref().map(|s| s.display().to_string()),
+        "caption_track": p.input_subtitles.map(|s| json!({
+            "language": String::from_utf8_lossy(&s.language).into_owned(),
+            "input_track": s.input_track,
+            "reads": "text subtitle tracks: SubRip, WebVTT, ASS/SSA, mov_text (MP4 tx3g)",
+            "not_read": "bitmap subtitles (PGS, VobSub, DVB): the program then has no captions",
+        })),
         "live_input": p.live,
         "standby_input": p.standby,
         "importance": p.priority,

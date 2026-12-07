@@ -187,6 +187,9 @@ pub struct TapTarget {
     pub grid: (u64, u64),
     /// The output's tick, if the input's sessions are locked to it (`MapperConfig::lock`).
     pub lock: Option<u64>,
+    /// Where the cues of the input's subtitle track go, if the program may caption one (its
+    /// live input only): the program's captioner says which track it wants there.
+    pub cues: Option<crate::subtitles::CueInbox>,
 }
 
 impl TapTarget {
@@ -429,6 +432,8 @@ struct Tap {
     format_sent: Vec<TrackFormat>,
     /// The program has been told its pictures are sparse (`LiveEvent::Sparse`).
     sparse_told: bool,
+    /// Its subtitle track, read from the packets as they arrive.
+    subs: crate::subtitles::TrackFeed,
 }
 
 impl Tap {
@@ -449,6 +454,7 @@ impl Tap {
             wants,
             audio_tx,
             sparse_told: false,
+            subs: Default::default(),
         }
     }
 
@@ -1047,6 +1053,9 @@ pub fn run_decoder(
                         InputEvent::Streams(s) if arr_open && arr_streams.as_ref() == Some(s) => {}
                         InputEvent::Streams(s) => {
                             cont.announced();
+                            for t in taps.iter_mut() {
+                                t.subs.streams(s);
+                            }
                             arr_open = true;
                             arr_streams = Some(s.clone());
                             arr_bases = s.iter().map(|i| (i.index, i.time_base)).collect();
@@ -1063,6 +1072,20 @@ pub fn run_decoder(
                                 let video = arr_video == Some(p.stream);
                                 cont.stamp(p, tb, video, arr_video.is_some(), arrived);
                                 stats.jumps.add(std::mem::take(&mut cont.jumps));
+                                // a subtitle track's cues go to the programs that caption it
+                                if let Some(list) = &arr_streams {
+                                    for t in taps.iter_mut() {
+                                        if let Some(inbox) = &t.t.cues {
+                                            t.subs.packet(
+                                                p,
+                                                inbox,
+                                                list,
+                                                &cont,
+                                                (name, &t.t.service),
+                                            );
+                                        }
+                                    }
+                                }
                                 if let Some(g) = pass.as_mut() {
                                     g.packet(now, p, tb, loss);
                                 }

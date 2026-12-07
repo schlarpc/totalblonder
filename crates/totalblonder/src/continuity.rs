@@ -76,6 +76,12 @@ impl Continuity {
         self.run_due = true;
     }
 
+    /// The next picture starts a run: a time stamped now belongs to that run, which
+    /// [`Continuity::media`] does not know yet.
+    pub fn run_due(&self) -> bool {
+        self.run_due
+    }
+
     /// Stamps packet `p` of a stream with time base `tb`, which came at `arrival`: its
     /// times as the input goes on. `video`: it is of the input's video stream; `has_video`:
     /// the input has one.

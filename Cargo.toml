@@ -44,6 +44,7 @@ tb-audio = { path = "crates/tb-audio" }
 tb-ac3 = { path = "crates/tb-ac3" }
 tb-captions = { path = "crates/tb-captions" }
 tb-subtitles = { path = "crates/tb-subtitles" }
+tb-container = { path = "crates/tb-container" }
 tb-ts-verify = { path = "crates/tb-ts-verify" }
 tb-decoder-proto = { path = "crates/tb-decoder-proto" }
 tb-sandbox = { path = "crates/tb-sandbox" }

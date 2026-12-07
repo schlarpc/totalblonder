@@ -455,7 +455,9 @@ fn refuse(what: impl Into<String>, why: impl Into<String>) -> Refusal {
 /// ceiling, buffer, film mode, ladder, raster, aspect, codec, its PMT entry (but for the
 /// STD_descriptor that follows passthrough) or whether it carries captions.
 pub(crate) fn video_differs(old: &ProgramPlan, new: &ProgramPlan) -> bool {
-    let captions_on = |p: &ProgramPlan| (p.subtitles.is_some(), p.source_captions);
+    // (a subtitle track of the input is chosen with the stream, as its language is)
+    let captions_on =
+        |p: &ProgramPlan| (p.subtitles.is_some(), p.input_subtitles, p.source_captions);
     let mut entry = old.psip.video.clone();
     entry.leak_valid = new.psip.video.leak_valid;
     old.format != new.format
@@ -608,6 +610,7 @@ fn program(
         m.aspect = new.aspect;
         m.codec = new.codec;
         m.source_captions = new.source_captions;
+        m.input_subtitles = new.input_subtitles;
         c.pmt_video = old.psip.video != new.psip.video;
         m.psip.video = new.psip.video.clone();
         c.video = true;
@@ -650,10 +653,11 @@ fn program(
         m.standby = new.standby.clone();
         c.inputs = true;
     }
-    if old.subtitles != new.subtitles
+    if (old.subtitles != new.subtitles || old.input_subtitles != new.input_subtitles)
         && (c.video || old.subtitles.is_some() == new.subtitles.is_some())
     {
         m.subtitles = new.subtitles.clone();
+        m.input_subtitles = new.input_subtitles;
         c.captions = true;
     }
     let any = names
@@ -1357,6 +1361,11 @@ fn carrier(a: &CarrierPlan, b: &CarrierPlan, v: &mut Vec<Refusal>) {
         );
         field!(
             subtitles,
+            "captions",
+            "captions on or off change the PMT's caption service descriptor"
+        );
+        field!(
+            input_subtitles,
             "captions",
             "captions on or off change the PMT's caption service descriptor"
         );

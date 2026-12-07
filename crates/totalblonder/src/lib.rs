@@ -81,6 +81,7 @@ pub mod schedule;
 mod schema_keys;
 pub mod slate;
 pub mod source;
+pub mod subtitles;
 pub mod surface;
 pub mod tables;
 pub mod telemetry;

@@ -1802,7 +1802,11 @@ fn program(
     let cfrom = lv.captions(|c| &c.from);
     let cloc = inherited(ploc, "captions.from", cfrom);
     let from = match cfrom {
-        Some((s, _)) => one_of(&cloc, s.get_ref(), &["off", "input", "file"])?,
+        Some((s, _)) => one_of(
+            &cloc,
+            s.get_ref(),
+            &["off", "input", "input_subtitles", "file"],
+        )?,
         None => "off",
     };
     let cfile = lv.captions(|c| &c.file);
@@ -1822,6 +1826,36 @@ fn program(
     let caption_lang = match clang {
         Some((s, _)) => language(&inherited(ploc, "captions.language", clang), s.get_ref())?,
         None => Lang::ENG,
+    };
+    let ctrack = lv.captions(|c| &c.input_track);
+    let input_subtitles = match (from, ctrack) {
+        ("input_subtitles", t) => {
+            if live.is_none() {
+                return Err(cloc.err(
+                    "\"input_subtitles\" captions a subtitle track of the live input: the \
+                     program has no live_input",
+                ));
+            }
+            let input_track = match t {
+                Some((n, _)) if *n.get_ref() == 0 => {
+                    return Err(inherited(ploc, "captions.input_track", ctrack)
+                        .err("input_track counts the input's text subtitle tracks from 1"));
+                }
+                Some((n, _)) => Some(*n.get_ref()),
+                None => None,
+            };
+            Some(crate::config::SubtitlePick {
+                language: caption_lang.bytes(),
+                input_track,
+            })
+        }
+        (_, Some(_)) => {
+            return Err(inherited(ploc, "captions.input_track", ctrack).err(format!(
+                "a subtitle track with captions.from = {from:?}: set captions.from = \
+                 \"input_subtitles\""
+            )));
+        }
+        _ => None,
     };
     let captions = if from != "off" {
         vec![
@@ -2015,6 +2049,7 @@ fn program(
         audio,
         live: live.map(|(s, _)| s),
         subtitles,
+        input_subtitles,
         source_captions: from == "input",
         standby: standby.map(|(s, _)| s),
         ladder,

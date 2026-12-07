@@ -229,6 +229,10 @@ pub enum PacketError {
     /// The payload is not UTF-8.
     #[error("a timed-text packet that is not UTF-8")]
     NotUtf8,
+    /// The payload is not an event of the stream's format (an ASS event with too few
+    /// fields).
+    #[error("a timed-text packet that is not an event of its format")]
+    Event,
 }
 
 impl Cue {

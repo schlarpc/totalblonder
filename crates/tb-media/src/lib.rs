@@ -138,7 +138,10 @@ pub enum CodecId {
     Opus,
     /// Linear PCM, signed 16-bit little-endian interleaved.
     PcmS16le,
-    /// Timed text in UTF-8, one cue per packet (the packet's duration is the cue's).
+    /// Timed text in UTF-8, one cue per packet (the packet's duration is the cue's). The
+    /// extradata says which text: empty, SubRip cue text with its markup; `WEBVTT` first, WebVTT
+    /// cue text under that header; `[Script Info]` first, the header of an ASS or SSA script,
+    /// each packet one event in Matroska's form (`tb_subtitles::stream`).
     Text,
 }
 

@@ -1779,6 +1779,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tb-container"
+version = "0.0.0"
+dependencies = [
+ "tb-hls",
+ "tb-media",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tb-convert"
 version = "0.0.0"
 dependencies = [
@@ -2443,6 +2452,7 @@ dependencies = [
  "tb-ac3",
  "tb-audio",
  "tb-captions",
+ "tb-container",
  "tb-convert",
  "tb-decoder-client",
  "tb-device",

@@ -262,6 +262,7 @@ pub const KEYS: &[KeyRule] = &[
     r("defaults.captions.from", Switch),
     r("defaults.captions.file", InPlace),
     r("defaults.captions.language", Switch),
+    r("defaults.captions.input_track", Switch),
     r("defaults.passthrough", Gates),
     r("defaults.importance", InPlace),
     // [[carrier]]

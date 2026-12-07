@@ -687,27 +687,175 @@ pub fn run_srt(
     });
 }
 
-/// Plays an MPEG-TS file as an input, looped, paced by its own time stamps (a standby source,
-/// SPEC §9.5 level 2). The passes are one session: at the loop point the file's stamps jump
-/// back and nothing else happens, as with a source that splices its content, and the input
-/// goes on across the jump (`continuity`). Each pass is paced on from where the one before
-/// ended.
-pub fn run_ts_file(
+/// One pass over a file input's file, in whichever container it is (`tb_container::sniff`):
+/// MPEG-TS through `tb-tsin`, Matroska and MP4 through `tb-container`.
+enum FilePass {
+    Ts {
+        r: std::io::BufReader<std::fs::File>,
+        demux: Box<tb_tsin::Demuxer>,
+        buf: Vec<u8>,
+        flushed: bool,
+    },
+    Mkv(tb_container::mkv::Mkv<std::io::BufReader<std::fs::File>>),
+    Mp4(tb_container::mp4::Mp4<std::io::BufReader<std::fs::File>>),
+}
+
+impl FilePass {
+    /// Opens `path` for a pass: its container by its first bytes.
+    fn open(path: &std::path::Path) -> Result<(Self, Vec<tb_container::Skipped>), String> {
+        use std::io::{BufReader, Read};
+        let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut head = [0u8; 377];
+        let mut n = 0;
+        while n < head.len() {
+            match f.read(&mut head[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let r = BufReader::with_capacity(1 << 20, f);
+        match tb_container::sniff(&head[..n]) {
+            // (an MPEG-TS file is read as before: from its first byte, whatever it is)
+            Some(tb_container::Container::MpegTs) | None => Ok((
+                FilePass::Ts {
+                    r,
+                    demux: Box::new(tb_tsin::Demuxer::new(tb_tsin::DemuxConfig::default())),
+                    buf: vec![0u8; 188 * 512],
+                    flushed: false,
+                },
+                Vec::new(),
+            )),
+            Some(tb_container::Container::Matroska) => {
+                Ok((FilePass::Mkv(tb_container::mkv::Mkv::new(r)), Vec::new()))
+            }
+            Some(tb_container::Container::Mp4) => {
+                let m = tb_container::mp4::Mp4::open(r).map_err(|e| e.to_string())?;
+                let skipped = m.skipped().to_vec();
+                Ok((FilePass::Mp4(m), skipped))
+            }
+        }
+    }
+
+    /// The tracks a Matroska file leaves out (known once its tracks are read).
+    fn skipped(&self) -> Vec<tb_container::Skipped> {
+        match self {
+            FilePass::Mkv(m) => m.skipped().to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The next events, with whether data was lost before each; `None` at the end of the
+    /// file.
+    fn next(&mut self, st: &InputStats) -> Result<Option<Vec<(InputEvent, bool)>>, String> {
+        match self {
+            FilePass::Ts {
+                r,
+                demux,
+                buf,
+                flushed,
+            } => {
+                if *flushed {
+                    return Ok(None);
+                }
+                match std::io::Read::read(r, buf) {
+                    Ok(0) => {
+                        demux.flush();
+                        *flushed = true;
+                    }
+                    Ok(n) => {
+                        st.bytes.add(n as u64);
+                        demux.push_bytes(&buf[..n]);
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+                Ok(Some(
+                    demux
+                        .take_events()
+                        .into_iter()
+                        .map(|e| (e.event, e.after_loss))
+                        .collect(),
+                ))
+            }
+            FilePass::Mkv(m) => Self::batch(|| m.next_event(), st),
+            FilePass::Mp4(m) => Self::batch(|| m.next_event(), st),
+        }
+    }
+
+    fn batch(
+        mut next: impl FnMut() -> Result<Option<InputEvent>, tb_container::ContainerError>,
+        st: &InputStats,
+    ) -> Result<Option<Vec<(InputEvent, bool)>>, String> {
+        let mut v = Vec::new();
+        while v.len() < 64 {
+            match next().map_err(|e| e.to_string())? {
+                Some(e) => {
+                    if let InputEvent::Packet(p) = &e {
+                        st.bytes.add(p.data.len() as u64);
+                    }
+                    v.push((e, false));
+                }
+                None if v.is_empty() => return Ok(None),
+                None => break,
+            }
+        }
+        Ok(Some(v))
+    }
+}
+
+/// Says once which tracks of a file input are not read: bitmap subtitles (PGS, VobSub, DVB)
+/// as a warning, since a program that captions the input's subtitles cannot use them.
+fn report_skipped(path: &std::path::Path, skipped: &[tb_container::Skipped]) {
+    for s in skipped {
+        let lang = s.language.map_or_else(
+            || "und".to_owned(),
+            |l| String::from_utf8_lossy(&l).into_owned(),
+        );
+        if s.bitmap {
+            tracing::warn!(
+                path = %path.display(),
+                track = s.track,
+                language = lang,
+                "file input: a bitmap subtitle track ({}) is not read: captions are made from \
+                 text subtitles (SubRip, WebVTT, ASS/SSA, mov_text) only",
+                s.what
+            );
+        } else {
+            tracing::info!(
+                path = %path.display(),
+                track = s.track,
+                language = lang,
+                "file input: a track is not carried ({})",
+                s.what
+            );
+        }
+    }
+}
+
+/// Plays a file as an input, looped, paced by its own time stamps (a standby source, SPEC
+/// §9.5 level 2, or a live input). The file is MPEG-TS, Matroska / WebM or MP4, told by its
+/// first bytes (`tb_container::sniff`); the containers other than MPEG-TS are read in pure
+/// Rust by `tb-container`, and their text subtitle tracks come out as `Text` streams. The
+/// passes are one session: at the loop point the file's stamps jump back and nothing else
+/// happens, as with a source that splices its content, and the input goes on across the jump
+/// (`continuity`). Each pass is paced on from where the one before ended.
+pub fn run_file(
     path: std::path::PathBuf,
     mut sink: Box<dyn EventSink>,
     st: InputStats,
     clock: &dyn Clock,
 ) {
-    use std::io::BufReader;
-    use tb_tsin::{DemuxConfig, Demuxer};
     // Events are handed over this far ahead of their time stamps (the decoder and mapper
     // absorb it as arrival jitter).
     let lead = Duration::from_millis(300);
     // When the pass before ends: one step after its last packet was due.
     let mut goes_on: Option<Instant> = None;
+    let mut reported = false;
     while !clock.stopping() {
-        let file = match std::fs::File::open(&path) {
-            Ok(f) => f,
+        let (mut pass, mut skipped) = match FilePass::open(&path) {
+            Ok(p) => p,
             Err(e) => {
                 tracing::error!(path = %path.display(), "file input: {e}");
                 std::thread::sleep(Duration::from_secs(5));
@@ -715,10 +863,7 @@ pub fn run_ts_file(
             }
         };
         st.connections.inc();
-        let mut r = BufReader::with_capacity(1 << 20, file);
-        let mut demux = Demuxer::new(DemuxConfig::default());
         let mut origin: Option<(Instant, i64)> = None;
-        let mut buf = vec![0u8; 188 * 512];
         let start = goes_on.unwrap_or_else(Instant::now);
         // The stream the passes are joined by, which is the one the input's time stamps are
         // carried on by across the loop (`continuity`: the video, if the file has one): when
@@ -728,23 +873,32 @@ pub fn run_ts_file(
         // every pass: 8 ms in 24 s, a clock 333 parts per million fast.
         let mut video: Option<tb_media::StreamIndex> = None;
         let mut has_streams = false;
+        let mut bases: std::collections::HashMap<tb_media::StreamIndex, tb_media::Rational> =
+            Default::default();
         let mut first: Option<(tb_media::StreamIndex, Instant, Instant, Duration)> = None;
-        let mut deliver = |events: Vec<tb_tsin::TsEvent>,
+        let mut delivered = 0u64;
+        let mut deliver = |events: Vec<(InputEvent, bool)>,
                            sink: &mut dyn EventSink,
                            origin: &mut Option<(Instant, i64)>|
          -> bool {
-            for e in events {
-                if let InputEvent::Streams(list) = &e.event {
+            for (e, after_loss) in events {
+                if let InputEvent::Streams(list) = &e {
                     has_streams = true;
                     video = list
                         .iter()
                         .find(|i| i.codec.kind() == tb_media::MediaKind::Video)
                         .map(|i| i.index);
+                    bases = list.iter().map(|i| (i.index, i.time_base)).collect();
                 }
-                if let InputEvent::Packet(p) = &e.event
+                if let InputEvent::Packet(p) = &e
                     && let Some(t) = p.dts.or(p.pts)
                 {
-                    let t = t.saturating_mul(300);
+                    // (an MPEG-TS stream's 90 kHz is 300 ticks of 27 MHz, as before)
+                    let tb = bases
+                        .get(&p.stream)
+                        .copied()
+                        .unwrap_or(tb_media::Rational::MPEG_90K);
+                    let t = tb.rescale(t, tb_media::Rational::MPEG_27M);
                     let (o_wall, o_t) = *origin.get_or_insert((start, t));
                     let due = o_wall + Duration::from_nanos((t - o_t).max(0) as u64 * 1000 / 27);
                     match &mut first {
@@ -771,30 +925,40 @@ pub fn run_ts_file(
                         );
                     }
                     st.packets.inc();
+                    delivered += 1;
                 }
-                sink.event_after_loss(e.event, e.after_loss);
+                sink.event_after_loss(e, after_loss);
             }
             true
         };
         loop {
-            let n = match std::io::Read::read(&mut r, &mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
+            match pass.next(&st) {
+                Ok(Some(events)) => {
+                    if !reported {
+                        skipped.extend(pass.skipped());
+                        if events
+                            .iter()
+                            .any(|(e, _)| matches!(e, InputEvent::Streams(_)))
+                        {
+                            report_skipped(&path, &skipped);
+                            reported = true;
+                        }
+                    }
+                    if !deliver(events, sink.as_mut(), &mut origin) {
+                        return;
+                    }
+                }
+                Ok(None) => break,
                 Err(e) => {
                     tracing::warn!(path = %path.display(), "file input: {e}");
                     st.errors.inc();
                     break;
                 }
-            };
-            st.bytes.add(n as u64);
-            demux.push_bytes(&buf[..n]);
-            if !deliver(demux.take_events(), sink.as_mut(), &mut origin) {
-                return;
             }
         }
-        demux.flush();
-        if !deliver(demux.take_events(), sink.as_mut(), &mut origin) {
-            return;
+        if delivered == 0 {
+            // (a file with nothing to play is not read again at once)
+            std::thread::sleep(Duration::from_secs(5));
         }
         // A file that is behind the wall clock (a slow disk, a stopped machine) starts its
         // next pass now, not in the past.

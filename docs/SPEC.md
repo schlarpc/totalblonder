@@ -1330,6 +1330,25 @@ section boundary. A PMT change tied to an access unit is sent at once, outside t
     logged ("subtitle cue sent without its colors"). Plain files (no colors, no alignment
     other than centered, no position) give the bytes they gave before styling was carried
     (`tb-captions/tests/plain_bytes.rs`).
+  - **Subtitle tracks of the input** (`captions = { from = "input_subtitles", language,
+    input_track }`, 2026-12-06). The file input reads Matroska and MP4 as well as MPEG-TS, in
+    pure Rust (`tb-container`: RFC 9559 Matroska with its codec mappings; ISO/IEC 14496-12
+    sample tables, reusing `tb_hls::fmp4`'s sample entries): container parsing stays in the
+    server and out of libav, as for fragmented MP4 (§9.2), and the sandboxed worker is not
+    given text at all. Every text subtitle track is a `CodecId::Text` stream whose extradata
+    says its text (`tb_subtitles::stream`): SubRip (Matroska `S_TEXT/UTF8`; MP4 `tx3g`
+    turned into SubRip markup with its `styl` records, 3GPP TS 26.245 §5.16), WebVTT
+    (`S_TEXT/WEBVTT`, MP4 `wvtt` of ISO/IEC 14496-30, under the file's header), ASS/SSA
+    (`S_TEXT/ASS` and kin, the script's header, one event per packet). The input's decoder
+    thread reads the chosen track's packets as they arrive (`totalblonder::subtitles`), puts
+    each cue on the input's own clock (the run and its milliseconds, `continuity`), and the
+    program's captioner takes them from there as it takes a subtitle file's. Bitmap tracks
+    (PGS, VobSub, DVB subtitles) are left out and logged; a program whose input has none it
+    can read logs that it has no captions. Changing the track (`language`, `input_track`)
+    switches the program's stream, as a change of the caption language does. Not done:
+    WebVTT cue settings in Matroska `BlockAdditions` and MP4 `sttg` (cues are placed by
+    their text alone); text subtitles inside MPEG-TS (none is standard there); HLS WebVTT
+    subtitle renditions (§9.2).
 - Multi-audio: SAP and described-video signaling per standards-digest §4.3, including the
   unresolved labeling conflict noted there.
 - AFD and bar data **[built]**: every picture carries an Active Format Description (`DTG1`

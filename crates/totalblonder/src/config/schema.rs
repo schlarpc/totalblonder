@@ -304,6 +304,7 @@ pub(super) struct CaptionsKeys {
     pub from: O<String>,
     pub file: O<String>,
     pub language: O<String>,
+    pub input_track: O<u8>,
 }
 
 /// `[[input.KIND]]`: one array per kind, each with only its own keys.

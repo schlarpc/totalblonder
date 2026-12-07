@@ -1,0 +1,17 @@
+[package]
+name = "tb-container"
+description = "File containers in pure Rust for the file input: Matroska / WebM and MP4 (sample tables) into tb_media events, with timed-text tracks as Text packets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tb-media.workspace = true
+# the sample entries of audio and video tracks, as the HLS input's fragmented-MP4 reader has them
+tb-hls.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

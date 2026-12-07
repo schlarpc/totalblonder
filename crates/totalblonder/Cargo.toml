@@ -20,6 +20,7 @@ tb-audio.workspace = true
 tb-ac3.workspace = true
 tb-captions.workspace = true
 tb-subtitles.workspace = true
+tb-container.workspace = true
 tb-statmux.workspace = true
 tb-decoder-client.workspace = true
 tb-encoder-client.workspace = true

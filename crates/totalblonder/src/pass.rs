@@ -200,7 +200,7 @@ pub fn video_target(p: &ProgramPlan, plan: &PassPlan, p0: u64, pcr_ms: u64) -> O
         m2v_profile: tb_m2v_verify::Profile::Scte43Qam256,
         // SCTE 128-2 §6.4.2.3: "less than two pictures" beyond the second
         max_group: Ticks27((plan.max_group + 2 * period - 1) as i64),
-        sidecar_captions: p.subtitles.is_some(),
+        sidecar_captions: p.captioned(),
         origin: Ticks27(p0 as i64),
         encoder_buffer_delay: Ticks27(enc_d as i64),
         // H.264: the hub lets the encoder code up to R frame periods past `not_before` and

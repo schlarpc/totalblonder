@@ -2244,3 +2244,75 @@ fn a_rung_is_a_ceiling_for_the_inputs_raster() {
         [1920, 1440, 1280, 720, 720, 720, 544]
     );
 }
+
+/// `captions.from = "input_subtitles"`: a text subtitle track of the live input, by
+/// language (the service's) or by `input_track`; both CEA-608 CC1 and CEA-708 service 1 are
+/// announced in that language. Refused: no live input, `input_track` 0, `input_track` with
+/// another `from`.
+#[test]
+fn captions_from_an_input_subtitle_track() {
+    let p = load(&plant(
+        INPUTS,
+        &[
+            &format!(
+                "{}\ncaptions = {{ from = \"input_subtitles\", language = \"spa\" }}",
+                live("", "{ language = \"eng\" }")
+            ),
+            &format!(
+                "{}\ncaptions = {{ from = \"input_subtitles\", input_track = 2 }}",
+                live("", "{ language = \"eng\" }")
+            ),
+        ],
+        "",
+    ))
+    .unwrap();
+    let (a, b) = (&p.carriers[0].programs[0], &p.carriers[0].programs[1]);
+    assert_eq!(
+        a.input_subtitles,
+        Some(SubtitlePick {
+            language: *b"spa",
+            input_track: None
+        })
+    );
+    assert_eq!(
+        b.input_subtitles,
+        Some(SubtitlePick {
+            language: *b"eng",
+            input_track: Some(2)
+        })
+    );
+    assert!(a.captioned() && a.subtitles.is_none() && !a.source_captions);
+    assert_eq!(a.psip.video.captions.len(), 2);
+    assert_eq!(a.psip.video.captions[0].lang, Lang::new("spa").unwrap());
+    let j = crate::config::explain::json(&p);
+    let s = j.to_string();
+    assert!(
+        s.contains("\"input_subtitles\"") && s.contains("bitmap subtitles"),
+        "{s}"
+    );
+    let no_live = plant(
+        INPUTS,
+        &["video = { format = \"480i\", max_kbps = 4000 }\n\
+           captions = { from = \"input_subtitles\" }"],
+        "",
+    );
+    assert!(err(&no_live).contains("no live_input"), "{}", err(&no_live));
+    let zero = plant(
+        INPUTS,
+        &[&format!(
+            "{}\ncaptions = {{ from = \"input_subtitles\", input_track = 0 }}",
+            live("", "{ language = \"eng\" }")
+        )],
+        "",
+    );
+    assert!(err(&zero).contains("from 1"), "{}", err(&zero));
+    let other = plant(
+        INPUTS,
+        &[&format!(
+            "{}\ncaptions = {{ from = \"input\", input_track = 1 }}",
+            live("", "{ language = \"eng\" }")
+        )],
+        "",
+    );
+    assert!(err(&other).contains("input_subtitles"), "{}", err(&other));
+}

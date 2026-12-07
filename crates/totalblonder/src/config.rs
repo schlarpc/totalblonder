@@ -1036,6 +1036,9 @@ pub struct ProgramPlan {
     pub live: Option<String>,
     /// Timed text to caption, if any.
     pub subtitles: Option<PathBuf>,
+    /// A text subtitle track of the live input to caption, if any (`captions.from =
+    /// "input_subtitles"`).
+    pub input_subtitles: Option<SubtitlePick>,
     /// The live input's own captions are carried into the program (`captions = true`
     /// without a subtitle file, whose captions would take their place).
     pub source_captions: bool,
@@ -1066,6 +1069,40 @@ impl ProgramPlan {
     /// Whether it opted into passthrough: its video, or any of its tracks (SPEC §9.4).
     pub fn opted_in(&self) -> bool {
         self.passthrough.is_some() || self.audio.iter().any(|a| a.passthrough.is_some())
+    }
+
+    /// Whether the server makes its captions (from a subtitle file or a subtitle track of
+    /// its input), as opposed to none or the input's own.
+    pub fn captioned(&self) -> bool {
+        self.subtitles.is_some() || self.input_subtitles.is_some()
+    }
+}
+
+/// Which text subtitle track of its live input a program captions (GUIDE "Captions"): the
+/// first in `language`, or the `input_track`-th; with neither there, the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubtitlePick {
+    /// The track's language, which is also the caption service's.
+    pub language: [u8; 3],
+    /// The input's text subtitle track by number, from 1 (`captions.input_track`).
+    pub input_track: Option<u8>,
+}
+
+impl SubtitlePick {
+    /// The track of `tracks` (the input's text subtitle tracks, in order, with their
+    /// languages) to caption: its position in `tracks`, and whether it was the fallback (no
+    /// track of that number or language: the first).
+    pub fn choose(&self, tracks: &[Option<[u8; 3]>]) -> Option<(usize, bool)> {
+        if tracks.is_empty() {
+            return None;
+        }
+        let found = match self.input_track {
+            Some(n) => tracks
+                .get(usize::from(n).wrapping_sub(1))
+                .map(|_| usize::from(n) - 1),
+            None => tracks.iter().position(|l| *l == Some(self.language)),
+        };
+        Some(found.map_or((0, true), |k| (k, false)))
     }
 }
 

@@ -84,6 +84,9 @@ pub struct SourceStats {
     /// its first choice, never cleared. Until then its inputs' decoder threads queue no
     /// picture for it ([`crate::live::TapTarget::polled`]).
     pub polled: Arc<std::sync::atomic::AtomicBool>,
+    /// Where its live input's decoder thread leaves the cues of the input's subtitle track
+    /// the program captions (`crate::subtitles`), and the captioner takes them.
+    pub cues: crate::subtitles::CueInbox,
 }
 
 /// What the operator forces a program's source to (`POST /api/program/<id>/source`, SPEC
@@ -580,6 +583,10 @@ fn rate_of(pic: &DevicePicture, cadence: &Cadence) -> f64 {
 impl FrameProvider for LiveProvider {
     fn on_slate(&self) -> bool {
         self.stats.source.get() == 3
+    }
+
+    fn cues(&self) -> Option<crate::subtitles::CueInbox> {
+        Some(self.stats.cues.clone())
     }
 
     fn retitle(&mut self, text: &str) {

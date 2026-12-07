@@ -381,6 +381,13 @@ fn sample_entry(entry_kind: [u8; 4], e: &[u8], t: &mut Track) -> Result<(), Fmp4
     Ok(())
 }
 
+/// One `trak` of a `moov` read as the init segment's tracks are: `None` for a track that is
+/// neither audio nor video. (The whole-file MP4 reader of the file input, `tb-container`,
+/// reads its audio and video sample entries with this.)
+pub fn trak(trak: &[u8]) -> Result<Option<Track>, Fmp4Error> {
+    track(trak)
+}
+
 fn track(trak: &[u8]) -> Result<Option<Track>, Fmp4Error> {
     let tkhd = child(trak, b"tkhd")?.ok_or(err("trak without tkhd"))?;
     let id = if tkhd.first() == Some(&1) {

@@ -397,6 +397,7 @@ impl InputSet {
             // 30000/1001 Hz: the frame of every program format, two of a 720p program's
             grid: (self.p0, 900_900),
             lock: self.lock,
+            cues: (role == 0).then(|| ends.stats.cues.clone()),
         }
     }
 
@@ -757,7 +758,7 @@ impl InputSet {
                                 &clock,
                             ),
                             InputPlan::File { path, .. } => {
-                                crate::ingest::run_ts_file(path, sink, ist, &clock)
+                                crate::ingest::run_file(path, sink, ist, &clock)
                             }
                         }
                         // (the server stops: so does this runner, not started again)

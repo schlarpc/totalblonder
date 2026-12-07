@@ -83,6 +83,11 @@ pub trait FrameProvider: Send {
     fn reformat(&mut self, _w: u32, _h: u32, _cadence: crate::source::Cadence) {}
     /// The slate says `text` from now on (a reload gave the program another channel number).
     fn retitle(&mut self, _text: &str) {}
+    /// Where its live input leaves the cues of a subtitle track (`crate::subtitles`); none
+    /// without a live input.
+    fn cues(&self) -> Option<crate::subtitles::CueInbox> {
+        None
+    }
 }
 
 /// What one display unit of a film-mode program shows: a picture of a live input and the
@@ -495,13 +500,16 @@ pub struct OverloadSetup {
     pub pcr_ms: u64,
 }
 
-/// A program's subtitle file as captions, and the clock its cue times are on.
+/// A program's subtitle file, or a subtitle track of its live input, as captions, and the
+/// clock its cue times are on.
 ///
 /// With a live input the times are the input's own: a cue at 10 s is shown with the picture
 /// 10 s after the first one of the input's run ([`crate::surface::MediaAt`]), so the text
 /// stays with the pictures it was written for when the input starts late, stalls, or is a
 /// file that plays from its start again. Nothing is shown over the standby input or the
-/// slate. A program without a live input counts the times from its own start.
+/// slate. A program without a live input counts the times from its own start. A track's cues
+/// come on the same clock, each with the run it is of (`crate::subtitles`), as the input's
+/// decoder thread reads them.
 pub struct Subtitles {
     cues: Vec<tb_subtitles::cue::Cue>,
     cfg: tb_captions::schedule::CaptionerCfg,
@@ -518,6 +526,35 @@ pub struct Subtitles {
     fed: usize,
     /// An odd number of field periods has gone since the program's first picture.
     odd: bool,
+    /// With a subtitle track of the live input: the track, where its cues come, and those
+    /// taken that the captioner does not have yet.
+    track: Option<TrackCues>,
+}
+
+/// The cues of a subtitle track of the live input ([`Subtitles::track`]).
+struct TrackCues {
+    pick: crate::config::SubtitlePick,
+    /// The inbox, and the generation of this captioner's wish in it.
+    inbox: Option<(crate::subtitles::CueInbox, u64)>,
+    /// Cues taken, with their runs, in arrival order.
+    pending: Vec<(u32, tb_subtitles::cue::Cue)>,
+}
+
+/// Cues of a track held for the captioner at most (beyond them the oldest go).
+const TRACK_PENDING_MAX: usize = 4096;
+
+impl Drop for Subtitles {
+    fn drop(&mut self) {
+        // (the decoder thread stops reading the track, unless a captioner after this one
+        // wants it)
+        if let Some(TrackCues {
+            inbox: Some((i, g)),
+            ..
+        }) = &self.track
+        {
+            i.release(*g);
+        }
+    }
 }
 
 impl Subtitles {
@@ -573,6 +610,10 @@ impl Subtitles {
                 (!self.follow || self.run.is_some()).then(|| self.base + self.capt.position().0);
             self.restart(at);
         }
+        if self.follow {
+            // (the cues of the input's subtitle track that came since)
+            self.take_track();
+        }
         self.feed();
         if self.follow {
             match media {
@@ -624,12 +665,71 @@ impl Subtitles {
         }
     }
 
+    /// The program captions a subtitle track of its live input: the captioner tells the
+    /// input's decoder thread which, through `inbox` (its live provider's,
+    /// `FrameProvider::cues`). Without an inbox (no live input on air) nothing comes.
+    pub fn attach(&mut self, inbox: Option<crate::subtitles::CueInbox>) {
+        let Some(t) = self.track.as_mut() else {
+            return;
+        };
+        if let Some((old, g)) = t.inbox.take() {
+            old.release(g);
+        }
+        t.inbox = inbox.map(|i| {
+            let g = i.want(Some(t.pick));
+            (i, g)
+        });
+    }
+
+    /// Takes the track's cues that came since the last picture.
+    fn take_track(&mut self) {
+        let Some(t) = self.track.as_mut() else {
+            return;
+        };
+        if let Some((i, _)) = &t.inbox {
+            t.pending.extend(i.take());
+        }
+        if t.pending.len() > TRACK_PENDING_MAX {
+            let n = t.pending.len() - TRACK_PENDING_MAX;
+            t.pending.drain(..n);
+        }
+    }
+
     /// Gives the captioner the cues that start within [`Self::AHEAD_MS`] of its time. A file
     /// has hundreds of cues and this runs between two pictures: placing them all at once,
     /// each time the input starts, made every program of the server late for its tick.
     fn feed(&mut self) {
         use tb_subtitles::cue::Millis;
         let until = self.base + self.capt.position().0 + Self::AHEAD_MS;
+        if let Some(t) = self.track.as_mut() {
+            // a track's cues: those of the run the captioner is on, older runs' dropped
+            let Some(run) = self.run else {
+                return;
+            };
+            t.pending.retain(|(r, _)| *r >= run);
+            let mut give: Vec<tb_subtitles::cue::Cue> = Vec::new();
+            t.pending.retain(|(r, c)| {
+                let now = *r == run && c.start.0 < until;
+                if now {
+                    give.push(c.clone());
+                }
+                !now
+            });
+            if give.is_empty() {
+                return;
+            }
+            give.sort_by_key(|c| (c.start, c.end));
+            let t0 = self.base;
+            for c in &mut give {
+                c.start = Millis((c.start.0 - t0).max(0));
+                c.end = Millis(c.end.0 - t0);
+            }
+            let rep = self.capt.add_cues(0, &give);
+            for l in &rep.late {
+                tracing::debug!(program = self.service, "subtitle track cue late: {l:?}");
+            }
+            return;
+        }
         let n = self.cues[self.fed..].partition_point(|c| c.start.0 < until);
         if n == 0 {
             return;
@@ -649,15 +749,42 @@ impl Subtitles {
     }
 }
 
-/// The captions of a program with a subtitle file: its cues on CC1 and CEA-708 service 1,
-/// pop-on ([`Subtitles`] says on which clock). Parse errors and cues that cannot be sent in
-/// time are logged.
+/// The captions of a program with a subtitle file, or a subtitle track of its live input: its
+/// cues on CC1 and CEA-708 service 1, pop-on ([`Subtitles`] says on which clock). Parse errors
+/// and cues of a file that cannot be sent in time are logged. A track's captioner gets its
+/// cues once it is attached to the live input ([`Subtitles::attach`]).
 pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
     use tb_captions::schedule::{Aspect, CaptionerCfg, Presentation, Track};
-    let path = p.subtitles.as_ref()?;
     let (n, d) = p.format.fps();
     let rate = tb_m2v_syntax::profile::frame_rate_code(n, d)
         .and_then(tb_captions::FieldRate::of_frame_rate_code)?;
+    if let (None, Some(pick)) = (&p.subtitles, p.input_subtitles) {
+        let mut track = Track::primary(Presentation::PopOn);
+        if let Some(t) = track.cea708.as_mut()
+            && p.format.aspect() == crate::config::DisplayAspect::FourByThree
+        {
+            t.aspect = Aspect::Standard;
+        }
+        let mut cfg = CaptionerCfg::new(vec![track]);
+        cfg.rate = rate;
+        return Some(Subtitles {
+            capt: tb_captions::Captioner::new(cfg.clone()).ok()?,
+            cues: Vec::new(),
+            cfg,
+            follow: true,
+            run: None,
+            base: 0,
+            service: p.service.clone(),
+            fed: 0,
+            odd: false,
+            track: Some(TrackCues {
+                pick,
+                inbox: None,
+                pending: Vec::new(),
+            }),
+        });
+    }
+    let path = p.subtitles.as_ref()?;
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
@@ -713,6 +840,7 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
         // (without a live input the captioner was given every cue at once)
         fed: if follow { 0 } else { n_cues },
         odd: false,
+        track: None,
     })
 }
 
@@ -3634,7 +3762,10 @@ pub fn run<D: SurfaceDevice>(
                         // (with the new stream: its pictures and its PMT entry together)
                         capt_pending[i] = Some(capt);
                     } else {
-                        s.captioner = capt;
+                        s.captioner = capt.map(|mut c| {
+                            c.attach(s.provider.cues());
+                            c
+                        });
                     }
                 }
                 if c.limits
@@ -5776,7 +5907,10 @@ pub fn run<D: SurfaceDevice>(
                             step_ev.set("pmt_video", true);
                         }
                         if let Some(c) = capt_pending[i].take() {
-                            s.captioner = c;
+                            s.captioner = c.map(|mut c| {
+                                c.attach(s.provider.cues());
+                                c
+                            });
                         }
                         s.plan = new_plan;
                         s.plan.rung.set(to);
@@ -6295,6 +6429,7 @@ mod subtitle_tests {
             service: "t".into(),
             fed: 0,
             odd: false,
+            track: None,
         }
     }
 
@@ -6476,6 +6611,86 @@ mod subtitle_tests {
                 assert!(g.abs_diff(*w) <= 4, "{fields}: {at:?} {want:?}");
             }
         }
+    }
+
+    /// A subtitle track's cues come as the input's packets arrive, a second or so before
+    /// their pictures, each with its run: shown with their pictures; a cue of an earlier run
+    /// that comes late is not shown in the next run.
+    #[test]
+    fn track_cues_come_with_their_runs() {
+        let mut s = subs(Vec::new());
+        s.track = Some(TrackCues {
+            pick: crate::config::SubtitlePick {
+                language: *b"eng",
+                input_track: None,
+            },
+            inbox: None,
+            pending: Vec::new(),
+        });
+        let inbox = crate::subtitles::CueInbox::default();
+        s.attach(Some(inbox.clone()));
+        let (a, b, end) = (61u64, 841u64, 1500u64);
+        let ms = |k: u64| (k * 2 * 1001 / 60) as i64;
+        let media = |k: u64| {
+            if k < a {
+                None
+            } else if k < b {
+                Some(MediaAt {
+                    run: 1,
+                    ms: ms(k - a),
+                })
+            } else {
+                Some(MediaAt {
+                    run: 2,
+                    ms: ms(k - b),
+                })
+            }
+        };
+        let mut out = Vec::new();
+        let mut at = Vec::new();
+        for k in 0..end {
+            // each cue arrives 1.2 s before it is due on its run's clock; a stale cue of run
+            // 1 arrives during run 2
+            for (run, first) in [(1u32, a), (2, b)] {
+                for n in 1..6i64 {
+                    let due = first as i64 * 2 * 1001 / 60 + n * 2000;
+                    let now = (k * 2 * 1001 / 60) as i64;
+                    if now <= due - 1200 && due - 1200 < now + 34 {
+                        let c = Cue::plain(Millis(n * 2000), Millis(n * 2000 + 1000), &["t"]);
+                        // (as the decoder thread does: through the inbox's generation)
+                        let g = inbox.wanted().1;
+                        inbox.push(g, run, c);
+                    }
+                }
+            }
+            if k == b + 100 {
+                let g = inbox.wanted().1;
+                inbox.push(g, 1, Cue::plain(Millis(20_000), Millis(21_000), &["stale"]));
+            }
+            out.clear();
+            s.picture(media(k), 2, Some(true), true, &mut out);
+            for c in tb_captions::ccdata::constructs(&out) {
+                if c.valid
+                    && c.ty == 0
+                    && (c.data[0] & 0x7F, c.data[1] & 0x7F) == (0x14, 0x2F)
+                    && at.last().is_none_or(|l| k * 2 - l > 4)
+                {
+                    at.push(k * 2);
+                }
+            }
+        }
+        let fp = |ms: u64| ms * 60 / 1001;
+        let want: Vec<u64> = (1..=5)
+            .map(|n| a * 2 + fp(n * 2000))
+            .chain((1..=5).map(|n| b * 2 + fp(n * 2000)))
+            .collect();
+        assert_eq!(at.len(), want.len(), "{at:?} {want:?}");
+        for (g, w) in at.iter().zip(&want) {
+            assert!(g.abs_diff(*w) <= 4, "{at:?} {want:?}");
+        }
+        // the captioner gone, the decoder thread is told no track is wanted
+        drop(s);
+        assert_eq!(inbox.wanted().0, None);
     }
 }
 
