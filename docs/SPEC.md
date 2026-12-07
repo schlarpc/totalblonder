@@ -6528,11 +6528,20 @@ has one; this project has no H.264 decoder of its own):
   `frame_mbs_only_flag`, else interlaced in the order of the fields' order counts. The
   server's interlaced H.264 is MBAFF with `pic_struct` (`tb-encworker`), which the decoder
   gives as a woven frame: the page's bob shows it a field at a time, as an MPEG-2 frame.
-- Each decoded `VideoFrame` is copied out (`copyTo`: I420 from a software decoder, NV12 from
-  a hardware one) and closed at once, and goes to the page as an MPEG-2 frame does: the same
-  clock, timing, bob and colour (NV12's chroma as one RG texture). So the decoder's frame
-  pool is never held by frames waiting in the page, and the chroma of an interlaced frame
-  is taken field by field. The cost is the copy, measured below.
+- Each decoded `VideoFrame` goes to the page as it is (transferred), which uploads it into a
+  texture (`texImage2D` takes a `VideoFrame` in Chrome and Firefox, whatever its format:
+  I420 or NV12 from Chrome, BGRX from Firefox) and closes it at once; the browser converts it
+  to R'G'B' by its colour space, and the bob picks its field lines from that texture as from
+  MPEG-2's planes. The same clock and timing as MPEG-2. A frame holds one of the decoder's
+  output buffers until it is closed, so the access units wait in the worker, coded (at most
+  600, 10 s at 60 Hz; the socket is not read past 150), and go into the decoder only while
+  the page holds or has on the way fewer than 12 frames (200 ms at 60 Hz) and fewer than 16
+  are inside it: decoded just in time, a bounded number held. (Copying each frame out of the
+  `VideoFrame` instead, as the first version did, failed in Firefox, which decodes to BGRX,
+  and cost 1.8 ms a frame in software and 5.4 ms a frame from the card in Chrome.)
+- A browser without WebCodecs, or whose decoder fails three times without a frame between,
+  shows "This browser can't show this channel's video." on the page, and the readouts carry
+  it (the UI's viewer shows it, §13.8); the sound plays on.
 
 - A worker fetches `/stream/...` as a `ReadableStream`, writes it into the module's memory,
   and posts frames and PCM to the page with their buffers transferred. It stops reading (the
@@ -6559,7 +6568,7 @@ has one; this project has no H.264 decoder of its own):
   "Click for sound" until it plays.
 - **Stats** on the page: the video codec, decode time per frame (MPEG-2: in the module;
   H.264: the worker's demultiplexing and copy, the decoding being the browser's, beside its
-  latency from `decode()` to the frame), frames shown and dropped, the A/V offset (the clock
+  latency from `decode()` to the frame), the upload time per frame, frames shown and dropped, the A/V offset (the clock
   less the PTS of each frame as it is first shown), the video and audio buffers, audio
   underruns, continuity and transport errors, concealed macroblocks, syntax errors,
   re-anchors.
@@ -6579,27 +6588,33 @@ inputs, transcoded on the card) played 30 s of each channel in headless Chromium
 underrun, no continuity error and no concealed macroblock; headless Chromium draws in software
 at under 50 frames a second, so its dropped-frame count says nothing about a desktop browser.
 
-H.264, measured on bagel (AMD RX 7900 XTX, Linux) in Chrome, 2026-12-06, on 16 s recorded
-from a local server's tuner (x264 from a 1080p59.94 file input; the worker's `bench`,
-everything decoded as fast as it goes, nothing drawn): 720p59.94 (High@4.0) 1753 frames/s
-decoded, as NV12, so on the card; with the copy out 181 frames/s, 5.4 ms a frame (the copy
-reads back from the card). 1080i MBAFF 283 frames/s, as I420 (decoded in software); with
-the copy 173 frames/s, 1.8 ms a frame. Live, the tuner's page embedded (`?embed`), the audio
-clock: 1080i H.264 at 30 frames shown a second and none dropped over 20 s while the page had
-138 animation frames a second, A/V offset 0 to 16 ms (mean 4 to 9 ms, within a frame
-period), decoder latency 72 to 87 ms, the worker's time 1.8 to 2.1 ms a frame, first frame
-0.46 to 0.53 s after the start; no continuity error, no underrun. With the window covered
-Chrome gave the page 1 to 45 animation frames a second, and the page dropped the frames it
-had no animation frame for, as it must. Embedded in the web UI (§13.8), the window in front,
-40 s of the same program: 1199 frames shown, none dropped, 138 animation frames a second,
-A/V offset 0 to 8 ms (mean 3 ms), no underrun.
+H.264, measured on bagel (AMD RX 7900 XTX, Linux), 2026-12-06, from a local server's tuner
+(x264 from a 1080p59.94 file input). Decode speed in Chrome (the worker's `bench`, 16 s
+recorded, decoded as fast as it goes, nothing drawn): 720p59.94 (High@4.0) 1753 frames/s,
+on the card; 1080i MBAFF 283 frames/s, in software. Live in the web UI's viewer (§13.8),
+30 s each, the audio clock, the page's own counts:
+
+| | Chrome | Firefox 159, headless |
+|---|---|---|
+| H.264 1080i | 771 of 772 frames received shown, none dropped; A/V 0 to 18 ms (mean 9.5); upload 0.27 ms a frame; worker 0.4 ms | 369 shown, 138 dropped of 505 (20 s) at 28 animation frames a second; A/V mean 12 ms; upload 0.2 ms |
+| H.264 720p59.94 | 1641 shown, 62 dropped of 1702 at 57.6 animation frames a second (as many as it had); A/V 0 to 17 ms (mean 8); upload 0.13 ms | 714 shown, 188 dropped of 904 (20 s) at 47 animation frames a second; A/V mean 6 ms; upload 0.2 ms |
+| MPEG-2 1080i | 899 of 899 shown; A/V 0 to 21 ms (mean 9); decode 7.3 ms a frame; upload 0.24 ms | 465 shown, 116 dropped of 590 (20 s) at 38 animation frames a second; decode 27 ms; upload 9 ms |
+
+No underrun and no continuity error in any. Every dropped frame is one the page had no
+animation frame for: a page shows at most one frame per animation frame, and headless
+Firefox on a loaded machine (load average 40 on 4 cores, other builds running) gave 28 to 47.
+Received is below the program's rate (772 of 899 at 1080i) where the server's x264 workers
+shed pictures on the loaded machine (`encoder_shed_total`); the player showed what came. A
+decoder holding 12 to 16 frames out did not stall in either browser. Earlier, with the copy
+out: the same 1080i program, 40 s at 138 animation frames a second, 1199 shown, none dropped,
+A/V 0 to 8 ms.
 
 **Not done, open.** The listener does not move by a reload. A viewer joins at the next PAT
 (every 90 ms, §7.2); the player skips pictures until an I-picture (`Stats::skipped`), and the
 browser's H.264 decoder starts at the next key access unit (the server's IDR interval, 0.5 s,
 §8.2). H.264 field pictures (PAFF) are handed over in pairs but were not tried: the server's
-encoder makes MBAFF, and no passthrough input with field pictures was at hand. Firefox and
-Safari were not tried. `/api/channels` lists
+encoder makes MBAFF, and no passthrough input with field pictures was at hand. Firefox was
+tried headless only (WebGL in a headless window); Safari was not tried. `/api/channels` lists
 the plan's programs, which may run ahead of the wire for a moment while a reload adds or
 takes off a program; a stream of a program not yet on the wire waits (10 s at most) for its
 PAT entry. The server counts the HTTP runtime's threads (18) in the tasks a plan needs
@@ -6796,8 +6811,9 @@ live: the tuner's player (§13.6) in a frame of the UI's own origin,
 `/player/?embed&stream=/stream/<carrier>/<program>`, beside its readouts as the player posts
 them (picture format and codec, frames shown and dropped, the A/V offset against the audio
 clock, or "no sound" while the browser holds the audio, the audio buffer, decode time per
-frame, bytes received, continuity and transport errors, marked only when not none; the
-player's failure or the stream's end as an error line). One channel at a time: Watch on
+frame, bytes received, continuity and transport errors, marked only when not none, or
+"video not shown" when the browser cannot show the video; the player's failure, "This browser
+can't show this channel's video.", or the stream's end as an error line). One channel at a time: Watch on
 another program switches the frame's player by message (its decoder and audio stay open),
 Close or Watch again on the same program removes the frame, and with it the stream. The Watch
 controls are drawn only for the programs `GET /api/channels` lists, read at the start and

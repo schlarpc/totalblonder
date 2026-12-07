@@ -91,7 +91,8 @@ function readouts(r) {
   set('vr-dec', r.decodeMsPerFrame == null ? '—' : `${r.decodeMsPerFrame.toFixed(1)} ms/frame`);
   set('vr-in', `${(r.bytes / 1e6).toFixed(1)} MB`);
   const errs = r.ccErrors + r.transportErrors;
-  set('vr-err', errs ? `${r.ccErrors} continuity, ${r.transportErrors} transport` : 'none', errs > 0);
+  // (the video not shown at all comes first: the stream's errors say nothing then)
+  set('vr-err', r.failure ? 'video not shown' : errs ? `${r.ccErrors} continuity, ${r.transportErrors} transport` : 'none', !!r.failure || errs > 0);
   const why = r.failure || r.ended;
   $('viewer-err').hidden = !why;
   $('viewer-err').textContent = why ?? '';
