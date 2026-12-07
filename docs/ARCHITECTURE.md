@@ -1071,8 +1071,8 @@ spike (§C.7):
   (NVDEC through libav in the same context) is a second adapter-side concern; its surfaces
   enter plans as device regions outside the arena (an `Op` for a foreign source pointer is
   the one protocol extension C1 / P1 must design).
-- **No async runtime** below the control plane. `tokio` serves the HTTP listeners (the
-  control API with viewing's routes, the guide's, the viewing listener: hyper on a runtime of
+- **No async runtime** below the control plane. `tokio` serves the HTTP listener (the
+  control API, with the UI's, the guide's and viewing's routes: hyper on a runtime of
   its own, rule 7) and the
   SRT inputs; it never drives a tick.
 
