@@ -5,12 +5,15 @@
 //
 // H.264 video (stream_type 0x1B) is decoded by the browser (WebCodecs VideoDecoder, the
 // hardware decoder where the browser has one): the core hands over its access units with
-// their times and the decoder's configuration record; each decoded VideoFrame is copied
-// into memory (I420 or NV12, as the decoder gives it), closed at once, and posted as an
-// MPEG-2 frame is, so the page shows both the same way. Frames in the page are its own
-// buffers, so the decoder's frame pool is never held by a page that waits.
+// their times and the decoder's configuration record; each decoded VideoFrame goes to the
+// page as it is (transferred), which uploads it to a texture whatever its format (I420 and
+// NV12 from Chrome, BGRX from Firefox) and closes it. A VideoFrame holds one of the
+// decoder's output buffers until it is closed, so the access units wait here, coded, and go
+// into the decoder only while the page holds fewer than AHEAD frames: decoded just in time,
+// a bounded number at a time.
 //
-// Messages in:  {type: "start", url, program, bench, copy}   {type: "stop"}
+// Messages in:  {type: "start", url, program, bench, post}   {type: "stop"}
+//               {type: "level", frames, received}: frames the page holds, frames it got
 // Messages out: {type: "frame", ...}  {type: "audio", ...}  {type: "stats", ...}
 //               {type: "error", message}  {type: "end"}  {type: "bench", ...}
 
@@ -25,19 +28,32 @@ let totalDecodeMs = 0;
 let totalFrames = 0;
 let bytes = 0;
 let level = 0;          // frames waiting in the page, as it last said
+let received = 0;       // frames the page had got, as it last said
+let posted = 0;         // frames posted to the page
 
 // H.264 through the browser's decoder
+const AHEAD = 12;       // decoded frames the page may hold or have on the way (200 ms at 60 Hz)
+const IN_FLIGHT = 16;   // access units in the decoder not yet out (its picture buffer at most)
+const UNITS_MAX = 600;  // coded access units waiting (10 s at 60 Hz): beyond, to the next key
+const UNITS_READ = 150; // the socket is not read while more than this wait
+let units = [];         // coded access units waiting for the decoder: {info, data}
+const records = new Map(); // configuration number → its record (the decoder's description)
 let vdec = null;        // the VideoDecoder
 let vdecConfig = -1;    // the configuration number it was configured with
 let waitKey = true;     // nothing until a key access unit
 let seq = 0;            // timestamps given to the decoder: a sequence number, see `meta`
 const meta = new Map(); // seq → the access unit's description (and when it went in)
-let copying = Promise.resolve(); // frames are copied out in their output order
+let inFlight = 0;       // access units given to the decoder and not out
 let unitsSkipped = 0;   // access units dropped before a key one (a start, an error)
 let decoderErrors = 0;
+let errorsInARow = 0;   // decoder errors with no frame out between them
 let latencyMs = 0;      // decode() to output, summed since the last stats
 let codecName = null;
-let failure = null;     // the decoder's last error, as the browser said it
+let failure = null;     // why the video is not shown, in the operator's words; null when it is
+let benchPost = true;   // bench: whether decoded frames go to the page (else closed here)
+
+// what the page and the embedding UI say when the browser cannot show the video
+const CANNOT = "This browser can't show this channel's video.";
 
 async function load() {
   if (wasm) return;
@@ -69,11 +85,21 @@ const VIDEO = ["", "MPEG-2", "H.264"];
 
 const hex = (b) => b.toString(16).padStart(2, "0");
 
+function fail(why) {
+  if (failure === CANNOT) return;
+  failure = CANNOT;
+  console.warn(`H.264: ${why}`);
+  stats();
+}
+
 // a new decoder for configuration `n`, or the one there configured again
 function configure(n) {
-  const len = wasm.tb_au_config_len();
-  if (!len) return false;
-  const description = new Uint8Array(mem.buffer, wasm.tb_au_config(), len).slice();
+  const description = records.get(n);
+  if (!description) return false;
+  if (typeof VideoDecoder === "undefined") {
+    fail("this browser has no WebCodecs VideoDecoder");
+    return false;
+  }
   // RFC 6381 §3.3: avc1.PPCCLL from the record's profile, compatibility and level
   const codec = `avc1.${hex(description[1])}${hex(description[2])}${hex(description[3])}`;
   if (!vdec || vdec.state === "closed") {
@@ -82,13 +108,16 @@ function configure(n) {
       error: (e) => {
         // the decoder is closed: a new one at the next key access unit
         decoderErrors++;
-        failure = `${codec}: ${e.message}`;
+        if (++errorsInARow >= 3) fail(`${codec}: ${e.message}`);
+        else console.warn(`H.264 decoder: ${codec}: ${e.message}`);
         vdec = null;
         vdecConfig = -1;
         waitKey = true;
         meta.clear();
+        inFlight = 0;
       },
     });
+    vdec.addEventListener("dequeue", feed);
   }
   vdec.configure({ codec, description, hardwareAcceleration: "no-preference", optimizeForLatency: true });
   vdecConfig = n;
@@ -96,11 +125,33 @@ function configure(n) {
   return true;
 }
 
-// the next H.264 access units into the decoder
-function decodeUnits(post) {
+// the core's H.264 access units, coded, into the queue
+function takeUnits() {
   let n;
   while ((n = wasm.tb_au_next())) {
     const info = f64(wasm.tb_au_info(), 16).slice();
+    // (the record of the access unit's configuration, as it is now: a later one may follow)
+    if (!records.has(info[AU.config]) && wasm.tb_au_config_len()) {
+      records.set(info[AU.config], new Uint8Array(mem.buffer, wasm.tb_au_config(), wasm.tb_au_config_len()).slice());
+      for (const k of records.keys()) if (k < info[AU.config] - 4) records.delete(k);
+    }
+    units.push({ info, data: new Uint8Array(mem.buffer, wasm.tb_au_ptr(), n).slice() });
+  }
+  if (units.length > UNITS_MAX) {
+    // (a page that does not take frames: start again at the next key access unit)
+    unitsSkipped += units.length;
+    units = [];
+    waitKey = true;
+  }
+}
+
+// frames the page holds or has on the way
+const held = () => level + (posted - received);
+
+// access units into the decoder, while the page has room for what comes out
+function feed() {
+  while (units.length && held() + inFlight < AHEAD + IN_FLIGHT && inFlight < IN_FLIGHT && held() < AHEAD) {
+    const { info, data } = units.shift();
     const key = info[AU.key] > 0;
     if (!vdec || vdec.state === "closed" || info[AU.config] !== vdecConfig) {
       // (a decoder starts, or takes new parameter sets, at a key access unit)
@@ -115,63 +166,50 @@ function decodeUnits(post) {
       continue;
     }
     waitKey = false;
-    const data = new Uint8Array(mem.buffer, wasm.tb_au_ptr(), n).slice();
     const ts = seq++;
-    meta.set(ts, { info, at: performance.now(), post });
+    meta.set(ts, { info, at: performance.now() });
+    inFlight++;
     vdec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: ts, data }));
   }
 }
 
-// a decoded frame: copied out, closed, posted as an MPEG-2 frame is
+// a decoded frame: to the page as it is
 function output(frame) {
   const m = meta.get(frame.timestamp);
   meta.delete(frame.timestamp);
-  copying = copying.then(() => copyOut(frame, m)).catch((e) => {
-    failure = String(e);
-  });
-}
-
-async function copyOut(frame, m) {
-  try {
-    if (!m) return; // (from before an error or a stop)
-    decodedFrames++;
-    totalFrames++;
-    latencyMs += performance.now() - m.at;
-    if (!m.post) return;
-    const format = frame.format;
-    if (format !== "I420" && format !== "NV12") {
-      failure = `the decoder gives ${format} frames, which this player does not show`;
-      return;
-    }
-    const t0 = performance.now();
-    const buf = new Uint8Array(frame.allocationSize());
-    const layout = await frame.copyTo(buf);
-    const dt = performance.now() - t0;
-    decodeMs += dt;
-    totalDecodeMs += dt;
-    const w = frame.visibleRect.width, h = frame.visibleRect.height;
-    const crows = Math.ceil(h / 2);
-    const info = m.info;
-    const cs = frame.colorSpace || {};
-    const matrix = info[AU.matrix] || (cs.matrix === "bt709" ? 1 : cs.matrix === "smpte170m" ? 6 : cs.matrix === "bt470bg" ? 5 : 0);
-    const nv12 = format === "NV12";
-    const plane = (i, rows) => buf.subarray(layout[i].offset, layout[i].offset + layout[i].stride * rows);
-    const f = {
-      type: "frame",
-      width: w, height: h, stride: layout[0].stride, cstride: layout[1].stride, rows: h, crows,
-      chroma: 1, nv12, pts: info[AU.pts], tff: info[AU.tff] > 0, rff: info[AU.rff] > 0,
-      progressiveFrame: info[AU.progressiveFrame] > 0,
-      progressiveSequence: info[AU.progressiveSequence] > 0,
-      rate: info[AU.rateNum] / info[AU.rateDen], matrix,
-      concealed: 0, pictureType: 0, aspect: 0,
-      // (the decoder's display size has the SPS's sample aspect ratio applied)
-      dar: frame.displayWidth / frame.displayHeight,
-      y: plane(0, h), cb: plane(1, crows), cr: nv12 ? null : plane(2, crows),
-    };
-    postMessage(f, [buf.buffer]);
-  } finally {
-    frame.close();
+  if (!m) {
+    frame.close(); // (from before an error or a stop)
+    return;
   }
+  inFlight = Math.max(0, inFlight - 1);
+  errorsInARow = 0;
+  if (failure) {
+    failure = null;
+    stats();
+  }
+  decodedFrames++;
+  totalFrames++;
+  latencyMs += performance.now() - m.at;
+  if (!benchPost) {
+    frame.close();
+    return;
+  }
+  const info = m.info;
+  const cs = frame.colorSpace || {};
+  const matrix = info[AU.matrix] || (cs.matrix === "bt709" ? 1 : cs.matrix === "smpte170m" ? 6 : cs.matrix === "bt470bg" ? 5 : 0);
+  posted++;
+  postMessage({
+    type: "frame", video: frame,
+    width: frame.displayWidth, height: frame.displayHeight,
+    pts: info[AU.pts], tff: info[AU.tff] > 0, rff: info[AU.rff] > 0,
+    progressiveFrame: info[AU.progressiveFrame] > 0,
+    progressiveSequence: info[AU.progressiveSequence] > 0,
+    rate: info[AU.rateNum] / info[AU.rateDen], matrix,
+    concealed: 0, pictureType: 0, aspect: 0,
+    // (the decoder's display size has the SPS's sample aspect ratio applied)
+    dar: frame.displayWidth / frame.displayHeight,
+  }, [frame]);
+  feed();
 }
 
 function push(chunk, post) {
@@ -192,7 +230,10 @@ function push(chunk, post) {
 }
 
 function drain() {
-  if (wasm.tb_video_codec() === 2) decodeUnits(true);
+  if (wasm.tb_video_codec() === 2) {
+    takeUnits();
+    feed();
+  }
   while (wasm.tb_video_next()) {
     decodedFrames++;
     totalFrames++;
@@ -231,8 +272,8 @@ function stats() {
   const h264 = wasm.tb_video_codec() === 2;
   o.video = VIDEO[wasm.tb_video_codec()] || null;
   // the time this worker spends per frame: MPEG-2, in the core (demultiplexing and
-  // decoding); H.264, in the core (demultiplexing) and copying each frame out, while the
-  // decoding is the browser's, off this thread (its latency, decode() to output, beside)
+  // decoding); H.264, in the core (demultiplexing), the decoding being the browser's, off
+  // this thread (its latency, decode() to output, beside)
   o.decodeMsPerFrame = decodedFrames ? decodeMs / decodedFrames : 0;
   o.decoderLatencyMs = h264 && decodedFrames ? latencyMs / decodedFrames : null;
   o.decoderQueue = vdec && vdec.state !== "closed" ? vdec.decodeQueueSize : null;
@@ -257,7 +298,7 @@ async function stream(url, program) {
   for (;;) {
     // the page shows frames in real time: a stream that comes faster (a file, a burst after
     // a stall) waits here, in the socket, not as decoded frames
-    while (level > 45 || (vdec && vdec.decodeQueueSize > 30)) await new Promise((r) => setTimeout(r, 10));
+    while (level > 45 || units.length > UNITS_READ) await new Promise((r) => setTimeout(r, 10));
     const { done, value } = await reader.read();
     if (done) break;
     push(value, true);
@@ -272,7 +313,10 @@ async function stream(url, program) {
 
 // Decode speed alone: the whole file first, then decoding as fast as possible with no
 // rendering (frames are taken and dropped).
-async function bench(url, copy) {
+// H.264: `post` sends the frames to the page (which must close them), else they are closed
+// here as they come out.
+async function bench(url, post) {
+  benchPost = !!post;
   const res = await fetch(url, { cache: "no-store" });
   const data = new Uint8Array(await res.arrayBuffer());
   const t0 = performance.now();
@@ -283,25 +327,29 @@ async function bench(url, copy) {
     new Uint8Array(mem.buffer, at, n).set(data.subarray(off, off + n));
     wasm.tb_push(n);
     if (wasm.tb_video_codec() === 2) {
-      decodeUnits(copy);
-      // (the decoder's queue is kept short, as a live stream's would be)
-      while (vdec && vdec.decodeQueueSize > 8) await new Promise((r) => vdec.addEventListener("dequeue", r, { once: true }));
+      takeUnits();
+      feed();
+      // (the units wait for the decoder, as a live stream's do)
+      while (units.length > 8) {
+        await new Promise((r) => setTimeout(r, 0));
+        feed();
+      }
     }
     while (wasm.tb_video_next()) totalFrames++;
     while (wasm.tb_audio_next()) {}
     off += n;
   }
-  if (vdec) {
-    await vdec.flush();
-    await copying;
+  while (units.length) {
+    feed();
+    await new Promise((r) => setTimeout(r, 0));
   }
+  if (vdec) await vdec.flush();
   const ms = performance.now() - t0;
   const s = f64(wasm.tb_stats(), 16);
   postMessage({
     type: "bench", url, frames: totalFrames, ms, fps: (totalFrames * 1000) / ms,
     bytes: data.length, concealed: s[6], errors: s[5], audioFrames: s[7],
-    video: VIDEO[wasm.tb_video_codec()] || null, codec: codecName, copy: !!copy,
-    copyMsPerFrame: copy && totalFrames ? totalDecodeMs / totalFrames : null,
+    video: VIDEO[wasm.tb_video_codec()] || null, codec: codecName, posted: benchPost,
     unitsSkipped, decoderErrors, failure,
   });
 }
@@ -315,15 +363,18 @@ onmessage = async (e) => {
       totalFrames = 0;
       totalDecodeMs = 0;
       bytes = 0;
-      if (m.bench) await bench(m.url, m.copy);
+      if (m.bench) await bench(m.url, m.post);
       else await stream(m.url, m.program);
     } else if (m.type === "level") {
       level = m.frames;
+      received = m.received ?? received;
+      if (wasm && vdec) feed();
     } else if (m.type === "stop") {
       if (abort) abort.abort();
       if (vdec && vdec.state !== "closed") vdec.close();
       vdec = null;
       meta.clear();
+      units = [];
     }
   } catch (err) {
     if (err.name !== "AbortError") postMessage({ type: "error", message: String(err) });

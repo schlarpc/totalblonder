@@ -35,7 +35,11 @@ class Player {
   }
 
   reset() {
+    for (const f of this.frames ?? []) release(f);
     this.frames = [];
+    this.received = 0;      // frames got from this worker
+    this.uploadMs = 0;      // time in the renderer's upload, summed, and the frames
+    this.uploads = 0;
     this.anchor = null;     // {pts, sample}: the audio sample `sample` has PTS `pts`
     this.queued = 0;        // audio samples sent to the worklet
     this.played = null;     // {played, ctxTime}
@@ -112,6 +116,8 @@ class Player {
         this.pcm(m);
         break;
       case "stats":
+        // (a failure is said on the page, and goes when the video comes back)
+        if ((m.failure ?? null) !== (this.stats.failure ?? null)) status(m.failure ?? "");
         this.stats = m;
         break;
       case "error":
@@ -123,6 +129,12 @@ class Player {
         status(this.ended);
         break;
     }
+  }
+
+  // what the page holds, for the worker's pace (H.264: decoded frames hold the decoder's
+  // buffers until they are shown)
+  level() {
+    this.worker?.postMessage({ type: "level", frames: this.frames.length, received: this.received });
   }
 
   // display duration of a frame in 90 kHz ticks (H.262 6.3.10: repeat_first_field)
@@ -143,10 +155,11 @@ class Player {
     f.duration = this.duration(f);
     this.nextPts = f.pts + f.duration;
     this.frames.push(f);
-    this.worker?.postMessage({ type: "level", frames: this.frames.length });
+    this.received++;
+    this.level();
     // a player that cannot keep up keeps the newest
     while (this.frames.length > 90) {
-      this.frames.shift();
+      release(this.frames.shift());
       this.dropped++;
     }
   }
@@ -238,7 +251,7 @@ class Player {
       else {
         // the audio's clock rules; frames far from it are from before a jump
         while (this.frames.length && this.frames[0].pts + this.frames[0].duration < t - 5 * TICKS) {
-          this.frames.shift();
+          release(this.frames.shift());
           this.dropped++;
         }
       }
@@ -247,16 +260,24 @@ class Player {
     // frames whose time has passed are dropped, keeping the latest that has started
     let pick = null;
     while (this.frames.length && this.frames[0].pts <= t) {
-      if (pick) this.dropped++;
+      if (pick) {
+        release(pick);
+        this.dropped++;
+      }
       pick = this.frames.shift();
     }
     if (pick) {
-      this.worker?.postMessage({ type: "level", frames: this.frames.length });
+      this.level();
       if (this.current && pick !== this.current) this.shown++;
       this.offsets.push(((t - pick.pts) * 1000) / TICKS);
       if (this.offsets.length > 120) this.offsets.shift();
       this.current = pick;
+      const t0 = performance.now();
       this.renderer.upload(pick);
+      this.uploadMs += performance.now() - t0;
+      this.uploads++;
+      // (the texture has it now: a decoder's frame goes back to it)
+      release(pick);
     }
     const f = this.current;
     if (!f) return;
@@ -303,6 +324,7 @@ class Player {
       firstFrameMs: this.firstFrameMs,
       bytes: s.bytes ?? 0,
       failure: s.failure ?? null,
+      uploadMsPerFrame: this.uploads ? this.uploadMs / this.uploads : null,
       ended: this.ended,
       ticks: this.ticks,
     };
@@ -318,6 +340,7 @@ class Player {
       ["video", s.video ?? "–"],
       ["A/V offset", r.avOffsetMs === null ? "–" : `${r.avOffsetMs.toFixed(1)} ms (${r.clock} clock)`],
       ["decode", s.decodeMsPerFrame ? `${s.decodeMsPerFrame.toFixed(2)} ms/frame` : "–"],
+      ["upload", r.uploadMsPerFrame ? `${r.uploadMsPerFrame.toFixed(2)} ms/frame` : "–"],
       ["decoder latency", s.decoderLatencyMs ? `${s.decoderLatencyMs.toFixed(1)} ms` : "–"],
       ["frames shown", this.shown],
       ["frames dropped", this.dropped],
@@ -335,6 +358,14 @@ class Player {
     const f = this.current;
     if (f) rows.unshift(["picture", `${f.width}x${f.height} ${f.progressiveSequence ? "p" : "i"} ${f.rate.toFixed(2)} Hz`]);
     $("stats").innerHTML = rows.map(([k, v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join("");
+  }
+}
+
+// a decoder's frame (H.264) is closed once it is uploaded or dropped; plain planes need nothing
+function release(f) {
+  if (f?.video) {
+    f.video.close();
+    f.video = null;
   }
 }
 
