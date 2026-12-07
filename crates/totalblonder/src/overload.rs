@@ -8,16 +8,17 @@
 //! It sees, once a second, each program's counters of pictures given up and pictures made,
 //! and what each rung of each program's ladder costs and shows ([`Candidate`]):
 //!
-//! - **down** when, over the last `window`, at least `threshold` of all pictures were given
-//!   up. It estimates the work that did not fit ([`Governor::deficit`]), adds headroom, and
+//! - **down** when the loss of the last `window` is steady ([`Governor::steady`]: in at
+//!   least half of its seconds), and, for a step the viewer sees, at least `threshold` of all
+//!   pictures were given up (or ticks ran over). It estimates the work that did not fit ([`Governor::deficit`]), adds headroom, and
 //!   chooses the steps that shed at least that much work for the least picture lost
 //!   ([`choose`]): the lowest priority first, and within a priority the set of steps with the
 //!   least loss of the inputs' own detail, then the fewest switches, then the least work
 //!   shed. A step that still shows all the input has (a 480-line input in a 720p program)
 //!   loses nothing and so goes first. The steps are issued back to back, each when the one
 //!   before has been carried out; then a whole window is measured before the next decision.
-//!   Under the threshold, steps that lose nothing are still made, but only for a loss that
-//!   is steady ([`Governor::steady`]): one tick stalled is not lack of room.
+//!   Under the threshold, steps that lose nothing are still made. One tick stalled, or a
+//!   burst of a second or two, is not lack of room, whatever share of the window it is.
 //! - **reduced effort** is a loss too, a smaller one. The deadline policy codes a tick that
 //!   would not fit without the second motion pass before it gives a picture up
 //!   (`tb_m2v_encoder::shed`): the pictures are all there, a little worse. It is no work
@@ -194,8 +195,8 @@ pub struct Governor {
     samples: BTreeMap<ProgramId, VecDeque<(u64, u64, u64)>>,
     /// No decision before this time.
     quiet_until: u64,
-    /// The last time work was found not to fit (a loss of the threshold's share or a steady
-    /// one) or no step up to fit the room measured; or the start.
+    /// The last time work was found not to fit (a steady loss, or reduced effort
+    /// as a rule) or no step up to fit the room measured; or the start.
     last_shed: u64,
     last_up: Option<u64>,
     last_move: u64,
@@ -660,8 +661,7 @@ impl Governor {
     /// to end at its deadline, so shedding the deficit alone would leave every tick ending
     /// there, and the next heavier picture would be given up again; the headroom is what the
     /// ticks then have to spare. That holds where the ticks are full, which is why a
-    /// decision is made only for a loss of the threshold's share or a steady one
-    /// ([`Governor::steady`]): until 2026-12-02 any loss in a window made one, and on the
+    /// decision is made only for a steady loss ([`Governor::steady`]): until 2026-12-02 any loss in a window made one, and on the
     /// plant a single tick that ran over, in ten seconds of ticks that took two thirds of
     /// their time on average, stepped four programs (the headroom: a tenth of all the work,
     /// for a deficit of four hundredths of a percent of it), and the next such tick four
@@ -796,11 +796,12 @@ impl Governor {
                 made += m1.saturating_sub(m0);
             }
         }
-        // A step a viewer sees is worth making when the share of pictures given up, or of
-        // ticks that ran over, is the threshold's. A step that costs the viewer nothing (the
-        // input is no larger than the rung below) is worth making for less, there being
-        // nothing to weigh it against, but only for a loss that is steady: one tick stalled
-        // in a window is not lack of room.
+        // A step is made for a loss that is steady (sustained overload): a tick stalled, or
+        // a burst of a second or two, in a window is not lack of room, and is over by the
+        // time a step is made. A step a viewer sees is worth making when the share of
+        // pictures given up, or of ticks that ran over, is also the threshold's. A step that
+        // costs the viewer nothing (the input is no larger than the rung below) is worth
+        // making for less, there being nothing to weigh it against.
         let ticks = self.ticks_seen();
         let over =
             ticks.is_some_and(|(_, n, o, _)| n > 0 && o as f64 >= self.plan.threshold * n as f64);
@@ -813,7 +814,7 @@ impl Governor {
         // picture was given up and no tick ran over) and the headroom.
         let eased = self.eased();
         let deficit = self.deficit(c);
-        if any && !costly && !steady && now >= self.noted_until {
+        if any && !steady && now >= self.noted_until {
             self.noted_until = now + self.plan.window;
             tracing::info!(
                 deficit,
@@ -822,14 +823,15 @@ impl Governor {
                 ticks_over = ticks.map_or(0, |t| t.2),
                 seconds = self.lost_seconds().map_or(0, |s| s.0),
                 load = self.load().map(|l| (l * 1000.0) as u64),
+                threshold = costly,
                 "overload: lost, not steadily; no step"
             );
         }
-        if costly || (any && steady) || eased {
+        if (any && steady) || eased {
             // (no step up while work does not fit, or fits only at reduced effort)
             self.last_shed = now;
             let need = self.need(deficit, c).max(1);
-            let free = !costly;
+            let free = !(costly && steady);
             let steps = choose_of(c, need, free);
             if steps.is_empty() {
                 return None;

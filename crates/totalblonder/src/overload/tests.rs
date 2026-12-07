@@ -1274,7 +1274,6 @@ fn time_waited_for_a_cpu_is_not_overrun() {
 /// longest tick at a tenth of the limit). In six seconds of ten it is steady, and the
 /// governor steps.
 #[test]
-#[ignore = "SPEC §12.1 Step-down under sustained overload: a burst of two seconds steps a program"]
 fn a_burst_is_not_sustained_overload() {
     let cap = bagel_tick() * S / (TICK_LIMIT / 4);
     let slow = |secs: &dyn Fn(u64) -> bool| -> Vec<(u64, u64)> {

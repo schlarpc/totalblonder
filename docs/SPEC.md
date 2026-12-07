@@ -3430,7 +3430,7 @@ over OTLP/HTTP **[built]** (SERVER.md §6 "Telemetry").
 | Video encoder stalls (or a GPU tick fails, a shed burst, a full carrier queue, the late drop) | Freeze | The mux sends repeats of the last picture on the cadence so the video PID never runs dry (§6.6; the carrier would drop otherwise, §10.5), and goes on at the next key frame; encoder restarted after `encoder_timeout` (2 s), resuming with a keyframe **[changed 2026-11-30]** | `video_repeats_total`, `video_buffer_dry_margin_microseconds`, `encoder_restarts_total` |
 | Encoder thread panics or libav returns a fatal error | Freeze of a few seconds | Same restart path. A crash of the whole process inside libav is systemd's to restart; see next row | Same |
 | Process crash or restart | All carriers lose input for the restart time (about 1 s on the plant, §5.6); TVs show their no-signal behavior or a frozen picture [unknown, M0] | systemd restarts the service; the new time base continues the old (each STC from the wall clock); each carrier starts with its preamble of tables and PCR, its programs' streams after it at a key frame (§5.6); table versions and `source_id`s continue from the state file | systemd, uptime metric, `start_first_datagram_milliseconds` |
-| CPU overload, encoders late | First nothing a viewer can name: the pictures of the ticks that would not fit are coded with less effort (about 3 % more bits for the same picture, or as much less picture for the bits). Beyond that an occasional freeze of up to one GOP on the affected programs; under sustained overload programs re-sync one after another (about a second of freeze or black on each channel) and continue at a lower rung of their ladders | The deadline policy sheds effort before pictures **[built 2026-12-03]**: a tick that would not fit is coded without the second motion pass, and pictures are given up, lower priority first, only for what that does not cover (§12.1 "Reduced effort"). If at least 2 % of pictures are given up over 10 s, the governor steps down the programs that shed the work that did not fit for the least loss of picture, lowest priority first, and steps them back up one every 5 min without loss (§12.1) **[built]** | `video_ticks_reduced_total`, `encoder_reduced_total`, `encoder_shed_total`, `late_au_total`, `video_format_rung`, `video_format_switches_total` |
+| CPU overload, encoders late | First nothing a viewer can name: the pictures of the ticks that would not fit are coded with less effort (about 3 % more bits for the same picture, or as much less picture for the bits). Beyond that an occasional freeze of up to one GOP on the affected programs; under sustained overload programs re-sync one after another (about a second of freeze or black on each channel) and continue at a lower rung of their ladders | The deadline policy sheds effort before pictures **[built 2026-12-03]**: a tick that would not fit is coded without the second motion pass, and pictures are given up, lower priority first, only for what that does not cover (§12.1 "Reduced effort"). If at least 2 % of pictures are given up over 10 s, in at least half of its seconds, the governor steps down the programs that shed the work that did not fit for the least loss of picture, lowest priority first, and steps them back up one every 5 min without loss (§12.1) **[built]** | `video_ticks_reduced_total`, `encoder_reduced_total`, `encoder_shed_total`, `late_au_total`, `video_format_rung`, `video_format_switches_total` |
 | H.264 encoder worker crashes, hangs or lies | The program's last picture for a moment (the pictures in flight are lost; the mux repeats it, §6.6), then a picture from an IDR | The client kills a hung or lying worker, restarts with back-off and an IDR; after repeated failures the circuit opens (ERROR log, `encoder.circuit_open`, `encoder_circuit_open` 1) and the program shows its last picture until it closes. Other programs are not touched **[built]** | `encoder_worker_exits_total`, `encoder_worker_restarts_total`, `encoder_failed_total` |
 | CPU overload, H.264 encoders late | As for the GPU: freezes, then the program steps down | A picture with no free slot of its worker is given up (`encoder_shed_total`); an access unit that reaches the hub after DTS − D counts as late (`encoder_late_total`); both feed the overload governor **[built]** | `encoder_shed_total`, `encoder_late_total`, `encoder_delay_ms` |
 | CPU overload, mux thread late | Brief glitch on that carrier | Pacer sends null datagrams for the missed slots; PCRs stay exact; mux skips ahead | `mux_underrun_slots_total` |
@@ -3499,8 +3499,9 @@ time, and stopped with 40 % of ticks still late; and it stepped 1080i programs w
 programs of each carrier that are fed by 480-line inputs and coded at 720p would have lost
 nothing by stepping. Now:
 
-- **When.** Over `window` (10 s) at least `threshold` (2 %) of all pictures were given up
-  (unchanged).
+- **When.** Over `window` (10 s) at least `threshold` (2 %) of all pictures were given up,
+  and the loss is steady (in at least half of the window's seconds; below, "When a step is
+  made").
 - **How much.** The work that did not fit, the *deficit*, is each program's pictures given
   up per second times the macroblocks of one of its pictures, summed (macroblocks per
   second; `Governor::deficit`). The deadline policy gives a picture up when its tick would
@@ -3510,7 +3511,7 @@ nothing by stepping. Now:
   (`Governor::need`). The headroom is there because the policy gives up just enough for a
   tick to end at its deadline: shedding the deficit alone leaves every tick ending there,
   and the next heavier picture is given up again. That reasoning holds where the ticks are
-  full, which is why a decision needs a loss of the threshold's share or a steady one
+  full, which is why a decision needs a steady loss
   (below, "When a step is made"). The estimate has known limits, and on the plant they are
   why a start takes three or four decisions (below). It is an average over the window, so
   an overload that began inside the window is underestimated and a second decision follows
@@ -3637,11 +3638,22 @@ with is not changed: its throughput is still measured in wall time
 (`tb_m2v_encoder::shed`), so under CPU contention it may give pictures up that the device
 had time for, and those are counted.
 
-When a step is made: a step that **costs the viewer picture** (the input is larger than
-the rung below) when the pictures given up, or the ticks that ran over, are
-`threshold_share` of all (2 %); a step that **costs nothing** (the input is no larger than
-the rung below, §12.1's `detail`) for less, there being nothing to weigh it against: a
-steady loss under the threshold is not a resting state. **Steady [changed 2026-12-02]**
+When a step is made: only for a loss that is **steady** (below), and then a step that
+**costs the viewer picture** (the input is larger than the rung below) when the pictures
+given up, or the ticks that ran over, are also `threshold_share` of all (2 %); a step that
+**costs nothing** (the input is no larger than the rung below, §12.1's `detail`) for less,
+there being nothing to weigh it against: a steady loss under the threshold is not a
+resting state. **A burst is not sustained overload [changed 2026-12-06]:** until then the
+threshold's share alone made a step that costs picture, in however few of the window's
+seconds it was lost. With a few programs 2 % of a window is a second's burst: on bagel
+(an RX 7900 XTX, 2026-12-06), four programs with the usual second's longest tick at a tenth
+of the limit, the device slow by 20 to 50 ms a tick for two to four seconds while other
+processes held it at 100 %, and the 1080i program was stepped to 480i (`seconds=4
+load=99`); the burst was over before the step was made, and the step lasts `recover`.
+(This section's heading said "sustained", its rule did not: rule 22.) The log line of a
+loss that is not steady says whether it was the threshold's share (`threshold`). Test
+`a_burst_is_not_sustained_overload`: the device 12 ms slower a tick in two seconds of ten,
+a tenth of the ticks running over: no step; in six seconds of ten: steps. **Steady [changed 2026-12-02]**
 (`Governor::steady`): something was lost, a picture given up or a tick that ran over, in
 at least half of the window's seconds. Until then any loss in the window made a decision,
 sized like every decision by the deficit and a tenth of all the work done: on the plant
