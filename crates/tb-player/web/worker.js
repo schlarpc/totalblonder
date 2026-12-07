@@ -12,10 +12,22 @@
 // into the decoder only while the page holds fewer than AHEAD frames: decoded just in time,
 // a bounded number at a time.
 //
+// Captions and audio tracks: the core decodes every caption service the program carries
+// and reports the chosen one's screen at each change, with the PTS of the picture that made
+// it ({type: "captions"}, shown by the page with that picture); it names the program's audio
+// tracks and caption services from the PMT and the pictures ({type: "tracks"}, posted when
+// they or the choices change), and switches its audio decoder to another track at the next
+// PES packet of that track without touching the video.
+//
 // Messages in:  {type: "start", url, program, bench, post}   {type: "stop"}
 //               {type: "level", frames, received}: frames the page holds, frames it got
+//               {type: "audio-track", pid}   {type: "captions", service}: service "cc1" to
+//               "cc4", "s1" to "s63", or null (off)
 // Messages out: {type: "frame", ...}  {type: "audio", ...}  {type: "stats", ...}
 //               {type: "error", message}  {type: "end"}  {type: "bench", ...}
+//               {type: "captions", pts, generation, screen}
+//               {type: "tracks", audio, audioSelected, captions, captionSelected}
+//               {type: "audio-switch", pid}: the audio from here on is that track's
 
 "use strict";
 
@@ -84,6 +96,36 @@ const AU = {
 const VIDEO = ["", "MPEG-2", "H.264"];
 
 const hex = (b) => b.toString(16).padStart(2, "0");
+const utf8 = new TextDecoder();
+let tracksVersion = -1;
+
+// a caption service's name to the core's number (0 off, 1-4 CC1-CC4, 0x100 + n service n);
+// -1 for a name that is none
+function captionCode(id) {
+  if (id == null) return 0;
+  const m = /^(cc|s)([0-9]+)$/.exec(String(id));
+  if (!m) return -1;
+  const n = Number(m[2]);
+  if (m[1] === "cc") return n >= 1 && n <= 4 ? n : -1;
+  return n >= 1 && n <= 63 ? 0x100 + n : -1;
+}
+
+const text = (addr, len) => utf8.decode(new Uint8Array(mem.buffer, addr, len));
+
+// the caption screens that changed, and the tracks when they changed
+function captionsAndTracks() {
+  let n;
+  while ((n = wasm.tb_caption_next())) {
+    const info = f64(wasm.tb_caption_info(), 2);
+    const screen = JSON.parse(text(wasm.tb_caption_ptr(), n));
+    postMessage({ type: "captions", pts: info[0], generation: info[1], screen });
+  }
+  const v = wasm.tb_tracks_version();
+  if (v !== tracksVersion) {
+    tracksVersion = v;
+    postMessage({ type: "tracks", ...JSON.parse(text(wasm.tb_tracks(), wasm.tb_tracks_len())) });
+  }
+}
 
 function fail(why) {
   if (failure === CANNOT) return;
@@ -263,6 +305,7 @@ function drain() {
     const pcm = new Float32Array(mem.buffer, wasm.tb_audio_ptr(), n * 2).slice();
     postMessage({ type: "audio", rate: info[0], pts: info[1], pcm }, [pcm.buffer]);
   }
+  captionsAndTracks();
 }
 
 function stats() {
@@ -360,11 +403,21 @@ onmessage = async (e) => {
     if (m.type === "start") {
       await load();
       wasm.tb_init(m.program || 0);
+      tracksVersion = -1;
       totalFrames = 0;
       totalDecodeMs = 0;
       bytes = 0;
       if (m.bench) await bench(m.url, m.post);
       else await stream(m.url, m.program);
+    } else if (m.type === "audio-track") {
+      if (!wasm) return;
+      if (wasm.tb_select_audio(Number(m.pid) >>> 0)) postMessage({ type: "audio-switch", pid: Number(m.pid) });
+      captionsAndTracks();
+    } else if (m.type === "captions") {
+      if (!wasm) return;
+      const code = captionCode(m.service);
+      if (code >= 0) wasm.tb_select_captions(code);
+      captionsAndTracks();
     } else if (m.type === "level") {
       level = m.frames;
       received = m.received ?? received;

@@ -8,19 +8,31 @@
 // Audio that the browser does not let play yet (no click on the page: its autoplay rule)
 // is dropped, not queued, and the page's clock runs until it plays.
 //
+// Captions (captions.js) are drawn over the picture with the frame they belong to; the
+// viewer chooses a caption service (default off) and an audio track (default the PMT's first)
+// among those the worker names. Another audio track takes over from its next PES packet: the
+// audio already queued plays out, and the new track's first PCM is cut or padded to follow on
+// by its PTS, so the clock keeps its anchor and the video is not interrupted.
+//
 // Embedded (`?embed`, in a frame of the operator's web UI, same origin, SPEC §13.8): the page
 // is the picture alone; it plays `?stream=` at once, posts its readouts to the window that
-// embeds it, and takes {type: "watch", url} and {type: "stop"} from it. Both ways only with
-// a window of its own origin.
+// embeds it, and takes {type: "watch", url}, {type: "stop"}, {type: "audio-track", pid} and
+// {type: "captions", service} (a service id of the readouts' captionServices, or null for
+// off) from it. Both ways only with a window of its own origin.
 
 import { Renderer } from "./render.js";
+import { Captions } from "./captions.js";
 
 const TICKS = 90000;
 const $ = (id) => document.getElementById(id);
 
 class Player {
-  constructor(canvas, capture) {
+  constructor(canvas, capture, overlay) {
+    this.canvas = canvas;
     this.renderer = new Renderer(canvas, capture);
+    this.captions = new Captions(overlay);
+    this.captionChoice = null; // the viewer's caption service, kept across channels
+    this.onTracks = () => {};
     this.ticks = 0;
     this.worker = null;
     this.audio = null;      // {ctx, node}
@@ -55,6 +67,29 @@ class Player {
     this.firstFrameMs = null;
     this.startedAt = performance.now();
     this.ended = null;      // why the stream stopped, if it did
+    this.tracks = null;     // the worker's {audio, audioSelected, captions, captionSelected}
+    this.audioSwitch = false; // the next PCM with a PTS is another track's: follow on by it
+    this.captions?.clear();
+  }
+
+  // the audio track of PID `pid`, from its next PES packet
+  selectAudio(pid) {
+    this.worker?.postMessage({ type: "audio-track", pid: Number(pid) });
+  }
+
+  // the caption service `id` ("cc1".."cc4", "s1".."s63"), or null: off
+  selectCaptions(id) {
+    this.captionChoice = id ?? null;
+    this.worker?.postMessage({ type: "captions", service: this.captionChoice });
+  }
+
+  tracksChanged(t) {
+    this.tracks = t;
+    // (the viewer's captions stay on across channels where the service is there)
+    if (this.captionChoice && t.captionSelected !== this.captionChoice && t.captions.some((c) => c.id === this.captionChoice)) {
+      this.worker?.postMessage({ type: "captions", service: this.captionChoice });
+    }
+    this.onTracks(t);
   }
 
   async start(url, program) {
@@ -105,6 +140,7 @@ class Player {
       this.worker.terminate();
       this.worker = null;
     }
+    this.captions.clear();
   }
 
   message(m) {
@@ -114,6 +150,15 @@ class Player {
         break;
       case "audio":
         this.pcm(m);
+        break;
+      case "captions":
+        this.captions.update(m);
+        break;
+      case "tracks":
+        this.tracksChanged(m);
+        break;
+      case "audio-switch":
+        this.audioSwitch = true;
         break;
       case "stats":
         // (a failure is said on the page, and goes when the video comes back)
@@ -167,6 +212,19 @@ class Player {
   pcm(m) {
     // (audio the browser does not play yet is dropped; the clock is the page's meanwhile)
     if (!this.sounding) return;
+    if (this.audioSwitch && m.pts >= 0 && this.anchor) {
+      // another track (frame-synchronous with the one before, SCTE 54 §7.7.1): what of it is
+      // before the end of the audio queued is cut, so it follows on by its PTS
+      const expected = this.anchor.pts + ((this.queued - this.anchor.sample) * TICKS) / m.rate;
+      const late = expected - m.pts;
+      if (late > 0 && late < 2 * TICKS) {
+        const cut = Math.round((late * m.rate) / TICKS);
+        if (cut * 2 >= m.pcm.length) return; // all of it before: the next one
+        m.pcm = m.pcm.slice(cut * 2);
+        m.pts = expected;
+      }
+      this.audioSwitch = false;
+    }
     const n = m.pcm.length / 2;
     if (m.pts >= 0) {
       if (this.anchor) {
@@ -281,6 +339,9 @@ class Player {
     }
     const f = this.current;
     if (!f) return;
+    // the captions of the frame on screen
+    this.captions.place(this.canvas, this.renderer.dar);
+    this.captions.at(f.pts);
     let field = 0;
     if (!f.progressiveFrame) {
       // bob: the fields in their order, each for a field period; a repeated first field
@@ -327,6 +388,12 @@ class Player {
       uploadMsPerFrame: this.uploads ? this.uploadMs / this.uploads : null,
       ended: this.ended,
       ticks: this.ticks,
+      // the program's audio tracks ({pid, codec, language, role, label}) and caption services
+      // ({id, kind, label, language, present, announced, easyReader, wide}), and the choices
+      audioTracks: this.tracks?.audio ?? [],
+      audioTrack: this.tracks?.audioSelected ?? null,
+      captionServices: this.tracks?.captions ?? [],
+      captions: this.tracks?.captionSelected ?? null,
     };
   }
 
@@ -400,8 +467,27 @@ async function lineup(player) {
 const q = new URLSearchParams(location.search);
 const embedded = q.has("embed");
 document.body.classList.toggle("embed", embedded);
-const player = new Player($("screen"), q.has("capture"));
+const player = new Player($("screen"), q.has("capture"), $("captions"));
 window.tunerPlayer = player;
+if (!embedded) {
+  // the page's own choices: the program's audio tracks and caption services
+  const audio = $("audio-track"), cc = $("caption-service");
+  const fill = (sel, items, selected) => {
+    const want = JSON.stringify(items);
+    if (sel.dataset.items !== want) {
+      sel.dataset.items = want;
+      sel.replaceChildren(...items.map(([value, label]) => new Option(label, value)));
+    }
+    sel.value = selected;
+  };
+  player.onTracks = (t) => {
+    fill(audio, t.audio.map((a) => [String(a.pid), a.label]), String(t.audioSelected ?? ""));
+    audio.disabled = t.audio.length < 2;
+    fill(cc, [["", "Off"], ...t.captions.map((c) => [c.id, c.present ? c.label : `${c.label}, announced`])], t.captionSelected ?? "");
+  };
+  audio.addEventListener("change", () => player.selectAudio(audio.value));
+  cc.addEventListener("change", () => player.selectCaptions(cc.value || null));
+}
 if (embedded) {
   // the window that embeds this page, of the same origin: its readouts go there, its orders
   // come from there
@@ -419,6 +505,8 @@ if (embedded) {
   addEventListener("message", (e) => {
     if (e.origin !== parentOrigin || e.source !== parent) return;
     if (e.data?.type === "watch") watch(e.data.url);
+    if (e.data?.type === "audio-track") player.selectAudio(e.data.pid);
+    if (e.data?.type === "captions") player.selectCaptions(e.data.service);
     if (e.data?.type === "stop") {
       player.stop();
       player.url = null;

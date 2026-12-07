@@ -9,6 +9,16 @@ main { display: grid; grid-template-columns: 14rem 1fr 18rem; gap: 1rem; padding
 #channels button.on { border-color: var(--on); }
 #screen { display: block; width: 100%; aspect-ratio: var(--dar, 16 / 9); background: #000; }
 #status { color: var(--dim); margin: .5rem 0; }
+section { position: relative; }
+#tracks { display: flex; gap: 1rem; margin-top: .5rem; }
+#tracks select { background: #222; color: var(--fg); border: 1px solid #333; padding: .2rem; font: inherit; }
+/* captions over the picture (captions.js places the box and each window and row in it) */
+#captions { position: absolute; pointer-events: none; overflow: hidden; }
+.cc-window { position: absolute; }
+.cc-line { position: absolute; white-space: pre; font-family: ui-monospace, "DejaVu Sans Mono", monospace; }
+.cc-line span { background: #000; color: #fff; }
+.cc-line .cc-i { font-style: italic; }
+.cc-line .cc-u { text-decoration: underline; }
 #sound { display: none; }
 table { border-collapse: collapse; width: 100%; }
 th { text-align: left; font-weight: normal; color: var(--dim); padding: .15rem .5rem .15rem 0; }
@@ -17,7 +27,7 @@ td { text-align: right; font-variant-numeric: tabular-nums; }
 /* embedded in the operator's UI: the picture alone, as large as the frame allows */
 body.embed { background: #000; overflow: hidden; }
 body.embed main { display: block; padding: 0; }
-body.embed #channels, body.embed aside { display: none; }
+body.embed #channels, body.embed aside, body.embed #tracks { display: none; }
 body.embed section { position: relative; height: 100vh; display: grid; place-items: center; }
 body.embed #screen { width: min(100vw, calc(100vh * var(--dar, 16 / 9))); height: auto; }
 body.embed #status { position: absolute; left: .5rem; top: .25rem; margin: 0; color: #ccc; }
