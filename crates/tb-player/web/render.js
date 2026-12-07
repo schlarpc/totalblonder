@@ -1,7 +1,8 @@
 // WebGL2 display of decoded frames: the three planes as textures, Y'CbCr to RGB with the
 // stream's matrix (BT.709, or BT.601 / SMPTE 170M; without a colour description, by size),
 // limited range; for interlaced frames a bob deinterlacer: one field at a time, its lines
-// interpolated, at field rate.
+// interpolated, at field rate. The chroma is two planes (I420, MPEG-2's and a browser
+// decoder's) or one plane of Cb and Cr pairs (NV12, a hardware decoder's), as an RG texture.
 
 "use strict";
 
@@ -22,25 +23,26 @@ uniform highp sampler2D tcr;
 uniform vec2 size;        // displayed luma width, height
 uniform vec2 csize;       // displayed chroma width, height
 uniform int field;        // 0 frame, 1 top field, 2 bottom field
+uniform bool nv12;        // tcb holds Cb, Cr pairs (r, g); tcr is not used
 uniform mat3 m;           // Y'CbCr (limited range, centered) to R'G'B'
 in vec2 uv;
 out vec4 color;
 
-float tap(highp sampler2D t, vec2 s, vec2 p) {
+vec4 tap(highp sampler2D t, vec2 s, vec2 p) {
   // bilinear by hand, in sample units (p: position in samples, centers at .5)
   vec2 q = p - 0.5;
   ivec2 i = ivec2(floor(q));
   vec2 f = q - floor(q);
   ivec2 lim = ivec2(s) - 1;
-  float a = texelFetch(t, clamp(i, ivec2(0), lim), 0).r;
-  float b = texelFetch(t, clamp(i + ivec2(1, 0), ivec2(0), lim), 0).r;
-  float c = texelFetch(t, clamp(i + ivec2(0, 1), ivec2(0), lim), 0).r;
-  float d = texelFetch(t, clamp(i + ivec2(1, 1), ivec2(0), lim), 0).r;
+  vec4 a = texelFetch(t, clamp(i, ivec2(0), lim), 0);
+  vec4 b = texelFetch(t, clamp(i + ivec2(1, 0), ivec2(0), lim), 0);
+  vec4 c = texelFetch(t, clamp(i + ivec2(0, 1), ivec2(0), lim), 0);
+  vec4 d = texelFetch(t, clamp(i + ivec2(1, 1), ivec2(0), lim), 0);
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
 // one field of a plane: its lines only (parity par), interpolated between them
-float fieldTap(highp sampler2D t, vec2 s, vec2 p, int par) {
+vec4 fieldTap(highp sampler2D t, vec2 s, vec2 p, int par) {
   vec2 fs = vec2(s.x, floor((s.y - float(par) + 1.0) / 2.0));
   // the field's line k sits at frame line 2k + par
   float fy = (p.y - 0.5 - float(par)) / 2.0 + 0.5;
@@ -52,10 +54,10 @@ float fieldTap(highp sampler2D t, vec2 s, vec2 p, int par) {
   ivec2 i1 = clamp(i + ivec2(1, 0), ivec2(0), lim);
   ivec2 i2 = clamp(i + ivec2(0, 1), ivec2(0), lim);
   ivec2 i3 = clamp(i + ivec2(1, 1), ivec2(0), lim);
-  float a = texelFetch(t, ivec2(i0.x, 2 * i0.y + par), 0).r;
-  float b = texelFetch(t, ivec2(i1.x, 2 * i1.y + par), 0).r;
-  float c = texelFetch(t, ivec2(i2.x, 2 * i2.y + par), 0).r;
-  float d = texelFetch(t, ivec2(i3.x, 2 * i3.y + par), 0).r;
+  vec4 a = texelFetch(t, ivec2(i0.x, 2 * i0.y + par), 0);
+  vec4 b = texelFetch(t, ivec2(i1.x, 2 * i1.y + par), 0);
+  vec4 c = texelFetch(t, ivec2(i2.x, 2 * i2.y + par), 0);
+  vec4 d = texelFetch(t, ivec2(i3.x, 2 * i3.y + par), 0);
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
@@ -64,14 +66,16 @@ void main() {
   vec2 pc = uv * csize;
   float y, cb, cr;
   if (field == 0) {
-    y = tap(ty, size, p);
-    cb = tap(tcb, csize, pc);
-    cr = tap(tcr, csize, pc);
+    y = tap(ty, size, p).r;
+    vec4 c = tap(tcb, csize, pc);
+    cb = c.r;
+    cr = nv12 ? c.g : tap(tcr, csize, pc).r;
   } else {
     int par = field - 1;
-    y = fieldTap(ty, size, p, par);
-    cb = fieldTap(tcb, csize, pc, par);
-    cr = fieldTap(tcr, csize, pc, par);
+    y = fieldTap(ty, size, p, par).r;
+    vec4 c = fieldTap(tcb, csize, pc, par);
+    cb = c.r;
+    cr = nv12 ? c.g : fieldTap(tcr, csize, pc, par).r;
   }
   vec3 v = vec3((y * 255.0 - 16.0) / 219.0, (cb * 255.0 - 128.0) / 224.0, (cr * 255.0 - 128.0) / 224.0);
   color = vec4(clamp(m * v, 0.0, 1.0), 1.0);
@@ -125,6 +129,7 @@ export class Renderer {
       size: gl.getUniformLocation(p, "size"),
       csize: gl.getUniformLocation(p, "csize"),
       field: gl.getUniformLocation(p, "field"),
+      nv12: gl.getUniformLocation(p, "nv12"),
       m: gl.getUniformLocation(p, "m"),
     };
     this.shown = null;
@@ -136,21 +141,34 @@ export class Renderer {
     const gl = this.gl;
     const cw = f.chroma === 3 ? f.width : Math.ceil(f.width / 2);
     const ch = f.chroma === 1 ? Math.ceil(f.height / 2) : f.height;
-    const planes = [
-      [f.y, f.stride, f.width, f.height],
-      [f.cb, f.cstride, cw, ch],
-      [f.cr, f.cstride, cw, ch],
-    ];
-    planes.forEach(([data, stride, w, h], i) => {
+    // (NV12: Cb and Cr in one plane, a pair per sample: its row length in pairs)
+    const planes = f.nv12
+      ? [
+          [f.y, f.stride, f.width, f.height, gl.R8, gl.RED],
+          [f.cb, f.cstride / 2, cw, ch, gl.RG8, gl.RG],
+        ]
+      : [
+          [f.y, f.stride, f.width, f.height, gl.R8, gl.RED],
+          [f.cb, f.cstride, cw, ch, gl.R8, gl.RED],
+          [f.cr, f.cstride, cw, ch, gl.R8, gl.RED],
+        ];
+    planes.forEach(([data, stride, w, h, internal, format], i) => {
       gl.activeTexture(gl.TEXTURE0 + i);
       gl.bindTexture(gl.TEXTURE_2D, this.tex[i]);
       gl.pixelStorei(gl.UNPACK_ROW_LENGTH, stride);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, data);
+      gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, gl.UNSIGNED_BYTE, data);
     });
+    gl.uniform1i(this.u.nv12, f.nv12 ? 1 : 0);
     gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
     if (this.canvas.width !== f.width || this.canvas.height !== f.height) {
       this.canvas.width = f.width;
       this.canvas.height = f.height;
+    }
+    // (the page sizes the canvas by the picture's display aspect, not its samples')
+    const dar = f.dar > 0 ? f.dar : f.width / f.height;
+    if (this.dar !== dar) {
+      this.dar = dar;
+      this.canvas.style.setProperty("--dar", String(dar));
     }
     gl.uniform2f(this.u.size, f.width, f.height);
     gl.uniform2f(this.u.csize, cw, ch);

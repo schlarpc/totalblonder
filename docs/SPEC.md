@@ -6442,6 +6442,34 @@ syntax with `tb-m2v-parse`, the parser the conformance verifier uses), the audio
 `tb_ac3::player` (AC-3 and E-AC-3 substream 0, Lo/Ro by A/52 §7.8.2, line-mode DRC by
 §7.7.1.1). No libav anywhere: ffmpeg is only an oracle of the decoders' tests and of the gate.
 
+The page chooses the video's decoder by the PMT's `stream_type`: 0x02 (MPEG-2) is decoded
+in the module as above; 0x1B (H.264: the x264 programs, §8, and H.264 passthrough, §9.4) by
+the browser's own decoder, WebCodecs `VideoDecoder` (the hardware decoder where the browser
+has one; this project has no H.264 decoder of its own):
+
+- The module demultiplexes as for MPEG-2 and makes the access units ready
+  (`tb-player/src/h264.rs`, with `tb-h264`'s access unit assembler): each one's NAL units
+  with 4-byte lengths, without its delimiter and parameter sets (ISO/IEC 14496-15 §5.3.2);
+  the parameter sets in an `AVCDecoderConfigurationRecord` (§5.3.3.1), the decoder's
+  `description`, with the codec string `avc1.PPCCLL` from it (RFC 6381 §3.3). Chrome,
+  Firefox and Safari all take this form; Annex B only some of them. New parameter sets are
+  a new configuration, taken at the next key access unit.
+- Its time: the PTS of the PES packet it starts in (H.222.0 §2.4.3.7), else the one before
+  plus its display duration. Key: an IDR picture, or an I picture with a recovery point SEI
+  whose `recovery_frame_cnt` is 0. The decoder starts at a key access unit and starts again
+  at the next one after an error. Two coded fields go to it as one access unit.
+- Its display, in the terms the page shows MPEG-2 by: from the picture timing SEI's
+  `pic_struct` (H.264 Table D-1: 3 and 4 an interlaced frame top or bottom first, 5 and 6
+  with the first field repeated, 7 and 8 frame doubling and tripling), else progressive with
+  `frame_mbs_only_flag`, else interlaced in the order of the fields' order counts. The
+  server's interlaced H.264 is MBAFF with `pic_struct` (`tb-encworker`), which the decoder
+  gives as a woven frame: the page's bob shows it a field at a time, as an MPEG-2 frame.
+- Each decoded `VideoFrame` is copied out (`copyTo`: I420 from a software decoder, NV12 from
+  a hardware one) and closed at once, and goes to the page as an MPEG-2 frame does: the same
+  clock, timing, bob and colour (NV12's chroma as one RG texture). So the decoder's frame
+  pool is never held by frames waiting in the page, and the chroma of an interlaced frame
+  is taken field by field. The cost is the copy, measured below.
+
 - A worker fetches `/stream/...` as a `ReadableStream`, writes it into the module's memory,
   and posts frames and PCM to the page with their buffers transferred. It stops reading (the
   socket holds the stream) while the page holds more than 45 frames.
@@ -6459,24 +6487,53 @@ syntax with `tb-m2v-parse`, the parser the conformance verifier uses), the audio
   up to 576 lines, BT.709 above), limited range. An interlaced frame is shown a field at a
   time at field rate, in the order `top_field_first` gives (the first field a third time with
   `repeat_first_field`), each field's lines interpolated (bob).
-- **Stats** on the page: decode time per frame, frames shown and dropped, the video and audio
-  buffers, audio underruns, continuity and transport errors, concealed macroblocks, syntax
-  errors, re-anchors.
+- **Display aspect.** The canvas is sized by the picture's display aspect: MPEG-2's
+  `aspect_ratio_information` (4:3, 16:9, 2.21:1), H.264's sample aspect ratio as the
+  browser's decoder applies it.
+- **Audio the browser does not play yet** (no click on the page, its autoplay rule) is
+  dropped, not queued, and the page's clock runs meanwhile; embedded, the page offers
+  "Click for sound" until it plays.
+- **Stats** on the page: the video codec, decode time per frame (MPEG-2: in the module;
+  H.264: the worker's demultiplexing and copy, the decoding being the browser's, beside its
+  latency from `decode()` to the frame), frames shown and dropped, the A/V offset (the clock
+  less the PTS of each frame as it is first shown), the video and audio buffers, audio
+  underruns, continuity and transport errors, concealed macroblocks, syntax errors,
+  re-anchors.
+- **Embedded** (`?embed&stream=/stream/<carrier>/<program>`, in a frame of the web UI,
+  §13.8): the picture alone, played at once; the page posts its readouts to the window that
+  embeds it twice a second and takes `{type: "watch", url}` and `{type: "stop"}` from it,
+  both only with a window of its own origin.
 
 Decode speed, measured in Chromium 158 (headless, one thread, SIMD128; video and AC-3 decoded,
 nothing drawn; `bench.html`) on ffmpeg-made 10 s streams: 480i at 5 Mbit/s 860 frames/s,
 720p59.94 at 14 Mbit/s 406, 1080i at 16 Mbit/s 170. Natively (one core): 1174, 571 and 265.
 So one thread decodes the heaviest cable format at more than five times real time: the module
-is single-threaded. Threads would need WebAssembly atomics and a standard library rebuilt with
-them (`-Zbuild-std`, a nightly compiler), and SharedArrayBuffer, which the page's
-cross-origin isolation already allows. End to end: a local server (two programs from file
+is single-threaded, and the page needs no cross-origin isolation. Threads would need WebAssembly atomics and a standard library rebuilt with
+them (`-Zbuild-std`, a nightly compiler), and SharedArrayBuffer, which needs the page
+cross-origin isolated. End to end: a local server (two programs from file
 inputs, transcoded on the card) played 30 s of each channel in headless Chromium with no
 underrun, no continuity error and no concealed macroblock; headless Chromium draws in software
 at under 50 frames a second, so its dropped-frame count says nothing about a desktop browser.
 
+H.264, measured on bagel (AMD RX 7900 XTX, Linux) in Chrome, 2026-12-06, on 16 s recorded
+from a local server's tuner (x264 from a 1080p59.94 file input; the worker's `bench`,
+everything decoded as fast as it goes, nothing drawn): 720p59.94 (High@4.0) 1753 frames/s
+decoded, as NV12, so on the card; with the copy out 181 frames/s, 5.4 ms a frame (the copy
+reads back from the card). 1080i MBAFF 283 frames/s, as I420 (decoded in software); with
+the copy 173 frames/s, 1.8 ms a frame. Live, the tuner's page embedded (`?embed`), the audio
+clock: 1080i H.264 at 30 frames shown a second and none dropped over 20 s while the page had
+138 animation frames a second, A/V offset 0 to 16 ms (mean 4 to 9 ms, within a frame
+period), decoder latency 72 to 87 ms, the worker's time 1.8 to 2.1 ms a frame, first frame
+0.46 to 0.53 s after the start; no continuity error, no underrun. With the window covered
+Chrome gave the page 1 to 45 animation frames a second, and the page dropped the frames it
+had no animation frame for, as it must.
+
 **Not done, open.** The listener does not move by a reload. A viewer joins at the next PAT
-(every 90 ms, §7.2); the player skips pictures until an I-picture (`Stats::skipped`). The
-player was not measured in a desktop Chrome with a GPU (the measurements above are headless). `/api/channels` lists
+(every 90 ms, §7.2); the player skips pictures until an I-picture (`Stats::skipped`), and the
+browser's H.264 decoder starts at the next key access unit (the server's IDR interval, 0.5 s,
+§8.2). H.264 field pictures (PAFF) are handed over in pairs but were not tried: the server's
+encoder makes MBAFF, and no passthrough input with field pictures was at hand. Firefox and
+Safari were not tried. `/api/channels` lists
 the plan's programs, which may run ahead of the wire for a moment while a reload adds or
 takes off a program; a stream of a program not yet on the wire waits (10 s at most) for its
 PAT entry. The server counts the tuner's threads (`max_viewers` + 33) in the tasks a plan

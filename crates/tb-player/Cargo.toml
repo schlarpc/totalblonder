@@ -1,6 +1,6 @@
 [package]
 name = "tb-player"
-description = "The browser tuner's decoding core as a WebAssembly module: tb-tsin's demuxer, tb-m2v-decode and tb_ac3::player behind a small C ABI for the player's worker"
+description = "The browser tuner's decoding core as a WebAssembly module: tb-tsin's demuxer, tb-m2v-decode, tb_ac3::player and H.264 access units for the browser's decoder (tb-h264) behind a small C ABI for the player's worker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ tb-m2v-decode.workspace = true
 tb-ac3.workspace = true
 tb-tsin.workspace = true
 tb-media.workspace = true
+tb-h264.workspace = true
 
 [lints]
 workspace = true

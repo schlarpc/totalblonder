@@ -2114,6 +2114,7 @@ name = "tb-player"
 version = "0.0.0"
 dependencies = [
  "tb-ac3",
+ "tb-h264",
  "tb-m2v-decode",
  "tb-media",
  "tb-tsin",

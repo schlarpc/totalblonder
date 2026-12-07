@@ -2,8 +2,10 @@
 //! generator: transport stream bytes in (one program, as the server's tuner sends it), decoded
 //! video frames and stereo PCM out, through a small C ABI the player's worker calls.
 //!
-//! The transport stream is demultiplexed by `tb-tsin` (the server's own input demuxer), the
-//! video decoded by `tb-m2v-decode`, the audio by `tb_ac3::player`. Each WebAssembly instance
+//! The transport stream is demultiplexed by `tb-tsin` (the server's own input demuxer), MPEG-2
+//! video (stream_type 0x02) decoded by `tb-m2v-decode`, the audio by `tb_ac3::player`. H.264
+//! video (stream_type 0x1B) is not decoded here: its access units are made ready for the
+//! browser's own decoder ([`h264`]), which the worker drives. Each WebAssembly instance
 //! (one per worker) holds one session in a thread-local; the exports below take and give plain
 //! numbers, and buffers are exchanged through addresses in the module's memory:
 //!
@@ -15,7 +17,13 @@
 //!   [`FrameInfo`]), valid until the next call;
 //! - `tb_audio_next()`: the number of stereo sample pairs taken as the current audio, at
 //!   `tb_audio_ptr()` (interleaved f32), its description at `tb_audio_info()`;
-//! - `tb_stats()`: the address of 16 f64 counters ([`StatsIndex`]).
+//! - `tb_stats()`: the address of 16 f64 counters ([`StatsIndex`]);
+//! - `tb_video_codec()`: the program's video, by its PMT's stream_type: 0 none (yet), 1 MPEG-2,
+//!   2 H.264;
+//! - `tb_au_next()`: for H.264, the length of the next access unit taken as the current one
+//!   (0: none), at `tb_au_ptr()`, its description at `tb_au_info()` (16 f64, see
+//!   [`h264::AuInfo`]); the decoder's configuration record at `tb_au_config()`, its length
+//!   `tb_au_config_len()`, its number in the access unit's description.
 //!
 //! A frame's planes stay owned by the decoder: the worker copies them out before the next
 //! `tb_video_next`.
@@ -28,6 +36,8 @@ use tb_ac3::player::{Decoder as AudioDecoder, Options as AudioOptions, Status};
 use tb_m2v_decode::{Decoder as VideoDecoder, Frame, Options as VideoOptions};
 use tb_media::{CodecId, InputEvent, StreamIndex};
 use tb_tsin::{DemuxConfig, Demuxer, ProgramSelector};
+
+pub mod h264;
 
 /// Fields of the frame description (`tb_frame_info`), as f64.
 #[derive(Debug, Clone, Copy)]
@@ -102,13 +112,30 @@ pub enum StatsIndex {
     VideoQueued,
     /// Transport errors (transport_error_indicator).
     TransportErrors,
+    /// H.264 access units dropped before the decoder (a full queue, a lone second field).
+    UnitsDropped,
+}
+
+/// The program's video, by its PMT's stream_type (`tb_video_codec`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum VideoCodec {
+    /// No video stream known yet (no PMT), or one the player does not show.
+    None = 0,
+    /// MPEG-2 video (0x02), decoded here.
+    Mpeg2 = 1,
+    /// H.264 (0x1B), for the browser's decoder.
+    H264 = 2,
 }
 
 struct Session {
     demux: Demuxer,
     video_stream: Option<StreamIndex>,
+    codec: VideoCodec,
     audio_stream: Option<StreamIndex>,
     video: VideoDecoder,
+    avc: h264::Stream,
+    unit: Option<h264::Unit>,
     audio: AudioDecoder,
     input: Vec<u8>,
     frames: VecDeque<Frame>,
@@ -135,8 +162,11 @@ impl Session {
                 ..DemuxConfig::default()
             }),
             video_stream: None,
+            codec: VideoCodec::None,
             audio_stream: None,
             video: VideoDecoder::new(VideoOptions::default()),
+            avc: h264::Stream::new(),
+            unit: None,
             audio: AudioDecoder::new(AudioOptions::default()),
             input: Vec::new(),
             frames: VecDeque::new(),
@@ -159,14 +189,27 @@ impl Session {
         for ev in self.demux.take_events() {
             match ev.event {
                 InputEvent::Streams(s) => {
-                    self.video_stream = s
+                    let video = s
                         .iter()
-                        .find(|s| s.codec == CodecId::Mpeg2Video)
-                        .map(|s| s.index);
+                        .find(|s| matches!(s.codec, CodecId::Mpeg2Video | CodecId::H264));
+                    self.video_stream = video.map(|s| s.index);
+                    self.codec = match video.map(|s| s.codec) {
+                        Some(CodecId::Mpeg2Video) => VideoCodec::Mpeg2,
+                        Some(CodecId::H264) => VideoCodec::H264,
+                        _ => VideoCodec::None,
+                    };
                     self.audio_stream = s
                         .iter()
                         .find(|s| matches!(s.codec, CodecId::Ac3 | CodecId::Eac3))
                         .map(|s| s.index);
+                }
+                InputEvent::Packet(p)
+                    if Some(p.stream) == self.video_stream && self.codec == VideoCodec::H264 =>
+                {
+                    if ev.after_loss {
+                        self.avc.reset();
+                    }
+                    self.avc.push(&p.data, p.pts);
                 }
                 InputEvent::Packet(p) if Some(p.stream) == self.video_stream => {
                     if ev.after_loss {
@@ -227,14 +270,15 @@ impl Session {
         s[StatsIndex::CcErrors as usize] = d.cc_errors as f64;
         s[StatsIndex::PesDropped as usize] = d.pes_dropped as f64;
         s[StatsIndex::TransportErrors as usize] = d.transport_errors as f64;
-        s[StatsIndex::Pictures as usize] = v.pictures as f64;
+        s[StatsIndex::Pictures as usize] = v.pictures as f64 + self.avc.units as f64;
+        s[StatsIndex::UnitsDropped as usize] = self.avc.dropped as f64;
         s[StatsIndex::PicturesSkipped as usize] = v.skipped as f64;
         s[StatsIndex::VideoErrors as usize] = v.syntax_errors as f64;
         s[StatsIndex::Concealed as usize] = v.concealed as f64;
         s[StatsIndex::AudioFrames as usize] = a.decoded as f64;
         s[StatsIndex::AudioConcealed as usize] = a.concealed as f64;
         s[StatsIndex::AudioSkipped as usize] = a.skipped_bytes as f64;
-        s[StatsIndex::VideoQueued as usize] = self.frames.len() as f64;
+        s[StatsIndex::VideoQueued as usize] = (self.frames.len() + self.avc.out.len()) as f64;
     }
 
     fn video_next(&mut self) -> bool {
@@ -266,6 +310,12 @@ impl Session {
         self.current = Some(f);
         self.update_stats();
         true
+    }
+
+    fn au_next(&mut self) -> usize {
+        self.unit = self.avc.out.pop_front();
+        self.update_stats();
+        self.unit.as_ref().map_or(0, |u| u.data.len())
     }
 
     fn plane(&self, c: usize) -> &[u8] {
@@ -380,6 +430,48 @@ pub extern "C" fn tb_stats() -> u32 {
     with(0, |s| addr(&s.stats))
 }
 
+/// The program's video codec ([`VideoCodec`] as a number).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_video_codec() -> u32 {
+    with(0, |s| s.codec as u32)
+}
+
+/// Takes the next H.264 access unit as the current one: its length in bytes, 0 if none.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_au_next() -> u32 {
+    with(0, |s| s.au_next() as u32)
+}
+
+/// The address of the current access unit (NAL units with 4-byte lengths).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_au_ptr() -> u32 {
+    with(0, |s| s.unit.as_ref().map_or(0, |u| addr(&u.data)))
+}
+
+/// The address of the current access unit's description (16 f64, [`h264::AuInfo`]).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_au_info() -> u32 {
+    with(0, |s| s.unit.as_ref().map_or(0, |u| addr(&u.info)))
+}
+
+/// The address of the decoder's configuration record (`AVCDecoderConfigurationRecord`).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_au_config() -> u32 {
+    with(0, |s| addr(s.avc.record().0))
+}
+
+/// The configuration record's length in bytes (0: no parameter sets yet).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_au_config_len() -> u32 {
+    with(0, |s| s.avc.record().0.len() as u32)
+}
+
 /// Drops the decoders' state after a jump in the stream (a reconnection): frames and audio
 /// queued are dropped, references forgotten.
 #[allow(unsafe_code)]
@@ -389,6 +481,8 @@ pub extern "C" fn tb_reset() {
         s.video.reset();
         s.audio.reset();
         s.frames.clear();
+        s.avc.reset();
+        s.avc.out.clear();
         s.pcm.clear();
         s.audio_pts = None;
         s.audio_next = None;

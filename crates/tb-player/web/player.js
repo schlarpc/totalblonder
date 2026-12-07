@@ -5,6 +5,13 @@
 // period (fields at field rate for interlaced frames: a bob deinterlacer driven by
 // top_field_first and repeat_first_field). With no audio the clock is the page's own,
 // started at the first frame. A jump of the timestamps (a discontinuity) re-anchors both.
+// Audio that the browser does not let play yet (no click on the page: its autoplay rule)
+// is dropped, not queued, and the page's clock runs until it plays.
+//
+// Embedded (`?embed`, in a frame of the operator's web UI, same origin, SPEC §13.8): the page
+// is the picture alone; it plays `?stream=` at once, posts its readouts to the window that
+// embeds it, and takes {type: "watch", url} and {type: "stop"} from it. Both ways only with
+// a window of its own origin.
 
 import { Renderer } from "./render.js";
 
@@ -23,6 +30,7 @@ class Player {
     this.dropped = 0;
     this.shown = 0;
     this.lastRate = 30000 / 1001;
+    this.url = null;
     requestAnimationFrame((t) => this.tick(t));
   }
 
@@ -39,11 +47,16 @@ class Player {
     this.dropped = 0;
     this.shown = 0;
     this.reanchors = 0;
+    this.offsets = [];      // clock − PTS as each new frame was first shown (ms), the last 120
+    this.firstFrameMs = null;
+    this.startedAt = performance.now();
+    this.ended = null;      // why the stream stopped, if it did
   }
 
   async start(url, program) {
     this.stop();
     this.reset();
+    this.url = url;
     if (!this.audio) {
       const ctx = new AudioContext({ sampleRate: 48000, latencyHint: "playback" });
       await ctx.audioWorklet.addModule("audio-worklet.js");
@@ -55,12 +68,31 @@ class Player {
         }
       };
       this.audio = { ctx, node };
+      // (audio starts once the browser lets it: from here, with a clock of its own)
+      ctx.addEventListener("statechange", () => {
+        if (ctx.state === "running") this.restartAudio();
+      });
     }
-    await this.audio.ctx.resume();
-    this.audio.node.port.postMessage({ type: "flush" });
+    // (not awaited: without a click on the page the browser may hold it until there is one)
+    this.audio.ctx.resume().catch(() => {});
+    this.restartAudio();
     this.worker = new Worker("worker.js");
     this.worker.onmessage = (e) => this.message(e.data);
     this.worker.postMessage({ type: "start", url, program: program || 0 });
+  }
+
+  // the audio from now on: nothing queued, the clock anchored at the next PTS
+  restartAudio() {
+    this.audio.node.port.postMessage({ type: "flush" });
+    this.anchor = null;
+    this.queued = 0;
+    this.played = null;
+    this.smoothed = null;
+  }
+
+  // whether the browser plays audio now
+  get sounding() {
+    return !!this.audio && this.audio.ctx.state === "running";
   }
 
   stop() {
@@ -83,10 +115,12 @@ class Player {
         this.stats = m;
         break;
       case "error":
-        $("status").textContent = m.message;
+        this.ended = m.message;
+        status(m.message);
         break;
       case "end":
-        $("status").textContent = "the stream ended";
+        this.ended = "The stream ended.";
+        status(this.ended);
         break;
     }
   }
@@ -100,6 +134,10 @@ class Player {
   }
 
   frame(f) {
+    if (this.firstFrameMs === null) {
+      this.firstFrameMs = performance.now() - this.startedAt;
+      status("");
+    }
     this.lastRate = f.rate;
     if (f.pts < 0) f.pts = this.nextPts ?? 0;
     f.duration = this.duration(f);
@@ -114,6 +152,8 @@ class Player {
   }
 
   pcm(m) {
+    // (audio the browser does not play yet is dropped; the clock is the page's meanwhile)
+    if (!this.sounding) return;
     const n = m.pcm.length / 2;
     if (m.pts >= 0) {
       if (this.anchor) {
@@ -213,6 +253,8 @@ class Player {
     if (pick) {
       this.worker?.postMessage({ type: "level", frames: this.frames.length });
       if (this.current && pick !== this.current) this.shown++;
+      this.offsets.push(((t - pick.pts) * 1000) / TICKS);
+      if (this.offsets.length > 120) this.offsets.shift();
       this.current = pick;
       this.renderer.upload(pick);
     }
@@ -230,12 +272,53 @@ class Player {
     this.renderer.draw(field);
   }
 
-  showStats() {
+  // the readouts, as numbers and words (the embedding window lays them out)
+  readouts() {
     const s = this.stats;
     const p = this.played || {};
     const rate = this.anchor ? this.anchor.rate : 48000;
+    const f = this.current;
+    const o = this.offsets;
+    const mean = o.length ? o.reduce((a, b) => a + b, 0) / o.length : null;
+    return {
+      url: this.url,
+      video: s.video ?? null,
+      width: f ? f.width : null,
+      height: f ? f.height : null,
+      interlaced: f ? !f.progressiveSequence : null,
+      rate: f ? f.rate : null,
+      shown: this.shown,
+      dropped: this.dropped,
+      // the video against the clock it is shown by: the audio's, where it plays
+      avOffsetMs: mean,
+      clock: this.anchor && this.played ? "audio" : f ? "page" : null,
+      sound: this.sounding,
+      audioBufferMs: p.queued !== undefined ? (p.queued / rate) * 1000 : null,
+      underruns: p.underruns ?? 0,
+      ccErrors: s.ccErrors ?? 0,
+      transportErrors: s.transportErrors ?? 0,
+      concealed: s.concealed ?? 0,
+      decodeMsPerFrame: s.decodeMsPerFrame || null,
+      decoderLatencyMs: s.decoderLatencyMs ?? null,
+      firstFrameMs: this.firstFrameMs,
+      bytes: s.bytes ?? 0,
+      failure: s.failure ?? null,
+      ended: this.ended,
+      ticks: this.ticks,
+    };
+  }
+
+  showStats() {
+    if (embedded) return;
+    const s = this.stats;
+    const p = this.played || {};
+    const rate = this.anchor ? this.anchor.rate : 48000;
+    const r = this.readouts();
     const rows = [
+      ["video", s.video ?? "–"],
+      ["A/V offset", r.avOffsetMs === null ? "–" : `${r.avOffsetMs.toFixed(1)} ms (${r.clock} clock)`],
       ["decode", s.decodeMsPerFrame ? `${s.decodeMsPerFrame.toFixed(2)} ms/frame` : "–"],
+      ["decoder latency", s.decoderLatencyMs ? `${s.decoderLatencyMs.toFixed(1)} ms` : "–"],
       ["frames shown", this.shown],
       ["frames dropped", this.dropped],
       ["video buffer", `${this.frames.length} frames`],
@@ -255,6 +338,12 @@ class Player {
   }
 }
 
+function status(text) {
+  const el = $("status");
+  el.textContent = text;
+  el.hidden = !text;
+}
+
 async function lineup(player) {
   const list = $("channels");
   let channels = [];
@@ -262,14 +351,14 @@ async function lineup(player) {
     const r = await fetch("/api/channels", { cache: "no-store" });
     channels = await r.json();
   } catch (e) {
-    $("status").textContent = `no lineup: ${e}`;
+    status(`no lineup: ${e}`);
   }
   list.innerHTML = "";
   for (const c of channels) {
     const b = document.createElement("button");
     b.textContent = `${c.channel ?? `${c.carrier}/${c.program}`} ${c.name ?? ""}`;
     b.onclick = () => {
-      $("status").textContent = `tuning ${b.textContent}`;
+      status(`tuning ${b.textContent}`);
       player.start(c.url);
       for (const x of list.children) x.classList.toggle("on", x === b);
     };
@@ -278,10 +367,41 @@ async function lineup(player) {
 }
 
 const q = new URLSearchParams(location.search);
+const embedded = q.has("embed");
+document.body.classList.toggle("embed", embedded);
 const player = new Player($("screen"), q.has("capture"));
 window.tunerPlayer = player;
-if (q.get("stream")) {
-  $("status").textContent = `click to play ${q.get("stream")}`;
-  document.body.addEventListener("click", () => player.start(q.get("stream"), Number(q.get("program") || 0)), { once: true });
+if (embedded) {
+  // the window that embeds this page, of the same origin: its readouts go there, its orders
+  // come from there
+  const parentOrigin = location.origin;
+  const sound = $("sound");
+  const showSound = () => {
+    sound.hidden = player.sounding || !player.url;
+  };
+  sound.addEventListener("click", () => player.audio?.ctx.resume().then(showSound, showSound));
+  const watch = (url) => {
+    if (typeof url !== "string" || !url.startsWith("/stream/")) return;
+    status("Tuning…");
+    player.start(url).then(showSound, (e) => status(String(e)));
+  };
+  addEventListener("message", (e) => {
+    if (e.origin !== parentOrigin || e.source !== parent) return;
+    if (e.data?.type === "watch") watch(e.data.url);
+    if (e.data?.type === "stop") {
+      player.stop();
+      player.url = null;
+    }
+  });
+  if (q.get("stream")) watch(q.get("stream"));
+  setInterval(() => {
+    showSound();
+    if (parent !== window) parent.postMessage({ type: "tuner-readouts", ...player.readouts() }, parentOrigin);
+  }, 500);
+} else {
+  if (q.get("stream")) {
+    status(`click to play ${q.get("stream")}`);
+    document.body.addEventListener("click", () => player.start(q.get("stream"), Number(q.get("program") || 0)), { once: true });
+  }
+  lineup(player);
 }
-lineup(player);
