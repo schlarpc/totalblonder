@@ -2849,6 +2849,44 @@ them, a reload moves the guide's listener and turns it off). The categories are 
 genre descriptor (A/65 §6.9.13 with Table 6.20, `tb_psip::genre`; `tb-ts-verify` DESC-GENRE),
 in the same run's EITs. Not yet: Plex reading it from the plant; a TV showing the genres.
 
+### 1.6z One HTTP server, one origin (2026-12-06) **[built; run in a real-time server on bagel, not yet on the plant]**
+
+Every listener (the control API, the guide's own, the viewing listener) is hyper's HTTP/1.1 on
+a tokio runtime of its own (`http.rs`; SPEC §13.1), and viewing (`/api/channels`, `/stream/…`,
+`/player/`) is routes of the control API (SPEC §13.6): one origin with the web UI. Proven as a
+refactor by `http_answers` (121 requests captured from the hand-rolled servers, every
+difference listed); the invariant that no timely thread waits on the server is ARCHITECTURE
+§1 rule 7, pinned by `http::tests::a_stalled_server_holds_up_no_mux`.
+
+Run on bagel (RX 7900 XTX, HIP), the Nix package, one carrier of two programs from one file
+input (480i MPEG-2 and 720p H.264), control API on 127.0.0.1:18190, `[tuner] max_viewers = 12`:
+
+- **Threads.** Two `http` workers, on CPU 1 alone (the one that takes amdgpu's interrupt);
+  the mux, pacer, video hub and audio threads on 0 and 2-15.
+- **Files and streams on the control port.** `/ui/`, `/player/` (with its CSP), the player's
+  scripts, CSS and WebAssembly; a 25 s capture of each program passes `tb-ts-verify --partial
+  --fail-on S3`.
+- **API latency with viewers** (4 clients, 1000 requests of `/api/state`, `/healthz`,
+  `/api/live`, `/api/channels`, `/api/metrics`, half on kept-alive connections): with no
+  viewer p50 0.96 / 0.89 ms, p99 3.59 / 2.86 ms, max 5.67 / 4.26 ms (two runs); with 8 viewers
+  reading p50 0.85 / 0.89, p99 3.33 / 3.03, max 5.91 / 4.17; with a ninth that read nothing for
+  12 s p50 0.90, p99 3.56, max 4.64. Its ring dropped 19,350 packets; the readers' streams
+  went on; `tuner_viewers` was 0 after.
+- **The UI's viewer in headless Chromium.** Watch on the MPEG-2 program (20 s: 704×480i,
+  continuity and transport errors none), then on the H.264 one (853×480i H.264, none), then
+  back (none); `tuner_viewers` 1 throughout, 0 after Close, the frame gone. (Headless draws in
+  software and has no audio device: its dropped frames and "no sound" say nothing.)
+- **Reloads.** `[tuner] enabled = false`: applied, `/api/channels` `[]`, a stream and
+  `/player/` 404, the UI with its programs and no Watch button (this found the bug fixed in
+  fffed621: such a reload was "unchanged"). `bind = "127.0.0.1:18192"`: applied, that listener
+  serves the channels, the player and a stream that passes `--partial`, and 404 to `/healthz`,
+  `/api/state`, `/ui/`. `[control] bind` moved to 18191, asked on 18190: answered there, 18190
+  closed, 18191 serves the UI and a stream that passes `--partial`. `--reload --dry-run` found
+  the server through the reload socket.
+- `reload_beside` on the card: `the_control_api_moves` and `the_guide_is_served_as_xmltv` pass;
+  `a_reload_in_steps_carries_what_is_beside` fails at its first assertion (the stand-in box
+  never sees a Guest login), as it does at f7951b1d, before this work: not this change's.
+
 ### 1.7 The modulator
 
 | Item | State |
