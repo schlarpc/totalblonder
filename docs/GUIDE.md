@@ -404,8 +404,12 @@ captions = { from = "file", file = "/srv/subs/show.srt", language = "eng" }
   `language`; `input_track = N` takes its *N*-th text subtitle track instead, whatever its
   language. Without such a track the first one is taken, and the server logs it. The program
   must have a `live_input`.
-- `from = "file"`: a SubRip or WebVTT file, sent as CEA-608 (CC1) and CEA-708 (service 1)
-  captions.
+- `from = "file"`: a SubRip, WebVTT or ASS/SSA file (told by its content, not its name),
+  sent as CEA-608 (CC1) and CEA-708 (service 1) captions. Of ASS, the styles' colors,
+  italics, underline, alignment and margins are kept, and the override tags for color,
+  italics, underline, alignment, `\pos` and `\r`; drawings, karaoke timing and animation
+  (`\t`, `\move`, `\fad`) are dropped, and the server logs how many events had them.
+  Fonts, sizes, outlines, shadows and rotation have no counterpart in captions.
 - `language` is an ISO 639-2 code (default `eng`): the caption service's, as the PMT
   announces it.
 

@@ -1349,6 +1349,23 @@ section boundary. A PMT change tied to an access unit is sent at once, outside t
     WebVTT cue settings in Matroska `BlockAdditions` and MP4 `sttg` (cues are placed by
     their text alone); text subtitles inside MPEG-TS (none is standard there); HLS WebVTT
     subtitle renditions (§9.2).
+  - **ASS and SSA** (2026-12-06), files (`captions.file`, told by `[Script Info]`) and the
+    events of ASS tracks (`tb_subtitles::ass`, from the "Sub Station Alpha v4.00+ Script
+    Format" specification and the Aegisub manual's "ASS Override Tags"). Read: `PlayResX`,
+    `PlayResY` (one made from the other at 4:3, both absent 384 × 288, as libass),
+    `WrapStyle`; `[V4+ Styles]` and SSA's `[V4 Styles]` by their `Format` line
+    (`PrimaryColour`, `Italic`, `Underline`, `Alignment` with SSA's numbering, `MarginL`,
+    `MarginR`, `MarginV`, `OutlineColour` as the background of an opaque box,
+    `BorderStyle` 3); `Dialogue` events by theirs (the event's margins over the style's);
+    `\N`, `\n` (a line break only with `WrapStyle: 2`), `\h`; `\c`, `\1c`, `\i`, `\u`,
+    `\an`, `\a`, `\pos`, `\r`, `\rStyle`. Onto the cue model: the numpad row is the
+    line (top, middle, bottom) moved in by `MarginV` through `PlayResY`, the column the
+    alignment held off the edges by `MarginL` and `MarginR`; `\pos` puts the alignment's
+    point at `x / PlayResX`, `y / PlayResY`. Dropped and counted per event
+    (`ass::Dropped`, logged for files): drawings (`\p`), karaoke (`\k`, `\K`, `\kf`,
+    `\ko`), animation (`\t`, `\move`, `\fad`, `\fade`, `Effect`). Dropped silently:
+    fonts, sizes, spacing, scaling, rotation, outline, shadow, blur, the other colors,
+    alpha, `\org`, `\clip`, `\b`, `\s`, `Layer`.
 - Multi-audio: SAP and described-video signaling per standards-digest §4.3, including the
   unresolved labeling conflict noted there.
 - AFD and bar data **[built]**: every picture carries an Active Format Description (`DTG1`

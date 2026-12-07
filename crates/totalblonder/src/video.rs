@@ -792,12 +792,18 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
             return None;
         }
     };
-    let vtt = text.trim_start_matches('\u{feff}').starts_with("WEBVTT");
-    let parsed = if vtt {
-        tb_subtitles::vtt::parse(&text)
-    } else {
-        tb_subtitles::srt::parse(&text)
-    };
+    // SubRip, WebVTT or ASS/SSA, by the content
+    let parsed = tb_subtitles::parse(&text);
+    let d = parsed.dropped;
+    if !d.is_empty() {
+        tracing::info!(
+            path = %path.display(),
+            drawings = d.drawings,
+            karaoke = d.karaoke,
+            animations = d.animations,
+            "subtitles: ASS features captions cannot carry were dropped (events with each)"
+        );
+    }
     let mut track = Track::primary(Presentation::PopOn);
     if let Some(t) = track.cea708.as_mut()
         && p.format.aspect() == crate::config::DisplayAspect::FourByThree

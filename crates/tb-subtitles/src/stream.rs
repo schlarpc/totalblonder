@@ -27,8 +27,8 @@ pub enum TextFormat {
     SubRip,
     /// WebVTT cue text, with the header's style sheet.
     WebVtt(StyleSheet),
-    /// ASS / SSA events (their text, with the override tags SubRip files also carry).
-    Ass,
+    /// ASS / SSA events, read with the script's header (`crate::ass`).
+    Ass(crate::ass::Script),
 }
 
 impl TextFormat {
@@ -37,7 +37,7 @@ impl TextFormat {
         match self {
             Self::SubRip => "SubRip",
             Self::WebVtt(_) => "WebVTT",
-            Self::Ass => "ASS",
+            Self::Ass(_) => "ASS",
         }
     }
 }
@@ -55,7 +55,7 @@ impl TextStream {
         let head = String::from_utf8_lossy(extradata);
         let head = head.trim_start_matches('\u{feff}');
         let format = if head.trim_start().starts_with("[Script Info]") {
-            TextFormat::Ass
+            TextFormat::Ass(crate::ass::Script::header(head))
         } else if head.starts_with("WEBVTT") {
             let mut sheet = StyleSheet::default();
             for block in head.split("\n\n").map(str::trim) {
@@ -88,14 +88,9 @@ impl TextStream {
         let (lines, style) = match &self.format {
             TextFormat::SubRip => parse_payload(text, Dialect::Srt),
             TextFormat::WebVtt(sheet) => parse_payload_with(text, Dialect::Vtt, sheet),
-            TextFormat::Ass => {
-                // the ninth field is the text; `\N` and `\n` break lines, `\h` is a space
-                let t = text.splitn(9, ',').nth(8).ok_or(PacketError::Event)?;
-                let t = t
-                    .replace("\\N", "\n")
-                    .replace("\\n", "\n")
-                    .replace("\\h", "\u{a0}");
-                parse_payload(&t, Dialect::Srt)
+            TextFormat::Ass(script) => {
+                let (lines, style, _dropped) = script.event(text).ok_or(PacketError::Event)?;
+                (lines, style)
             }
         };
         Ok(Cue {
@@ -150,7 +145,7 @@ mod tests {
             "\u{feff}[Script Info]\nPlayResX: 640\n".as_bytes(),
             Rational::MILLIS,
         );
-        assert!(matches!(s.format(), TextFormat::Ass));
+        assert!(matches!(s.format(), TextFormat::Ass(_)));
         let c = s
             .cue(&packet(
                 "0,0,Default,,0,0,0,,{\\an8}Two\\Nlines, with commas",
@@ -159,7 +154,14 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(c.text(), "Two\nlines, with commas");
-        assert_eq!(c.style.vertical, Vertical::Top);
+        // (`\an8`, 10 px of the 480 that PlayResX 640 implies from the top: the top row)
+        assert_eq!(
+            c.style.vertical,
+            Vertical::At(crate::cue::LinePos::Percent {
+                permille: 20,
+                anchor: crate::cue::Align::Left
+            })
+        );
         assert_eq!(
             s.cue(&packet("0,0,Default", 0, 10)),
             Err(PacketError::Event)

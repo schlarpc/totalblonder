@@ -1813,7 +1813,7 @@ fn program(
     let subtitles = match (from, cfile) {
         ("file", Some((s, _))) => Some(PathBuf::from(s.get_ref())),
         ("file", None) => {
-            return Err(cloc.err("\"file\" needs captions.file, a SubRip or WebVTT file"));
+            return Err(cloc.err("\"file\" needs captions.file, a SubRip, WebVTT or ASS/SSA file"));
         }
         (_, Some(_)) => {
             return Err(inherited(ploc, "captions.file", cfile).err(format!(

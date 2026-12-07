@@ -218,14 +218,10 @@ fn captioner(
         .and_then(tb_captions::FieldRate::of_frame_rate_code)
         .ok_or(RunError::CaptionRate)?;
     let text = std::fs::read_to_string(path).map_err(io_err(path))?;
-    let vtt = text.trim_start_matches('\u{feff}').starts_with("WEBVTT")
-        || path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("vtt"));
-    let parsed = if vtt {
-        tb_subtitles::vtt::parse(&text)
-    } else {
-        tb_subtitles::srt::parse(&text)
+    let ext = |x: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(x));
+    let parsed = match tb_subtitles::Format::sniff(&text) {
+        tb_subtitles::Format::SubRip if ext("vtt") => tb_subtitles::vtt::parse(&text),
+        _ => tb_subtitles::parse(&text),
     };
     let mut track = Track::primary(Presentation::PopOn);
     if let Some(t) = track.cea708.as_mut()

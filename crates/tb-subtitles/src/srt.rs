@@ -22,6 +22,8 @@ pub struct Parsed {
     pub cues: Vec<Cue>,
     /// What was skipped, and why.
     pub errors: Vec<ParseError>,
+    /// What the format has and captions cannot carry, dropped (ASS only; zero otherwise).
+    pub dropped: crate::ass::Dropped,
 }
 
 /// A part of a file that was skipped.
@@ -54,6 +56,9 @@ pub enum ErrorKind {
     /// A WebVTT file without the `WEBVTT` signature.
     #[error("no WEBVTT signature on the first line")]
     Signature,
+    /// An ASS or SSA line that cannot be read (an event or a style with too few fields).
+    #[error("{0}")]
+    Event(String),
 }
 
 /// Parses a SubRip file (see the module documentation).

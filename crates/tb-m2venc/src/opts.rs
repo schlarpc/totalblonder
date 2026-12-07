@@ -95,7 +95,7 @@ pub struct Group {
     pub stagger: bool,
     /// Synthetic captions in every picture.
     pub cc: bool,
-    /// `--cc-text`: captions made from this SubRip or WebVTT file (`tb_captions`: CC1 and
+    /// `--cc-text`: captions made from this SubRip, WebVTT or ASS/SSA file (`tb_captions`: CC1 and
     /// CEA-708 service 1, pop-on), cue time 0 at each session's first picture. Takes the
     /// place of `--cc`.
     pub cc_text: Option<PathBuf>,
