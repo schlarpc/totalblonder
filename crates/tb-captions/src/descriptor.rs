@@ -93,7 +93,7 @@ pub fn parse_caption_service_descriptor(body: &[u8]) -> Vec<CaptionService> {
     };
     let n = usize::from(first & 0x1F);
     let mut out = Vec::new();
-    for e in rest.chunks_exact(6).take(n) {
+    for e in rest.as_chunks::<6>().0.iter().take(n) {
         let language = [e[0], e[1], e[2]];
         let kind = if e[3] & 0x80 == 0 {
             ServiceKind::Line21(if e[3] & 1 == 1 {
