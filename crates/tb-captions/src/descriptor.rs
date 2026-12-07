@@ -78,6 +78,44 @@ pub fn caption_service_descriptor(services: &[CaptionService]) -> Result<Vec<u8>
     Ok(v)
 }
 
+/// The entries of a received descriptor's body (the bytes after `descriptor_length`), as a
+/// receiver reads them (A/65 §6.9.2, Table 6.26): `number_of_services` entries of six bytes,
+/// fewer when the body is short. An entry of a CEA-708 service numbered 0 ("the value of zero
+/// is prohibited") is left out. A CEA-608 entry's language is kept as sent, but "when the
+/// digital_cc flag is set to '0', this field has no meaning", and neither have `easy_reader`
+/// and `wide_aspect_ratio`; `line21_field` "is not expected to be used by receivers". So a
+/// CEA-608 entry says only that the program has a CEA-608 data stream (CTA-708-E §4.5: "at most
+/// one CEA-608 datastream signaled. The CEA-608 data itself signals the individual CEA-608
+/// caption channels").
+pub fn parse_caption_service_descriptor(body: &[u8]) -> Vec<CaptionService> {
+    let Some((&first, rest)) = body.split_first() else {
+        return Vec::new();
+    };
+    let n = usize::from(first & 0x1F);
+    let mut out = Vec::new();
+    for e in rest.chunks_exact(6).take(n) {
+        let language = [e[0], e[1], e[2]];
+        let kind = if e[3] & 0x80 == 0 {
+            ServiceKind::Line21(if e[3] & 1 == 1 {
+                Field::Two
+            } else {
+                Field::One
+            })
+        } else {
+            let Some(service) = ServiceNumber::new(e[3] & 0x3F) else {
+                continue;
+            };
+            ServiceKind::Digital {
+                service,
+                easy_reader: e[4] & 0x80 != 0,
+                wide: e[4] & 0x40 != 0,
+            }
+        };
+        out.push(CaptionService { language, kind });
+    }
+    out
+}
+
 /// The entries of a captioner's tracks, track `i` in language `languages[i]` (`eng` when
 /// none is given).
 pub fn services_of(tracks: &[Track], languages: &[[u8; 3]]) -> Vec<CaptionService> {
@@ -136,5 +174,39 @@ mod tests {
             caption_service_descriptor(&[s[0]; 17]),
             Err(DescriptorError::Count(17))
         );
+        // read back by a receiver: the same entries
+        assert_eq!(parse_caption_service_descriptor(&d[2..]), s);
+    }
+
+    /// A/65 Table 6.26 as a receiver reads it: a prohibited service 0 is left out, a short body
+    /// gives the whole entries it has, easy_reader and wide_aspect_ratio are read for CEA-708.
+    #[test]
+    fn a_received_descriptor() {
+        let body = [
+            0xE4, //
+            b'f', b'r', b'e', 0xC3, 0xBF, 0xFF, // service 3, easy reader, 16:9
+            b'e', b'n', b'g', 0xC0, 0x3F, 0xFF, // service 0: prohibited
+            b's', b'p', b'a', 0x7F, 0x3F, 0xFF, // CEA-608, line21_field 1
+            b'g', b'e', b'r', 0xC4, 0x3F, // cut short
+        ];
+        let s = parse_caption_service_descriptor(&body);
+        assert_eq!(
+            s,
+            [
+                CaptionService {
+                    language: *b"fre",
+                    kind: ServiceKind::Digital {
+                        service: ServiceNumber::new(3).unwrap(),
+                        easy_reader: true,
+                        wide: false,
+                    },
+                },
+                CaptionService {
+                    language: *b"spa",
+                    kind: ServiceKind::Line21(Field::Two),
+                },
+            ]
+        );
+        assert!(parse_caption_service_descriptor(&[]).is_empty());
     }
 }

@@ -24,6 +24,13 @@ pub struct Window {
     pub av: u8,
     /// Horizontal anchor position.
     pub ah: u8,
+    /// The anchor position is in percent of the screen (`relative_positioning`, §8.10.5.2):
+    /// `av` and `ah` 0 to 99; else in the grid of 75 rows by 160 (4:3) or 210 (16:9)
+    /// columns over the safe-title area (§8.2, §8.4.5).
+    pub relative: bool,
+    /// Its priority, 0 (highest) to 7: of overlapping windows, the one of higher priority is
+    /// in front (§8.4.2).
+    pub priority: u8,
     cells: Vec<Vec<Option<Cell>>>,
     pen_row: u8,
     pen_col: u8,
@@ -273,6 +280,8 @@ impl ServiceDecoder {
                     w.anchor = anchor;
                     w.av = e[2] & 0x7F;
                     w.ah = e[3];
+                    w.relative = e[2] & 0x80 != 0;
+                    w.priority = e[1] & 0x07;
                     w.resize();
                 }
             }
@@ -284,6 +293,8 @@ impl ServiceDecoder {
                     anchor,
                     av: e[2] & 0x7F,
                     ah: e[3],
+                    relative: e[2] & 0x80 != 0,
+                    priority: e[1] & 0x07,
                     cells: Vec::new(),
                     pen_row: 0,
                     pen_col: 0,
@@ -435,6 +446,7 @@ mod tests {
         run(load, &mut d, &mut seq);
         assert_eq!(d.svc.text(), "", "hidden");
         let w = d.svc.window(1).unwrap();
+        assert_eq!((w.av, w.ah, w.relative, w.priority), (74, 104, false, 0));
         assert_eq!(w.text_rows()[0].text(), "Šé…♪");
         assert_eq!((w.text_rows()[0].row, w.text_rows()[0].col), (1, 3));
         assert!(w.text_rows()[0].cells[0].style.italic);
