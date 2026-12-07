@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # usage: run.sh NAME SECONDS  (config at ~/zc-test/scale/NAME.toml; PROPS: more systemd-run
-# arguments, as "-p LoadCredential=eqam:/run/agenix/nixark-eqam" for a config with [modulator])
+# arguments, as "-p LoadCredential=eqam:/run/agenix/nixark-eqam" for a config with [modulator];
+# TB_TOKEN: the control API's token, else the token file the config names, else the server's
+# default for this user, ~/.config/totalblonder/api-token, which it makes at its first start)
 set -u; N=$1; S=$2; D=~/zc-test/scale; O=$D/$N; rm -rf $O; mkdir -p $O
+token(){ local f; f=$(sed -n 's/^token_file *= *"\(.*\)".*/\1/p' "$D/$N.toml" | head -1); echo "${TB_TOKEN:-$(cat "${f:-${XDG_CONFIG_HOME:-$HOME/.config}/totalblonder/api-token}")}"; }
 BIN=${BIN:-$(systemctl cat totalblonder | sed -n 's/^ExecStart=\([^ ]*\)\/bin\/totalblonder.*/\1/p')}; AVW=${AVW:-$(systemctl cat totalblonder | sed -n 's/.*TB_AVWORKER=\([^"]*\)".*/\1/p')}
 $BIN/bin/totalblonder --config $D/$N.toml --check || exit 1
 sudo systemctl stop totalblonder; trap 'sudo systemctl start totalblonder' EXIT
@@ -11,7 +14,7 @@ sleep 2; PID=$(systemctl show tb-scale -p MainPID --value)
 sleep $((S-25)); top -b -H -n 1 -d 5 -p $PID | sed -n 8,40p | awk '{print $9, $12}' | sort -rn | head -14 > $O/threads.txt
 top -b -n 2 -d 8 | grep -E "tb-avworker|exe" | awk '{s+=$9} END{print "workers cpu% total (2 samples):", s}' >> $O/threads.txt
 nvidia-smi --query-gpu=utilization.gpu,utilization.decoder,memory.used,power.draw --format=csv,noheader > $O/gpu.txt
-sleep 4; curl -s 127.0.0.1:8191/api/metrics > $O/metrics.txt; while systemctl is-active -q tb-scale; do sleep 1; done; echo "done"
+sleep 4; curl -s -H "Authorization: Bearer $(token)" 127.0.0.1:8191/api/metrics > $O/metrics.txt; while systemctl is-active -q tb-scale; do sleep 1; done; echo "done"
 m(){ grep -E "^$1" $O/metrics.txt | awk '{s+=$2} END{print s+0}'; }
 T=$(m 'video_ticks_total '); U=$(m 'video_tick_microseconds_total ')
 echo "ticks $T avg_us $((U/(T>0?T:1))) max_us $(m video_tick_max_microseconds) late $(m 'video_ticks_late_total ') shed $(m encoder_shed_total) repeats $(m encoder_repeats_total) queue_full $(m encoder_queue_full_total)"

@@ -56,13 +56,22 @@ fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-/// One HTTP request to the control API: the status code and the body.
+thread_local! {
+    /// The API's token of this test's server (SPEC §13.1): read from the token file the
+    /// server made in the test's own directory ([`Server::start`]).
+    static TOKEN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// One HTTP request to the control API, with the API's token of this test's server: the
+/// status code and the body.
 fn http(addr: SocketAddr, method: &str, path: &str) -> std::io::Result<(u16, String)> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
     s.set_read_timeout(Some(Duration::from_secs(90)))?;
+    let token = TOKEN.with(|t| t.borrow().clone());
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\
+         Connection: close\r\n\r\n"
     )?;
     let mut out = String::new();
     s.read_to_string(&mut out)?;
@@ -76,8 +85,15 @@ fn http(addr: SocketAddr, method: &str, path: &str) -> std::io::Result<(u16, Str
 }
 
 /// The plant of every test here: two carriers into files of `dir`, a 480i program each, and
-/// `extra` (the sections under test).
+/// `extra` (the sections under test); the API's token in a file of `dir` (`[control]
+/// token_file`, made by the server at its start).
 fn plant(dir: &Path, gpu: &str, extra: &str) -> String {
+    let token = format!("token_file = \"{}/api-token\"\n", dir.display());
+    let extra = if extra.contains("[control]\n") {
+        extra.replacen("[control]\n", &format!("[control]\n{token}"), 1)
+    } else {
+        format!("[control]\n{token}{extra}")
+    };
     let program = |id: &str, n: u16| {
         format!(
             "[[carrier.program]]\nnumber = 1\nid = \"{id}\"\nshort_name = \"{}\"\n\
@@ -154,6 +170,12 @@ impl Server {
             "the server did not start:\n{}",
             s.log_tail()
         );
+        // (the token the server made, as an operator reads it)
+        let made = std::fs::read_to_string(dir.join("api-token")).unwrap();
+        assert_eq!(made.trim_end().len(), 43, "a token of 32 bytes, base64url");
+        TOKEN.with(|t| *t.borrow_mut() = made.trim_end().to_owned());
+        let (code, _) = http(control, "GET", "/api/state").unwrap();
+        assert_eq!(code, 200, "the token is taken");
         // (a few seconds of stream before anything is reloaded)
         std::thread::sleep(Duration::from_secs(3));
         s
