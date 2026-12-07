@@ -1070,7 +1070,17 @@ pub fn run_decoder(
                         InputEvent::Packet(p) => {
                             if let Some(&tb) = arr_bases.get(&p.stream) {
                                 let video = arr_video == Some(p.stream);
-                                cont.stamp(p, tb, video, arr_video.is_some(), arrived);
+                                let text = arr_streams.as_ref().is_some_and(|l| {
+                                    l.iter().any(|s| {
+                                        s.index == p.stream && s.codec == tb_media::CodecId::Text
+                                    })
+                                });
+                                if text {
+                                    // (subtitles are sparse: they follow, never decide)
+                                    cont.follow(p, tb);
+                                } else {
+                                    cont.stamp(p, tb, video, arr_video.is_some(), arrived);
+                                }
                                 stats.jumps.add(std::mem::take(&mut cont.jumps));
                                 // a subtitle track's cues go to the programs that caption it
                                 if let Some(list) = &arr_streams {

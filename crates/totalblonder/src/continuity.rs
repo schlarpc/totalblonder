@@ -65,6 +65,19 @@ pub struct Continuity {
 }
 
 impl Continuity {
+    #[cfg(test)]
+    fn clone_for_test(&self) -> Self {
+        Self {
+            offset: self.offset,
+            streams: self.streams.clone(),
+            video_due: self.video_due,
+            run_due: self.run_due,
+            runs: self.runs.clone(),
+            count: self.count,
+            jumps: self.jumps,
+        }
+    }
+
     /// No packet seen.
     pub fn new() -> Self {
         Self::default()
@@ -74,6 +87,16 @@ impl Continuity {
     /// picture starts a run.
     pub fn announced(&mut self) {
         self.run_due = true;
+    }
+
+    /// Moves packet `p` (of a stream with time base `tb`) as the input goes on now, without
+    /// letting it decide anything: for a sparse stream such as subtitles, whose packets come
+    /// seconds apart, so that a decoder thread that was held up for a second does not read
+    /// their spacing as a jump.
+    pub fn follow(&self, p: &mut Packet, tb: Rational) {
+        let moved = Rational::MPEG_27M.rescale(self.offset, tb);
+        p.pts = p.pts.map(|t| t.saturating_add(moved));
+        p.dts = p.dts.map(|t| t.saturating_add(moved));
     }
 
     /// The next picture starts a run: a time stamped now belongs to that run, which
@@ -174,6 +197,37 @@ mod tests {
         let mut p = pkt(stream, t);
         c.stamp(&mut p, Rational::MPEG_90K, stream == V, true, at);
         p.dts.unwrap()
+    }
+
+    /// Subtitles are sparse: a decoder thread held up for a second takes two cues 4 s apart
+    /// in the input as 3 s apart, which `stamp` reads as a jump, and a run starts for
+    /// nothing (seen on bagel with three programs: a new run every 4 s, the ASS track's
+    /// spacing, and the captions of every run cut). `follow` moves them with the input and
+    /// decides nothing.
+    #[test]
+    fn sparse_packets_follow_and_do_not_jump() {
+        const T: StreamIndex = StreamIndex(2);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut c = Continuity::new();
+        c.announced();
+        for k in 0..300i64 {
+            let mut p = pkt(V, k * 3003);
+            c.stamp(&mut p, Rational::MPEG_90K, true, true, at(k as u64 * 33));
+        }
+        let runs = c.media(0).map(|r| r.0);
+        // with `stamp`, the late arrival is a jump
+        let mut s = c.clone_for_test();
+        let mut a = pkt(T, 90_000);
+        s.stamp(&mut a, Rational::MPEG_90K, false, true, at(1_000));
+        let mut b = pkt(T, 450_000);
+        s.stamp(&mut b, Rational::MPEG_90K, false, true, at(1_000 + 2_900));
+        assert_eq!(s.jumps, 1);
+        // with `follow`, nothing moves but the stamps, by the input's offset
+        let mut b = pkt(T, 450_000);
+        c.follow(&mut b, Rational::MPEG_90K);
+        assert_eq!((b.pts, c.jumps), (Some(450_000), 0));
+        assert_eq!(c.media(0).map(|r| r.0), runs);
     }
 
     #[test]

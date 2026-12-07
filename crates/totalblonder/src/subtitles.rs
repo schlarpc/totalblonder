@@ -326,22 +326,19 @@ mod tests {
         let names = ("in", "svc");
         // a cue before the run's first picture waits for it
         let mut q = pkt(2, 10_500, Some(1000), "0,0,Default,,0,0,0,,Hola");
-        let at = arrival(&q);
-        cont.stamp(&mut q, Rational::MILLIS, false, true, at);
+        cont.follow(&mut q, Rational::MILLIS);
         feed.packet(&q, &inbox, &streams, &cont, names);
         assert!(inbox.take().is_empty());
         // the English track is not the one
         let mut e = pkt(1, 10_600, Some(1000), "Hello");
-        let at = arrival(&e);
-        cont.stamp(&mut e, Rational::MILLIS, false, true, at);
+        cont.follow(&mut e, Rational::MILLIS);
         feed.packet(&e, &inbox, &streams, &cont, names);
         // the first picture at 10 s starts run 1
         let mut v = pkt(0, 10_000, None, "");
         let at = arrival(&v);
         cont.stamp(&mut v, Rational::MILLIS, true, true, at);
         let mut q = pkt(2, 12_000, Some(500), "0,0,Default,,0,0,0,,{\\i1}otra");
-        let at = arrival(&q);
-        cont.stamp(&mut q, Rational::MILLIS, false, true, at);
+        cont.follow(&mut q, Rational::MILLIS);
         feed.packet(&q, &inbox, &streams, &cont, names);
         let got = inbox.take();
         assert_eq!(got.len(), 2);
@@ -355,21 +352,18 @@ mod tests {
             input_track: Some(1),
         }));
         let mut e = pkt(1, 13_000, Some(1000), "<u>Hello</u>");
-        let at = arrival(&e);
-        cont.stamp(&mut e, Rational::MILLIS, false, true, at);
+        cont.follow(&mut e, Rational::MILLIS);
         feed.packet(&e, &inbox, &streams, &cont, names);
         let got = inbox.take();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1.text(), "Hello");
         // a packet without a duration is no cue; no wish, no cues
         let mut e = pkt(1, 14_000, None, "x");
-        let at = arrival(&e);
-        cont.stamp(&mut e, Rational::MILLIS, false, true, at);
+        cont.follow(&mut e, Rational::MILLIS);
         feed.packet(&e, &inbox, &streams, &cont, names);
         inbox.want(None);
         let mut e = pkt(1, 15_000, Some(10), "y");
-        let at = arrival(&e);
-        cont.stamp(&mut e, Rational::MILLIS, false, true, at);
+        cont.follow(&mut e, Rational::MILLIS);
         feed.packet(&e, &inbox, &streams, &cont, names);
         assert!(inbox.take().is_empty());
     }
