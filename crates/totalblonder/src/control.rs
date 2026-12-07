@@ -2597,6 +2597,46 @@ mod tests {
         }
     }
 
+    /// Finding (2026-12-07): the UI served through a TLS reverse proxy (Caddy, say
+    /// `https://headend.example.com`, the `Host` passed through) is its own origin to the
+    /// browser, `https://` and the `Host` (RFC 6454 §4: the scheme is the URI's). Its writes
+    /// must be carried out; they were refused 403 `cross_origin`, since only an `http://` origin
+    /// was taken as the server's own. Another host's `https://` origin is still refused.
+    #[test]
+    #[ignore = "finding: the UI's writes through an HTTPS reverse proxy are refused as cross-origin"]
+    fn a_write_from_the_ui_through_an_https_proxy_is_carried_out() {
+        let done = Arc::new(AtomicBool::new(false));
+        let mut r = authed();
+        let d = done.clone();
+        r.add_action(
+            "/api/program/{id}/source",
+            Arc::new(move |_: &Call<'_>| {
+                d.store(true, Ordering::Relaxed);
+                ("200 OK", "{}\n".to_owned())
+            }),
+        );
+        let post = |origin: &str| {
+            done.store(false, Ordering::Relaxed);
+            let a = handle_t(
+                &r,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/program/news/source".into(),
+                    query: "force=slate".into(),
+                    headers: vec![
+                        ("host".into(), "headend.example.com".into()),
+                        ("origin".into(), origin.into()),
+                        ("sec-fetch-site".into(), "same-origin".into()),
+                    ],
+                    body: Vec::new(),
+                },
+            );
+            (a.status, done.load(Ordering::Relaxed))
+        };
+        assert_eq!(post("https://headend.example.com"), ("200 OK", true));
+        assert_eq!(post("https://evil.example"), ("403 Forbidden", false));
+    }
+
     /// SPEC §13.1 (2026-12-07): DNS rebinding. A page of `http://evil.example:PORT`, whose
     /// name its owner then makes resolve to this server, is same-origin to the browser with
     /// the API: its requests carry `Host: evil.example:PORT`, an `Origin` that agrees with it
