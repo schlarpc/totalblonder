@@ -116,6 +116,25 @@
           done
           touch $out
         '';
+        # the player's modules parse, and its audio ring and clock arithmetic pass their tests
+        # (crates/tb-player/web-tests, node --test)
+        player-js =
+          let
+            src = lib.fileset.toSource {
+              root = ./crates/tb-player;
+              fileset = lib.fileset.unions [
+                ./crates/tb-player/web
+                ./crates/tb-player/web-tests
+              ];
+            };
+          in
+          pkgs.runCommand "player-js" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+            for f in ${src}/web/*.js; do
+              node --input-type=module --check < "$f"
+            done
+            node --test ${src}/web-tests/*.test.mjs
+            touch $out
+          '';
         # docs/SPEC.md §13.4 carries the table of what a reload does with each key, as the
         # server classifies them (`reload::keys::KEYS`).
         reload-classes =

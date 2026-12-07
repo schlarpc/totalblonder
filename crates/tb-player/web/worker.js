@@ -19,7 +19,8 @@
 // they or the choices change), and switches its audio decoder to another track at the next
 // PES packet of that track without touching the video.
 //
-// Messages in:  {type: "start", url, program, bench, post}   {type: "stop"}
+// Messages in:  {type: "start", url, program, bench, post, hold}   {type: "stop"}
+//               (hold: the frames the page may hold before the socket waits, default 45)
 //               {type: "level", frames, received}: frames the page holds, frames it got
 //               {type: "audio-track", pid}   {type: "captions", service}: service "cc1" to
 //               "cc4", "s1" to "s63", or null (off)
@@ -40,6 +41,7 @@ let totalDecodeMs = 0;
 let totalFrames = 0;
 let bytes = 0;
 let level = 0;          // frames waiting in the page, as it last said
+let hold = 45;          // the socket is not read while the page holds more frames than this
 let received = 0;       // frames the page had got, as it last said
 let posted = 0;         // frames posted to the page
 
@@ -66,6 +68,10 @@ let benchPost = true;   // bench: whether decoded frames go to the page (else cl
 
 // what the page and the embedding UI say when the browser cannot show the video
 const CANNOT = "This browser can't show this channel's video.";
+// ... and when it could, but not on this page: WebCodecs is [SecureContext] (W3C WebCodecs
+// §4 VideoDecoder, §8.2 EncodedVideoChunk, §9.4 VideoFrame; so declared in Chromium's and
+// Firefox's IDL), so a page reached over plain HTTP by a LAN address has no VideoDecoder
+const INSECURE = "This browser can't show this channel's video here: it needs HTTPS or localhost.";
 
 async function load() {
   if (wasm) return;
@@ -127,9 +133,9 @@ function captionsAndTracks() {
   }
 }
 
-function fail(why) {
-  if (failure === CANNOT) return;
-  failure = CANNOT;
+function fail(why, what = CANNOT) {
+  if (failure === what) return;
+  failure = what;
   console.warn(`H.264: ${why}`);
   stats();
 }
@@ -139,7 +145,8 @@ function configure(n) {
   const description = records.get(n);
   if (!description) return false;
   if (typeof VideoDecoder === "undefined") {
-    fail("this browser has no WebCodecs VideoDecoder");
+    if (!self.isSecureContext) fail("WebCodecs is only in a secure context (HTTPS or localhost)", INSECURE);
+    else fail("this browser has no WebCodecs VideoDecoder");
     return false;
   }
   // RFC 6381 §3.3: avc1.PPCCLL from the record's profile, compatibility and level
@@ -341,7 +348,7 @@ async function stream(url, program) {
   for (;;) {
     // the page shows frames in real time: a stream that comes faster (a file, a burst after
     // a stall) waits here, in the socket, not as decoded frames
-    while (level > 45 || units.length > UNITS_READ) await new Promise((r) => setTimeout(r, 10));
+    while (level > hold || units.length > UNITS_READ) await new Promise((r) => setTimeout(r, 10));
     const { done, value } = await reader.read();
     if (done) break;
     push(value, true);
@@ -401,6 +408,7 @@ onmessage = async (e) => {
   const m = e.data;
   try {
     if (m.type === "start") {
+      hold = m.hold ?? 45;
       await load();
       wasm.tb_init(m.program || 0);
       tracksVersion = -1;

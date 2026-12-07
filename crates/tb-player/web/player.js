@@ -1,5 +1,6 @@
 // The virtual tuner's page: the lineup from the server, one channel at a time decoded in a
-// worker (tb_player.wasm) and presented here. Audio is the master clock: an AudioWorklet
+// worker (tb_player.wasm) and presented here. Audio is the master clock: an AudioWorklet (a
+// ScriptProcessorNode where the page is not a secure context, plain HTTP to a LAN address)
 // plays the PCM and counts the samples it has played, which with the PTS of the audio gives
 // the time being heard; each video frame is shown while that time is within its display
 // period (fields at field rate for interlaced frames: a bob deinterlacer driven by
@@ -22,8 +23,61 @@
 
 import { Renderer } from "./render.js";
 import { Captions } from "./captions.js";
+import { AudioRing, heardSamples } from "./audio-ring.js";
 
 const TICKS = 90000;
+
+// The script node's buffer, in samples: the page's thread fills each one while the one before
+// it plays, so a busy thread (a picture's upload, a garbage collection, other programs on the
+// CPUs) is heard only if it holds the thread for about a buffer (170 ms at 48 kHz). Measured
+// in headless Chromium 157 on bagel over plain HTTP: with the page's thread blocked once a
+// second, 2048 lost buffers with blocks of 40 and 70 ms, 4096 and 8192 none up to 150 ms;
+// with all 16 CPUs held by busy loops for 45 s, 4096 lost 287 buffers, 8192 38 (the worklet
+// one underrun, the stream's).
+// The cost is latency. A buffer is filled 170 ms before it starts to be heard (its
+// playbackTime less the context's time) and plays for 170 ms, so its samples leave the ring
+// 170 to 340 ms before they are heard, where the worklet takes them as they are played: the
+// sound, and the picture timed by it, is that much later, and so is a click for sound or
+// another audio track. The clock counts it (each buffer's playbackTime), so the A/V offset
+// does not. (480i29.97, frames the page held: 25 to 28 and 29 to 35 at 8192, 21 to 23 at
+// 4096, 15 to 17 and 23 to 26 through the worklet, in runs minutes apart. The worker is told
+// to let the page hold two buffers' more frames at 60 Hz before it stops reading the socket.)
+const SCRIPT_BUFFER = 8192;
+
+// The audio output: an AudioWorklet where the page is a secure context (BaseAudioContext's
+// audioWorklet is [SecureContext], Web Audio API 1.1 §1.1.1), else a ScriptProcessorNode
+// (no such restriction; deprecated, still in Chrome and Firefox) running the same ring on
+// this thread. `post` takes the ring's messages, `onClock` gets its reports.
+async function audioOutput(ctx, onClock) {
+  if (window.isSecureContext && ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
+    await ctx.audioWorklet.addModule("audio-worklet.js");
+    const node = new AudioWorkletNode(ctx, "tuner-output", { outputChannelCount: [2] });
+    node.connect(ctx.destination);
+    node.port.onmessage = (e) => {
+      if (e.data.type === "clock") onClock(e.data);
+    };
+    return { path: "worklet", post: (m, transfer) => node.port.postMessage(m, transfer ?? []), hold: 45 };
+  }
+  const ring = new AudioRing(ctx.sampleRate);
+  const node = ctx.createScriptProcessor(SCRIPT_BUFFER, 0, 2);
+  // (a buffer may be filled up to two buffers before it is heard)
+  const ahead = (2 * SCRIPT_BUFFER) / ctx.sampleRate;
+  let last = null;
+  node.onaudioprocess = (e) => {
+    // a buffer this thread did not fill in time was heard as silence (the browser skips its
+    // callback): an underrun, as the ring running dry is
+    if (last !== null && e.playbackTime - last > (1.5 * SCRIPT_BUFFER) / ctx.sampleRate && ring.playing) ring.underruns++;
+    last = e.playbackTime;
+    const out = e.outputBuffer;
+    const before = ring.read;
+    ring.render(out.getChannelData(0), out.getChannelData(out.numberOfChannels > 1 ? 1 : 0));
+    onClock(ring.report(e.playbackTime, before, ahead));
+  };
+  node.connect(ctx.destination);
+  // (the picture waits in the page as long as the sound in the node, up to two buffers more
+  // than through the worklet: at 60 Hz that many more frames before the socket waits)
+  return { path: "script", post: (m) => ring.message(m), node, hold: 45 + Math.ceil(ahead * 60) };
+}
 const $ = (id) => document.getElementById(id);
 
 class Player {
@@ -54,7 +108,7 @@ class Player {
     this.uploads = 0;
     this.anchor = null;     // {pts, sample}: the audio sample `sample` has PTS `pts`
     this.queued = 0;        // audio samples sent to the worklet
-    this.played = null;     // {played, ctxTime}
+    this.played = null;     // the output's last report (audio-ring.js AudioRing.report)
     this.videoClock = null; // {pts, wall}: without audio
     this.smoothed = null;   // {t, wall}: the audio clock as frames are timed (smooth())
     this.lastAudioWall = 0;
@@ -98,15 +152,8 @@ class Player {
     this.url = url;
     if (!this.audio) {
       const ctx = new AudioContext({ sampleRate: 48000, latencyHint: "playback" });
-      await ctx.audioWorklet.addModule("audio-worklet.js");
-      const node = new AudioWorkletNode(ctx, "tuner-output", { outputChannelCount: [2] });
-      node.connect(ctx.destination);
-      node.port.onmessage = (e) => {
-        if (e.data.type === "clock") {
-          this.played = { played: e.data.played, ctxTime: e.data.time, queued: e.data.queued, underruns: e.data.underruns, playing: e.data.playing };
-        }
-      };
-      this.audio = { ctx, node };
+      const out = await audioOutput(ctx, (report) => (this.played = report));
+      this.audio = { ctx, ...out };
       // (audio starts once the browser lets it: from here, with a clock of its own)
       ctx.addEventListener("statechange", () => {
         if (ctx.state === "running") this.restartAudio();
@@ -117,12 +164,12 @@ class Player {
     this.restartAudio();
     this.worker = new Worker("worker.js");
     this.worker.onmessage = (e) => this.message(e.data);
-    this.worker.postMessage({ type: "start", url, program: program || 0 });
+    this.worker.postMessage({ type: "start", url, program: program || 0, hold: this.audio.hold });
   }
 
   // the audio from now on: nothing queued, the clock anchored at the next PTS
   restartAudio() {
-    this.audio.node.port.postMessage({ type: "flush" });
+    this.audio.post({ type: "flush" });
     this.anchor = null;
     this.queued = 0;
     this.played = null;
@@ -233,20 +280,20 @@ class Player {
         if (gap > 0.05 * TICKS && gap < 2 * TICKS) {
           // audio missing: fill with silence to keep the clock
           const fill = Math.round((gap * m.rate) / TICKS);
-          this.audio.node.port.postMessage({ type: "pcm", pcm: new Float32Array(fill * 2) });
+          this.audio.post({ type: "pcm", pcm: new Float32Array(fill * 2) });
           this.queued += fill;
         } else if (Math.abs(gap) >= 2 * TICKS) {
           // a discontinuity: start the clock again from here
           this.anchor = null;
           this.reanchors++;
-          this.audio.node.port.postMessage({ type: "flush" });
+          this.audio.post({ type: "flush" });
           this.queued = 0;
           this.played = null;
         }
       }
       if (!this.anchor) this.anchor = { pts: m.pts, sample: this.queued, rate: m.rate };
     }
-    this.audio.node.port.postMessage({ type: "pcm", pcm: m.pcm }, [m.pcm.buffer]);
+    this.audio.post({ type: "pcm", pcm: m.pcm }, [m.pcm.buffer]);
     this.queued += n;
     this.lastAudioWall = performance.now();
   }
@@ -258,8 +305,7 @@ class Player {
     if (audioAlive && p.played > a.sample) {
       const ctx = this.audio.ctx;
       const latency = (ctx.outputLatency || 0) + (ctx.baseLatency || 0);
-      const since = p.playing ? Math.max(0, ctx.currentTime - p.ctxTime) : 0;
-      const heard = p.played - a.sample + (since - latency) * a.rate;
+      const heard = heardSamples(p, a.sample, a.rate, ctx.currentTime, latency);
       this.videoClock = null;
       return this.smooth(a.pts + (heard * TICKS) / a.rate, now);
     }
@@ -375,6 +421,9 @@ class Player {
       avOffsetMs: mean,
       clock: this.anchor && this.played ? "audio" : f ? "page" : null,
       sound: this.sounding,
+      // how the sound is played: "worklet" (AudioWorklet), "script" (ScriptProcessorNode, a
+      // page that is not a secure context), null before the first channel
+      audioPath: this.audio?.path ?? null,
       audioBufferMs: p.queued !== undefined ? (p.queued / rate) * 1000 : null,
       underruns: p.underruns ?? 0,
       ccErrors: s.ccErrors ?? 0,
@@ -412,6 +461,7 @@ class Player {
       ["frames shown", this.shown],
       ["frames dropped", this.dropped],
       ["video buffer", `${this.frames.length} frames`],
+      ["audio path", r.audioPath ?? "–"],
       ["audio buffer", p.queued !== undefined ? `${((p.queued / rate) * 1000).toFixed(0)} ms` : "–"],
       ["audio underruns", p.underruns ?? 0],
       ["continuity errors", s.ccErrors ?? 0],
