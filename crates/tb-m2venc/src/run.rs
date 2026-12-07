@@ -223,9 +223,9 @@ fn captioner(
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("vtt"));
     let parsed = if vtt {
-        tb_captions::vtt::parse(&text)
+        tb_subtitles::vtt::parse(&text)
     } else {
-        tb_captions::srt::parse(&text)
+        tb_subtitles::srt::parse(&text)
     };
     let mut track = Track::primary(Presentation::PopOn);
     if let Some(t) = track.cea708.as_mut()

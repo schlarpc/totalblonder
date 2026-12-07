@@ -18,5 +18,8 @@ tb-media.workspace = true
 tb-h264.workspace = true
 tb-captions.workspace = true
 
+[dev-dependencies]
+tb-subtitles.workspace = true
+
 [lints]
 workspace = true

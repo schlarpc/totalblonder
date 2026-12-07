@@ -32,7 +32,8 @@
 
 use crate::cea608::{Field, Pair};
 use crate::cea708::packet::Reassembler;
-use crate::cue::{FieldRate, Millis};
+use crate::rate::FieldRate;
+use tb_subtitles::cue::Millis;
 
 /// An unused DTVCC position: `cc_valid` 0, `cc_type` 10.
 pub const PAD_DTVCC: [u8; 3] = [0xFA, 0x00, 0x00];
@@ -204,7 +205,7 @@ impl Merger {
     pub fn new(cfg: MergeCfg) -> Self {
         Self {
             cfg,
-            hold: cfg.hold.to_field_periods(cfg.rate).max(0) as u64,
+            hold: cfg.rate.field_periods(cfg.hold).max(0) as u64,
             fields: 0,
             last_608: [None, None],
             last_dtvcc: None,

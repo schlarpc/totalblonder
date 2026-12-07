@@ -16,12 +16,13 @@
 mod common;
 
 use common::{Scratch, encode_args};
+use tb_captions::FieldRate;
 use tb_captions::cea608::Channel;
 use tb_captions::cea608::decode::Decoder as Dec608;
 use tb_captions::cea708::ServiceNumber;
 use tb_captions::cea708::decode::Decoder as Dec708;
-use tb_captions::{Cue, FieldRate, Millis};
 use tb_m2v_verify::{Options, Profile, Rule, verify};
+use tb_subtitles::{Cue, Millis};
 
 /// The `cc_data()` constructs of every picture, in stream order (A/53 Part 4 §6.2.3.1:
 /// `GA94`, type 3, the flags and cc_count, 0xFF, the constructs).
@@ -51,7 +52,7 @@ fn read_back(pictures: &[Vec<u8>], fields: impl Fn(usize) -> i64) -> (Changes, C
     let (mut a, mut b) = (Vec::new(), Vec::new());
     let mut p = 0;
     for (n, cc) in pictures.iter().enumerate() {
-        let t = Millis::of_field_period(p, FieldRate::NTSC);
+        let t = FieldRate::NTSC.time_of_field_period(p);
         p += fields(n);
         for c in tb_captions::ccdata::constructs(cc) {
             match c.ty {
@@ -143,7 +144,7 @@ fn text_captions_through_the_encoder() {
     let pictures = cc_of_pictures(&data);
     assert_eq!(pictures.len(), 120);
     assert!(pictures.iter().all(|p| p.len() == 60));
-    let cues = tb_captions::srt::parse(SRT).cues;
+    let cues = tb_subtitles::srt::parse(SRT).cues;
     let (a, b) = read_back(&pictures, |_| 2);
     let want = expected(&cues);
     // CEA-608 within a frame, CEA-708 within a picture and a field period
@@ -159,7 +160,7 @@ fn text_captions_on_film_and_at_59_94_hz() {
     let clip = dir.clip("tiny");
     let srt = dir.path("in.srt");
     std::fs::write(&srt, SRT).unwrap();
-    let cues = tb_captions::srt::parse(SRT).cues;
+    let cues = tb_subtitles::srt::parse(SRT).cues;
     let want = expected(&cues);
     for (name, args, fields, n) in [
         (
@@ -205,7 +206,7 @@ fn text_captions_on_film_and_at_59_94_hz() {
 /// A decoder's SRT output as `(time, text)` changes, like [`expected`]. `\h` (ffmpeg's hard
 /// space) becomes a space; markup goes; lines are joined with `\n` after trimming.
 fn decoded(srt: &str) -> Vec<(Millis, String)> {
-    let cues = tb_captions::srt::parse(&srt.replace("\\h", " ")).cues;
+    let cues = tb_subtitles::srt::parse(&srt.replace("\\h", " ")).cues;
     flat(changes(&cues, 100))
 }
 
@@ -244,7 +245,7 @@ fn real_decoders() {
          --frames 330 --cc-text {srt} --output {}",
         dir.path("cc")
     ));
-    let cues = tb_captions::srt::parse(LONG_SRT).cues;
+    let cues = tb_subtitles::srt::parse(LONG_SRT).cues;
     let want = flat(expected(&cues));
     let mut ran = 0;
     let sh = |cmd: &str, args: &[&str]| {

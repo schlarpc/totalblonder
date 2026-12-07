@@ -2,9 +2,9 @@
 //! time to an end time, as lines of styled spans, with optional placement hints.
 //!
 //! **Time** is in milliseconds ([`Millis`]), on the channel's caption clock: 0 is the display
-//! time of the first picture the [`crate::Captioner`] writes. SubRip and WebVTT give
-//! milliseconds, so nothing is rounded on input; the scheduler converts to field periods of
-//! 1001/60000 s with exact integer arithmetic ([`Millis::to_field_periods`]). Milliseconds
+//! time of the first picture the captioner (`tb_captions::Captioner`) writes. SubRip and WebVTT
+//! give milliseconds, so nothing is rounded on input; the scheduler converts to field periods
+//! of 1001/60000 s with exact integer arithmetic (`tb_captions::FieldRate`). Milliseconds
 //! rather than 27 MHz ticks because no source of cue times is finer and the output grid (a
 //! field period, 16.68 ms) is far coarser; a [`tb_media::Packet`] in any time base is
 //! converted with [`Cue::from_text_packet`].
@@ -16,25 +16,6 @@ use tb_media::{Packet, Rational};
 /// A time or duration in milliseconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Millis(pub i64);
-
-impl Millis {
-    /// Field periods of `rate` from time 0 to this time, rounded to nearest (ties up). Exact:
-    /// `ms x num / (1000 x den)` in 128-bit integers.
-    pub fn to_field_periods(self, rate: FieldRate) -> i64 {
-        let n = i128::from(self.0) * i128::from(rate.num);
-        let d = 1000 * i128::from(rate.den);
-        let q = (2 * n + d).div_euclid(2 * d);
-        i64::try_from(q).unwrap_or(if q < 0 { i64::MIN } else { i64::MAX })
-    }
-
-    /// The time of the start of field period `p` of `rate`, rounded to nearest.
-    pub fn of_field_period(p: i64, rate: FieldRate) -> Self {
-        let n = i128::from(p) * 1000 * i128::from(rate.den);
-        let d = i128::from(rate.num);
-        let q = (2 * n + d).div_euclid(2 * d);
-        Self(i64::try_from(q).unwrap_or(if q < 0 { i64::MIN } else { i64::MAX }))
-    }
-}
 
 impl fmt::Display for Millis {
     /// `HH:MM:SS.mmm` (negative times with a leading `-`).
@@ -49,42 +30,6 @@ impl fmt::Display for Millis {
             t / 1000 % 60,
             t % 1000
         )
-    }
-}
-
-/// The field rate of the output: field periods per second as `num / den`. Every output format
-/// of the encoder is of the 59.94 Hz family (29.97 Hz frames of two fields, 59.94 Hz frames,
-/// film pictures of two and three fields); the caption bandwidth of CTA-708-E §4.3.6 is fixed
-/// per field period (10 constructs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct FieldRate {
-    num: u32,
-    den: u32,
-}
-
-impl FieldRate {
-    /// 60000/1001: the rate of 29.97 Hz and 59.94 Hz video.
-    pub const NTSC: Self = Self {
-        num: 60000,
-        den: 1001,
-    };
-    /// Exactly 60 (30 Hz and 60 Hz video).
-    pub const INTEGER: Self = Self { num: 60, den: 1 };
-
-    /// Field periods per second, as a rational.
-    pub fn as_rational(self) -> (u32, u32) {
-        (self.num, self.den)
-    }
-
-    /// The field rate of an MPEG-2 `frame_rate_code` (H.262 Table 6-4) whose pictures carry 10
-    /// caption constructs per field period: codes 4 and 7 (29.97 and 59.94 Hz) and 5 and 8 (30
-    /// and 60 Hz). Others (23.976, 24, 25, 50 Hz) are not output formats of the encoder.
-    pub fn of_frame_rate_code(code: u8) -> Option<Self> {
-        match code {
-            4 | 7 => Some(Self::NTSC),
-            5 | 8 => Some(Self::INTEGER),
-            _ => None,
-        }
     }
 }
 
@@ -191,8 +136,8 @@ impl Line {
 }
 
 /// Where a cue would like to be vertically. Hints only: the layout honors them within the
-/// limits of CEA-608 (rows [`crate::layout::LayoutCfg::top_row`] to
-/// [`crate::layout::LayoutCfg::bottom_row`] of 1 to 15).
+/// limits of CEA-608 (rows `tb_captions::layout::LayoutCfg::top_row` to
+/// `tb_captions::layout::LayoutCfg::bottom_row` of 1 to 15).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Vertical {
     /// The bottom of the caption area (the usual place).
@@ -337,29 +282,6 @@ impl Cue {
 mod tests {
     use super::*;
     use tb_media::{CodecId, StreamIndex};
-
-    #[test]
-    fn field_periods_are_exact() {
-        let r = FieldRate::NTSC;
-        assert_eq!(Millis(0).to_field_periods(r), 0);
-        // 1001 ms is exactly 60 field periods
-        assert_eq!(Millis(1001).to_field_periods(r), 60);
-        assert_eq!(Millis(1001 * 3600).to_field_periods(r), 60 * 3600);
-        // 8.34 ms is half a field period: ties go up
-        assert_eq!(Millis(8).to_field_periods(r), 0);
-        assert_eq!(Millis(9).to_field_periods(r), 1);
-        assert_eq!(Millis(-9).to_field_periods(r), -1);
-        assert_eq!(Millis::of_field_period(60, r), Millis(1001));
-        assert_eq!(Millis::of_field_period(1, r), Millis(17));
-        for ms in [0i64, 1, 17, 500, 33_367, 3_600_000] {
-            let p = Millis(ms).to_field_periods(r);
-            let back = Millis::of_field_period(p, r).0;
-            assert!((back - ms).abs() <= 9, "{ms} -> {p} -> {back}");
-        }
-        assert_eq!(Millis(1000).to_field_periods(FieldRate::INTEGER), 60);
-        assert_eq!(FieldRate::of_frame_rate_code(4), Some(FieldRate::NTSC));
-        assert_eq!(FieldRate::of_frame_rate_code(1), None);
-    }
 
     #[test]
     fn display() {

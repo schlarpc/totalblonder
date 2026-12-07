@@ -28,7 +28,7 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
     }
 }
 
-fn digest(tracks: Vec<Track>, cues: &[Vec<tb_captions::Cue>], pictures: usize) -> u64 {
+fn digest(tracks: Vec<Track>, cues: &[Vec<tb_subtitles::Cue>], pictures: usize) -> u64 {
     let Ok(mut c) = Captioner::new(CaptionerCfg::new(tracks)) else {
         panic!("the tracks are a valid configuration");
     };
@@ -48,8 +48,8 @@ fn digest(tracks: Vec<Track>, cues: &[Vec<tb_captions::Cue>], pictures: usize) -
 
 #[test]
 fn plain_subtitles_keep_their_bytes() {
-    let srt = tb_captions::srt::parse(SRT).cues;
-    let vtt = tb_captions::vtt::parse(VTT).cues;
+    let srt = tb_subtitles::srt::parse(SRT).cues;
+    let vtt = tb_subtitles::vtt::parse(VTT).cues;
     let pop = digest(
         vec![
             Track::primary(Presentation::PopOn),

@@ -1773,7 +1773,7 @@ name = "tb-captions"
 version = "0.0.0"
 dependencies = [
  "tb-m2v-syntax",
- "tb-media",
+ "tb-subtitles",
  "tb-timeline",
  "thiserror 2.0.21",
 ]
@@ -2035,6 +2035,7 @@ dependencies = [
  "tb-m2v-rate",
  "tb-m2v-syntax",
  "tb-m2v-verify",
+ "tb-subtitles",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
@@ -2119,6 +2120,7 @@ dependencies = [
  "tb-h264",
  "tb-m2v-decode",
  "tb-media",
+ "tb-subtitles",
  "tb-tsin",
 ]
 
@@ -2170,6 +2172,14 @@ version = "0.0.0"
 dependencies = [
  "thiserror 2.0.21",
  "vstd",
+]
+
+[[package]]
+name = "tb-subtitles"
+version = "0.0.0"
+dependencies = [
+ "tb-media",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2456,6 +2466,7 @@ dependencies = [
  "tb-rtmp",
  "tb-sandbox",
  "tb-statmux",
+ "tb-subtitles",
  "tb-telemetry",
  "tb-timeline",
  "tb-ts",

@@ -503,7 +503,7 @@ pub struct OverloadSetup {
 /// file that plays from its start again. Nothing is shown over the standby input or the
 /// slate. A program without a live input counts the times from its own start.
 pub struct Subtitles {
-    cues: Vec<tb_captions::cue::Cue>,
+    cues: Vec<tb_subtitles::cue::Cue>,
     cfg: tb_captions::schedule::CaptionerCfg,
     capt: tb_captions::Captioner,
     /// The cue times are the live input's.
@@ -628,14 +628,14 @@ impl Subtitles {
     /// has hundreds of cues and this runs between two pictures: placing them all at once,
     /// each time the input starts, made every program of the server late for its tick.
     fn feed(&mut self) {
-        use tb_captions::cue::Millis;
+        use tb_subtitles::cue::Millis;
         let until = self.base + self.capt.position().0 + Self::AHEAD_MS;
         let n = self.cues[self.fed..].partition_point(|c| c.start.0 < until);
         if n == 0 {
             return;
         }
         let t0 = self.base;
-        let cues: Vec<tb_captions::cue::Cue> = self.cues[self.fed..self.fed + n]
+        let cues: Vec<tb_subtitles::cue::Cue> = self.cues[self.fed..self.fed + n]
             .iter()
             .map(|c| {
                 let mut c = c.clone();
@@ -667,9 +667,9 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
     };
     let vtt = text.trim_start_matches('\u{feff}').starts_with("WEBVTT");
     let parsed = if vtt {
-        tb_captions::vtt::parse(&text)
+        tb_subtitles::vtt::parse(&text)
     } else {
-        tb_captions::srt::parse(&text)
+        tb_subtitles::srt::parse(&text)
     };
     let mut track = Track::primary(Presentation::PopOn);
     if let Some(t) = track.cea708.as_mut()
@@ -6280,8 +6280,8 @@ mod film_tests {
 mod subtitle_tests {
     use super::*;
     use crate::surface::MediaAt;
-    use tb_captions::cue::{Cue, Millis};
     use tb_captions::schedule::{CaptionerCfg, Presentation, Track};
+    use tb_subtitles::cue::{Cue, Millis};
 
     fn subs(cues: Vec<Cue>) -> Subtitles {
         let cfg = CaptionerCfg::new(vec![Track::primary(Presentation::PopOn)]);

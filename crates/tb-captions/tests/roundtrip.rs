@@ -7,7 +7,8 @@ use tb_captions::cea608::{Channel, Char608, Pair};
 use tb_captions::cea708::decode::Decoder as Dec708;
 use tb_captions::cea708::{Char708, ServiceNumber};
 use tb_captions::schedule::{LatePolicy, Presentation, RollUpRows, ServiceId};
-use tb_captions::{Captioner, CaptionerCfg, Cue, FieldRate, Line, Millis, SpanStyle, Track};
+use tb_captions::{Captioner, CaptionerCfg, FieldRate, Track};
+use tb_subtitles::{Cue, Line, Millis, SpanStyle};
 
 /// How the output shows pictures.
 #[derive(Clone, Copy, Debug)]
@@ -116,7 +117,7 @@ fn run(c: &mut Captioner, cadence: Cadence, field_periods: u64) -> Run {
 }
 
 fn fp(ms: i64) -> u64 {
-    Millis(ms).to_field_periods(FieldRate::NTSC) as u64
+    FieldRate::NTSC.field_periods(Millis(ms)) as u64
 }
 
 /// The visible text over time matches the cues: each change happens within `tol` field

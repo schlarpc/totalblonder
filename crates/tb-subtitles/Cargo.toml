@@ -1,0 +1,15 @@
+[package]
+name = "tb-subtitles"
+description = "Timed text read into styled cues: SubRip and WebVTT parsing, their inline markup, and the cue model the captioner lays out"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tb-media.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

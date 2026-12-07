@@ -488,7 +488,7 @@ pub fn has_odd_parity(b: u8) -> bool {
 mod tests {
     use super::super::{Char608, Color, Redundancy, Row, Units, push_row};
     use super::*;
-    use crate::cue::SpanStyle;
+    use tb_subtitles::cue::SpanStyle;
 
     fn feed_units(d: &mut Decoder, units: &[super::super::Unit]) {
         for u in units {

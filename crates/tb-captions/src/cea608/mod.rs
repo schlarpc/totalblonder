@@ -27,8 +27,8 @@ pub mod decode;
 
 pub use chars::Char608;
 
-use crate::cue::SpanStyle;
 use chars::Coding;
+use tb_subtitles::cue::SpanStyle;
 
 /// A byte with odd parity: seven data bits, b7 set when they have an even number of ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1120,7 +1120,7 @@ mod tests {
 
     #[test]
     fn nearest_colors() {
-        use crate::cue::Rgba;
+        use tb_subtitles::cue::Rgba;
         let n = |r, g, b| Style608::nearest(r, g, b);
         // the WebVTT default classes (W3C WebVTT §5.1) and a few others
         assert_eq!(n(255, 255, 255), Color::White);
@@ -1160,7 +1160,7 @@ mod tests {
     /// columns before the text; a change to italics in another color takes two codes.
     #[test]
     fn colored_rows() {
-        use crate::cue::Rgba;
+        use tb_subtitles::cue::Rgba;
         let red = SpanStyle {
             color: Some(Rgba::rgb(255, 0, 0)),
             ..SpanStyle::default()

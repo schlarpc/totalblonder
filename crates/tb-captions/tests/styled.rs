@@ -8,7 +8,8 @@ use tb_captions::cea608::{AttrColor, Channel};
 use tb_captions::cea708::decode::{Decoder as Dec708, ScreenRow as Row708, Window};
 use tb_captions::cea708::{Anchor, Color, Justify, Opacity, ServiceNumber};
 use tb_captions::schedule::{Presentation, ServiceId};
-use tb_captions::{Captioner, CaptionerCfg, Cue, Track};
+use tb_captions::{Captioner, CaptionerCfg, Track};
+use tb_subtitles::Cue;
 
 /// What both services show at one time.
 struct Shown {
@@ -27,7 +28,7 @@ fn shown_at(cues: &[Cue], times: &[i64]) -> (Vec<Shown>, tb_captions::schedule::
     let mut got = Vec::new();
     let mut p = 0u64;
     for &t in times {
-        let until = tb_captions::Millis(t).to_field_periods(tb_captions::FieldRate::NTSC) as u64;
+        let until = tb_captions::FieldRate::NTSC.field_periods(tb_subtitles::Millis(t)) as u64;
         while p < until {
             c.picture(2, Some(true), &mut out);
             if let Err(e) = tb_m2v_syntax::captions::validate_shown(&out, 4, 2, 2) {
@@ -95,7 +96,7 @@ const SRT: &str = "1\n00:00:01,000 --> 00:00:03,000\n<font color=\"yellow\">Yell
 
 #[test]
 fn subrip_colors_italics_and_placement() {
-    let cues = tb_captions::srt::parse(SRT).cues;
+    let cues = tb_subtitles::srt::parse(SRT).cues;
     let (s, rep) = shown_at(&cues, &[2000, 5000, 8000, 11000]);
     assert!(rep.late.is_empty() && rep.stripped.is_empty(), "{rep:?}");
     // a yellow word and an italic one: CC1's yellow and white italics; service 1's nearest
@@ -158,7 +159,7 @@ const VTT: &str = "WEBVTT\n\nSTYLE\n::cue(.loud) { color: magenta; background-co
 
 #[test]
 fn webvtt_classes_style_sheet_and_cue_settings() {
-    let cues = tb_captions::vtt::parse(VTT).cues;
+    let cues = tb_subtitles::vtt::parse(VTT).cues;
     let (s, rep) = shown_at(&cues, &[2000, 5000, 8000, 11000, 14000]);
     assert!(rep.late.is_empty() && rep.stripped.is_empty(), "{rep:?}");
     // centered on 30 %: column 8 of 32 the middle, a centered window there
@@ -225,7 +226,7 @@ fn colors_that_do_not_fit_are_dropped_and_reported() {
         "1\n00:00:00,500 --> 00:00:01,600\nfirst\n\n2\n00:00:01,600 --> 00:00:04,000\n{}\n",
         words(N)
     );
-    let cues = tb_captions::srt::parse(&srt).cues;
+    let cues = tb_subtitles::srt::parse(&srt).cues;
     let (s, rep) = shown_at(&cues, &[3000]);
     assert!(rep.late.is_empty(), "{rep:?}");
     assert_eq!(rep.stripped.len(), 1, "{rep:?}");

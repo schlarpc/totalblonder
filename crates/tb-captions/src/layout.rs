@@ -43,7 +43,7 @@
 //! as `?` (both counted in [`LayoutReport`]). Control characters are dropped.
 
 use crate::cea608::{self, Char608, Row, StyledChar};
-use crate::cue::{Align, Cue, CueStyle, Line, LinePos, Millis, SpanStyle, Vertical};
+use tb_subtitles::cue::{Align, Cue, CueStyle, Line, LinePos, Millis, SpanStyle, Vertical};
 
 /// Columns in a row.
 pub const COLUMNS: usize = 32;
@@ -696,7 +696,7 @@ pub fn roll_up_rows(cue: &Cue) -> Vec<LaidRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cue::{CueStyle, Span};
+    use tb_subtitles::cue::{CueStyle, Span};
 
     fn texts(s: &Screen) -> Vec<(u8, u8, String)> {
         s.rows

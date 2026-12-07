@@ -18,6 +18,7 @@ tb-m2v-syntax.workspace = true
 tb-m2v-rate.workspace = true
 # captions from a SubRip or WebVTT file (--cc-text)
 tb-captions.workspace = true
+tb-subtitles.workspace = true
 bytemuck.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

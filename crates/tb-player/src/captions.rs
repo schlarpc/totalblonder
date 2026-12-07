@@ -520,7 +520,8 @@ mod tests {
     use tb_captions::ccdata::construct_608;
     use tb_captions::cea608::{Char608, Code, Misc, Redundancy, Row, Units, push_row};
     use tb_captions::schedule::{Presentation, RollUpRows};
-    use tb_captions::{Captioner, CaptionerCfg, Cue, Millis, SpanStyle, Track};
+    use tb_captions::{Captioner, CaptionerCfg, Track};
+    use tb_subtitles::{Cue, Millis, SpanStyle};
 
     /// 29.97 Hz: a frame period in 90 kHz ticks.
     const FRAME: f64 = 3003.0;
@@ -798,7 +799,7 @@ mod tests {
     fn styles_reach_the_page() {
         let mut c =
             Captioner::new(CaptionerCfg::new(vec![Track::primary(Presentation::PopOn)])).unwrap();
-        let cues = tb_captions::srt::parse(
+        let cues = tb_subtitles::srt::parse(
             "1\n00:00:01,000 --> 00:00:02,000\n{\\an3}<font color=yellow>Gold</font> <i>it</i>\n",
         )
         .cues;

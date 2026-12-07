@@ -3,7 +3,7 @@
 //! **Time.** The output is a sequence of pictures, each shown for one to three field periods
 //! of 1001/60000 s (two for a 29.97 Hz frame, one for a 59.94 Hz frame, two or three for a
 //! film picture). Field period `p` starts at time `p x 1001/60` ms after the first picture;
-//! cue times are on that clock ([`crate::cue`]). Each field period carries 10 constructs: one
+//! cue times are on that clock (`tb_subtitles::cue`). Each field period carries 10 constructs: one
 //! CEA-608 pair and nine DTVCC byte pairs (CTA-708-E §4.3.6 and Table 4: 20 per 29.97 Hz
 //! frame, 10 per 59.94 Hz frame, 20 or 30 per film picture), which is the 9600 bit/s of the
 //! caption channel: 960 for CEA-608, 8640 for DTVCC (§4.1).
@@ -82,8 +82,9 @@ use crate::cea708::{
     Anchor, Char708, Color, Command, Justify, Opacity, PenAttrs, PenColor, ServiceNumber,
     WindowAttrs, WindowDef, WindowId, WindowMap,
 };
-use crate::cue::{Align, Cue, FieldRate, Millis, Rgba};
 use crate::layout::{self, LaidRow, LayoutCfg, LayoutReport, Screen};
+use crate::rate::FieldRate;
+use tb_subtitles::cue::{Align, Cue, Millis, Rgba};
 
 /// How captions are presented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -447,11 +448,11 @@ impl Captioner {
 
     /// The time of the next picture.
     pub fn position(&self) -> Millis {
-        Millis::of_field_period(self.fields as i64, self.cfg.rate)
+        self.cfg.rate.time_of_field_period(self.fields as i64)
     }
 
     fn period(&self, t: Millis) -> u64 {
-        t.to_field_periods(self.cfg.rate).max(0) as u64
+        self.cfg.rate.field_periods(t).max(0) as u64
     }
 
     /// Schedules cues of track `track` (an index into [`CaptionerCfg::tracks`]). Cues may come
@@ -696,7 +697,7 @@ impl Captioner {
             service: ServiceId::Cea708(svc),
             start: s.start,
             end: s.end,
-            shown: shown.map(|j| Millis::of_field_period((j / 9) as i64, rate)),
+            shown: shown.map(|j| rate.time_of_field_period((j / 9) as i64)),
             text: s.text(),
         };
         let show_cmds = [
@@ -793,7 +794,7 @@ impl Captioner {
                 start: c.start,
                 end: c.end,
                 shown: (self.cfg.late == LatePolicy::Delay)
-                    .then(|| Millis::of_field_period((first / 9) as i64, self.cfg.rate)),
+                    .then(|| self.cfg.rate.time_of_field_period((first / 9) as i64)),
                 text: c.text(),
             });
             if self.cfg.late == LatePolicy::Skip {
@@ -1032,7 +1033,7 @@ fn color_708(c: Rgba) -> (Color, Opacity) {
 
 /// The pen colors of a style: predefined pen style 1's white on solid black (Table 27) where
 /// the style gives no color.
-fn pen_color(s: &crate::cue::SpanStyle) -> PenColor {
+fn pen_color(s: &tb_subtitles::cue::SpanStyle) -> PenColor {
     let mut p = PenColor::NTSC;
     if let Some(c) = s.color {
         (p.fg, p.fg_opacity) = color_708(c);
@@ -1163,7 +1164,7 @@ impl Plan608 {
             service: ServiceId::Cea608(self.cfg.channel),
             start,
             end,
-            shown: shown.map(|k| Millis::of_field_period(2 * k as i64, rate)),
+            shown: shown.map(|k| rate.time_of_field_period(2 * k as i64)),
             text,
         }
     }
