@@ -3621,6 +3621,22 @@ within 30 s of every start. Tests through a model of the hub tick by tick, `over
 `a_late_start_is_not_work_that_did_not_fit`, `a_late_start_counts_what_would_not_have_fitted_on_time`,
 and the other direction, `work_that_does_not_fit_steps_down_still`.)
 
+**Nor is a wait for a CPU [changed 2026-12-06].** The time the hub's thread was ready to run
+in a tick and not run (another thread had the CPU: after a wake from its wait for the
+device, or taken from it) is not the device's: no step gives it back. The hub reads it of
+its thread (the kernel's `run_delay`, `/proc/thread-self/schedstat`;
+`tb_sandbox::sched::Waited`) at the wake and at the tick's end, and the tick is counted, as
+running over and as the longest tick of its second, by its time from the wake less that wait
+(`Tick::waited`); where the kernel does not count it, by its whole time, as before. The
+line `video tick: where its time went` says it (`waited_us`). (Until then the whole time was
+counted. On bagel, 2026-12-06, the server's start with every CPU busy: ticks of 41.9 ms with
+34.7 ms waited, 47.6 ms with 43.5 ms, a preparation of 17.8 ms with 18.2 ms; what
+`plans_wait_us` had read as waits for the device. Test `time_waited_for_a_cpu_is_not_overrun`:
+4 ms waited in every tick, the work at 80 % of the budget.) What the deadline policy plans
+with is not changed: its throughput is still measured in wall time
+(`tb_m2v_encoder::shed`), so under CPU contention it may give pictures up that the device
+had time for, and those are counted.
+
 When a step is made: a step that **costs the viewer picture** (the input is larger than
 the rung below) when the pictures given up, or the ticks that ran over, are
 `threshold_share` of all (2 %); a step that **costs nothing** (the input is no larger than

@@ -1238,7 +1238,6 @@ fn work_that_does_not_fit_steps_down_still() {
 /// of the budget: each such tick ran over by the wait and was counted, half of all ticks,
 /// and the governor stepped the HD programs down.
 #[test]
-#[ignore = "SPEC §12.1 Work that did not fit: time waited for a CPU is counted as overrun"]
 fn time_waited_for_a_cpu_is_not_overrun() {
     let ms = S / 1000;
     let mut t = Ticks::default();

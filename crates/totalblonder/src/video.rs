@@ -4348,6 +4348,11 @@ pub fn run<D: SurfaceDevice>(
                     work_period / 27,
                 );
             }
+            // (the time the thread waited for a CPU in the tick)
+            let waited_tick = match (waited_woke, waited.now()) {
+                (Some(a), Some(b)) => b.saturating_sub(a),
+                _ => Duration::ZERO,
+            };
             // What the overload governor counts as work that did not fit (SPEC §12.1):
             // the tick as measured, from the thread's wake to the tick's end, and what the
             // deadline policy planned it with.
@@ -4358,10 +4363,7 @@ pub fn run<D: SurfaceDevice>(
                     budget: work_period * crate::overload::BUDGET.0 / crate::overload::BUDGET.1,
                     took: t27(ended.duration_since(woke)),
                     late: t27(woke.saturating_duration_since(due)),
-                    waited: match (waited_woke, waited.now()) {
-                        (Some(a), Some(b)) => t27(b.saturating_sub(a)),
-                        _ => 0,
-                    },
+                    waited: t27(waited_tick),
                     safety: shed_safety,
                     plan: eng.enc().tick_stats().budget,
                 };
@@ -4429,6 +4431,8 @@ pub fn run<D: SurfaceDevice>(
                     work_gave_up = c.voluntary - b.voluntary,
                     work_taken = c.involuntary - b.involuntary,
                     work_faults = c.minor_faults - b.minor_faults,
+                    // (from the wake to the end: ready to run and not run)
+                    waited_us = us(waited_tick),
                     major_faults = c.major_faults - a.major_faults,
                     plans_submit_us = ((submit_s - waits_began.0) * 1e6) as u64,
                     plans_wait_us = ((wait_s - waits_began.1) * 1e6) as u64,

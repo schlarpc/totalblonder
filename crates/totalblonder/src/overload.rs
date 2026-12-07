@@ -155,18 +155,22 @@ pub struct Tick {
 
 impl Ticks {
     /// Count tick `t` (SPEC §12.1, "Work that did not fit"): a tick that took longer than
-    /// its budget from the thread's wake ran over by the difference (a tick that ended late
-    /// because the thread was woken late did not run over: no step of a program cures
-    /// that); and the longest tick since the governor's last sample, against the time at
-    /// which the deadline policy begins to give pictures up. Whether the pictures the
+    /// its budget from the thread's wake, less the time the thread waited for a CPU in it,
+    /// ran over by the difference (a tick that ended late because the thread was woken late
+    /// or not run did not run over: no step of a program cures that); and the longest tick
+    /// since the governor's last sample, so measured, against the time at which the
+    /// deadline policy begins to give pictures up. Whether the pictures the
     /// deadline policy gave up in the tick are work that did not fit.
     pub fn count(&mut self, t: &Tick) -> bool {
+        // The time the thread waited for a CPU in the tick is no time of the device's: a
+        // step of a program does not give it back.
+        let took = t.took.saturating_sub(t.waited);
         self.ticks += 1;
-        if t.took > t.budget {
+        if took > t.budget {
             self.over += 1;
-            self.over_time += t.took - t.budget;
+            self.over_time += took - t.budget;
         }
-        self.longest = self.longest.max(t.took);
+        self.longest = self.longest.max(took);
         self.limit = (t.budget as f64 / t.safety.max(1.0)) as u64;
         // A tick that began late has that much less time: the policy gives up pictures for
         // it that it would have coded on time. Those are no work that did not fit (a step
