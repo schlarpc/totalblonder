@@ -4089,8 +4089,9 @@ mod tests {
     /// with its form's name), and the flag that ends it.
     fn static_box() -> (String, Arc<std::sync::Mutex<Vec<String>>>, Arc<AtomicBool>) {
         use std::io::{Read, Write};
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tb-eqam/tests/fixtures");
+        // (tb-eqam's saved pages, copied into this crate: nix flake check builds each crate
+        // from its own source, where another crate's files are not)
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/device/testdata");
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.set_nonblocking(true).unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
