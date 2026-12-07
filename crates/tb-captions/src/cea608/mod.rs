@@ -653,54 +653,165 @@ impl Units {
 /// A character of a row with its style.
 pub type StyledChar = (Char608, SpanStyle);
 
+/// What CEA-608 shows of a span's style: one of the seven foreground colors of PACs and
+/// mid-row codes, italics and underline (47 CFR 79.101(h)(1); flash has no source).
+///
+/// The color is the one nearest in hue to the source's ([`Style608::nearest`]); white is the
+/// fallback for no color and for colors without a hue (black, grays). A background color has
+/// no code here: the background attribute codes of §6.2 Table 3 are optional in receivers
+/// ("Implementation of these features is optional", §6.1), each costs a standard space and
+/// a control code sent twice before it, and a standard decoder shows the opaque black box
+/// anyway; so CEA-608 carries the text color only, and CEA-708 the background.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Style608 {
+    /// The color.
+    pub color: Color,
+    /// Italics.
+    pub italic: bool,
+    /// Underline.
+    pub underline: bool,
+}
+
+impl Style608 {
+    /// The CEA-608 form of a span's style.
+    pub fn of(s: &SpanStyle) -> Self {
+        Self {
+            color: s
+                .color
+                .map_or(Color::White, |c| Self::nearest(c.r, c.g, c.b)),
+            italic: s.italic,
+            underline: s.underline,
+        }
+    }
+
+    /// The CEA-608 color nearest to an sRGB color: by hue among the six chromatic ones
+    /// (red 0°, yellow 60°, green 120°, cyan 180°, blue 240°, magenta 300°), white for a
+    /// color whose saturation is below a quarter or that is black.
+    pub fn nearest(r: u8, g: u8, b: u8) -> Color {
+        let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        if max == 0 || 4 * d < max {
+            return Color::White;
+        }
+        // hue in degrees, 0 to 359
+        let h = if max == r {
+            (60 * (g - b) / d).rem_euclid(360)
+        } else if max == g {
+            60 * (b - r) / d + 120
+        } else {
+            60 * (r - g) / d + 240
+        };
+        const HUES: [(i32, Color); 6] = [
+            (0, Color::Red),
+            (60, Color::Yellow),
+            (120, Color::Green),
+            (180, Color::Cyan),
+            (240, Color::Blue),
+            (300, Color::Magenta),
+        ];
+        let dist = |a: i32| {
+            let x = (h - a).rem_euclid(360);
+            x.min(360 - x)
+        };
+        HUES.iter()
+            .min_by_key(|(a, _)| dist(*a))
+            .map_or(Color::White, |&(_, c)| c)
+    }
+
+    /// What an indenting PAC sets: white, not italic (Table 53 note), with this underline.
+    const fn indent(underline: bool) -> Self {
+        Self {
+            color: Color::White,
+            italic: false,
+            underline,
+        }
+    }
+}
+
+/// The mid-row codes that change the attributes from `from` to `to` (none if they are the
+/// same): "any color Mid-Row Code will turn off italics" and "if characters with both color
+/// and italics are desired, the italics Mid-Row Code must follow the color assignment"
+/// (79.101(h)(1)(ii)); so a change to italics in another color takes two codes, any other
+/// change one.
+fn mid_rows(from: Style608, to: Style608) -> Vec<Code> {
+    if from == to {
+        return Vec::new();
+    }
+    let italics = Code::MidRow {
+        attr: MidRowAttr::Italics,
+        underline: to.underline,
+    };
+    let color = Code::MidRow {
+        attr: MidRowAttr::Color(to.color),
+        underline: to.underline,
+    };
+    match (to.italic, from.color == to.color) {
+        (true, true) => vec![italics],
+        (true, false) => vec![color, italics],
+        (false, _) => vec![color],
+    }
+}
+
+/// Mid-row codes a row's first character needs after an indenting PAC.
+fn lead(first: Style608) -> usize {
+    mid_rows(Style608::indent(first.underline), first).len()
+}
+
+/// The cells left of a row's column its codes need: one for a row that starts in italics in
+/// a color other than white (a color PAC at column 0 and the italics mid-row code after it);
+/// none for any other row (a PAC at column 0 carries the color, or white italics, itself).
+pub fn lead_cells(cells: &[StyledChar]) -> usize {
+    cells
+        .first()
+        .map_or(0, |c| lead(Style608::of(&c.1)).saturating_sub(1))
+}
+
 /// Cells a row of characters takes in CEA-608: one per character, plus one per mid-row code
 /// [`push_row`] must insert where the style changes and no space can carry it, plus one when
 /// the last character is an extended character ("an extended character cannot be implemented
-/// in the 32nd position", §6.4.2 NOTE2, p.19: its automatic backspace would erase the 31st).
-/// A row that starts in italics away from column 0 also uses the cell left of its column for
-/// its mid-row code; that cell is inside the row's 32 columns whenever the column is not 0.
+/// in the 32nd position", §6.4.2 NOTE2, p.19: its automatic backspace would erase the 31st),
+/// plus [`lead_cells`] before the first character. A row whose first character needs mid-row
+/// codes after an indenting PAC (italics, a color) has them in the cells left of its column,
+/// which are inside the row's 32 columns whenever the column is not 0; at column 0 the PAC
+/// carries them.
 pub fn row_cells(cells: &[StyledChar]) -> usize {
     let toks = tokens(cells);
     let ext_last = matches!(toks.last(), Some(Tok::Char(c)) if c.is_extended());
-    toks.len() + usize::from(ext_last)
+    lead_cells(cells) + toks.len() + usize::from(ext_last)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tok {
     Char(Char608),
-    Mrc(SpanStyle),
+    Mrc(Code),
 }
 
-/// The characters and mid-row codes of a row. A style change takes the cell of the space
-/// before it, or of the space it starts with, or a new cell.
+/// The characters and mid-row codes of a row. The codes of a style change take the cell of
+/// the space before it, then the cell of the space it starts with, then new cells.
 fn tokens(cells: &[StyledChar]) -> Vec<Tok> {
     let mut out: Vec<Tok> = Vec::with_capacity(cells.len() + 2);
-    let mut cur = cells.first().map(|c| c.1).unwrap_or_default();
-    for (k, &(c, s)) in cells.iter().enumerate() {
-        if k > 0 && s != cur {
-            cur = s;
+    let mut cur = cells.first().map(|c| Style608::of(&c.1));
+    for &(c, s) in cells {
+        let s = Style608::of(&s);
+        let codes = cur.map_or_else(Vec::new, |cur| mid_rows(cur, s));
+        cur = Some(s);
+        if !codes.is_empty() {
+            let mut absorbed = 0;
             if out.last() == Some(&Tok::Char(Char608::SPACE)) {
                 out.pop();
-            } else if c == Char608::SPACE {
-                out.push(Tok::Mrc(s));
+                absorbed += 1;
+            }
+            let n = codes.len();
+            out.extend(codes.into_iter().map(Tok::Mrc));
+            if c == Char608::SPACE && absorbed < n {
                 continue;
             }
-            out.push(Tok::Mrc(s));
         }
         out.push(Tok::Char(c));
     }
     out
-}
-
-fn mid_row(s: SpanStyle) -> Code {
-    Code::MidRow {
-        attr: if s.italic {
-            MidRowAttr::Italics
-        } else {
-            MidRowAttr::Color(Color::White)
-        },
-        underline: s.underline,
-    }
 }
 
 /// Appends a row of text to `u`: the PAC (and tab offset) that puts the cursor at `col` of
@@ -709,37 +820,55 @@ fn mid_row(s: SpanStyle) -> Code {
 /// The PAC indents to the multiple of four at or left of the column and TO1 to TO3 move the
 /// cursor the rest of the way (B.4, p.62: "PAC for Indent 4 ... followed by a TO3"); an
 /// indenting PAC sets white, not italic, with its underline flag (Table 53 note; C.7). A row
-/// that starts in italics starts with an italics PAC at column 0, or elsewhere with a mid-row
-/// italics code in the column before the text.
+/// whose first character is italic or colored has the mid-row codes for that in the columns
+/// before the text; at column 0 (and at column 1 for colored italics) a PAC of the color, or
+/// of white italics, takes their place. `col` must be at least [`lead_cells`].
 pub fn push_row(u: &mut Units, row: Row, col: u8, cells: &[StyledChar]) {
     let Some(&(_, first)) = cells.first() else {
         return;
     };
+    let first = Style608::of(&first);
     let col = col.min(31);
-    if first.italic && col == 0 {
+    let n = lead(first);
+    if usize::from(col) < n {
+        // a PAC at column 0 with the color or white italics, then what it cannot set
+        let (attr, after) = if first.italic && first.color == Color::White {
+            (PacAttr::Italics, first)
+        } else {
+            (
+                PacAttr::Color(first.color),
+                Style608 {
+                    italic: false,
+                    ..first
+                },
+            )
+        };
         u.code(Code::Pac {
             row,
-            attr: PacAttr::Italics,
+            attr,
             underline: first.underline,
         });
+        for c in mid_rows(after, first) {
+            u.code(c);
+        }
     } else {
-        let at = if first.italic { col - 1 } else { col };
+        let at = col - n as u8;
         u.code(Code::Pac {
             row,
             attr: PacAttr::Indent(at / 4),
-            underline: !first.italic && first.underline,
+            underline: n == 0 && first.underline,
         });
-        if at % 4 != 0 {
+        if !at.is_multiple_of(4) {
             u.code(Code::Tab(at % 4));
         }
-        if first.italic {
-            u.code(mid_row(first));
+        for c in mid_rows(Style608::indent(n == 0 && first.underline), first) {
+            u.code(c);
         }
     }
     for t in tokens(cells) {
         match t {
             Tok::Char(c) => u.char(c),
-            Tok::Mrc(s) => u.code(mid_row(s)),
+            Tok::Mrc(c) => u.code(c),
         }
     }
 }
@@ -956,7 +1085,7 @@ mod tests {
     fn styles_take_spaces_where_they_can() {
         let it = SpanStyle {
             italic: true,
-            underline: false,
+            ..SpanStyle::default()
         };
         let pl = SpanStyle::default();
         let mk = |parts: &[(&str, SpanStyle)]| -> Vec<StyledChar> {
@@ -987,5 +1116,107 @@ mod tests {
         let v: Vec<[u8; 2]> = u.finish().iter().map(|u| u.pair().values()).collect();
         // PAC indent 4, mid-row italics in column 4, text from column 5
         assert_eq!(v, [[0x14, 0x72], [0x11, 0x2E], *b"Hi"]);
+    }
+
+    #[test]
+    fn nearest_colors() {
+        use crate::cue::Rgba;
+        let n = |r, g, b| Style608::nearest(r, g, b);
+        // the WebVTT default classes (W3C WebVTT §5.1) and a few others
+        assert_eq!(n(255, 255, 255), Color::White);
+        assert_eq!(n(0, 255, 0), Color::Green);
+        assert_eq!(n(0, 255, 255), Color::Cyan);
+        assert_eq!(n(255, 0, 0), Color::Red);
+        assert_eq!(n(255, 255, 0), Color::Yellow);
+        assert_eq!(n(255, 0, 255), Color::Magenta);
+        assert_eq!(n(0, 0, 255), Color::Blue);
+        assert_eq!(
+            n(0, 0, 0),
+            Color::White,
+            "black: no foreground black but FA"
+        );
+        assert_eq!(n(128, 128, 128), Color::White, "gray");
+        assert_eq!(n(255, 165, 0), Color::Yellow, "orange, 39 degrees");
+        assert_eq!(n(0, 0, 128), Color::Blue, "navy");
+        assert_eq!(n(0, 128, 0), Color::Green);
+        assert_eq!(n(128, 0, 128), Color::Magenta, "purple");
+        let s = SpanStyle {
+            color: Some(Rgba::rgb(200, 30, 30)),
+            italic: true,
+            ..SpanStyle::default()
+        };
+        assert_eq!(
+            Style608::of(&s),
+            Style608 {
+                color: Color::Red,
+                italic: true,
+                underline: false
+            }
+        );
+    }
+
+    /// Colored rows: a color PAC at column 0; a red italic row needs the color PAC and the
+    /// italics code, so its text starts at column 1; away from column 0, mid-row codes in the
+    /// columns before the text; a change to italics in another color takes two codes.
+    #[test]
+    fn colored_rows() {
+        use crate::cue::Rgba;
+        let red = SpanStyle {
+            color: Some(Rgba::rgb(255, 0, 0)),
+            ..SpanStyle::default()
+        };
+        let red_i = SpanStyle {
+            italic: true,
+            ..red
+        };
+        let mk = |parts: &[(&str, SpanStyle)]| -> Vec<StyledChar> {
+            parts
+                .iter()
+                .flat_map(|(s, st)| s.chars().map(|c| (Char608::from_char(c).unwrap(), *st)))
+                .collect()
+        };
+        let vals = |row: u8, col: u8, cells: &[StyledChar]| -> Vec<[u8; 2]> {
+            let mut u = Units::new(Channel::Cc3, Redundancy::Single);
+            push_row(&mut u, Row::new(row).unwrap(), col, cells);
+            u.finish().iter().map(|u| u.pair().values()).collect()
+        };
+        let r = mk(&[("Hi", red)]);
+        assert_eq!((lead_cells(&r), row_cells(&r)), (0, 2));
+        // row 15 red PAC (Table 53: 0x14 0x68)
+        assert_eq!(vals(15, 0, &r), [[0x14, 0x68], *b"Hi"]);
+        // indent 4, TO1, red mid-row code (Table 51: 0x11 0x28) in column 5
+        assert_eq!(
+            vals(15, 6, &r),
+            [[0x14, 0x72], [0x17, 0x21], [0x11, 0x28], *b"Hi"]
+        );
+        let ri = mk(&[("Hi", red_i)]);
+        assert_eq!((lead_cells(&ri), row_cells(&ri)), (1, 3));
+        assert_eq!(vals(15, 1, &ri), [[0x14, 0x68], [0x11, 0x2E], *b"Hi"]);
+        assert_eq!(
+            vals(15, 6, &ri),
+            [[0x14, 0x72], [0x11, 0x28], [0x11, 0x2E], *b"Hi"]
+        );
+        // white, then red italics at a space: two codes, the space's cell and one more
+        let w = mk(&[("ab ", SpanStyle::default()), ("cd", red_i)]);
+        assert_eq!(row_cells(&w), 6);
+        assert_eq!(
+            vals(15, 0, &w),
+            [[0x14, 0x70], *b"ab", [0x11, 0x28], [0x11, 0x2E], *b"cd"]
+        );
+        // the decoder reads the attributes back
+        let mut d = decode::Decoder::new(Channel::Cc3);
+        let mut u = Units::new(Channel::Cc3, Redundancy::Single);
+        u.code(Code::Misc(Misc::Rdc));
+        push_row(&mut u, Row::new(15).unwrap(), 1, &ri);
+        for x in u.finish() {
+            d.feed(x.pair().bytes());
+        }
+        let row = &d.screen()[0];
+        let h = row.cells.iter().find(|c| c.ch == 'H').unwrap();
+        assert_eq!((h.style.fg, h.style.italic), (AttrColor::Red, true));
+        assert_eq!(
+            usize::from(row.col) + row.cells.iter().position(|c| c.ch == 'H').unwrap(),
+            1
+        );
     }
 }

@@ -19,11 +19,23 @@
 //!   again as one paragraph; if that is still more than four rows, the screen is split in time
 //!   into parts of four rows, the time shared by characters (reported);
 //! - bottom cues end on [`LayoutCfg::bottom_row`] (15), top cues start on
-//!   [`LayoutCfg::top_row`] (1); rows are consecutive. When top and bottom cues are on the
-//!   screen together, each keeps its place;
+//!   [`LayoutCfg::top_row`] (1); a cue with a line ([`Vertical::At`]) goes on the rows of
+//!   the 15 that cover that place of the safe-title area (the middle 80 % of the picture's
+//!   height, CTA-708-E §8.5.1.3, where CTA-608-E's rows are), kept between the top and bottom
+//!   rows. A cue's rows are consecutive. Cues with the same placement share rows, earlier
+//!   cues first; cues with different placements on the screen together keep their places,
+//!   and where they would overlap the upper ones move up (down, at the top of the screen);
 //! - a row is centered (column `(32 - cells) / 2`), left aligned (column 0) or right aligned
-//!   as its cue says. A row that starts in italics away from column 0 also uses the cell to
-//!   its left for the mid-row code that starts the italics.
+//!   as its cue says; with a WebVTT position, the cue's box edge (or center) is at that
+//!   place of the safe-title area's width, mapped to the 32 columns (column `(x - 10 %) x
+//!   32 / 80 %`), the row kept inside them. A row whose first character needs mid-row codes
+//!   (italics, a color) has them in the cells to its left ([`crate::cea608::row_cells`]
+//!   counts them).
+//!
+//! **Placement for CEA-708.** A row of a cue that asks for an alignment other than centered,
+//! or for a position, carries it ([`LaidRow::placement`]), so that CEA-708 can give its rows
+//! a window anchored and justified that way; other rows are placed by their column alone, as
+//! before styling was carried.
 //!
 //! **Characters.** The text keeps its Unicode characters (CEA-708 can show most of Latin-1);
 //! the widths are those of CEA-608, where a character it lacks is replaced
@@ -31,7 +43,7 @@
 //! as `?` (both counted in [`LayoutReport`]). Control characters are dropped.
 
 use crate::cea608::{self, Char608, Row, StyledChar};
-use crate::cue::{Align, Cue, Line, Millis, SpanStyle, Vertical};
+use crate::cue::{Align, Cue, CueStyle, Line, LinePos, Millis, SpanStyle, Vertical};
 
 /// Columns in a row.
 pub const COLUMNS: usize = 32;
@@ -66,6 +78,15 @@ pub struct Cell {
     pub style: SpanStyle,
 }
 
+/// How a row's cue asked to be placed horizontally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Placement {
+    /// The alignment of the cue's lines: the justification of its CEA-708 window.
+    pub justify: Align,
+    /// Which cue group on the screen the row belongs to: rows of one group share a window.
+    pub group: u8,
+}
+
 /// A row on the screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaidRow {
@@ -75,9 +96,34 @@ pub struct LaidRow {
     pub col: u8,
     /// The characters.
     pub cells: Vec<Cell>,
+    /// The cue's horizontal placement, when it asked for one (`None`: centered).
+    pub placement: Option<Placement>,
 }
 
 impl LaidRow {
+    /// The columns the row takes in CEA-608 from its first character's (the mid-row codes
+    /// before it not counted).
+    pub fn width(&self) -> usize {
+        let c = self.cea608();
+        cea608::row_cells(&c) - cea608::lead_cells(&c)
+    }
+
+    /// The row with italics and underline only, its colors dropped: what is sent when the
+    /// colors do not fit in time ([`crate::schedule::Report::stripped`]).
+    pub fn uncolored(&self) -> Self {
+        Self {
+            cells: self
+                .cells
+                .iter()
+                .map(|c| Cell {
+                    ch: c.ch,
+                    style: c.style.uncolored(),
+                })
+                .collect(),
+            ..self.clone()
+        }
+    }
+
     /// The row in CEA-608 characters (replacements applied).
     pub fn cea608(&self) -> Vec<StyledChar> {
         to_608(&self.cells).0
@@ -101,6 +147,23 @@ pub struct Screen {
 }
 
 impl Screen {
+    /// A cell has a text or background color.
+    pub fn colored(&self) -> bool {
+        self.rows.iter().any(|r| {
+            r.cells
+                .iter()
+                .any(|c| c.style.color.is_some() || c.style.background.is_some())
+        })
+    }
+
+    /// The screen with its colors dropped.
+    pub fn uncolored(&self) -> Self {
+        Self {
+            rows: self.rows.iter().map(LaidRow::uncolored).collect(),
+            ..self.clone()
+        }
+    }
+
     /// The rows' texts joined with `\n`.
     pub fn text(&self) -> String {
         self.rows
@@ -360,17 +423,37 @@ fn paragraph(lines: &[&Line]) -> Vec<Vec<Cell>> {
     wrap(&all)
 }
 
-fn place(row: Row, cells: Vec<Cell>, align: Align) -> LaidRow {
-    let w = width(&cells).min(COLUMNS);
-    let col = match align {
-        Align::Center => (COLUMNS - w) / 2,
-        Align::Left => 0,
-        Align::Right => COLUMNS - w,
+/// The row of `cells` on `row`, placed as `style` says; `group` names its cue group.
+fn place(row: Row, cells: Vec<Cell>, style: &CueStyle, group: u8) -> LaidRow {
+    let c608 = to_608(&cells).0;
+    let lead = cea608::lead_cells(&c608);
+    let w = cea608::row_cells(&c608).min(COLUMNS);
+    let room = (COLUMNS - w) as i64;
+    let start = match style.position {
+        None => match style.align {
+            Align::Center => room / 2,
+            Align::Left => 0,
+            Align::Right => room,
+        },
+        Some(p) => {
+            // the place in columns of the 32 over the middle 80 % of the width, in halves
+            let x2 = (i64::from(p.permille) - 100) * 2 * COLUMNS as i64 / 800;
+            let s2 = match p.anchor {
+                Align::Left => x2,
+                Align::Center => x2 - w as i64,
+                Align::Right => x2 - 2 * w as i64,
+            };
+            s2.div_euclid(2).clamp(0, room)
+        }
     };
     LaidRow {
         row,
-        col: col as u8,
+        col: (start as usize + lead).min(COLUMNS - 1) as u8,
         cells,
+        placement: style.placed().then_some(Placement {
+            justify: style.align,
+            group,
+        }),
     }
 }
 
@@ -426,68 +509,125 @@ pub fn screens(cues: &[Cue], cfg: &LayoutCfg) -> (Vec<Screen>, LayoutReport) {
     (out, rep)
 }
 
+/// A cue group: the active cues of one placement, their lines and rows.
+struct Group<'a> {
+    style: CueStyle,
+    lines: Vec<&'a Line>,
+    rows: Vec<Vec<Cell>>,
+    /// The first row it wants (may be outside 1 to 15 before the overlaps are resolved).
+    first: i64,
+}
+
+/// The first row a group of `n` rows wants.
+fn wanted_first(v: Vertical, n: i64, cfg: &LayoutCfg) -> i64 {
+    let (top, bottom) = (
+        i64::from(cfg.top_row.get()),
+        i64::from(cfg.bottom_row.get()),
+    );
+    match v {
+        Vertical::Top => top,
+        Vertical::Bottom => bottom.max(n) + 1 - n,
+        Vertical::At(pos) => {
+            let first = match pos {
+                LinePos::Number(k) if k >= 0 => 1 + i64::from(k),
+                LinePos::Number(k) => 16 + i64::from(k) + 1 - n,
+                LinePos::Percent { permille, anchor } => {
+                    // the place in thousandths of a row from the top of the 15 rows, which
+                    // cover 10 % to 90 % of the height
+                    let x = (i64::from(permille) - 100) * 15 * 1000 / 800;
+                    match anchor {
+                        Align::Left => x.div_euclid(1000) + 1,
+                        Align::Right => (x + 999).div_euclid(1000) - n + 1,
+                        Align::Center => (x - 500 * n + 500).div_euclid(1000) + 1,
+                    }
+                }
+            };
+            first.clamp(top, top.max(bottom + 1 - n))
+        }
+    }
+}
+
 /// Rows of the active cues; more than one set when they must be split in time.
 fn compose(active: &[&Cue], cfg: &LayoutCfg) -> Vec<Vec<LaidRow>> {
     let max = usize::from(cfg.max_rows.clamp(1, 4));
-    let pick = |v: Vertical| -> (Vec<&Line>, Align) {
-        let mut lines = Vec::new();
-        let mut align = None;
-        for c in active.iter().filter(|c| c.style.vertical == v) {
-            align.get_or_insert(c.style.align);
-            lines.extend(c.lines.iter().filter(|l| !l.is_blank()));
+    let mut groups: Vec<Group> = Vec::new();
+    for c in active {
+        let lines = c.lines.iter().filter(|l| !l.is_blank());
+        match groups.iter_mut().find(|g| g.style == c.style) {
+            Some(g) => g.lines.extend(lines),
+            None => groups.push(Group {
+                style: c.style,
+                lines: lines.collect(),
+                rows: Vec::new(),
+                first: 0,
+            }),
         }
-        (lines, align.unwrap_or_default())
-    };
-    let (top, top_align) = pick(Vertical::Top);
-    let (bot, bot_align) = pick(Vertical::Bottom);
-    let mut t = group_rows(&top);
-    let mut b = group_rows(&bot);
-    if t.len() + b.len() > max {
-        t = paragraph(&top);
-        b = paragraph(&bot);
     }
-    if t.len() + b.len() > max {
-        // everything at the bottom, in parts of `max` rows
-        let mut all: Vec<&Line> = top;
-        all.extend(bot);
+    for g in &mut groups {
+        g.rows = group_rows(&g.lines);
+    }
+    let total = |gs: &[Group]| gs.iter().map(|g| g.rows.len()).sum::<usize>();
+    if total(&groups) > max {
+        for g in &mut groups {
+            g.rows = paragraph(&g.lines);
+        }
+    }
+    for g in &mut groups {
+        g.first = wanted_first(g.style.vertical, g.rows.len() as i64, cfg);
+    }
+    groups.sort_by_key(|g| g.first);
+    if total(&groups) > max {
+        // everything at the bottom, in parts of `max` rows, placed as the first bottom cue
+        let style = groups
+            .iter()
+            .find(|g| g.style.vertical == Vertical::Bottom)
+            .map_or_else(CueStyle::default, |g| CueStyle {
+                vertical: Vertical::Bottom,
+                ..g.style
+            });
+        let all: Vec<&Line> = groups
+            .iter()
+            .flat_map(|g| g.lines.iter().copied())
+            .collect();
         let rows = paragraph(&all);
         return rows
             .chunks(max)
-            .map(|chunk| bottom_rows(chunk.to_vec(), bot_align, cfg))
+            .map(|chunk| bottom_rows(chunk.to_vec(), &style, cfg))
             .collect();
     }
-    let mut rows = Vec::new();
-    let top_first = cfg.top_row.get();
-    for (i, r) in t.into_iter().enumerate() {
-        if let Some(row) = Row::new(top_first + i as u8) {
-            rows.push(place(row, r, top_align));
+    // overlaps: from the bottom up, each group ends above the one below it; then from the
+    // top down, none above row 1
+    let mut limit = 15;
+    for g in groups.iter_mut().rev() {
+        let n = g.rows.len() as i64;
+        if g.first + n - 1 > limit {
+            g.first = limit - n + 1;
         }
+        limit = g.first - 1;
     }
-    let mut bottom = bottom_rows(b, bot_align, cfg);
-    // a top group that reaches the bottom group's rows is moved up by the overlap (only with
-    // a top row far down)
-    if let (Some(lt), Some(fb)) = (
-        rows.last().map(|r: &LaidRow| r.row),
-        bottom.first().map(|r| r.row),
-    ) && lt >= fb
-    {
-        let shift = lt.get() - fb.get() + 1;
-        for r in &mut rows {
-            if let Some(n) = Row::new(r.row.get().saturating_sub(shift)) {
-                r.row = n;
+    let mut lo = 1;
+    for g in &mut groups {
+        g.first = g.first.max(lo);
+        lo = g.first + g.rows.len() as i64;
+    }
+    let mut rows = Vec::new();
+    for (k, g) in groups.into_iter().enumerate() {
+        let first = g.first;
+        for (i, r) in g.rows.into_iter().enumerate() {
+            if let Some(row) = u8::try_from(first + i as i64).ok().and_then(Row::new) {
+                rows.push(place(row, r, &g.style, k as u8));
             }
         }
     }
-    rows.append(&mut bottom);
     vec![rows]
 }
 
-fn bottom_rows(rows: Vec<Vec<Cell>>, align: Align, cfg: &LayoutCfg) -> Vec<LaidRow> {
+fn bottom_rows(rows: Vec<Vec<Cell>>, style: &CueStyle, cfg: &LayoutCfg) -> Vec<LaidRow> {
     let n = rows.len() as u8;
     let last = cfg.bottom_row.get().max(n);
     rows.into_iter()
         .enumerate()
-        .filter_map(|(i, r)| Row::new(last + 1 - n + i as u8).map(|row| place(row, r, align)))
+        .filter_map(|(i, r)| Row::new(last + 1 - n + i as u8).map(|row| place(row, r, style, 0)))
         .collect()
 }
 
@@ -549,7 +689,7 @@ pub fn roll_up_rows(cue: &Cue) -> Vec<LaidRow> {
     let lines: Vec<&Line> = cue.lines.iter().filter(|l| !l.is_blank()).collect();
     group_rows(&lines)
         .into_iter()
-        .map(|r| place(Row::BOTTOM, r, cue.style.align))
+        .map(|r| place(Row::BOTTOM, r, &cue.style, 0))
         .collect()
 }
 
@@ -657,6 +797,7 @@ mod tests {
         top.style = CueStyle {
             vertical: Vertical::Top,
             align: Align::Left,
+            position: None,
         };
         let cues = [
             Cue::plain(Millis(0), Millis(1000), &["A"]),
@@ -713,7 +854,7 @@ mod tests {
             text: "漢 \u{7}fine".into(),
             style: SpanStyle {
                 italic: true,
-                underline: false,
+                ..SpanStyle::default()
             },
         });
         let c = Cue {

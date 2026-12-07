@@ -507,6 +507,7 @@ mod tests {
             let style = SpanStyle {
                 italic: k % 2 == 1,
                 underline: k % 3 == 1,
+                ..SpanStyle::default()
             };
             let cells: Vec<_> = chunk.iter().map(|&c| (c, style)).collect();
             let mut u = Units::new(ch, ch.default_redundancy());

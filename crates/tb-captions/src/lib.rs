@@ -45,5 +45,8 @@ pub mod schedule;
 pub mod srt;
 pub mod vtt;
 
-pub use cue::{Align, Cue, CueStyle, FieldRate, Line, Millis, Span, SpanStyle, Vertical};
+pub use cue::{
+    Align, Cue, CueStyle, FieldRate, Line, LinePos, Millis, Position, Rgba, Span, SpanStyle,
+    Vertical,
+};
 pub use schedule::{Captioner, CaptionerCfg, Presentation, Track};

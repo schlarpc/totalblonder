@@ -37,6 +37,10 @@
 //! consecutive rows, 32 columns, anchored at the bottom center of the row block's last row on
 //! the 75-row grid, left justified, transparent fill: predefined window style 2, which "looks
 //! quite like CEA-608 captions", p.67), sets the pen and writes the rows with SetPenLocation;
+//! rows whose cue asked for an alignment or a position ([`crate::layout::Placement`]) get a
+//! window of their own as wide as their text, anchored at its bottom left, center or right
+//! where the text's edge is on the grid, and justified that way (§8.4.4, §8.4.9.1), so that a
+//! receiver with another font or pen size keeps them aligned;
 //! at the start time one packet deletes the other set's windows and displays this set
 //! (`DLW`, `DSW`), at the end one packet deletes this set unless the next screen replaces it.
 //! This differs from §8.11.3's ClearWindows + ToggleWindows on purpose: Toggle's result
@@ -51,6 +55,18 @@
 //! (§8.11.1, p.84). Rows go as soon as the channel allows from the cue's start; the screen is
 //! cleared at the cue's end if no cue follows within a frame.
 //!
+//! **Styles.** Each character's color goes as CEA-608's nearest foreground color (PACs and
+//! mid-row codes, [`crate::cea608::Style608`]) and as CEA-708's pen: SetPenColor where the
+//! foreground or background changes (two bits per component, the nearest level of each,
+//! §8.8; opacity solid, translucent below full alpha, transparent at none), SetPenAttributes
+//! where italics or underline change, as before.
+//!
+//! **Colors that do not fit.** Colors cost bytes: a mid-row code (sent twice on field 1)
+//! where a color starts, a SetPenColor of four bytes. When a pop-on screen's load does not
+//! fit before its start with its colors and does fit without them, the screen is sent with
+//! italics and underline only on that service and [`Report::stripped`] says so; a load that
+//! fits in neither form is late, as below, and sent without its colors.
+//!
 //! **Late cues.** When a load cannot be sent between the screen before and its start, or a
 //! roll-up row starts more than [`CaptionerCfg::roll_up_tolerance`] after its cue, the
 //! [`Late`] report says so, and [`LatePolicy`] says what happens: the screen is shown when its
@@ -63,10 +79,10 @@ use crate::ccdata;
 use crate::cea608::{self, Channel, Code, Misc, Pair, Redundancy, Units};
 use crate::cea708::packet::{Packer, Packet};
 use crate::cea708::{
-    Anchor, Char708, Command, PenAttrs, PenColor, ServiceNumber, WindowAttrs, WindowDef, WindowId,
-    WindowMap,
+    Anchor, Char708, Color, Command, Justify, Opacity, PenAttrs, PenColor, ServiceNumber,
+    WindowAttrs, WindowDef, WindowId, WindowMap,
 };
-use crate::cue::{Cue, FieldRate, Millis, SpanStyle};
+use crate::cue::{Align, Cue, FieldRate, Millis, Rgba};
 use crate::layout::{self, LaidRow, LayoutCfg, LayoutReport, Screen};
 
 /// How captions are presented.
@@ -104,6 +120,17 @@ impl Aspect {
         match self {
             Self::Wide => 104,
             Self::Standard => 79,
+        }
+    }
+
+    /// The grid position (§8.2: 210 or 160 columns over the safe-title area) of the left edge
+    /// of CEA-608 column `col` (0 to 32) of a 32-column window centered on the area, a column
+    /// being five grid cells (§8.5.1.3 c).
+    fn grid_x(self, col: u8) -> u8 {
+        let col = col.min(32);
+        match self {
+            Self::Wide => 25 + 5 * col,
+            Self::Standard => 5 * col,
         }
     }
 }
@@ -262,6 +289,19 @@ pub struct Late {
     pub text: String,
 }
 
+/// A screen sent without its colors because they did not fit before its start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stripped {
+    /// Track index.
+    pub track: usize,
+    /// Which service.
+    pub service: ServiceId,
+    /// When it is shown.
+    pub start: Millis,
+    /// Its text.
+    pub text: String,
+}
+
 /// What [`Captioner::add_cues`] did besides scheduling.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -269,6 +309,8 @@ pub struct Report {
     pub layout: LayoutReport,
     /// What is late or skipped.
     pub late: Vec<Late>,
+    /// Screens sent without their colors.
+    pub stripped: Vec<Stripped>,
 }
 
 #[derive(Clone, Debug)]
@@ -623,9 +665,31 @@ impl Captioner {
         let canceled = self.cancel_708(i, show_at);
         let this_all = WindowMap(0x55 << par);
         let other_all = WindowMap(0x55 << (1 - par));
-        let (elements, this_used) = load_708(s, par, &plan);
+        let (mut elements, this_used) = load_708(s, par, &plan);
         let after = plan.prev.as_ref().map_or(0, |p| p.after);
         let lo = dslot.max(after).max(show_at.saturating_sub(9 * max_lead));
+        if s.colored() {
+            // without its colors, if only so it fits before its start
+            let mut probe = self.clone();
+            if probe
+                .place_load(svc, elements.clone(), lo, Some(show_at))
+                .is_none()
+            {
+                elements = load_708(&s.uncolored(), par, &plan).0;
+                let mut probe = self.clone();
+                if probe
+                    .place_load(svc, elements.clone(), lo, Some(show_at))
+                    .is_some()
+                {
+                    rep.stripped.push(Stripped {
+                        track: plan.track,
+                        service: ServiceId::Cea708(svc),
+                        start: s.start,
+                        text: s.text(),
+                    });
+                }
+            }
+        }
         let rate = self.cfg.rate;
         let late = |shown: Option<u64>| Late {
             track: plan.track,
@@ -750,7 +814,8 @@ impl Captioner {
                 }
                 .bytes(),
             ];
-            push_text_708(&r.cells, &mut e);
+            let mut pen = PenColor::NTSC;
+            push_text_708(&r.cells, &mut pen, &mut e);
             e.push(Command::Etx.bytes());
             if let Some(end) = self.place_load(svc, e, lo, None) {
                 lo = end;
@@ -845,6 +910,7 @@ impl Captioner {
 fn load_708(s: &Screen, par: u8, plan: &Plan708) -> (Vec<Vec<u8>>, WindowMap) {
     let mut e: Vec<Vec<u8>> = vec![Command::DeleteWindows(WindowMap(0x55 << par)).bytes()];
     let mut used = 0u8;
+    let aspect = plan.cfg.aspect;
     for (b, block) in row_blocks(&s.rows).iter().enumerate().take(4) {
         let id = par + 2 * b as u8;
         let Some(wid) = WindowId::new(id) else {
@@ -852,15 +918,57 @@ fn load_708(s: &Screen, par: u8, plan: &Plan708) -> (Vec<Vec<u8>>, WindowMap) {
         };
         used |= 1 << id;
         let (first, last) = (block[0].row.get(), block[block.len() - 1].row.get());
+        let av = (5 * last - 1).min(74);
+        // a block placed by its cue: a window as wide as its text, anchored and justified
+        // as the cue's lines are aligned; else 32 columns centered, the text at its columns
+        let (anchor, ah, cols, left, attrs) = match block[0].placement {
+            None => (
+                Anchor::BottomCenter,
+                aspect.center(),
+                32,
+                0,
+                WindowAttrs::POP_ON,
+            ),
+            Some(p) => {
+                let left = block.iter().map(|r| r.col).min().unwrap_or(0);
+                let right = block
+                    .iter()
+                    .map(|r| usize::from(r.col) + r.width())
+                    .max()
+                    .unwrap_or(32)
+                    .min(32) as u8;
+                let right = right.max(left + 1);
+                let (gl, gr) = (aspect.grid_x(left), aspect.grid_x(right));
+                let (anchor, ah, justify) = match p.justify {
+                    Align::Left => (Anchor::BottomLeft, gl, Justify::Left),
+                    Align::Center => (
+                        Anchor::BottomCenter,
+                        ((u16::from(gl) + u16::from(gr)) / 2 - 1) as u8,
+                        Justify::Center,
+                    ),
+                    Align::Right => (Anchor::BottomRight, gr - 1, Justify::Right),
+                };
+                (
+                    anchor,
+                    ah,
+                    right - left,
+                    left,
+                    WindowAttrs {
+                        justify,
+                        ..WindowAttrs::POP_ON
+                    },
+                )
+            }
+        };
         let def = WindowDef {
             id: wid,
             priority: 0,
-            anchor: Anchor::BottomCenter,
+            anchor,
             relative: false,
-            av: (5 * last - 1).min(74),
-            ah: plan.cfg.aspect.center(),
+            av,
+            ah,
             rows: last - first + 1,
-            cols: 32,
+            cols,
             row_lock: true,
             col_lock: true,
             visible: false,
@@ -868,29 +976,33 @@ fn load_708(s: &Screen, par: u8, plan: &Plan708) -> (Vec<Vec<u8>>, WindowMap) {
             pen_style: 1,
         };
         e.push(Command::DefineWindow(def).bytes());
-        e.push(Command::SetWindowAttributes(WindowAttrs::POP_ON).bytes());
+        e.push(Command::SetWindowAttributes(attrs).bytes());
         e.push(Command::SetPenColor(PenColor::NTSC).bytes());
+        let mut pen = PenColor::NTSC;
         for r in block.iter() {
             e.push(
                 Command::SetPenLocation {
                     row: r.row.get() - first,
-                    col: r.col,
+                    col: r.col - left,
                 }
                 .bytes(),
             );
-            push_text_708(&r.cells, &mut e);
+            push_text_708(&r.cells, &mut pen, &mut e);
         }
     }
     e.push(Command::Etx.bytes());
     (e, WindowMap(used))
 }
 
-/// Rows split where their numbers are not consecutive.
+/// Rows split where their numbers are not consecutive or their placements differ.
 fn row_blocks(rows: &[LaidRow]) -> Vec<&[LaidRow]> {
     let mut out = Vec::new();
     let mut start = 0;
     for i in 1..=rows.len() {
-        if i == rows.len() || rows[i].row.get() != rows[i - 1].row.get() + 1 {
+        if i == rows.len()
+            || rows[i].row.get() != rows[i - 1].row.get() + 1
+            || rows[i].placement != rows[i - 1].placement
+        {
             if i > start {
                 out.push(&rows[start..i]);
             }
@@ -900,19 +1012,54 @@ fn row_blocks(rows: &[LaidRow]) -> Vec<&[LaidRow]> {
     out
 }
 
-/// A row's characters with SetPenAttributes before the first and at each change of style.
-/// A character CEA-708 lacks is replaced by a near one ([`Char708::substitute`]) or sent as
-/// `_` (§7.1.6: "the underline character ... should be used as a substitute for unsupported
-/// graphic symbols").
-fn push_text_708(cells: &[layout::Cell], e: &mut Vec<Vec<u8>>) {
-    let mut cur: Option<SpanStyle> = None;
+/// The two-bit level nearest to an 8-bit component (§8.8: 0 to 3, 3 the brightest).
+fn level(v: u8) -> u8 {
+    ((u16::from(v) * 3 + 127) / 255) as u8
+}
+
+/// A source color in CEA-708's representation: each component to its nearest level (§8.8),
+/// the alpha to an opacity (§8.10.5.10: solid at full alpha, transparent at none,
+/// translucent between).
+fn color_708(c: Rgba) -> (Color, Opacity) {
+    let color = Color::new(level(c.r), level(c.g), level(c.b)).unwrap_or(Color::WHITE);
+    let opacity = match c.a {
+        255 => Opacity::Solid,
+        0 => Opacity::Transparent,
+        _ => Opacity::Translucent,
+    };
+    (color, opacity)
+}
+
+/// The pen colors of a style: predefined pen style 1's white on solid black (Table 27) where
+/// the style gives no color.
+fn pen_color(s: &crate::cue::SpanStyle) -> PenColor {
+    let mut p = PenColor::NTSC;
+    if let Some(c) = s.color {
+        (p.fg, p.fg_opacity) = color_708(c);
+    }
+    if let Some(c) = s.background {
+        (p.bg, p.bg_opacity) = color_708(c);
+    }
+    p
+}
+
+/// A row's characters with SetPenAttributes before the first and at each change of italics
+/// or underline, and SetPenColor where the colors differ from the pen's (`pen`, kept across
+/// the rows of a window). A character CEA-708 lacks is replaced by a near one
+/// ([`Char708::substitute`]) or sent as `_` (§7.1.6: "the underline character ... should be
+/// used as a substitute for unsupported graphic symbols").
+fn push_text_708(cells: &[layout::Cell], pen: &mut PenColor, e: &mut Vec<Vec<u8>>) {
+    let mut cur: Option<(bool, bool)> = None;
     for c in cells {
-        if cur != Some(c.style) {
-            cur = Some(c.style);
-            e.push(
-                Command::SetPenAttributes(PenAttrs::plain(c.style.italic, c.style.underline))
-                    .bytes(),
-            );
+        let attrs = (c.style.italic, c.style.underline);
+        if cur != Some(attrs) {
+            cur = Some(attrs);
+            e.push(Command::SetPenAttributes(PenAttrs::plain(attrs.0, attrs.1)).bytes());
+        }
+        let want = pen_color(&c.style);
+        if want != *pen {
+            *pen = want;
+            e.push(Command::SetPenColor(want).bytes());
         }
         let ch = Char708::from_char(c.ch)
             .or_else(|| Char708::substitute(c.ch))
@@ -1037,13 +1184,16 @@ impl Plan608 {
         // a screen shorter than two frames is shown for two (EOC and its copy must go first)
         es = es.max(ss + 2);
         let canceled = self.cancel_edm(ss, now);
-        let mut u = self.units();
-        u.code(Code::Misc(Misc::Rcl));
-        u.code(Code::Misc(Misc::Enm));
-        for r in &s.rows {
-            cea608::push_row(&mut u, r.row, r.col, &r.cea608());
-        }
-        let load = u.finish();
+        let load_of = |s: &Screen| {
+            let mut u = self.units();
+            u.code(Code::Misc(Misc::Rcl));
+            u.code(Code::Misc(Misc::Enm));
+            for r in &s.rows {
+                cea608::push_row(&mut u, r.row, r.col, &r.cea608());
+            }
+            u.finish()
+        };
+        let mut load = load_of(s);
         let after = self.prev.as_ref().map_or(0, |p| p.after);
         let lo = now.max(after).max(ss.saturating_sub(max_lead / 2));
         // the EOC first, then the load before it
@@ -1055,6 +1205,19 @@ impl Plan608 {
         let mut eoc = ss.max(now);
         while !self.free(eoc, eoc_n) {
             eoc += 1;
+        }
+        let in_time = |load: &[cea608::Unit]| eoc == ss && self.fit(load, lo, Some(eoc)).is_some();
+        if s.colored() && !in_time(&load) {
+            // without its colors, if only so it fits before its start
+            load = load_of(&s.uncolored());
+            if in_time(&load) {
+                rep.stripped.push(Stripped {
+                    track: self.track,
+                    service: ServiceId::Cea608(self.cfg.channel),
+                    start: s.start,
+                    text: s.text(),
+                });
+            }
         }
         let placed = if eoc == ss {
             self.fit(&load, lo, Some(eoc))

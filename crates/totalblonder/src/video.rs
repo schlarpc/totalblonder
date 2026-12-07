@@ -656,6 +656,9 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
     for l in &rep.late {
         tracing::warn!(path = %path.display(), "subtitle cue late: {l:?}");
     }
+    for l in &rep.stripped {
+        tracing::info!(path = %path.display(), "subtitle cue sent without its colors: {l:?}");
+    }
     tracing::info!(path = %path.display(), cues = parsed.cues.len(), "subtitles loaded");
     let follow = p.live.is_some();
     Some(Subtitles {

@@ -88,15 +88,57 @@ impl FieldRate {
     }
 }
 
-/// Emphasis of a span of text. Bold has no counterpart in CEA-608 or CEA-708 (CTA-708-E
-/// §8.10.5.9 has italics and underline; CTA-608-E Tables 51 and 53 the same) and is dropped by
-/// the parsers.
+/// A color as a source gives it: 8-bit sRGB components and an alpha (255 opaque, 0
+/// transparent), as CSS colors are (WebVTT `::cue` rules and color classes, SubRip `<font
+/// color>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Rgba {
+    /// Red.
+    pub r: u8,
+    /// Green.
+    pub g: u8,
+    /// Blue.
+    pub b: u8,
+    /// Alpha.
+    pub a: u8,
+}
+
+impl Rgba {
+    /// An opaque color.
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+}
+
+/// The style of a span of text, as far as the captions can carry it.
+///
+/// Bold has no counterpart in CEA-608 or CEA-708: CTA-608-E's attributes are color,
+/// italics, underline and flash (47 CFR 79.101(h)(1)), CTA-708-E's pen has size, font style,
+/// offset, italics, underline and edge but no weight (§8.10.5.9). A heavier font style or a
+/// larger pen would change the text's width and the layout of the whole row, and the edge is
+/// for the viewer to choose (§8.5.10.1), so bold is dropped by the parsers, its text kept.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SpanStyle {
     /// Italics.
     pub italic: bool,
     /// Underline.
     pub underline: bool,
+    /// The text's color; `None`: the service's default (white).
+    pub color: Option<Rgba>,
+    /// The color behind the text; `None`: the service's default (opaque black).
+    pub background: Option<Rgba>,
+}
+
+impl SpanStyle {
+    /// Italics and underline only, colors dropped.
+    pub const fn uncolored(self) -> Self {
+        Self {
+            italic: self.italic,
+            underline: self.underline,
+            color: None,
+            background: None,
+        }
+    }
 }
 
 /// A run of text with one style. The text has no line breaks.
@@ -148,15 +190,33 @@ impl Line {
     }
 }
 
-/// Where a cue would like to be on the screen. Hints only: the layout honors them within the
-/// limits of CEA-608 (rows 1 to 15, 32 columns).
+/// Where a cue would like to be vertically. Hints only: the layout honors them within the
+/// limits of CEA-608 (rows [`crate::layout::LayoutCfg::top_row`] to
+/// [`crate::layout::LayoutCfg::bottom_row`] of 1 to 15).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Vertical {
     /// The bottom of the caption area (the usual place).
     #[default]
     Bottom,
-    /// The top of the caption area (SubRip `{\an8}`, WebVTT `line:0` and small percentages).
+    /// The top of the caption area (SubRip `{\an7}` to `{\an9}`).
     Top,
+    /// A line of the caption area (WebVTT `line`, SubRip `{\an4}` to `{\an6}`).
+    At(LinePos),
+}
+
+/// A WebVTT cue line (W3C WebVTT §3.3 "a line", "a line alignment"; §4.4 the `line` setting).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LinePos {
+    /// A line number: 0 the first line from the top, -1 the last from the bottom.
+    Number(i16),
+    /// A position in thousandths of the picture's height (0 top, 1000 bottom), and which part
+    /// of the cue's box is there (WebVTT's line alignment).
+    Percent {
+        /// Thousandths of the height.
+        permille: u16,
+        /// `Left`: the box's top edge (`start`); `Center`; `Right`: its bottom edge (`end`).
+        anchor: Align,
+    },
 }
 
 /// Horizontal alignment of a cue's lines.
@@ -165,19 +225,38 @@ pub enum Align {
     /// Each line centered (the usual pop-on layout).
     #[default]
     Center,
-    /// Lines start at the left edge of the caption area.
+    /// Lines start at the left edge of the caption area (or at the cue's position).
     Left,
-    /// Lines end at the right edge.
+    /// Lines end at the right edge (or at the cue's position).
     Right,
+}
+
+/// The horizontal position of a cue's box (WebVTT `position`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Position {
+    /// Thousandths of the picture's width (0 left, 1000 right).
+    pub permille: u16,
+    /// Which part of the box is there: `Left` its left edge (WebVTT `line-left`), `Center`,
+    /// `Right` its right edge (`line-right`).
+    pub anchor: Align,
 }
 
 /// Placement hints of a cue.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CueStyle {
-    /// Top or bottom.
+    /// Where vertically.
     pub vertical: Vertical,
     /// Alignment of the lines.
     pub align: Align,
+    /// Where horizontally; `None`: by the alignment alone, over the whole width.
+    pub position: Option<Position>,
+}
+
+impl CueStyle {
+    /// The cue asks for a horizontal placement other than lines centered on the screen.
+    pub fn placed(&self) -> bool {
+        self.align != Align::Center || self.position.is_some()
+    }
 }
 
 /// A cue: lines shown from `start` (inclusive) to `end` (exclusive).

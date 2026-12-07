@@ -141,7 +141,7 @@ fn cues() -> Vec<Cue> {
         "world",
         SpanStyle {
             italic: true,
-            underline: false,
+            ..SpanStyle::default()
         },
     );
     it.push("!", SpanStyle::default());

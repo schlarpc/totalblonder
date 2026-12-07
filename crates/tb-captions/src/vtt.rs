@@ -1,21 +1,24 @@
 //! WebVTT (`.vtt`) input.
 //!
-//! The signature line `WEBVTT`, then blocks separated by blank lines: `NOTE`, `STYLE` and
-//! `REGION` blocks (skipped), and cues: an optional identifier line, a timing line
+//! The signature line `WEBVTT`, then blocks separated by blank lines: `NOTE` and `REGION`
+//! blocks (skipped), `STYLE` blocks (their `::cue` rules style the cues after them,
+//! [`crate::markup::StyleSheet`]), and cues: an optional identifier line, a timing line
 //! `[hh:]mm:ss.ttt --> [hh:]mm:ss.ttt [settings]`, the payload (markup: [`crate::markup`]).
 //!
-//! Positioning hints from the cue settings: `line:` as a percentage below 50 or a
-//! non-negative line number puts the cue at the top, otherwise at the bottom (WebVTT's
-//! default `line:auto` is the bottom); `align:start|left` and `align:end|right` align the
-//! lines. `position:`, `size:`, `vertical:` and `region:` are ignored (CEA-608 has 32 fixed
-//! columns; vertical text has no counterpart).
+//! Placement from the cue settings (W3C WebVTT §3.3, §4.4): `line:` as a line number or a
+//! percentage with its alignment (`,start` the default, `,center`, `,end`), `auto` (the
+//! default) the bottom; `position:` as a percentage with its alignment (`,line-left`,
+//! `,center`, `,line-right`; without one, the alignment that `align` implies, §3.3);
+//! `align:start|left`, `center|middle`, `end|right` (start and end as for left-to-right
+//! text). `size:`, `vertical:` and `region:` are ignored: the layout wraps at the 32 columns
+//! of CEA-608, and vertical text has no counterpart in either service.
 //!
 //! As for SubRip, nothing fails as a whole or panics; skipped parts are in
 //! [`crate::srt::Parsed::errors`]. A missing signature is reported and the file parsed
 //! anyway. The timestamp reader is SubRip's, which accepts WebVTT's forms and a few more.
 
-use crate::cue::{Align, Cue, CueStyle, Vertical};
-use crate::markup::{Dialect, parse_payload};
+use crate::cue::{Align, Cue, CueStyle, LinePos, Position, Vertical};
+use crate::markup::{Dialect, StyleSheet, parse_payload_with};
 use crate::srt::{ErrorKind, ParseError, Parsed, parse_timestamp, split_lines};
 
 /// Parses a WebVTT file (see the module documentation).
@@ -41,6 +44,7 @@ pub fn parse(text: &str) -> Parsed {
             i += 1;
         }
     }
+    let mut sheet = StyleSheet::default();
     while i < lines.len() {
         if lines[i].trim().is_empty() {
             i += 1;
@@ -50,16 +54,18 @@ pub fn parse(text: &str) -> Parsed {
         while i < lines.len() && !lines[i].trim().is_empty() {
             i += 1;
         }
-        block(&lines[start..i], start, &mut out);
+        block(&lines[start..i], start, &mut sheet, &mut out);
     }
     out
 }
 
-fn block(b: &[&str], first: usize, out: &mut Parsed) {
+fn block(b: &[&str], first: usize, sheet: &mut StyleSheet, out: &mut Parsed) {
     let head = b[0].trim_start();
-    if !b[0].contains("-->")
-        && (head.starts_with("NOTE") || head.starts_with("STYLE") || head.starts_with("REGION"))
-    {
+    if !b[0].contains("-->") && head.starts_with("STYLE") {
+        sheet.add(&b[1..].join("\n"));
+        return;
+    }
+    if !b[0].contains("-->") && (head.starts_with("NOTE") || head.starts_with("REGION")) {
         return;
     }
     // the timing line is the first or (after an identifier) the second
@@ -85,7 +91,7 @@ fn block(b: &[&str], first: usize, out: &mut Parsed) {
         });
         return;
     }
-    let (lines, _) = parse_payload(&b[t + 1..].join("\n"), Dialect::Vtt);
+    let (lines, _) = parse_payload_with(&b[t + 1..].join("\n"), Dialect::Vtt, sheet);
     out.cues.push(Cue {
         start: s,
         end: e,
@@ -100,19 +106,39 @@ fn timing(l: &str) -> Option<(crate::cue::Millis, crate::cue::Millis, CueStyle)>
     let b = words.next()?;
     let (s, e) = (parse_timestamp(a.trim())?, parse_timestamp(b)?);
     let mut style = CueStyle::default();
+    let mut position: Option<(u16, Option<Align>)> = None;
     for w in words {
         let Some((k, v)) = w.split_once(':') else {
             continue;
         };
         match k {
             "line" => {
-                let v = v.split(',').next().unwrap_or("");
-                let top = if let Some(p) = v.strip_suffix('%') {
-                    p.parse::<f64>().is_ok_and(|p| p < 50.0)
-                } else {
-                    v.parse::<i64>().is_ok_and(|n| n >= 0)
+                let (v, al) = v.split_once(',').unwrap_or((v, ""));
+                let anchor = match al {
+                    "center" => Align::Center,
+                    "end" => Align::Right,
+                    _ => Align::Left,
                 };
-                style.vertical = if top { Vertical::Top } else { Vertical::Bottom };
+                if let Some(p) = v.strip_suffix('%').and_then(permille) {
+                    style.vertical = Vertical::At(LinePos::Percent {
+                        permille: p,
+                        anchor,
+                    });
+                } else if let Ok(n) = v.parse::<i16>() {
+                    style.vertical = Vertical::At(LinePos::Number(n));
+                } else if v == "auto" {
+                    style.vertical = Vertical::Bottom;
+                }
+            }
+            "position" => {
+                let (v, al) = v.split_once(',').unwrap_or((v, ""));
+                let anchor = match al {
+                    "line-left" => Some(Align::Left),
+                    "center" => Some(Align::Center),
+                    "line-right" => Some(Align::Right),
+                    _ => None,
+                };
+                position = v.strip_suffix('%').and_then(permille).map(|p| (p, anchor));
             }
             "align" => {
                 style.align = match v {
@@ -124,7 +150,21 @@ fn timing(l: &str) -> Option<(crate::cue::Millis, crate::cue::Millis, CueStyle)>
             _ => {}
         }
     }
+    // the position's alignment, when not given, follows the text's (§3.3 "computed position
+    // alignment")
+    style.position = position.map(|(permille, anchor)| Position {
+        permille,
+        anchor: anchor.unwrap_or(style.align),
+    });
     Some((s, e, style))
+}
+
+/// A percentage `0` to `100` (decimals allowed) in thousandths.
+fn permille(p: &str) -> Option<u16> {
+    let v: f64 = p.parse().ok()?;
+    (0.0..=100.0)
+        .contains(&v)
+        .then(|| (v * 10.0).round() as u16)
 }
 
 #[cfg(test)]
@@ -147,12 +187,19 @@ mod tests {
         assert_eq!(
             c.style,
             CueStyle {
-                vertical: Vertical::Top,
-                align: Align::Left
+                vertical: Vertical::At(LinePos::Number(0)),
+                align: Align::Left,
+                position: None,
             }
         );
-        assert_eq!(p.cues[1].style.vertical, Vertical::Bottom);
-        assert_eq!(p.cues[2].style.vertical, Vertical::Top);
+        assert_eq!(p.cues[1].style.vertical, Vertical::At(LinePos::Number(-1)));
+        assert_eq!(
+            p.cues[2].style.vertical,
+            Vertical::At(LinePos::Percent {
+                permille: 100,
+                anchor: Align::Left
+            })
+        );
     }
 
     #[test]

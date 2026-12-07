@@ -685,7 +685,7 @@ mod tests {
                     Char608::from_char(ch).unwrap(),
                     SpanStyle {
                         italic: k >= 3,
-                        underline: false,
+                        ..SpanStyle::default()
                     },
                 )
             })
