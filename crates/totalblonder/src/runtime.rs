@@ -3553,7 +3553,7 @@ pub fn run_with(
             // found by the file's path, so it is there whatever `[control]` says.
             let api = crate::control::Api::start(reg.clone(), plant.control);
             if let Some(path) = &reloads.path
-                && let Err(e) = crate::control::ReloadSocket::serve(path, reg.clone(), api.served())
+                && let Err(e) = crate::control::ReloadSocket::serve(path, reg.clone())
             {
                 tracing::warn!(
                     config = %path.display(),

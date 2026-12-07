@@ -93,7 +93,8 @@ enum Way {
     Socket(PathBuf),
     /// The control address the file names (`[control] bind`): where no server answers on
     /// the socket at all (it was started with another path to the file). Not after a
-    /// refusal: a server that refuses this user on its socket has its control API off.
+    /// refusal: a server that refuses this user on its socket would refuse it on the API
+    /// too (the user cannot read its token file).
     Control(ControlAt),
 }
 

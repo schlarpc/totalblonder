@@ -70,9 +70,9 @@
 //! `--reload` both know. It takes one word: `reload` or `dry-run`, answered with the status
 //! and the report `POST /api/reload` gives, or `config`, answered as `GET /api/config` is
 //! (`--reload` follows a reload in steps by it, also across a move of the control API). Who
-//! may ask is [`may_ask`]: the server's own user and root always, any other local user
-//! exactly while the control API is served (it has no credential, so they can ask it
-//! anyway), and nobody else while it is off.
+//! may ask is [`may_ask`]: the server's own user and root, who can read the API's token file
+//! and send the server `SIGHUP` anyway; nobody else, whether or not the API is served (the
+//! socket takes no token, so it must not answer anyone the API would refuse).
 
 use std::io::{BufRead, Read, Write};
 use std::net::SocketAddr;
@@ -1699,13 +1699,6 @@ impl Api {
         }
     }
 
-    /// Whether the API is served, asked when it matters: for the reload socket's rule
-    /// ([`may_ask`]), which follows a reload that turns the API on or off.
-    pub fn served(&self) -> impl Fn() -> bool + Send + 'static {
-        let serving = self.serving.clone();
-        move || serving.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-    }
-
     /// The address served now.
     pub fn addr(&self) -> Option<SocketAddr> {
         self.serving
@@ -1773,19 +1766,16 @@ fn reload_socket_addr(config: &Path) -> std::io::Result<std::os::unix::net::Sock
 }
 
 /// Whether a user may ask through the reload socket (SPEC §13.1 has the table): `peer` is
-/// the user at the other end, `server` the server's own, `api_served` whether the control
-/// API is being served now.
+/// the user at the other end, `server` the server's own.
 ///
-/// - The server's own user and root: always. They can send the server `SIGHUP` anyway.
-/// - Any other local user: exactly while the control API is served. That API has no
-///   credential, and a local user can reach any address this host listens on, so such a
-///   user can `POST /api/reload` there already; the socket opens nothing new for them. It
-///   only lets `--reload` reach the server when the file on disk names an address the
-///   server does not have yet.
-/// - With the control API off (`[control] enabled = false`), nobody else: the operator
-///   closed the door for other users, and the socket does not open it again.
-pub fn may_ask(peer: u32, server: u32, api_served: bool) -> bool {
-    peer == server || peer == 0 || api_served
+/// - The server's own user and root: always. They can send the server `SIGHUP` anyway, and
+///   read the API's token file (mode 0600, the server's).
+/// - Any other local user: never. The control API takes a reload only with its token
+///   (2026-12-07), which such a user cannot read; the socket takes no token, so answering
+///   them would open what the API keeps shut. (Until then the API had no credential and the
+///   socket answered every local user while the API was served.)
+pub fn may_ask(peer: u32, server: u32) -> bool {
+    peer == server || peer == 0
 }
 
 /// What a request on the reload socket came to ([`ReloadSocket::ask`]).
@@ -1807,30 +1797,20 @@ pub struct ReloadSocket;
 
 impl ReloadSocket {
     /// Serves reloads of the server that runs `config` (`reg`'s reload, [`Registry::
-    /// set_reload`]) from a thread of its own until the process ends. `api_served` says
-    /// whether the control API is being served at the moment it is asked ([`may_ask`]).
-    /// `Err`: the name is taken (another server runs this very file).
-    pub fn serve(
-        config: &Path,
-        reg: Arc<Registry>,
-        api_served: impl Fn() -> bool + Send + 'static,
-    ) -> std::io::Result<ReloadSocket> {
-        Self::serve_as(config, reg, api_served, rustix::process::geteuid().as_raw())
+    /// set_reload`]) from a thread of its own until the process ends, to the users
+    /// [`may_ask`] names. `Err`: the name is taken (another server runs this very file).
+    pub fn serve(config: &Path, reg: Arc<Registry>) -> std::io::Result<ReloadSocket> {
+        Self::serve_as(config, reg, rustix::process::geteuid().as_raw())
     }
 
     /// [`ReloadSocket::serve`] by a server whose user is `server` (a test names another).
-    fn serve_as(
-        config: &Path,
-        reg: Arc<Registry>,
-        api_served: impl Fn() -> bool + Send + 'static,
-        server: u32,
-    ) -> std::io::Result<ReloadSocket> {
+    fn serve_as(config: &Path, reg: Arc<Registry>, server: u32) -> std::io::Result<ReloadSocket> {
         let l = UnixListener::bind_addr(&reload_socket_addr(config)?)?;
         std::thread::Builder::new()
             .name("reload-socket".into())
             .spawn(move || {
                 for s in l.incoming().flatten() {
-                    Self::answer(s, &reg, server, api_served());
+                    Self::answer(s, &reg, server);
                 }
             })?;
         tracing::info!(config = %config.display(), "reload socket (totalblonder --reload)");
@@ -1841,19 +1821,19 @@ impl ReloadSocket {
     /// the API's answer and its body. Who is answered: [`may_ask`], by the credentials the
     /// kernel gives for the other end (`SO_PEERCRED`); one whose credentials cannot be read
     /// is refused.
-    fn answer(s: UnixStream, reg: &Registry, server: u32, api_served: bool) {
+    fn answer(s: UnixStream, reg: &Registry, server: u32) {
         let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
         let allowed = rustix::net::sockopt::socket_peercred(&s)
-            .is_ok_and(|c| may_ask(c.uid.as_raw(), server, api_served));
+            .is_ok_and(|c| may_ask(c.uid.as_raw(), server));
         let mut line = String::new();
         let _ = std::io::BufReader::new(&s).take(64).read_line(&mut line);
         let (status, body) = match (allowed, line.trim()) {
             (false, _) => (
                 "403 Forbidden",
-                "the control API is off ([control] enabled = false in the plan that runs), \
-                 so only the server's own user and root may reload it: run this as root \
-                 (sudo), or as the server's user\n"
+                "only the server's own user and root may ask through its reload socket (as \
+                 the control API takes only those who can read its token file): run this as \
+                 root (sudo), or as the server's user\n"
                     .to_owned(),
             ),
             (true, "reload") => reg.reload(false),
@@ -2226,7 +2206,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let reg = reload_registry();
         assert_eq!(ReloadSocket::ask(&path, "reload"), Asked::NoServer);
-        ReloadSocket::serve(&path, reg.clone(), || false).unwrap();
+        ReloadSocket::serve(&path, reg.clone()).unwrap();
         let Asked::Answer(status, body) = ReloadSocket::ask(&path, "dry-run") else {
             panic!("no answer");
         };
@@ -2250,7 +2230,7 @@ mod tests {
             ReloadSocket::ask(&dir.path().join("other.toml"), "reload"),
             Asked::NoServer
         );
-        assert!(ReloadSocket::serve(&path, reg, || false).is_err());
+        assert!(ReloadSocket::serve(&path, reg).is_err());
     }
 
     /// A registry whose reload answers `planned` to a dry run and `refused` otherwise.
@@ -2269,29 +2249,25 @@ mod tests {
     }
 
     /// SPEC §13.1, who may reload through the socket, every case of its table: the
-    /// server's own user and root always; any other local user exactly while the control
-    /// API is served (they can ask it over TCP anyway); nobody else while it is off.
+    /// server's own user and root; no other local user (the API takes a reload only with its
+    /// token, which such a user cannot read).
     #[test]
     fn who_may_ask_the_reload_socket() {
         let (server, other) = (990, 1000);
-        for api_served in [true, false] {
-            assert!(may_ask(server, server, api_served), "the server's user");
-            assert!(may_ask(0, server, api_served), "root");
-        }
-        assert!(may_ask(other, server, true), "another user, the API served");
-        assert!(!may_ask(other, server, false), "another user, the API off");
+        assert!(may_ask(server, server), "the server's user");
+        assert!(may_ask(0, server), "root");
+        assert!(!may_ask(other, server), "another user");
         // (a server that runs as root: every user is root's or another)
-        assert!(may_ask(0, 0, false) && !may_ask(other, 0, false));
+        assert!(may_ask(0, 0) && !may_ask(other, 0));
     }
 
     /// The same through the socket, with the kernel's credentials: this test's user asks a
-    /// server whose user is another (the socket is served as that user's). While the
-    /// control API is off it is refused, in words, and that is not "no server": the client
-    /// must not look for the server elsewhere. While the API is served it is answered. The
-    /// decision is taken at each request, so a reload that turns the API on or off changes
-    /// it. (A test cannot become a second user; the other cases are `may_ask`'s test.)
+    /// server whose user is another (the socket is served as that user's). It is refused,
+    /// in words, for every word, and that is not "no server": the client must not look for
+    /// the server elsewhere. (A test cannot become a second user; the other cases are
+    /// `may_ask`'s test.)
     #[test]
-    fn another_user_is_refused_only_while_the_api_is_off() {
+    fn another_user_is_refused() {
         let me = rustix::process::geteuid().as_raw();
         if me == 0 {
             // (root is answered always: nothing to show as root)
@@ -2299,37 +2275,24 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let served = Arc::new(AtomicBool::new(false));
-        let s = served.clone();
-        ReloadSocket::serve_as(
-            &path,
-            reload_registry(),
-            move || s.load(Ordering::Relaxed),
-            me + 1,
-        )
-        .unwrap();
-        for word in ["reload", "dry-run", "config"] {
+        ReloadSocket::serve_as(&path, reload_registry(), me + 1).unwrap();
+        for word in ["reload", "dry-run", "config", "lineup"] {
             let Asked::Refused(why) = ReloadSocket::ask(&path, word) else {
-                panic!("{word}: answered with the control API off");
+                panic!("{word}: answered another user");
             };
-            assert!(
-                why.contains("the control API is off") && why.contains("sudo"),
-                "{why}"
-            );
+            assert!(why.contains("token file") && why.contains("sudo"), "{why}");
         }
-        served.store(true, Ordering::Relaxed);
+        // the server's own user is answered
+        let mine = tempfile::tempdir().unwrap();
+        let path = mine.path().join("config.toml");
+        ReloadSocket::serve_as(&path, reload_registry(), me).unwrap();
         let Asked::Answer(status, body) = ReloadSocket::ask(&path, "dry-run") else {
-            panic!("refused with the control API served");
+            panic!("refused the server's own user");
         };
         assert!(
             status.starts_with("200") && body.contains("\"planned\""),
             "{status}"
         );
-        served.store(false, Ordering::Relaxed);
-        assert!(matches!(
-            ReloadSocket::ask(&path, "reload"),
-            Asked::Refused(_)
-        ));
     }
 
     /// Finding 14 of the review of 2026-12-06: a reload that starts (202) names where it is
