@@ -6386,6 +6386,7 @@ the API off) prints the lineup file the server runs, comments and all. Save it i
 (`hosts/nixark/totalblonder-lineup.toml`) and point `lineup.seed` at it: the flake then holds
 exactly what runs, the next switch is a reload that changes nothing, and a reinstalled host
 starts from it. To push an edited seed onto a running server: `curl -X PUT -H
+"Authorization: Bearer $(sudo cat /var/lib/totalblonder/api-token)" -H
 'Content-Type: application/toml' --data-binary @/etc/totalblonder/lineup-seed.toml
 http://127.0.0.1:8090/api/lineup`, which is a reload with its report.
 
