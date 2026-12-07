@@ -288,7 +288,9 @@ impl Feeder {
     }
 
     /// As [`Feeder::pump`], showing every packet produced to `tap` (the self-check of SPEC
-    /// §11.2 sits here: after the mux, before the pacer).
+    /// §11.2 sits here: after the mux, before the pacer), and a null packet for each slot the
+    /// mux skips because the pacer sent nulls there: the tap sees the slot stream as it goes
+    /// out, but for datagrams a stall of the pacer itself leaves out (`skipped`).
     ///
     /// Each datagram is claimed ([`Position`]) before its packets are made, so a block made
     /// here is sent whenever this thread queues it: if the thread stops after the claim, the
@@ -300,10 +302,16 @@ impl Feeder {
         loop {
             // The datagrams the pacer gave up went out as nulls: the mux skips their slots.
             // (The mux stays aligned on datagram boundaries.)
+            // The tap sees them as they went: as nulls (SPEC §11.2, the self-check checks
+            // every PCR against its slot).
             let decided = self.pos.decided();
             if mux.stats().slots == 0 {
                 mux.start_at(decided);
             } else if mux.slot() < decided {
+                let null = Packet::null().0;
+                for _ in mux.slot()..decided {
+                    tap(&null);
+                }
                 mux.skip_to(decided);
             }
             let first = mux.slot();
@@ -1118,8 +1126,6 @@ mod tests {
     /// exact (reload_beside's `the_state_file_moves` on bagel, "PCR drift on two carriers at
     /// once").
     #[test]
-    #[ignore = "finding: the self-check's tap does not see the slots the mux skipped \
-                (SPEC §11.2)"]
     fn the_tap_sees_the_slots_that_went_as_nulls() {
         let ms = Duration::from_millis;
         let got = Arc::new(Mutex::new(Vec::new()));

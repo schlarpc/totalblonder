@@ -3422,6 +3422,13 @@ model, so that one error cannot hide in both **[proposed]**. It costs one pass o
 not of a standard: `EQAM-VIDEO-DRY` (S1, §6.6, §10.5), every video PES begun at least 50 ms
 before the largest DTS of the PES before it on its PID (or, back to back, not after it).
 
+**[fixed 2026-12-06]** The tap shows a null packet for each slot the mux skips because the
+pacer sent nulls there (§4.3), so the checker sees the slot stream as it goes out (a datagram
+a stall of the pacer thread itself leaves out, `skipped_datagrams_total`, is still shown with
+the mux's content). Before, the skipped slots were missing from what it saw, and after every
+skip it reported PCRs off their byte positions by hundreds of µs (`PCR-ACCURACY`) that the
+written stream did not have.
+
 ### 11.3 Metrics and logs
 
 `tracing` with spans per carrier, program and input. Metrics are atomic counters and gauges
