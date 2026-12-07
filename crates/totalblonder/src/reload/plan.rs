@@ -157,6 +157,10 @@ pub struct Plan {
     pub statmux: Option<StatmuxPlan>,
     /// The overload governor's settings, when they change.
     pub overload: Option<OverloadPlan>,
+    /// Viewing's settings (`[tuner]`, SPEC §13.6), when they change: read by its requests
+    /// from the plan that runs, so they are taken once the reload puts the new plan there
+    /// (`None` inside: viewing off).
+    pub viewing: Option<Option<crate::config::TunerPlan>>,
     /// The tables, when what they are built from changes.
     pub tables: Option<TablesChange>,
     /// The inputs, or the programs' inputs, change (`crate::inputs::InputSet::apply`).
@@ -207,6 +211,7 @@ impl Plan {
             && self.removed.is_empty()
             && self.statmux.is_none()
             && self.overload.is_none()
+            && self.viewing.is_none()
             && self.tables.is_none()
             && !self.inputs
             && !self.gates
@@ -321,6 +326,17 @@ impl Plan {
         }
         if self.overload.is_some() {
             v.push("overload settings".into());
+        }
+        match &self.viewing {
+            Some(Some(_)) => v.push(
+                "viewing settings (the next request takes them; streams that run keep their \
+                 rings)"
+                    .into(),
+            ),
+            Some(None) => v.push(
+                "viewing off: no channel listed, no new stream (streams that run go on)".into(),
+            ),
+            None => {}
         }
         if self.tables.is_some() {
             v.push("tables (names, guide, ratings)".into());
@@ -1011,6 +1027,7 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
             out.beside.viewing = Some(bind(new));
         }
         m.tuner.clone_from(&new.tuner);
+        out.viewing = Some(new.tuner.clone());
     }
     if old.state != new.state {
         m.state.clone_from(&new.state);
@@ -1720,6 +1737,10 @@ mod tests {
             let p = run(x, y).unwrap();
             assert_eq!(p.beside.viewing, None);
             assert!(p.beside.is_empty());
+            // (taken in place: the plan is not empty, so the reload puts the new plan where
+            // viewing's requests read it; an empty plan would be "unchanged")
+            assert!(!p.is_empty());
+            assert_eq!(p.viewing, Some(crate::config::load(y).unwrap().tuner));
         }
         // the same address as the control API's is refused
         let same = a.replace(
