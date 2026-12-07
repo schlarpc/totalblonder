@@ -20,6 +20,12 @@
 //!   progressive frame. Without it, a frame of a stream with `frame_mbs_only_flag` 1 is
 //!   progressive; otherwise it is interlaced, its first field the one with the smaller order
 //!   count (§8.2.1).
+//! - **Captions.** The `cc_data()` of each access unit's user_data_registered_itu_t_t35 SEI
+//!   messages (SCTE 128-1 §8.1-8.2.2, A/72 Part 1 §6.4.2: country 0xB5, provider 0x0031,
+//!   'GA94', type 0x03), those with `process_cc_data_flag` 0 left out (CTA-708-E §4.3), go
+//!   out in decoding order with the access unit's time and the DTS of its PES packet
+//!   ([`Picture`], [`Stream::captions`]): the caption decoder puts them in display order
+//!   (CTA-708-E §4.3.3 NOTE) whether or not the picture is ever decoded.
 
 use std::collections::VecDeque;
 
@@ -74,6 +80,24 @@ pub struct Unit {
     pub data: Vec<u8>,
     /// Its description ([`AuInfo`]).
     pub info: [f64; 16],
+    /// The caption constructs of its SEI messages, three bytes each (CTA-708-E §4.3 Table 2);
+    /// a field pair's, the first field's then the second's.
+    pub cc: Vec<u8>,
+    /// The DTS of the PES packet it starts in (90 kHz, unwrapped), if that packet's time
+    /// was not taken by an earlier access unit.
+    pub dts: Option<i64>,
+}
+
+/// A picture's captions as they go to the caption decoder, in decoding order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picture {
+    /// Its presentation time (90 kHz, as [`AuInfo::Pts`]: carried on when its PES packet had
+    /// none), or -1.
+    pub pts: f64,
+    /// Its decoding time, when its PES packet gave one.
+    pub dts: Option<i64>,
+    /// Its caption constructs (empty: none).
+    pub cc: Vec<u8>,
 }
 
 /// The elementary stream, split and assembled.
@@ -86,9 +110,9 @@ pub struct Stream {
     scan: usize,
     /// The start of the NAL unit being read (absolute offset of its start code), if any.
     open: Option<u64>,
-    /// PES packets: the absolute offset of their first byte and their PTS; each PTS is taken
-    /// once.
-    marks: VecDeque<(u64, Option<i64>)>,
+    /// PES packets: the absolute offset of their first byte, their PTS and DTS; each is
+    /// taken once.
+    marks: VecDeque<(u64, Option<i64>, Option<i64>)>,
     asm: Assembler,
     /// The start offset of each NAL unit given to the assembler and not yet in an access unit.
     tags: VecDeque<u64>,
@@ -103,6 +127,8 @@ pub struct Stream {
     next_pts: Option<f64>,
     /// Ready for the decoder.
     pub out: VecDeque<Unit>,
+    /// Every access unit made, for the captions, in decoding order (taken by the session).
+    pub captions: VecDeque<Picture>,
     /// Access units dropped (the queue was full, or after a loss before a key one).
     pub dropped: u64,
     /// Access units made.
@@ -135,13 +161,13 @@ impl Stream {
         (&self.record, self.config)
     }
 
-    /// One PES packet's payload, with its PTS.
-    pub fn push(&mut self, data: &[u8], pts: Option<i64>) {
+    /// One PES packet's payload, with its PTS and DTS.
+    pub fn push(&mut self, data: &[u8], pts: Option<i64>, dts: Option<i64>) {
         if self.es.len() + data.len() > MAX_PENDING {
             self.reset();
         }
         self.marks
-            .push_back((self.base + self.es.len() as u64, pts));
+            .push_back((self.base + self.es.len() as u64, pts, dts));
         self.es.extend_from_slice(data);
         self.split();
     }
@@ -188,16 +214,16 @@ impl Stream {
         }
     }
 
-    /// The PTS of the PES packet an access unit starting at `start` starts in, if that PES
-    /// packet's PTS was not taken by an earlier one.
-    fn pts_at(&mut self, start: u64) -> Option<i64> {
+    /// The PTS and DTS of the PES packet an access unit starting at `start` starts in, if
+    /// that PES packet's times were not taken by an earlier one.
+    fn times_at(&mut self, start: u64) -> (Option<i64>, Option<i64>) {
         // marks before the PES packet of `start` are spent
         while self.marks.len() > 1 && self.marks[1].0 <= start {
             self.marks.pop_front();
         }
         match self.marks.front_mut() {
-            Some((at, pts)) if *at <= start => pts.take(),
-            _ => None,
+            Some((at, pts, dts)) if *at <= start => (pts.take(), dts.take()),
+            _ => (None, None),
         }
     }
 
@@ -241,7 +267,17 @@ impl Stream {
         let Some(pic) = &au.picture else {
             return;
         };
-        let pts = start.and_then(|s| self.pts_at(s));
+        let (pts, dts) = start.map_or((None, None), |s| self.times_at(s));
+        let mut cc = Vec::new();
+        for c in au.sei.captions().filter(|c| c.process_cc_data) {
+            for k in &c.constructs {
+                cc.extend([
+                    0xF8 | (u8::from(k.valid) << 2) | k.cc_type,
+                    k.data[0],
+                    k.data[1],
+                ]);
+            }
+        }
         let mut data = Vec::with_capacity(au.annex_b_size() as usize);
         for nal in &au.nals {
             if matches!(nal.nal_type(), NalType::AUD | NalType::SPS | NalType::PPS) {
@@ -303,10 +339,16 @@ impl Stream {
         info[AuInfo::Height as usize] = f64::from(h);
         info[AuInfo::Config as usize] = f64::from(self.config);
         info[AuInfo::Matrix as usize] = matrix;
-        let unit = Unit { data, info };
+        let unit = Unit {
+            data,
+            info,
+            cc,
+            dts,
+        };
         if field && pic.second_field {
             if let Some(mut first) = self.first_field.take() {
                 first.data.extend_from_slice(&unit.data);
+                first.cc.extend_from_slice(&unit.cc);
                 first.info[AuInfo::FieldPair as usize] = 1.0;
                 self.emit(first);
                 return;
@@ -352,6 +394,14 @@ impl Stream {
             self.next_pts = Some(*pts + period * fields / 2.0);
         }
         self.units += 1;
+        self.captions.push_back(Picture {
+            pts: *pts,
+            dts: u.dts,
+            cc: u.cc.clone(),
+        });
+        while self.captions.len() > MAX_QUEUED {
+            self.captions.pop_front();
+        }
         self.out.push_back(u);
         while self.out.len() > MAX_QUEUED {
             self.out.pop_front();
@@ -435,7 +485,7 @@ mod tests {
         assert_eq!(aus.len(), 8);
         let mut s = Stream::new();
         for (k, au) in aus.iter().enumerate() {
-            s.push(au, Some(1_000 + 3_003 * k as i64));
+            s.push(au, Some(1_000 + 3_003 * k as i64), None);
         }
         // (the last one is complete when the next one starts)
         let units: Vec<Unit> = s.out.drain(..).collect();
@@ -484,7 +534,7 @@ mod tests {
     fn pieces_and_times_carried_on() {
         let mut s = Stream::new();
         for (k, piece) in P720.chunks(1000).enumerate() {
-            s.push(piece, (k == 0).then_some(0));
+            s.push(piece, (k == 0).then_some(0), None);
         }
         let units: Vec<Unit> = s.out.drain(..).collect();
         // (the last NAL unit is whole only when a start code follows it: the last picture
@@ -503,6 +553,54 @@ mod tests {
         assert!(units[1..].iter().all(|u| info(u, AuInfo::Key) == 0.0));
     }
 
+    /// `au` with an SEI NAL unit of one user_data_registered_itu_t_t35 message carrying
+    /// `constructs` (SCTE 128-1 §8.1-8.2.2) before its first slice (H.264 §7.4.1.2.3: SEI
+    /// before the primary coded picture).
+    fn with_captions(au: &[u8], constructs: &[[u8; 3]], process: bool) -> Vec<u8> {
+        use tb_h264::write::{sei_nal, t35_cc_data};
+        let slice = (0..au.len() - 3)
+            .find(|&i| au[i..i + 3] == [0, 0, 1] && matches!(au[i + 3] & 0x1F, 1 | 5))
+            .unwrap();
+        let payload = t35_cc_data(constructs, process).unwrap();
+        let mut out = au[..slice].to_vec();
+        out.extend([0, 0, 1]);
+        out.extend(sei_nal(&[(4, &payload)]));
+        out.extend([0, 0, 0]);
+        out.extend_from_slice(&au[slice..]);
+        out
+    }
+
+    /// Each access unit's caption constructs come out with it, and for the caption decoder
+    /// in decoding order with its time and its PES packet's DTS; a cc_data() whose
+    /// process_cc_data_flag is 0 is left out ("decoders shall discard", CTA-708-E §4.3).
+    #[test]
+    fn caption_constructs_by_access_unit() {
+        let aus = at_delimiters(MBAFF);
+        let mut s = Stream::new();
+        for (k, au) in aus.iter().enumerate() {
+            let c = [[0xFC, 0x80 | k as u8, 0x80], [0xFF, 0x41, 0x42]];
+            let au = with_captions(au, &c, k != 2);
+            let pts = 1_000 + 3_003 * k as i64;
+            s.push(&au, Some(pts), Some(pts - 3_003));
+        }
+        let units: Vec<Unit> = s.out.drain(..).collect();
+        let pics: Vec<Picture> = s.captions.drain(..).collect();
+        assert_eq!((units.len(), pics.len()), (7, 7));
+        for (k, (u, p)) in units.iter().zip(&pics).enumerate() {
+            let want = if k == 2 {
+                Vec::new()
+            } else {
+                vec![0xFC, 0x80 | k as u8, 0x80, 0xFF, 0x41, 0x42]
+            };
+            assert_eq!(u.cc, want, "unit {k}");
+            assert_eq!(p.cc, want, "picture {k}");
+            let pts = 1_000 + 3_003 * k as i64;
+            assert_eq!((p.pts, p.dts), (pts as f64, Some(pts - 3_003)));
+            // (the SEI goes to the browser's decoder as it came)
+            assert!(types(u).contains(&6));
+        }
+    }
+
     /// After a reset (a loss) nothing of the access unit cut comes out, and the configuration
     /// stays.
     #[test]
@@ -510,15 +608,15 @@ mod tests {
         let aus = at_delimiters(MBAFF);
         let mut s = Stream::new();
         for au in &aus[..3] {
-            s.push(au, None);
+            s.push(au, None, None);
         }
         s.out.clear();
-        s.push(&aus[3][..100], None);
+        s.push(&aus[3][..100], None, None);
         s.reset();
         // (the unit the delimiter of the fourth completed was whole: it stays)
         assert_eq!(s.out.drain(..).count(), 1);
         for (k, au) in aus[4..].iter().enumerate() {
-            s.push(au, Some(k as i64 * 3_003));
+            s.push(au, Some(k as i64 * 3_003), None);
         }
         let units: Vec<Unit> = s.out.drain(..).collect();
         assert_eq!(units.len(), 3);

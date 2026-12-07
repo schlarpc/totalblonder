@@ -16,6 +16,7 @@ tb-ac3.workspace = true
 tb-tsin.workspace = true
 tb-media.workspace = true
 tb-h264.workspace = true
+tb-captions.workspace = true
 
 [lints]
 workspace = true

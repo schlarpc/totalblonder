@@ -23,7 +23,18 @@
 //! - `tb_au_next()`: for H.264, the length of the next access unit taken as the current one
 //!   (0: none), at `tb_au_ptr()`, its description at `tb_au_info()` (16 f64, see
 //!   [`h264::AuInfo`]); the decoder's configuration record at `tb_au_config()`, its length
-//!   `tb_au_config_len()`, its number in the access unit's description.
+//!   `tb_au_config_len()`, its number in the access unit's description;
+//! - `tb_tracks()`, `tb_tracks_len()`: the program's audio tracks and caption services and
+//!   the choice of each, as UTF-8 JSON ([`program::tracks_json`]), made anew when they
+//!   change; `tb_tracks_version()` counts the changes;
+//! - `tb_select_audio(pid)`: plays the audio track of that PID from its next PES packet
+//!   (1; 0 if the program has no such track); the video is not touched;
+//! - `tb_select_captions(code)`: the caption service to decode for the page (0 off, 1 to 4
+//!   CC1 to CC4, 0x100 + n CEA-708 service n);
+//! - `tb_caption_next()`: the length of the next change of the chosen service's screen taken
+//!   as the current one (0: none), UTF-8 JSON ([`captions::Captions::screen`]) at
+//!   `tb_caption_ptr()`, its description at `tb_caption_info()` (\[PTS of the picture it
+//!   goes with, or -1; the choice's generation\] as f64).
 //!
 //! A frame's planes stay owned by the decoder: the worker copies them out before the next
 //! `tb_video_next`.
@@ -33,11 +44,18 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use tb_ac3::player::{Decoder as AudioDecoder, Options as AudioOptions, Status};
+use tb_captions::descriptor::CaptionService;
 use tb_m2v_decode::{Decoder as VideoDecoder, Frame, Options as VideoOptions};
 use tb_media::{CodecId, InputEvent, StreamIndex};
+use tb_tsin::psi::Pmt;
 use tb_tsin::{DemuxConfig, Demuxer, ProgramSelector};
 
+pub mod captions;
 pub mod h264;
+pub mod program;
+
+use captions::{Captions, Service};
+use program::AudioTrack;
 
 /// Fields of the frame description (`tb_frame_info`), as f64.
 #[derive(Debug, Clone, Copy)]
@@ -133,13 +151,30 @@ struct Session {
     video_stream: Option<StreamIndex>,
     codec: VideoCodec,
     audio_stream: Option<StreamIndex>,
+    /// The audio streams of the last `Streams`, in PMT order.
+    audio_streams: Vec<StreamIndex>,
+    /// The audio track the viewer chose, while the program has it.
+    audio_choice: Option<StreamIndex>,
     video: VideoDecoder,
     avc: h264::Stream,
     unit: Option<h264::Unit>,
     audio: AudioDecoder,
     input: Vec<u8>,
-    frames: VecDeque<Frame>,
+    /// Decoded frames with their PTS (carried on from the frame before when the PES packet
+    /// gave none, by its display duration).
+    frames: VecDeque<(Frame, f64)>,
     current: Option<Frame>,
+    /// The PTS the next MPEG-2 frame without one gets.
+    video_next_pts: Option<f64>,
+    captions: Captions,
+    caption_out: Vec<u8>,
+    caption_info: [f64; 4],
+    /// The PMT the tracks were last named from.
+    pmt: Option<Pmt>,
+    audio_tracks: Vec<AudioTrack>,
+    caption_announced: Vec<CaptionService>,
+    tracks: String,
+    tracks_version: u32,
     info: [f64; 24],
     pcm: VecDeque<(Vec<f32>, f64, u32)>,
     audio_out: Vec<f32>,
@@ -164,6 +199,8 @@ impl Session {
             video_stream: None,
             codec: VideoCodec::None,
             audio_stream: None,
+            audio_streams: Vec::new(),
+            audio_choice: None,
             video: VideoDecoder::new(VideoOptions::default()),
             avc: h264::Stream::new(),
             unit: None,
@@ -171,6 +208,15 @@ impl Session {
             input: Vec::new(),
             frames: VecDeque::new(),
             current: None,
+            video_next_pts: None,
+            captions: Captions::new(),
+            caption_out: Vec::new(),
+            caption_info: [0.0; 4],
+            pmt: None,
+            audio_tracks: Vec::new(),
+            caption_announced: Vec::new(),
+            tracks: program::tracks_json(&[], None, &[], None),
+            tracks_version: 0,
             info: [0.0; 24],
             pcm: VecDeque::new(),
             audio_out: Vec::new(),
@@ -198,10 +244,20 @@ impl Session {
                         Some(CodecId::H264) => VideoCodec::H264,
                         _ => VideoCodec::None,
                     };
-                    self.audio_stream = s
+                    self.audio_streams = s
                         .iter()
-                        .find(|s| matches!(s.codec, CodecId::Ac3 | CodecId::Eac3))
-                        .map(|s| s.index);
+                        .filter(|s| matches!(s.codec, CodecId::Ac3 | CodecId::Eac3))
+                        .map(|s| s.index)
+                        .collect();
+                    // the viewer's track while the program has it, else the PMT's first
+                    if self
+                        .audio_choice
+                        .is_some_and(|c| !self.audio_streams.contains(&c))
+                    {
+                        self.audio_choice = None;
+                    }
+                    let audio = self.audio_choice.or(self.audio_streams.first().copied());
+                    self.set_audio(audio);
                 }
                 InputEvent::Packet(p)
                     if Some(p.stream) == self.video_stream && self.codec == VideoCodec::H264 =>
@@ -209,7 +265,10 @@ impl Session {
                     if ev.after_loss {
                         self.avc.reset();
                     }
-                    self.avc.push(&p.data, p.pts);
+                    self.avc.push(&p.data, p.pts, p.dts);
+                    while let Some(pic) = self.avc.captions.pop_front() {
+                        self.captions.coded(pic.pts, pic.dts, pic.cc);
+                    }
                 }
                 InputEvent::Packet(p) if Some(p.stream) == self.video_stream => {
                     if ev.after_loss {
@@ -217,7 +276,9 @@ impl Session {
                     }
                     self.video.push(&p.data, p.pts);
                     while let Some(f) = self.video.next_frame() {
-                        self.frames.push_back(f);
+                        let pts = self.frame_pts(&f);
+                        self.captions.shown(pts, &f.cc_data);
+                        self.frames.push_back((f, pts));
                     }
                 }
                 InputEvent::Packet(p) if Some(p.stream) == self.audio_stream => {
@@ -232,14 +293,127 @@ impl Session {
         }
         // a player that falls behind drops the oldest decoded frames, not the stream
         while self.frames.len() > 32 {
-            if let Some(f) = self.frames.pop_front() {
+            if let Some((f, _)) = self.frames.pop_front() {
                 self.video.recycle(f);
             }
         }
         while self.pcm.len() > 256 {
             self.pcm.pop_front();
         }
+        self.update_tracks();
         self.update_stats();
+    }
+
+    /// A frame's PTS: its own, else the one before's plus that one's display duration (H.262
+    /// §6.3.10: one frame period, three field periods with repeat_first_field, two or three
+    /// frame periods in a progressive sequence), as the page times frames.
+    fn frame_pts(&mut self, f: &Frame) -> f64 {
+        let pts = match (f.pts, self.video_next_pts) {
+            (Some(p), _) => p as f64,
+            (None, Some(n)) => n,
+            (None, None) => -1.0,
+        };
+        if pts >= 0.0 {
+            let (num, den) = f.frame_rate;
+            let period = 90_000.0 * f64::from(den.max(1)) / f64::from(num.max(1));
+            let periods = match (
+                f.repeat_first_field,
+                f.progressive_sequence,
+                f.top_field_first,
+            ) {
+                (false, _, _) => 1.0,
+                (true, false, _) => 1.5,
+                (true, true, false) => 2.0,
+                (true, true, true) => 3.0,
+            };
+            self.video_next_pts = Some(pts + period * periods);
+        }
+        pts
+    }
+
+    /// The audio stream to decode from its next PES packet: what was queued of another goes.
+    fn set_audio(&mut self, stream: Option<StreamIndex>) {
+        if stream == self.audio_stream {
+            return;
+        }
+        self.audio_stream = stream;
+        self.audio.reset();
+        self.pcm.clear();
+        self.audio_pts = None;
+        self.audio_next = None;
+    }
+
+    /// The viewer's audio track: 1, or 0 if the program has none of that PID.
+    fn select_audio(&mut self, pid: u32) -> bool {
+        let Some(s) = self
+            .audio_streams
+            .iter()
+            .copied()
+            .find(|s| u32::from(s.0) == pid)
+        else {
+            return false;
+        };
+        self.audio_choice = Some(s);
+        self.set_audio(Some(s));
+        self.update_tracks();
+        true
+    }
+
+    fn select_captions(&mut self, code: u32) -> bool {
+        let s = Service::from_code(code);
+        if code != 0 && s.is_none() {
+            return false;
+        }
+        self.captions.choose(s);
+        self.update_tracks();
+        true
+    }
+
+    /// Names the tracks anew when the PMT or the caption services seen changed.
+    fn update_tracks(&mut self) {
+        let pmt = self.demux.pmt();
+        if pmt != self.pmt.as_ref() {
+            self.pmt = pmt.cloned();
+            match &self.pmt {
+                Some(p) => {
+                    self.audio_tracks = program::audio_tracks(p);
+                    self.caption_announced = program::caption_services(p);
+                }
+                None => {
+                    self.audio_tracks.clear();
+                    self.caption_announced.clear();
+                }
+            }
+        }
+        self.captions.seen_changed = false;
+        // (only the streams the demuxer announced can play)
+        let audio: Vec<AudioTrack> = self
+            .audio_tracks
+            .iter()
+            .filter(|t| self.audio_streams.contains(&StreamIndex(t.pid)))
+            .cloned()
+            .collect();
+        let entries = program::caption_entries(&self.caption_announced, &self.captions.seen());
+        let json = program::tracks_json(
+            &audio,
+            self.audio_stream.map(|s| s.0),
+            &entries,
+            self.captions.chosen(),
+        );
+        if json != self.tracks {
+            self.tracks = json;
+            self.tracks_version = self.tracks_version.wrapping_add(1);
+        }
+    }
+
+    fn caption_next(&mut self) -> usize {
+        let Some(u) = self.captions.out.pop_front() else {
+            return 0;
+        };
+        self.caption_out = u.screen.into_bytes();
+        self.caption_info[0] = u.pts;
+        self.caption_info[1] = f64::from(u.generation);
+        self.caption_out.len()
     }
 
     fn pull_audio(&mut self) {
@@ -285,7 +459,7 @@ impl Session {
         if let Some(old) = self.current.take() {
             self.video.recycle(old);
         }
-        let Some(f) = self.frames.pop_front() else {
+        let Some((f, pts)) = self.frames.pop_front() else {
             return false;
         };
         let i = &mut self.info;
@@ -294,7 +468,7 @@ impl Session {
         i[FrameInfo::Stride as usize] = f.planes.width as f64;
         i[FrameInfo::ChromaStride as usize] = f.planes.cwidth as f64;
         i[FrameInfo::Chroma as usize] = f64::from(f.chroma_format);
-        i[FrameInfo::Pts as usize] = f.pts.map_or(-1.0, |p| p as f64);
+        i[FrameInfo::Pts as usize] = pts;
         i[FrameInfo::TopFieldFirst as usize] = f64::from(u8::from(f.top_field_first));
         i[FrameInfo::RepeatFirstField as usize] = f64::from(u8::from(f.repeat_first_field));
         i[FrameInfo::ProgressiveFrame as usize] = f64::from(u8::from(f.progressive_frame));
@@ -486,7 +660,68 @@ pub extern "C" fn tb_reset() {
         s.pcm.clear();
         s.audio_pts = None;
         s.audio_next = None;
+        s.video_next_pts = None;
+        s.avc.captions.clear();
+        s.captions.reset();
     });
+}
+
+/// The address of the tracks' JSON (UTF-8, `tb_tracks_len()` bytes).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_tracks() -> u32 {
+    with(0, |s| addr(s.tracks.as_bytes()))
+}
+
+/// The length in bytes of the tracks' JSON.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_tracks_len() -> u32 {
+    with(0, |s| s.tracks.len() as u32)
+}
+
+/// A count of the changes of the tracks' JSON.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_tracks_version() -> u32 {
+    with(0, |s| s.tracks_version)
+}
+
+/// Plays the audio track of PID `pid` from its next PES packet: 1, or 0 if there is none.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_select_audio(pid: u32) -> u32 {
+    with(0, |s| u32::from(s.select_audio(pid)))
+}
+
+/// Decodes caption service `code` for the page (0 off, 1 to 4 CC1 to CC4, 0x100 + n CEA-708
+/// service n): 1, or 0 for a code that names none.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_select_captions(code: u32) -> u32 {
+    with(0, |s| u32::from(s.select_captions(code)))
+}
+
+/// Takes the next change of the chosen caption service's screen: its length in bytes, 0 if
+/// none.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_caption_next() -> u32 {
+    with(0, |s| s.caption_next() as u32)
+}
+
+/// The address of the current caption screen (UTF-8 JSON).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_caption_ptr() -> u32 {
+    with(0, |s| addr(&s.caption_out))
+}
+
+/// The address of the current caption screen's description: \[PTS, generation\] as f64.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn tb_caption_info() -> u32 {
+    with(0, |s| addr(&s.caption_info))
 }
 
 #[cfg(test)]
