@@ -1173,6 +1173,16 @@ mod tests {
             assert!(text.contains("viewing is off"), "{text}");
         }
         b.on.store(true, Ordering::Relaxed);
+        // (the two streams of the first loop hold both places of max_viewers = 2 until their
+        // threads see the clients gone: wait for that, or the request below is a fair 503)
+        let t = Instant::now();
+        while series(&b.group, "tuner_viewers", &[]).unwrap_or(0) > 0 {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "the viewers' places were freed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(get(b.addr, "/stream/alpha").0, "HTTP/1.1 200 OK");
     }
 }
