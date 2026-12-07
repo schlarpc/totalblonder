@@ -10,10 +10,10 @@ a 24/7 scheduled channel. It encodes MPEG-2 video on the GPU and AC-3 audio, bui
 constant-rate transport stream per QAM carrier with all the tables a TV needs, and supervises
 the modulator through its web interface.
 
-![The operator's web UI: the Status page, with two carriers and their programs](docs/img/web-ui-status.png)
+![The operator's web UI: the Watch page, playing a channel live beside its player readouts and program](docs/img/web-ui-watch.png)
 
 The operator's web UI shows the plant live, edits the channel line-up, plays any channel in the
-browser and supervises the modulator.
+browser with its audio tracks and captions, and supervises the modulator.
 
 The repository also holds the reverse engineering of the EQAM-420B: its firmware, its web
 interface and its defects.
@@ -22,15 +22,19 @@ interface and its defects.
 
 - **Inputs:** RTMP and Enhanced RTMP (H.264, HEVC, AV1, VP9; AAC, Opus, MP3, AC-3, E-AC-3;
   several audio tracks), SRT with optional encryption, MPEG-TS over UDP or RTP, HLS and
-  Low-Latency HLS, and looping files. Decoding runs in a sandboxed child process.
+  Low-Latency HLS, and looping files (MPEG-TS, Matroska, MP4). Decoding runs in a sandboxed
+  child process.
 - **Scheduled channels from HLS:** a VOD playlist with `EXT-X-PROGRAM-DATE-TIME` plays on its
   own schedule, rejoins at the right point after a restart, and its `EXT-X-DATERANGE`s become
   the program guide.
 - **Fallback:** each channel has a live input, an optional standby input and a generated
   slate, and switches between them on its own.
 - **Video:** MPEG-2 encoded on an NVIDIA (CUDA) or AMD (HIP) GPU, 480i to 1080i/1080p, with
-  Active Format Description and bar data, film mode for 24p sources, and captions from
-  SubRip or WebVTT files.
+  Active Format Description and bar data, and film mode for 24p sources.
+- **Captions:** CEA-608 and CEA-708, chosen automatically: the input's own captions, else its
+  text subtitle track, translated with their colors and placement. Also from files: SubRip,
+  WebVTT, ASS/SSA, and SCC or MCC sent as the caption bytes they are. A change of source
+  takes effect in the running stream, with no break in the picture.
 - **Audio:** AC-3 or E-AC-3 in mono, stereo, 5.1 or following the source, normalized to
   −24 LKFS, up to three tracks per channel picked from the input by language (SAP).
 - **Bit rate:** a statistical multiplexer shares each carrier between its channels by how hard
@@ -42,7 +46,8 @@ interface and its defects.
   that cannot reach the dangerous pages.
 - **Checked output:** an independent transport stream checker in the repository reads every
   carrier as it is sent.
-- **Operations:** Prometheus metrics, OpenTelemetry logs and metrics, and a NixOS module.
+- **Operations:** a web UI, a control API with a bearer token, Prometheus metrics,
+  OpenTelemetry logs and metrics, and a NixOS module.
 
 ## Status
 
