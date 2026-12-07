@@ -4,11 +4,12 @@
 //! - [`Taps`]: each carrier's tap ([`tb_output::tap::Port`]) on its mux thread, by carrier;
 //!   a viewer joins the tap of its carrier. The tap copies the program's packets into the
 //!   viewer's ring, never waiting and never allocating per packet (`tb_output::tap`).
-//! - [`serve`]: the listener, HTTP/1.1 on `[tuner] bind`, a thread of its own (not the control
-//!   API's), and a thread per connection:
+//! - [`serve`]: the listener, HTTP/1.1 on `[tuner] bind`, served by [`crate::http`] (not the
+//!   control API's listener); a viewer takes no thread:
 //!   - `GET /stream/<carrier>/<program_number>`: the program as a chunked `video/mp2t`
 //!     response, from its single-program PAT on, every chunk whole packets; at most
-//!     `max_viewers` at once (503 over it). A viewer that does not read fast enough loses
+//!     `max_viewers` at once (503 over it). [`pump`] moves the viewer's ring into the
+//!     response as the connection takes it: a viewer that does not read fast enough loses
 //!     packets in its ring (counted); nothing else waits for it.
 //!   - `GET /api/channels`: the programs on the air, as JSON ([`Channel`]).
 //!   - the player's files from `player_dir` at `/` (`/` is `index.html`): regular files under
@@ -24,33 +25,26 @@
 //!   Every response has `Cross-Origin-Opener-Policy: same-origin`,
 //!   `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy:
 //!   same-origin` (the player's WASM decoder needs a cross-origin isolated page for its shared
-//!   memory), and `Connection: close`. Connections with a thread are at most `max_viewers` +
-//!   32; the listener answers more with 503 itself.
+//!   memory).
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use tokio::sync::{mpsc, watch};
+
 use tb_output::tap::{Consumer, JoinError, Joiner, Port, Viewer};
 
 use crate::config::{Plant, TunerPlan};
-use crate::control::{Series, SeriesGroup, Value};
+use crate::control::{HttpAnswer, HttpRequest, Payload, Series, SeriesGroup, Value, answer};
 use crate::ids::CarrierId;
 use crate::metrics::{Counter, Gauge};
 
 /// Viewers that may wait to join a carrier's tap between two of its pumps (about 1 ms).
 const JOINS_WAITING: usize = 16;
-
-/// Connections served at once besides the streams (pages, the channel list): more are
-/// answered 503 at once.
-const OTHER_CONNECTIONS: usize = 16;
-
-/// Connections whose request is still being read, besides the above: the listener answers 503
-/// itself, without a thread, beyond `max_viewers` + [`OTHER_CONNECTIONS`] + this.
-const READING: usize = 16;
 
 /// How often a viewer's thread looks at its ring.
 const POLL: Duration = Duration::from_millis(10);
@@ -61,14 +55,6 @@ const CHUNK_PACKETS: usize = 512;
 /// A stream that has had nothing for this long ends (its carrier's thread waits for a start
 /// that never comes, or the program is not on the wire).
 const IDLE_END: Duration = Duration::from_secs(10);
-
-/// A write to a viewer that takes longer ends its stream.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A stream's socket send buffer: what a viewer falls behind by in the kernel before its ring
-/// fills. Small, so that falling behind shows in the ring's drop count (and the kernel holds
-/// little per viewer); the ring is what absorbs a network's jitter.
-const SEND_BUFFER: usize = 256 << 10;
 
 /// The largest player file served.
 const MAX_FILE: u64 = 64 << 20;
@@ -224,374 +210,275 @@ impl Metrics {
     }
 }
 
-/// The listener's state, shared by its threads.
+/// The listener's state, shared by its requests.
 struct Tuner {
     plan: TunerPlan,
     taps: Taps,
     channels: ChannelsFn,
     metrics: Metrics,
     /// Streams served now.
-    viewers: AtomicUsize,
-    /// Other connections served now.
-    others: AtomicUsize,
-    /// Connections with a thread now.
-    conns: AtomicUsize,
+    viewers: Arc<AtomicUsize>,
 }
 
 /// A count held while it is alive.
-struct Held<'a>(&'a AtomicUsize);
+struct Held(Arc<AtomicUsize>);
 
-impl<'a> Held<'a> {
+impl Held {
     /// One more of `n`, unless it is at `max`.
-    fn take(n: &'a AtomicUsize, max: usize) -> Option<Self> {
+    fn take(n: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
         n.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
             (v < max).then_some(v + 1)
         })
         .ok()
-        .map(|_| Held(n))
+        .map(|_| Held(n.clone()))
     }
 }
 
-impl Drop for Held<'_> {
+impl Drop for Held {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// Serves the tuner on `plan.bind` from a thread of its own, until the process ends; the
-/// address bound. Its series go into `group`.
+/// Serves the tuner on `plan.bind` (`crate::http`), until the process ends; the address
+/// bound. Its series go into `group`.
 pub fn serve(
     plan: &TunerPlan,
     taps: Taps,
     channels: ChannelsFn,
     group: SeriesGroup,
 ) -> std::io::Result<SocketAddr> {
-    let l = TcpListener::bind(plan.bind)?;
-    let addr = l.local_addr()?;
     let t = Arc::new(Tuner {
         plan: plan.clone(),
         taps,
         channels,
         metrics: Metrics::new(group),
-        viewers: AtomicUsize::new(0),
-        others: AtomicUsize::new(0),
-        conns: AtomicUsize::new(0),
+        viewers: Arc::default(),
     });
-    let limit = usize::from(plan.max_viewers) + OTHER_CONNECTIONS + READING;
-    std::thread::Builder::new()
-        .name("tuner".into())
-        .spawn(move || {
-            for s in l.incoming() {
-                let Ok(mut s) = s else {
-                    // (no connection can be taken now: not a busy loop)
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                };
-                if t.conns.fetch_add(1, Ordering::AcqRel) >= limit {
-                    t.conns.fetch_sub(1, Ordering::AcqRel);
-                    // (never waits: what the socket does not take is lost)
-                    let _ = s.set_nonblocking(true);
-                    answer(&mut s, busy("too many connections"), false);
-                    continue;
-                }
-                let c = Conn(t.clone());
-                let spawned = std::thread::Builder::new()
-                    .name("tuner-conn".into())
-                    .spawn(move || c.0.connection(s));
-                if let Err(e) = spawned {
-                    tracing::warn!("tuner: no thread for a connection: {e}");
-                }
-            }
-        })?;
+    let l = crate::http::serve(plan.bind, t)?;
+    let addr = l.addr();
+    // (served until the process ends)
+    std::mem::forget(l);
     tracing::info!(%addr, player = ?plan.player_dir, "virtual tuner");
     Ok(addr)
 }
 
-/// A connection with a thread of its own, counted until it ends.
-struct Conn(Arc<Tuner>);
-
-impl Drop for Conn {
-    fn drop(&mut self) {
-        self.0.conns.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// A response's status, content type and body.
-type Answer = (&'static str, &'static str, Vec<u8>);
-
 /// An error in the control API's JSON form, `{"error": {"code", "message"}}`, with its codes
 /// (SPEC §13.5.6).
-fn error(status: &'static str, code: &str, message: &str) -> Answer {
+fn error(status: &'static str, code: &str, message: &str) -> HttpAnswer {
     let body = serde_json::json!({ "error": { "code": code, "message": message } });
-    (status, "application/json", body.to_string().into_bytes())
+    answer(status, "application/json", body.to_string())
 }
 
-fn busy(why: &str) -> Answer {
+fn busy(why: &str) -> HttpAnswer {
     error("503 Service Unavailable", "busy", why)
 }
 
-fn not_found(why: &str) -> Answer {
+fn not_found(why: &str) -> HttpAnswer {
     error("404 Not Found", "not_found", why)
 }
 
 /// The headers every response has.
-const ISOLATION: &str = "Cross-Origin-Opener-Policy: same-origin\r\n\
-                         Cross-Origin-Embedder-Policy: require-corp\r\n\
-                         Cross-Origin-Resource-Policy: same-origin\r\n";
+const ISOLATION: [(&str, &str); 3] = [
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+    ("Cross-Origin-Embedder-Policy", "require-corp"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+];
 
-/// Sends `answer`; its body only when `head_only` is false (a HEAD: the head a GET has).
-fn answer(s: &mut TcpStream, (status, ctype, body): Answer, head_only: bool) {
-    // (405 says what the path takes, RFC 9110 §15.5.6)
-    let allow = if status.starts_with("405") {
-        "Allow: GET, HEAD\r\n"
-    } else {
-        ""
-    };
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{allow}\
-         {ISOLATION}Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let _ = s.write_all(head.as_bytes()).and_then(|()| {
-        if head_only {
-            Ok(())
-        } else {
-            s.write_all(&body)
-        }
-    });
-}
-
-/// Why a request's head was not read.
-enum BadHead {
-    /// No end of the head in its first 8 KiB (431).
-    TooLarge,
-    /// Not an HTTP/1 request line (400).
-    Malformed,
-}
-
-/// Reads a request's head (at most 8 KiB): its method and target.
-fn request(s: &mut TcpStream) -> Result<(String, String), BadHead> {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = [0u8; 8192];
-    let mut n = 0;
-    let mut whole = false;
-    while n < buf.len() {
-        match s.read(&mut buf[n..]) {
-            Ok(0) | Err(_) => break,
-            Ok(k) => {
-                n += k;
-                if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-                    whole = true;
-                    break;
-                }
-            }
-        }
+impl crate::http::Site for Tuner {
+    fn label(&self) -> &'static str {
+        "virtual tuner"
     }
-    if !whole && n == buf.len() {
-        return Err(BadHead::TooLarge);
+
+    fn answer(&self, req: &HttpRequest) -> HttpAnswer {
+        let a = self.route(req);
+        self.dress(a)
     }
-    let line = std::str::from_utf8(&buf[..n])
-        .ok()
-        .and_then(|h| h.lines().next())
-        .ok_or(BadHead::Malformed)?;
-    let mut parts = line.split_whitespace();
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(method), Some(target), Some(v)) if v.starts_with("HTTP/1.") => {
-            Ok((method.to_owned(), target.to_owned()))
+
+    fn dress(&self, mut a: HttpAnswer) -> HttpAnswer {
+        // (405 says what the path takes, RFC 9110 §15.5.6)
+        if a.status.starts_with("405") {
+            a.headers.push(("Allow", "GET, HEAD".to_owned()));
         }
-        _ => Err(BadHead::Malformed),
+        a.headers
+            .extend(ISOLATION.iter().map(|(n, v)| (*n, (*v).to_owned())));
+        if !a.headers.iter().any(|(n, _)| *n == "Cache-Control") {
+            a.headers.push(("Cache-Control", "no-cache".to_owned()));
+        }
+        a
     }
 }
 
 impl Tuner {
-    fn connection(&self, mut s: TcpStream) {
-        let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
-        let (method, target) = match request(&mut s) {
-            Ok(r) => r,
-            Err(BadHead::TooLarge) => {
-                let a = error(
-                    "431 Request Header Fields Too Large",
-                    "too_large",
-                    "the request's head is over 8 KiB",
-                );
-                answer(&mut s, a, false);
-                // (the rest the client sends is read and dropped, a little and briefly, so that
-                // it reads the answer and not a reset, as the control API does)
-                let _ = s.shutdown(std::net::Shutdown::Write);
-                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-                let _ = std::io::copy(&mut (&s).take(64 << 10), &mut std::io::sink());
-                return;
-            }
-            Err(BadHead::Malformed) => {
-                let a = error("400 Bad Request", "bad_request", "not an HTTP/1.1 request");
-                return answer(&mut s, a, false);
-            }
-        };
-        let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    fn route(&self, req: &HttpRequest) -> HttpAnswer {
+        let (method, path, query) = (req.method.as_str(), req.path.as_str(), req.query.as_str());
         // (HEAD is a GET's head: the same checks and headers, no body)
         let head_only = method == "HEAD";
         if method != "GET" && !head_only {
-            let a = error(
+            return error(
                 "405 Method Not Allowed",
                 "method",
                 &format!("{method} {path}: this listener takes GET, HEAD"),
             );
-            return answer(&mut s, a, false);
         }
         let api = path == "/api/channels" || path.starts_with("/stream/");
         if api && !query.is_empty() {
-            let a = error(
+            return error(
                 "400 Bad Request",
                 "bad_query",
                 &format!("{method} {path} takes no query parameter"),
             );
-            return answer(&mut s, a, head_only);
         }
         if let Some(rest) = path.strip_prefix("/stream/") {
-            return self.stream(s, rest, head_only);
+            return self.stream(rest, head_only);
         }
-        let Some(_held) = Held::take(&self.others, OTHER_CONNECTIONS) else {
-            return answer(&mut s, busy("too many requests at once"), head_only);
-        };
-        let a = if path == "/api/channels" {
-            let body = serde_json::to_vec(&(self.channels)()).unwrap_or_default();
-            ("200 OK", "application/json", body)
-        } else {
-            match &self.plan.player_dir {
-                Some(dir) => player_file(dir, path),
-                None => not_found("the player is not installed (set [tuner] player_dir)"),
-            }
-        };
-        answer(&mut s, a, head_only);
+        if path == "/api/channels" {
+            let body = serde_json::to_string(&(self.channels)()).unwrap_or_default();
+            return answer("200 OK", "application/json", body);
+        }
+        match &self.plan.player_dir {
+            Some(dir) => player_file(dir, path),
+            None => not_found("the player is not installed (set [tuner] player_dir)"),
+        }
     }
 
     /// `GET /stream/<carrier>/<program>` (`head_only`: its HEAD, which takes no viewer).
-    fn stream(&self, mut s: TcpStream, rest: &str, head_only: bool) {
+    fn stream(&self, rest: &str, head_only: bool) -> HttpAnswer {
         let parsed = rest
             .split_once('/')
             .and_then(|(c, p)| Some((c.parse::<u8>().ok()?, p.parse::<u16>().ok()?)));
         let Some((carrier, program)) = parsed else {
-            let a = not_found("no such stream: /stream/<carrier>/<program_number>");
-            return answer(&mut s, a, head_only);
+            return not_found("no such stream: /stream/<carrier>/<program_number>");
         };
         if !(self.channels)()
             .iter()
             .any(|c| (c.carrier, c.program) == (carrier, program))
         {
-            let a = not_found("no such program on the air (GET /api/channels lists them)");
-            return answer(&mut s, a, head_only);
+            return not_found("no such program on the air (GET /api/channels lists them)");
         }
+        let mut a = answer("200 OK", "video/mp2t", String::new());
+        a.headers.push(("Cache-Control", "no-store".to_owned()));
         if head_only {
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nTransfer-Encoding: chunked\r\n\
-                 {ISOLATION}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
-            );
-            let _ = s.write_all(head.as_bytes());
-            return;
+            a.other = Some(Box::new(Payload::StreamHead));
+            return a;
         }
         let Some(held) = Held::take(&self.viewers, usize::from(self.plan.max_viewers)) else {
             self.metrics.refused.inc();
-            return answer(
-                &mut s,
-                busy("too many viewers ([tuner] max_viewers)"),
-                false,
-            );
+            return busy("too many viewers ([tuner] max_viewers)");
         };
         let (v, ring) = Viewer::new(program, self.plan.ring_packets as usize);
         if let Err(why) = self.taps.join(CarrierId::new(carrier), v) {
-            return answer(&mut s, busy(why), false);
+            return busy(why);
         }
         self.metrics
             .viewers
             .set(self.viewers.load(Ordering::Acquire) as u64);
-        let peer = s.peer_addr().ok();
-        tracing::info!(carrier, program, ?peer, "tuner: a viewer");
+        tracing::info!(carrier, program, "tuner: a viewer");
         let (sent, dropped) = self.metrics.stream(carrier, program);
-        let why = watch(&mut s, ring, &sent, &dropped);
-        tracing::info!(carrier, program, ?peer, "tuner: a viewer left: {why}");
-        drop(held);
-        self.metrics
-            .viewers
-            .set(self.viewers.load(Ordering::Acquire) as u64);
+        a.other = Some(Box::new(Payload::Stream(Watching {
+            ring,
+            sent,
+            dropped,
+            held,
+            gauge: self.metrics.viewers.clone(),
+            carrier,
+            program,
+        })));
+        a
     }
 }
 
-/// Sends a viewer its ring as a chunked `video/mp2t` response until the stream ends or the
-/// viewer goes; why it ended.
-fn watch(s: &mut TcpStream, mut ring: Consumer, sent: &Counter, dropped: &Counter) -> String {
-    let _ = s.set_nodelay(true);
-    let _ = rustix::net::sockopt::set_socket_send_buffer_size(&*s, SEND_BUFFER);
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nTransfer-Encoding: chunked\r\n\
-         {ISOLATION}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
-    );
-    if let Err(e) = s.write_all(head.as_bytes()) {
-        return e.to_string();
-    }
-    // (writes wait at most a poll, so the drop count stays current while a viewer is behind)
-    let _ = s.set_write_timeout(Some(POLL));
-    let mut buf: Vec<u8> = Vec::with_capacity(16 + CHUNK_PACKETS * 188 + 2);
+/// A viewer's stream as its request hands it to the server: its ring, its counters, and its
+/// place among `max_viewers`, given back when it ends.
+pub struct Watching {
+    ring: Consumer,
+    sent: Counter,
+    dropped: Counter,
+    held: Held,
+    gauge: Gauge,
+    carrier: u8,
+    program: u16,
+}
+
+/// A stream's socket send buffer: what a viewer falls behind by in the kernel before its ring
+/// fills. Small, so that falling behind shows in the ring's drop count (and the kernel holds
+/// little per viewer); the ring is what absorbs a network's jitter.
+pub const SEND_BUFFER: usize = 256 << 10;
+
+/// Moves a viewer's ring into its response's body (`out`, of one chunk) until the stream
+/// ends, the viewer goes, or the listener is retired. A chunk is at most [`CHUNK_PACKETS`]
+/// whole packets; while the body has no room (the viewer is behind) nothing is taken from
+/// the ring, which fills and drops, and the drops are counted every [`POLL`].
+pub async fn pump(w: Watching, out: mpsc::Sender<Bytes>, mut retire: watch::Receiver<bool>) {
+    let Watching {
+        mut ring,
+        sent,
+        dropped,
+        held,
+        gauge,
+        carrier,
+        program,
+    } = w;
     let mut seen_dropped = 0;
     let mut count_drops = |ring: &Consumer| {
         let d = ring.dropped();
         dropped.add(d - seen_dropped);
         seen_dropped = d;
     };
+    let mut tick = tokio::time::interval(POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last = Instant::now();
     let why = 'stream: loop {
-        buf.clear();
-        // (the chunk's size line is written over these 8 bytes once the size is known)
-        buf.extend_from_slice(b"00000000\r\n");
-        let n = ring.pop(&mut buf, CHUNK_PACKETS);
-        count_drops(&ring);
-        if n == 0 {
+        // room for a chunk in the body
+        let room = loop {
+            tokio::select! {
+                r = out.reserve() => match r {
+                    Ok(p) => break p,
+                    Err(_) => break 'stream "the viewer closed",
+                },
+                _ = tick.tick() => count_drops(&ring),
+                r = retire.wait_for(|r| *r) => if r.is_ok() {
+                    break 'stream "the listener was retired";
+                },
+            }
+        };
+        // a chunk
+        let mut buf = Vec::with_capacity(CHUNK_PACKETS * 188);
+        loop {
+            let n = ring.pop(&mut buf, CHUNK_PACKETS);
+            count_drops(&ring);
+            if n > 0 {
+                sent.add(n as u64);
+                last = Instant::now();
+                room.send(Bytes::from(buf));
+                break;
+            }
             if ring.ended() {
-                break "the program or its carrier ended".to_owned();
+                break 'stream "the program or its carrier ended";
             }
             if last.elapsed() > IDLE_END {
-                break "nothing to send".to_owned();
+                break 'stream "nothing to send";
             }
-            std::thread::sleep(POLL);
-            continue;
+            tick.tick().await;
         }
-        buf[..8].copy_from_slice(format!("{:08x}", n * 188).as_bytes());
-        buf.extend_from_slice(b"\r\n");
-        let mut at = 0;
-        let since = Instant::now();
-        while at < buf.len() {
-            match s.write(&buf[at..]) {
-                Ok(0) => break 'stream "the viewer closed".to_owned(),
-                Ok(k) => at += k,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    count_drops(&ring);
-                    if since.elapsed() > WRITE_TIMEOUT {
-                        break 'stream "the viewer stopped reading".to_owned();
-                    }
-                }
-                Err(e) => break 'stream e.to_string(),
-            }
-        }
-        sent.add(n as u64);
-        last = Instant::now();
     };
     count_drops(&ring);
-    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
-    let _ = s.write_all(b"0\r\n\r\n");
-    why
+    drop(ring);
+    tracing::info!(carrier, program, "tuner: a viewer left: {why}");
+    let viewers = held.0.clone();
+    drop(held);
+    gauge.set(viewers.load(Ordering::Acquire) as u64);
 }
 
 /// The player's file at request path `path` under `dir` (`crate::files::find`: `/` is
 /// `index.html`, regular files under the directory only).
-fn player_file(dir: &Path, path: &str) -> Answer {
+fn player_file(dir: &Path, path: &str) -> HttpAnswer {
     match crate::files::find(dir, path, MAX_FILE) {
-        Ok((ctype, body)) => ("200 OK", ctype, body),
+        Ok((ctype, body)) => {
+            let mut a = answer("200 OK", ctype, String::new());
+            a.other = Some(Box::new(Payload::Bytes(body)));
+            a
+        }
         Err(crate::files::Refused::Bad) => error(
             "400 Bad Request",
             "bad_request",
@@ -605,6 +492,8 @@ fn player_file(dir: &Path, path: &str) -> Answer {
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
     use std::path::PathBuf;
 
     /// A section with its CRC in one packet of `pid`.
@@ -979,7 +868,7 @@ mod tests {
         assert!(status.contains("400"));
         // POST: refused
         let mut s = TcpStream::connect(b.addr).unwrap();
-        write!(s, "POST / HTTP/1.1\r\n\r\n").unwrap();
+        write!(s, "POST / HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         assert!(out.starts_with("HTTP/1.1 405"), "{out}");
@@ -993,13 +882,14 @@ mod tests {
 
     /// The listener answers as the control API does where that applies: errors in its JSON
     /// form with its codes, HEAD as a GET's head, a query refused where nothing takes one,
-    /// 405 with `Allow`, a head over 8 KiB 431.
+    /// 405 with `Allow`, a head over 8 KiB 431; a request line that is none is 400.
     #[test]
     fn answers_as_the_api_does() {
         let b = bench(1, None);
         let raw = |req: &str| {
             let mut s = TcpStream::connect(b.addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req = req.replacen("\r\n", "\r\nConnection: close\r\n", 1);
             s.write_all(req.as_bytes()).unwrap();
             let mut out = Vec::new();
             let _ = s.read_to_end(&mut out);
@@ -1010,6 +900,14 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(body).unwrap();
             assert!(v["error"]["message"].is_string(), "{body}");
             v["error"]["code"].as_str().unwrap().to_owned()
+        };
+        // (the head without its Date, which may change between two answers)
+        let undated = |out: &str| -> String {
+            let head = out.split_once("\r\n\r\n").map_or(out, |(h, _)| h);
+            head.lines()
+                .filter(|l| !l.starts_with("Date:"))
+                .collect::<Vec<_>>()
+                .join("\n")
         };
         // errors: the API's shape and codes
         let out = raw("GET /stream/1/9 HTTP/1.1\r\n\r\n");
@@ -1031,15 +929,13 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 431"), "{out}");
         assert_eq!(code(&out), "too_large");
         let out = raw("nonsense\r\n\r\n");
-        assert_eq!(code(&out), "bad_request");
+        assert!(out.starts_with("HTTP/1.1 400"), "{out}");
         // HEAD: GET's head, no body; a stream's takes no viewer
         let got = raw("GET /api/channels HTTP/1.1\r\n\r\n");
         let head = raw("HEAD /api/channels HTTP/1.1\r\n\r\n");
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        assert_eq!(
-            head.as_str(),
-            got.split_once("\r\n\r\n").unwrap().0.to_owned() + "\r\n\r\n"
-        );
+        assert!(head.ends_with("\r\n\r\n"), "{head}");
+        assert_eq!(undated(&head), undated(&got));
         let head = raw("HEAD /stream/1/1 HTTP/1.1\r\n\r\n");
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(head.contains("Content-Type: video/mp2t"), "{head}");

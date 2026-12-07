@@ -3800,7 +3800,34 @@ capacity: the lowest-priority program stepped to 480i after 7 s, then one progra
 ### 13.1 Control API
 
 Plain HTTP/1.1 on `[control] bind`, default `127.0.0.1:8090`. No authentication; the bind
-address is the access control. **Not from another site's page** (2026-12-06): a request that
+address is the access control.
+
+**The server** (2026-12-06; `http.rs`): hyper's HTTP/1.1 server, no framework, on a tokio
+runtime of its own: two worker threads and at most 16 for the handlers, all named `http`, at
+the default policy, kept to the CPUs that take the card's interrupts, which the threads that
+keep the stream's time stay off (`crew::keep_beside`; with no such CPUs, anywhere, below every
+`SCHED_FIFO` thread). Every listener of the server is served by it: the control API, the
+guide's own (`guide_bind`) and the virtual tuner's (§13.6). Each request is answered by the
+control API's synchronous handler on a thread of the runtime's, so a reload's request, which
+waits for the main thread's report (60 s at most), holds that thread and no other request.
+What a handler reaches is what it reached before: atomics, snapshots, the registry, the
+reload transaction's bounded queue to the main thread, a viewer's ring; nothing on a mux, pacer
+or video thread waits on this server (ARCHITECTURE §1, rule 7, pinned by
+`http::tests::a_stalled_server_holds_up_no_mux`). Limits, per connection: keep-alive, a head
+within 10 s (and 10 s at most between two requests), a head over 8 KiB is 431 `too_large` (over
+64 KiB, or with more than 128 fields, hyper's own 431 with no body), a body over 1 MiB is 413
+`too_large` (by its `Content-Length` before any of it is read, or as it comes when chunked),
+and after either the connection closes, what the client still sends being read and dropped
+for 0.5 s so that it reads the answer and not a reset; a body that is not whole within 10 s
+is not handled at all (the connection closes with no answer); a client that takes nothing of
+an answer for 10 s is cut off; at most 512 connections per listener, one more answered 503
+`busy` by the listener and closed. A request hyper cannot parse (a request line that is none,
+a `Content-Length` that is no number) is hyper's own 400 with no body. Until 2026-12-06 the
+server was hand-rolled: one thread, one request per connection, every answer closing it, 2 s
+read timeouts; a chunked body reached the handler empty, and a request line that was none
+was a 404 of a path. The move is pinned by `http_answers::the_answers_are_the_captured_ones`:
+121 requests to every route and error path, their answers captured from the hand-rolled
+servers, compared with the new server's, each difference listed with why (`intended`). **Not from another site's page** (2026-12-06): a request that
 changes something (`POST`, `PUT`, `PATCH`, `DELETE`) and that a browser marks as from another
 origin, by `Sec-Fetch-Site: cross-site` or `same-site` or an `Origin` that is not `http://`
 and the request's `Host`, is 403 `cross_origin` and changes nothing (`control::cross_origin`).
@@ -6421,8 +6448,9 @@ program_number 0 (§6.3.1), the MGT the PSIP tables included in it (§1.1.2, §6
   with the tap before this change, a difference within the spread of where in the GOP a
   join lands.
 
-**The listener.** HTTP/1.1 on `[tuner] bind`, a thread of its own (not the control API's),
-and a thread per connection. No authentication: the bind address is the access control, as
+**The listener.** HTTP/1.1 on `[tuner] bind`, served by the server's HTTP runtime (§13.1;
+not on the control API's listener); a viewer takes a task of that runtime, not a thread. No
+authentication: the bind address is the access control, as
 for the control API (§13.1). `[tuner]` is a host table (§13.5.1): the lineup cannot turn it
 on or move it. Its routes are not the control API's: they are not in `control::ROUTES` nor in
 the OpenAPI document (§13.5.6), which describes the control listener alone. It serves:
@@ -6443,24 +6471,27 @@ with `Allow: GET, HEAD`; a request head over 8 KiB is 431.
 
 Every response has `Cross-Origin-Opener-Policy: same-origin`,
 `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy: same-origin`
-(the WASM decoder's shared memory needs a cross-origin isolated page), and `Connection:
-close`. `player_dir` is the build's `TB_PLAYER_DIR` (read at compile time, for the Nix
+(the WASM decoder's shared memory needs a cross-origin isolated page). Connections are kept
+alive, as on the control API (§13.1, which has the listener's limits). `player_dir` is the build's `TB_PLAYER_DIR` (read at compile time, for the Nix
 package to set) unless the file names one.
 
-**A slow viewer.** The viewer's thread looks at its ring every 10 ms and writes what it holds
-as one chunk (at most 512 packets). Its socket's send buffer is 256 KiB, so a viewer that
-falls behind fills its ring soon and loses packets there (counted in
-`tuner_packets_dropped_total`), never in a queue another viewer or the mux shares. A viewer
-whose socket takes nothing for 10 s, or whose stream has had nothing for 10 s, is closed.
+**A slow viewer.** The viewer's stream is the response's body, fed by a task of its own
+(`tuner::pump`): while the body has room for a chunk, it takes what the ring holds as one
+chunk (at most 512 packets), looking every 10 ms; while the connection has not taken the last
+chunk, it takes nothing from the ring, so the backpressure is the socket's. Its socket's send
+buffer is 256 KiB, so a viewer that falls behind fills its ring soon and loses packets there
+(counted in `tuner_packets_dropped_total`, every 10 ms while it is behind), never in a queue
+another viewer, a request of the API or the mux shares. A viewer whose socket takes nothing
+for 10 s, or whose stream has had nothing for 10 s, is closed.
 The player sees a lost packet as a continuity error and resynchronizes at the next unit.
 
 **Settings.** `[tuner]`: `enabled` (false), `bind` (`127.0.0.1:8092`; refused when it is the
 control API's or the guide listener's address), `max_viewers` (8, 1 to 256), `ring_packets`
 (8192, 64 to 1,048,576: 8192 packets are about 0.6 s of a 19 Mbit/s program, 1.5 MiB),
 `player_dir`. Every key needs a restart (§13.4, class *restart*): the listener and the taps
-are made at start. With the tuner off, no carrier has a tap. The listener's threads are at
-most `max_viewers` + 33: the listener, the streams, 16 other requests being answered and 16
-being read; the listener answers more connections with 503 itself, without a thread.
+are made at start. With the tuner off, no carrier has a tap. The listener has no thread of its
+own: its viewers and requests are tasks of the HTTP runtime (§13.1), whose threads are counted
+once in the tasks a plan needs whatever `max_viewers` is.
 
 **Metrics** (§11.3): `tuner_viewers`, `tuner_refused_total`, and per carrier and program
 `tuner_packets_sent_total{carrier,program}` and `tuner_packets_dropped_total{carrier,program}`
@@ -6571,8 +6602,9 @@ encoder makes MBAFF, and no passthrough input with field pictures was at hand. F
 Safari were not tried. `/api/channels` lists
 the plan's programs, which may run ahead of the wire for a moment while a reload adds or
 takes off a program; a stream of a program not yet on the wire waits (10 s at most) for its
-PAT entry. The server counts the tuner's threads (`max_viewers` + 33) in the tasks a plan
-needs (`check::tasks_needed`, §13.5.4), which it compares with the unit's `TasksMax`.
+PAT entry. The server counts the HTTP runtime's threads (18) in the tasks a plan needs
+(`check::tasks_needed`, §13.5.4), which it compares with the unit's `TasksMax`; a viewer
+takes none.
 
 A program whose PCR PID carries PCRs alone and no unit (the 1.5 s start preamble, §5.6)
 gives a viewer no PCR until its first unit (above).
@@ -6607,11 +6639,11 @@ last event's id (`events_last`), so a client reads `/api/events` only when it mo
 the watcher started (`started_at_unix_ms`): the ids start again with the server, so a client
 sees a restart by it. A program's first decision (from `none`) is not an event.
 
-*Polling, not a stream.* The control API is one thread that answers one request per
-connection (§13.1). A server-sent event stream would hold that thread for as long as a page is
-open, or need a thread per client as the tuner has (§13.6), and a reload's request already
-holds the thread for up to 60 s. Since the document is made by the watcher anyway, polling it
-twice a second costs the control thread one short connection and a copy of a few kilobytes;
+*Polling, not a stream.* (Decided when the control API was one thread that answered one
+request per connection; since 2026-12-06 it is served by an async runtime, §13.1, where a
+server-sent event stream would cost a task, not a thread.) Since the document is made by the
+watcher anyway, polling it twice a second costs one short request and a copy of a few
+kilobytes;
 the UI keeps one request in flight and shows the data as stale when an answer is late. The
 watcher's period is the statmux's tick (0.5 s), so a faster poll would see nothing new.
 

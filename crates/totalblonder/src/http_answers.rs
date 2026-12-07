@@ -242,8 +242,30 @@ fn es(pid: u16, cc: u8) -> [u8; 188] {
     p
 }
 
-/// Carrier 1's tap, pumped every millisecond as a mux thread does (programs 1 and 2), until
-/// `stop`.
+/// A turn of carrier 1's packets (programs 1 and 2), with continuity counters from `cc`.
+pub(crate) fn turn(cc: u8) -> Vec<[u8; 188]> {
+    let mut v = vec![
+        psi(0, 0x00, 7, &[0, 1, 0xE0, 0x30, 0, 2, 0xE0, 0x40]),
+        psi(
+            0x30,
+            0x02,
+            1,
+            &[0xE0, 0x31, 0xF0, 0, 0x02, 0xE0, 0x31, 0xF0, 0],
+        ),
+        psi(
+            0x40,
+            0x02,
+            2,
+            &[0xE0, 0x41, 0xF0, 0, 0x02, 0xE0, 0x41, 0xF0, 0],
+        ),
+    ];
+    for k in 0..10 {
+        v.extend([es(0x31, cc.wrapping_add(k)), es(0x41, cc.wrapping_add(k))]);
+    }
+    v
+}
+
+/// Carrier 1's tap, pumped every millisecond as a mux thread does ([`turn`]), until `stop`.
 pub(crate) fn pumped(taps: &crate::tuner::Taps, stop: &Arc<AtomicBool>) {
     let mut port = taps.port(crate::ids::CarrierId::new(1));
     let s = stop.clone();
@@ -251,25 +273,7 @@ pub(crate) fn pumped(taps: &crate::tuner::Taps, stop: &Arc<AtomicBool>) {
         let mut cc = 0u8;
         while !s.load(Ordering::Relaxed) {
             if port.poll() {
-                let mut v = vec![
-                    psi(0, 0x00, 7, &[0, 1, 0xE0, 0x30, 0, 2, 0xE0, 0x40]),
-                    psi(
-                        0x30,
-                        0x02,
-                        1,
-                        &[0xE0, 0x31, 0xF0, 0, 0x02, 0xE0, 0x31, 0xF0, 0],
-                    ),
-                    psi(
-                        0x40,
-                        0x02,
-                        2,
-                        &[0xE0, 0x41, 0xF0, 0, 0x02, 0xE0, 0x41, 0xF0, 0],
-                    ),
-                ];
-                for k in 0..10 {
-                    v.extend([es(0x31, cc.wrapping_add(k)), es(0x41, cc.wrapping_add(k))]);
-                }
-                for p in v {
+                for p in turn(cc) {
                     port.feed(&p);
                 }
                 cc = cc.wrapping_add(1);
@@ -334,8 +338,9 @@ fn bound(s: crate::control::Serving) -> SocketAddr {
 }
 
 /// The requests: to which listener, and the request's bytes (`{big-head}` and `{big-body}`
-/// are made at run time). Every request but a stream's asks the server to close the
-/// connection after its answer.
+/// are made at run time). Every request asks the server to close the connection after its
+/// answer (the hand-rolled servers closed it after every answer; hyper's keeps it open
+/// unless asked).
 pub(crate) const REQUESTS: &[(To, &str)] = &[
     // health, metrics, state, config, the document
     (To::Control, "GET /healthz"),
@@ -540,13 +545,10 @@ fn bytes(req: &str) -> Vec<u8> {
         Some((h, b)) => (h.to_owned(), b.to_owned()),
         None => (req.to_owned(), String::new()),
     };
-    let stream = head.starts_with("GET /stream/");
     let mut out = head.replace("{big-head}", &format!("X-Big: {}", "y".repeat(9000)));
     let (first, rest) = out.split_once("\r\n").unwrap_or((out.as_str(), ""));
     let mut h = format!("{first} HTTP/1.1\r\nHost: t\r\n");
-    if !stream {
-        h.push_str("Connection: close\r\n");
-    }
+    h.push_str("Connection: close\r\n");
     if !rest.is_empty() {
         h.push_str(rest);
         h.push_str("\r\n");
@@ -686,6 +688,74 @@ pub(crate) fn captured() -> Vec<Got> {
     serde_json::from_str(&std::fs::read_to_string(golden()).unwrap()).unwrap()
 }
 
+/// The answer captured from the hand-rolled servers, `w`, as the server on hyper gives it to
+/// `req` (an entry of [`REQUESTS`]): every difference the move to hyper makes on purpose, and
+/// why. Nothing else may differ.
+fn intended(req: &str, mut w: Got) -> Got {
+    let set = |w: &mut Got, h: &str, v: Option<&str>| {
+        w.headers.retain(|(k, _)| k != h);
+        if let Some(v) = v {
+            w.headers.push((h.to_owned(), v.to_owned()));
+        }
+        w.headers
+            .sort_by_key(|(k, _)| HEADERS.iter().position(|x| x == k));
+    };
+    // A 304 has no Content-Length: hyper sends none (RFC 9110 §15.4.5: it is the length the
+    // 200 would have, so 0 was wrong).
+    if w.status.starts_with("HTTP/1.1 304") {
+        set(&mut w, "content-length", None);
+    }
+    match req {
+        // A chunked body is read (the hand-rolled server ignored Transfer-Encoding: the
+        // handler had an empty body).
+        r if r.contains("Transfer-Encoding: chunked") => {
+            w.body = w.body.replace("\"body\":\"\"", "\"body\":\"{}\"");
+            set(&mut w, "content-length", Some("115"));
+        }
+        // A request hyper cannot parse (a Content-Length that is no number, a request line
+        // that is not one) is hyper's own 400, with no body.
+        r if r.contains("Content-Length: abc") || r == "{raw}nonsense" => {
+            w.status = "HTTP/1.1 400 Bad Request".to_owned();
+            w.body = String::new();
+            w.headers.retain(|(k, _)| k == "connection");
+            set(&mut w, "content-length", Some("0"));
+        }
+        // A stream's HEAD has no Transfer-Encoding: hyper sends none with a HEAD's answer
+        // (RFC 9110 §9.3.2 lets a server leave out what it would send only with the content).
+        "HEAD /stream/1/1" => set(&mut w, "transfer-encoding", None),
+        // The tuner's 431 is the listener's, the control API's JSON error with its newline.
+        "GET /\r\n{big-head}" => {
+            w.body.push('\n');
+            set(&mut w, "content-length", Some("76"));
+        }
+        _ => {}
+    }
+    w
+}
+
+/// What differs between `w` and `g`, in a line each.
+fn describe(w: &Got, g: &Got) -> String {
+    let mut out = vec![w.request.clone()];
+    if w.status != g.status {
+        out.push(format!("  status: {:?} -> {:?}", w.status, g.status));
+    }
+    for h in HEADERS {
+        let f = |x: &Got| {
+            x.headers
+                .iter()
+                .find(|(k, _)| k == h)
+                .map(|(_, v)| v.clone())
+        };
+        if f(w) != f(g) {
+            out.push(format!("  {h}: {:?} -> {:?}", f(w), f(g)));
+        }
+    }
+    if w.body != g.body {
+        out.push(format!("  body: {:?} -> {:?}", w.body, g.body));
+    }
+    out.join("\n")
+}
+
 /// Every answer is the one captured.
 #[test]
 fn the_answers_are_the_captured_ones() {
@@ -695,13 +765,17 @@ fn the_answers_are_the_captured_ones() {
         std::fs::write(golden(), serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
         return;
     }
-    let want = captured();
+    let want: Vec<Got> = captured()
+        .into_iter()
+        .zip(REQUESTS)
+        .map(|(w, (_, req))| intended(req, w))
+        .collect();
     assert_eq!(want.len(), got.len(), "the requests are the captured ones");
     let differ: Vec<String> = want
         .iter()
         .zip(&got)
         .filter(|(w, g)| w != g)
-        .map(|(w, g)| format!("captured: {w:#?}\nnow: {g:#?}"))
+        .map(|(w, g)| describe(w, g))
         .collect();
     assert!(differ.is_empty(), "{}", differ.join("\n\n"));
 }

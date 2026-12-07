@@ -132,8 +132,7 @@ thread's tracks, the PMT switches, the overload governor.
 | pacer | 1 per interface | the deadline of the next datagram | sockets |
 | ingest | 1 per input | the socket | the protocol session |
 | device | 1 | the modulator (30 s a request at most); 200 ms waits while the modulator is off | the supervisor's controller and its session; a reload replaces the supervisor whole |
-| control | 1 (2 for a moment at a reload of `[control]`; 0 when off) | the listener, 200 ms at a time | reads atomics only; a reload request waits for the main thread's report; retired by a reload, it answers the request it has and ends |
-| tuner, tuner-conn | 0 when `[tuner]` is off; else 1, and 1 per connection (at most `max_viewers` streams, 16 others answered and 16 being read) | the listener; a viewer's socket (10 ms polls of its ring; a write waits 10 ms at a time, 10 s at most) | the virtual tuner (SPEC §13.6): a stream's thread empties its ring into its socket; the mux thread never waits for it |
+| http | 2 workers, and up to 16 for the handlers, whatever the listeners and viewers (SPEC §13.1) | the sockets (tokio); a handler on a reload's or a lineup write's answer from the main thread (60 s at most) | every HTTP listener (`http.rs`: the control API, the guide's own, the virtual tuner's), hyper on a tokio runtime of its own, kept to the CPUs the timely threads leave (`crew::keep_beside`); handlers read atomics, snapshots and the registry; a viewer's stream is a task that empties its ring into the response as the socket takes it (SPEC §13.6). Nothing on the threads above waits on it (ARCHITECTURE §1, rule 7) |
 | reload-socket | 1 | its Unix socket | `totalblonder --reload`'s way in: one word (`reload`, `dry-run`, or `config` to follow a reload in steps), the same answers as the API's |
 | main | 1 | 100 ms sleeps | signals, the crew's watch, the reload transaction (`reload::Reloader`) |
 | summaries | 1 | 100 ms sleeps | the interval events; waits while their interval is "never" |
@@ -164,7 +163,7 @@ mux sends right after the PMT. A program a reload makes H.264 takes a picture sl
 worker is started by the same pool as any H.264 program's and ends with its encoder. A program's importance is a shared value its decoder threads read
 (`decode::Priority`). The plan `/api/config` explains, the reload status `/healthz` and
 `/api/config` report, and the lineup that runs (`reload::LineupNow`, which `GET /api/lineup`
-reads without the main thread), are shared with the control thread.
+reads without the main thread), are shared with the HTTP server's handlers.
 
 **A part beside the signal path** (SPEC §13.4, class *beside*; `beside.rs`,
 `reload/beside.rs`) is replaced whole by a reload, in two steps on the main thread: the new
@@ -176,9 +175,9 @@ pointed at them (`tb_telemetry::Telemetry::replace`: every event reads the point
 lock-free load, `arc_swap`), every series is registered on the new meter, and the old
 exporters are flushed and stopped by `telemetry-retire`, not by the main thread: a collector
 that does not answer delays neither the reload's answer nor anything else. The control API
-(`control::Api`): a second `control` thread is started on the new address, then the old
-one's flag is set; the old thread answers the request it has (the reload's own, when it was
-asked there), closes its listener and ends. `totalblonder --reload` does not depend on that
+(`control::Api`): a listener on the new address is bound and served by the HTTP runtime,
+then the old one is retired: it closes its socket at once, and each of its connections
+answers the request it has (the reload's own, when it was asked there) and closes. `totalblonder --reload` does not depend on that
 address: it asks through the reload socket (`control::ReloadSocket`, an abstract Unix
 socket named after the configuration file's path; who is answered: SPEC §13.1). The
 state file (`tables::StateSlot`): the new file is written with the old one's content, then

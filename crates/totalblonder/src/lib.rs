@@ -20,7 +20,8 @@
 //! | [`device`] | The modulator's supervisor over HTTP (report by default) |
 //! | [`live`] | A live input's decoder thread: sandboxed decoder, mapper, to the program |
 //! | [`on_air`] | Streams on air as they differ from the lineup; the tables' versions, shared |
-//! | [`control`] | Health, Prometheus metrics and state over HTTP |
+//! | [`control`] | The control API: its routes, health, Prometheus metrics and state |
+//! | [`http`] | The HTTP listeners: hyper on a tokio runtime of their own, beside the stream |
 //! | [`alarms`] | The operator's alarms (ISA-18.2 states) and the event log |
 //! | [`watch`] | The plant as the operator watches it: the live document, the alarms' conditions, events |
 //! | [`crew`] | Supervised threads: one that ends unexpectedly stops the server or is started again |
@@ -55,6 +56,7 @@ pub mod encode;
 pub mod files;
 pub mod guide;
 pub mod hls_input;
+pub mod http;
 #[cfg(test)]
 mod http_answers;
 pub mod ids;

@@ -53,6 +53,45 @@ impl Drop for Watch {
     }
 }
 
+/// The CPUs that take the card's interrupts, as the kernel routed them when first asked
+/// (read once): the threads that keep the stream's time stay off them
+/// ([`Crew::spawn_timely`]), and the HTTP server's threads keep to them ([`keep_beside`]).
+pub fn card_cpus() -> &'static [u32] {
+    static CARD: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    CARD.get_or_init(|| {
+        let cpus = tb_sandbox::sched::irq_cpus(&["nvidia", "amdgpu"]);
+        if !cpus.is_empty() {
+            tracing::info!(
+                ?cpus,
+                "the threads that keep the stream's time stay off the CPUs that take the card's \
+                 interrupts; the HTTP server's threads keep to them"
+            );
+        }
+        cpus
+    })
+}
+
+/// The CPUs a thread of the HTTP server (`crate::http`) is kept off when the card's are
+/// `card`: every other, so that it runs only where the threads that keep the stream's time
+/// do not ([`Crew::spawn_timely`] keeps those off `card`). None when `card` is empty (no card,
+/// or its interrupts are not read): the thread runs anywhere, at the default policy, below
+/// every `SCHED_FIFO` thread.
+pub fn beside(card: &[u32]) -> Vec<u32> {
+    if card.is_empty() {
+        return Vec::new();
+    }
+    (0..1024).filter(|c| !card.contains(c)).collect()
+}
+
+/// Keeps the calling thread, one of the HTTP server's, off the CPUs the threads that keep
+/// the stream's time use ([`beside`]). Its threads are at the default policy. Where that would
+/// leave it no CPU it stays as it was (`tb_sandbox::sched::keep_off`).
+pub fn keep_beside() {
+    if let Err(e) = tb_sandbox::sched::keep_off(&beside(card_cpus())) {
+        tracing::debug!("http thread: sched_setaffinity: {e}");
+    }
+}
+
 impl Crew {
     /// Starts a thread the server cannot run without. If it ends, by panic or by returning,
     /// while `stop` is clear, [`Crew::fallen`] names it and the server stops.
@@ -106,18 +145,7 @@ impl Crew {
             // 12.9 ms whenever it ran there, and most of the ticks that ended late had. The
             // routing is read once at the start; one changed later (irqbalance) is not
             // followed.
-            static CARD: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-            let card = CARD.get_or_init(|| {
-                let cpus = tb_sandbox::sched::irq_cpus(&["nvidia", "amdgpu"]);
-                if !cpus.is_empty() {
-                    tracing::info!(
-                        ?cpus,
-                        "the threads that keep the stream's time stay off the CPUs that take \
-                         the card's interrupts"
-                    );
-                }
-                cpus
-            });
+            let card = card_cpus();
             if let Err(e) = tb_sandbox::sched::keep_off(card) {
                 tracing::debug!(thread = label, "sched_setaffinity: {e}");
             }
@@ -189,6 +217,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         false
+    }
+
+    /// The HTTP server's threads go where the timely ones do not: on the card's interrupt
+    /// CPUs only, and anywhere when there are none.
+    #[test]
+    fn the_http_threads_keep_beside_the_timely_ones() {
+        assert!(beside(&[]).is_empty());
+        let off = beside(&[3]);
+        assert!(!off.contains(&3) && off.contains(&0) && off.contains(&4) && off.len() == 1023);
     }
 
     #[test]

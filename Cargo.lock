@@ -599,6 +599,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -2415,7 +2416,12 @@ name = "totalblonder"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "futures-util",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "reqwest",
  "rustix",
  "rustls",

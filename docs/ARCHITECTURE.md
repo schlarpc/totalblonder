@@ -39,6 +39,17 @@ needs a measurement or the owner. Work packages (`E4`, `K3`, …) are the steps 
    with `max_width = 100`, clippy with warnings denied, `missing_docs` on, `unsafe` only in the
    adapter crates with a `SAFETY` comment on every block, `tracing` in adapters only, tests
    run with nextest. `nix flake check` enforces all of it.
+7. **The HTTP server is beside the stream.** [decided 2026-12-06, built] No thread that keeps
+   the stream's time (a mux, a pacer, the video hub, audio) ever waits on the HTTP server
+   (`crates/totalblonder/src/http.rs`: hyper on a tokio runtime of its own). Its handlers reach
+   the rest of the server only through atomics, snapshots their owners make, the metrics
+   registry, the reload transaction's bounded queue to the main thread (`try_send`; the
+   handler waits for the answer, never the other way) and a viewer's ring, which the mux
+   fills without waiting (`tb_output::tap`). A client that stalls holds a task of that
+   runtime and its own ring, nothing else. `http::tests::a_stalled_server_holds_up_no_mux`
+   holds every thread of the runtime and checks that a tap is fed as before; a change that
+   makes a timely thread take a lock, a channel or a socket the server holds breaks this
+   rule whether or not that test sees it.
 
 ## 2. Crate map
 
@@ -1060,8 +1071,9 @@ spike (§C.7):
   (NVDEC through libav in the same context) is a second adapter-side concern; its surfaces
   enter plans as device regions outside the arena (an `Op` for a foreign source pointer is
   the one protocol extension C1 / P1 must design).
-- **No async runtime** below the control plane. `tokio` serves the control API, the device
-  supervisor and the probe (SPEC §3); it never drives a tick.
+- **No async runtime** below the control plane. `tokio` serves the HTTP listeners (the
+  control API, the guide's, the virtual tuner's: hyper on a runtime of its own, rule 7) and the
+  SRT inputs; it never drives a tick.
 
 ### 8.1 Budget
 

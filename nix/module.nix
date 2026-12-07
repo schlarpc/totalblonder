@@ -120,7 +120,7 @@ let
   # decoded on the GPU, every program H.264, 8 interfaces: 15,452). The server compares a
   # plan's need with the unit's limit at start and at every reload, and refuses one that
   # does not fit.
-  # (with the virtual tuner on, its threads too: at most 256 viewers + 33, within the bound)
+  # (the HTTP server's runtime: 18 threads at most, whatever the listeners and viewers)
   tasksDefault = 16384;
   # The GPU's device nodes: NVIDIA's (CUDA, NVDEC), or AMD's (HIP through /dev/kfd, VA-API and
   # HIP through the DRM render nodes).

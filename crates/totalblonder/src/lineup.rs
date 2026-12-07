@@ -1740,7 +1740,8 @@ mod tests {
         /// The host is read from this machine at each reload (as the server does), not
         /// given.
         host_env: bool,
-        /// The CPUs the control API's thread may run on (`None`: as the test's).
+        /// The CPUs the thread that makes the writes and reloads may run on (`None`: as the
+        /// test's).
         api_cpus: Option<usize>,
     }
 
@@ -1845,34 +1846,27 @@ mod tests {
         reg.add_health(health(r.lineup(), status.clone(), Some(host.clone())));
         let r = Arc::new(Mutex::new(r));
         let (r1, r2, path) = (r.clone(), r, host.clone());
+        // (the thread that makes the writes and the reloads runs on the first `api_cpus`
+        // CPUs, when given, while the server was started on all of them)
+        let cpus = o.api_cpus;
         reg.set_lineup_write(Arc::new(move |req| {
-            Ok(write(&mut r1.lock().unwrap(), &req, 1_800_000_000))
+            Ok(on_cpus(cpus, || {
+                write(&mut r1.lock().unwrap(), &req, 1_800_000_000)
+            }))
         }));
         reg.set_reload(Arc::new(move |dry| {
-            let mut r = r2.lock().unwrap();
-            Ok(if dry {
-                r.dry_run(&path, 1_800_000_000)
-            } else {
-                r.reload(&path, 1_800_000_000)
-            })
+            Ok(on_cpus(cpus, || {
+                let mut r = r2.lock().unwrap();
+                if dry {
+                    r.dry_run(&path, 1_800_000_000)
+                } else {
+                    r.reload(&path, 1_800_000_000)
+                }
+            }))
         }));
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = free.local_addr().unwrap();
-        drop(free);
         let reg = Arc::new(reg);
-        // (the control API's thread takes the CPUs of the thread that starts it)
-        let cpus = o.api_cpus;
-        let serving = std::thread::spawn(move || {
-            if let Some(n) = cpus {
-                let all =
-                    u32::try_from(std::thread::available_parallelism().unwrap().get()).unwrap();
-                let off: Vec<u32> = (u32::try_from(n).unwrap()..all).collect();
-                tb_sandbox::sched::keep_off(&off).unwrap();
-            }
-            crate::control::serve(addr, reg).unwrap()
-        })
-        .join()
-        .unwrap();
+        let serving = crate::control::serve("127.0.0.1:0".parse().unwrap(), reg).unwrap();
+        let addr = serving.addr();
         std::mem::forget(serving);
         Server {
             addr,
@@ -1882,6 +1876,24 @@ mod tests {
             seed,
             _one: one,
         }
+    }
+
+    /// `f`, on a thread of its own kept to the first `cpus` CPUs (`None`: here).
+    fn on_cpus<T: Send>(cpus: Option<usize>, f: impl FnOnce() -> T + Send) -> T {
+        let Some(n) = cpus else {
+            return f();
+        };
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let all =
+                    u32::try_from(std::thread::available_parallelism().unwrap().get()).unwrap();
+                let off: Vec<u32> = (u32::try_from(n).unwrap()..all).collect();
+                tb_sandbox::sched::keep_off(&off).unwrap();
+                f()
+            })
+            .join()
+            .unwrap()
+        })
     }
 
     /// One answer: the status code, the headers, the body.
@@ -1913,7 +1925,7 @@ mod tests {
         fn ask(&self, method: &str, target: &str, headers: &[(&str, &str)], body: &str) -> Got {
             let mut s = TcpStream::connect(self.addr).unwrap();
             let mut req = format!(
-                "{method} {target} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n",
+                "{method} {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n",
                 body.len()
             );
             for (n, v) in headers {
@@ -1927,8 +1939,10 @@ mod tests {
             let (head, body) = out.split_once("\r\n\r\n").unwrap();
             let status = head.lines().next().unwrap()["HTTP/1.1 ".len()..].to_owned();
             let header = |n: &str| {
-                head.lines()
-                    .find_map(|l| l.strip_prefix(&format!("{n}: ")).map(str::to_owned))
+                head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(": ")?;
+                    k.eq_ignore_ascii_case(n).then(|| v.to_owned())
+                })
             };
             let path = target.split('?').next().unwrap();
             let template =

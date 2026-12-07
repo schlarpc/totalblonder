@@ -47,7 +47,21 @@ signal-hook = { version = "0.3", default-features = false }
 toml = { version = "0.9", default-features = false, features = ["display", "parse", "serde", "std"] }
 srt-tokio = "0.4.4"
 futures-util = "0.3.34"
-tokio = { version = "1.54.1", features = ["rt", "net", "time", "macros"] }
+tokio = { version = "1.54.1", features = [
+    "rt",
+    "rt-multi-thread",
+    "net",
+    "time",
+    "macros",
+    "sync",
+    "io-util",
+] }
+# The HTTP listeners (`http`): hyper's HTTP/1.1 server on the tokio runtime above, no framework.
+hyper = { version = "1.13", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+http-body = "1.1"
+http-body-util = "0.1.5"
+bytes = "1.12"
 tb-hls.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

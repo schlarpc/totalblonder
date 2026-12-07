@@ -41,15 +41,17 @@
 //!   `{name, labels, value}`, and one member per document a part of the server adds
 //!   ([`Registry::add_doc`]; `passthrough`). (Until 2026-11-30 the whole answer was that array.)
 //!
-//! Deliberately small: one thread, one request per connection, a 2 s read timeout, a head
-//! over 8 KiB or a body over 1 MiB refused. Nothing it reads can affect the stream: it only reads atomics. A reload
-//! is carried out by the server's main thread; this thread waits for its report.
+//! Served by [`crate::http`] (hyper, on a tokio runtime of its own; SPEC §13.1 has its
+//! limits): each request is handed to [`handle`] on a thread of that runtime's, so the
+//! handlers stay synchronous. Nothing they read can affect the stream: atomics, snapshots,
+//! the registry. A reload is carried out by the server's main thread; the handler waits for
+//! its report.
 //!
 //! The listener itself changes by a reload (`[control]`, SPEC §13.4, class *beside*;
-//! [`Api`]): a new listener is bound and served first, then the old one is retired. The old
-//! one's thread finishes the request it has (the reload's own, when it came through the
-//! API) before it looks at the flag, so the reload that moves the API gets its answer on the
-//! connection it was asked on.
+//! [`Api`]): a new listener is bound and served first, then the old one is retired. A
+//! connection of the old one that is answering a request finishes it (the reload's own, when
+//! it came through the API) before it closes, so the reload that moves the API gets its
+//! answer on the connection it was asked on.
 //!
 //! `totalblonder --reload` must reach the server whatever `[control]` says in the file on
 //! disk, which may name an address the server does not have yet, or turn the API off. It
@@ -63,12 +65,11 @@
 //! anyway), and nobody else while it is off.
 
 use std::io::{BufRead, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::SocketAddr;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::metrics::{Counter, Gauge, Reading};
@@ -839,7 +840,7 @@ impl Registry {
     }
 
     /// What its listener is called in the log.
-    fn label(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         if self.pages_only {
             "guide listener"
         } else {
@@ -925,11 +926,6 @@ impl Registry {
     }
 }
 
-/// The most a request's head may be.
-const HEAD_LIMIT: usize = 8 * 1024;
-/// The most a request's body may be.
-const BODY_LIMIT: usize = 1024 * 1024;
-
 /// A request as the control API reads it.
 #[derive(Debug, Clone, Default)]
 pub struct HttpRequest {
@@ -955,7 +951,7 @@ impl HttpRequest {
 }
 
 /// An answer: status line, content type, extra headers, body.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct HttpAnswer {
     /// `200 OK`, ….
     pub status: &'static str,
@@ -965,19 +961,42 @@ pub struct HttpAnswer {
     pub headers: Vec<(&'static str, String)>,
     /// The body.
     pub body: String,
+    /// A body that is not text, sent in place of `body` ([`Payload`]).
+    pub other: Option<Box<Payload>>,
 }
 
-fn answer(status: &'static str, content_type: &'static str, body: String) -> HttpAnswer {
+/// A body that is not text.
+pub enum Payload {
+    /// Bytes (a player's file).
+    Bytes(Vec<u8>),
+    /// A viewer's stream, chunked, until it ends (`crate::tuner::pump`).
+    Stream(crate::tuner::Watching),
+    /// A stream's head (its HEAD): no body, and no viewer taken.
+    StreamHead,
+}
+
+impl std::fmt::Debug for Payload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Payload::Bytes(b) => write!(f, "Bytes({})", b.len()),
+            Payload::Stream(_) => f.write_str("Stream"),
+            Payload::StreamHead => f.write_str("StreamHead"),
+        }
+    }
+}
+
+pub(crate) fn answer(status: &'static str, content_type: &'static str, body: String) -> HttpAnswer {
     HttpAnswer {
         status,
         content_type,
         headers: Vec::new(),
         body,
+        other: None,
     }
 }
 
 /// An error answer of the API's JSON form, `{"error": {"code", "message"}}`.
-fn json_error(status: &'static str, code: &str, message: &str) -> HttpAnswer {
+pub(crate) fn json_error(status: &'static str, code: &str, message: &str) -> HttpAnswer {
     answer(
         status,
         "application/json",
@@ -986,73 +1005,6 @@ fn json_error(status: &'static str, code: &str, message: &str) -> HttpAnswer {
             serde_json::json!({ "error": { "code": code, "message": message } })
         ),
     )
-}
-
-/// Reads one request from `s`: the head (at most [`HEAD_LIMIT`]), then a body of
-/// `Content-Length` (at most [`BODY_LIMIT`]). `Err`: the answer to give instead.
-fn read_request(s: &mut impl Read) -> Result<HttpRequest, HttpAnswer> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 4096];
-    let head_end = loop {
-        // (a head over the limit is refused also when it came whole in the reads so far)
-        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
-        if end.unwrap_or(buf.len()) > HEAD_LIMIT {
-            return Err(json_error(
-                "431 Request Header Fields Too Large",
-                "too_large",
-                "the request's head is over 8 KiB",
-            ));
-        }
-        if let Some(e) = end {
-            break e;
-        }
-        match s.read(&mut chunk) {
-            Ok(0) | Err(_) => break buf.len(),
-            Ok(k) => buf.extend_from_slice(&chunk[..k]),
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..head_end.min(buf.len())]).into_owned();
-    let mut lines = head.split("\r\n");
-    let mut first = lines.next().unwrap_or("").split_whitespace();
-    let (method, target) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|l| l.split_once(':'))
-        .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_owned()))
-        .collect();
-    let mut req = HttpRequest {
-        method: method.to_owned(),
-        path: path.to_owned(),
-        query: query.to_owned(),
-        headers,
-        body: buf.get(head_end..).unwrap_or(&[]).to_vec(),
-    };
-    let len: usize = match req.header("content-length").map(str::parse) {
-        None => 0,
-        Some(Ok(n)) => n,
-        Some(Err(_)) => {
-            return Err(json_error(
-                "400 Bad Request",
-                "bad_request",
-                "Content-Length is not a number",
-            ));
-        }
-    };
-    if len > BODY_LIMIT {
-        return Err(json_error(
-            "413 Content Too Large",
-            "too_large",
-            "the body is over 1 MiB",
-        ));
-    }
-    while req.body.len() < len {
-        match s.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(k) => req.body.extend_from_slice(&chunk[..k]),
-        }
-    }
-    req.body.truncate(len);
-    Ok(req)
 }
 
 /// The answer to `req` (the dispatch: [`ROUTES`] and the registry's handlers).
@@ -1522,108 +1474,23 @@ impl Registry {
     }
 }
 
-fn respond(mut s: TcpStream, reg: &Registry) {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
-    let (a, head_only) = match read_request(&mut s) {
-        Ok(req) => (handle(reg, &req), req.method == "HEAD"),
-        Err(a) => (a, false),
-    };
-    let mut head = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
-        a.status,
-        a.content_type,
-        a.body.len()
-    );
-    for (n, v) in &a.headers {
-        head.push_str(&format!("{n}: {v}\r\n"));
+impl crate::http::Site for Registry {
+    fn label(&self) -> &'static str {
+        self.name()
     }
-    head.push_str("Connection: close\r\n\r\n");
-    let _ = s.write_all(head.as_bytes());
-    if !head_only {
-        let _ = s.write_all(a.body.as_bytes());
-    }
-    // (a request refused before its body was read, 413 or 431: what the client still sends
-    // is read and dropped, a little and for a moment, so that closing does not reset the
-    // connection before the client has read the answer)
-    if a.status.starts_with("413") || a.status.starts_with("431") {
-        let _ = s.shutdown(std::net::Shutdown::Write);
-        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-        let mut sink = [0u8; 16 * 1024];
-        let mut left = 4 * BODY_LIMIT;
-        while left > 0 {
-            match s.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(k) => left = left.saturating_sub(k),
-            }
-        }
+
+    fn answer(&self, req: &HttpRequest) -> HttpAnswer {
+        handle(self, req)
     }
 }
 
-/// How often a listener's thread looks at its flag while nobody connects.
-const RETIRE_POLL: Duration = Duration::from_millis(200);
+/// A listener of the control API that is being served ([`crate::http::Listener`]).
+pub type Serving = crate::http::Listener;
 
-/// Waits until `l` has a connection to accept, at most [`RETIRE_POLL`].
-fn readable(l: &impl std::os::fd::AsFd) -> bool {
-    let mut fds = [rustix::event::PollFd::new(l, rustix::event::PollFlags::IN)];
-    let t = rustix::event::Timespec {
-        tv_sec: 0,
-        tv_nsec: RETIRE_POLL.as_nanos() as _,
-    };
-    matches!(rustix::event::poll(&mut fds, Some(&t)), Ok(n) if n > 0)
-}
-
-/// A listener of the control API that is being served: its address, and the flag that
-/// retires it.
-#[derive(Debug)]
-pub struct Serving {
-    addr: SocketAddr,
-    retire: Arc<AtomicBool>,
-}
-
-impl Serving {
-    /// The address it listens on.
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
-    }
-
-    /// Retires it: its thread finishes the request it has, accepts no other, closes the
-    /// listener (within [`RETIRE_POLL`]) and ends.
-    pub fn retire(&self) {
-        self.retire.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Serves the registry on `addr` from a thread of its own, until it is retired or the
-/// process ends. The address is bound when this returns.
+/// Serves the registry on `addr` (`crate::http`), until it is retired or the process ends.
+/// The address is bound when this returns.
 pub fn serve(addr: SocketAddr, reg: Arc<Registry>) -> std::io::Result<Serving> {
-    let label = reg.label();
-    let l = TcpListener::bind(addr)?;
-    l.set_nonblocking(true)?;
-    let retire = Arc::new(AtomicBool::new(false));
-    let flag = retire.clone();
-    std::thread::Builder::new()
-        .name("control".into())
-        .spawn(move || {
-            while !flag.load(Ordering::Relaxed) {
-                if !readable(&l) {
-                    continue;
-                }
-                let Ok((s, _)) = l.accept() else {
-                    // (no connection after all, or none can be taken now: not a busy loop)
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                };
-                if s.set_nonblocking(false).is_ok() {
-                    // (a reload that retires this listener sets the flag while its own
-                    // request is answered here: the answer goes out, then the loop ends)
-                    respond(s, &reg);
-                }
-            }
-            tracing::info!(%addr, "{label}: this listener is closed");
-        })?;
-    tracing::info!(%addr, "{label}");
-    Ok(Serving { addr, retire })
+    crate::http::serve(addr, reg)
 }
 
 /// A listener served for a reload and not yet the server's: retired again unless the reload
@@ -1652,7 +1519,7 @@ impl Api {
         let serving = addr.and_then(|a| match serve(a, reg.clone()) {
             Ok(s) => Some(s),
             Err(e) => {
-                tracing::warn!(addr = %a, "{} not started: {e}", reg.label());
+                tracing::warn!(addr = %a, "{} not started: {e}", reg.name());
                 None
             }
         });
@@ -1698,7 +1565,7 @@ impl Api {
         };
         let mut fresh = Fresh(fresh);
         let serving = self.serving.clone();
-        let label = self.reg.label();
+        let label = self.reg.name();
         Ok(Box::new(move || {
             let new = fresh.0.take();
             match &new {
@@ -1869,6 +1736,8 @@ impl ReloadSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn prometheus_and_http() {
@@ -1896,14 +1765,7 @@ mod tests {
             Arc::new(|| Some("<tv/>".into())),
         );
         let reg = Arc::new(r);
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
-        let r2 = reg.clone();
-        std::thread::spawn(move || {
-            for s in l.incoming().flatten().take(5) {
-                respond(s, &r2);
-            }
-        });
+        let addr = serve(free_addr(), reg.clone()).unwrap().addr();
         for (path, status, want) in [
             ("/healthz", 200, "ok"),
             ("/api/state", 200, "\"value\":5"),
@@ -1912,7 +1774,11 @@ mod tests {
             ("/nothing", 404, "not found"),
         ] {
             let mut s = TcpStream::connect(addr).unwrap();
-            write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            write!(
+                s,
+                "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
             assert!(out.starts_with(&format!("HTTP/1.1 {status}")), "{out}");
@@ -1938,21 +1804,18 @@ mod tests {
     #[test]
     fn a_request_too_large_is_answered() {
         let reg = Arc::new(Registry::default());
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for s in l.incoming().flatten().take(2) {
-                respond(s, &reg);
-            }
-        });
+        let addr = serve(free_addr(), reg.clone()).unwrap().addr();
         let mut s = TcpStream::connect(addr).unwrap();
-        let head = format!("GET /healthz HTTP/1.1\r\nX: {}\r\n\r\n", "y".repeat(9000));
+        let head = format!(
+            "GET /healthz HTTP/1.1\r\nConnection: close\r\nX: {}\r\n\r\n",
+            "y".repeat(9000)
+        );
         s.write_all(head.as_bytes()).unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         assert!(out.starts_with("HTTP/1.1 431"), "{out}");
         let mut s = TcpStream::connect(addr).unwrap();
-        let n = BODY_LIMIT + 10;
+        let n = crate::http::BODY_LIMIT + 10;
         s.write_all(format!("PUT /api/lineup HTTP/1.1\r\nContent-Length: {n}\r\n\r\n").as_bytes())
             .unwrap();
         let _ = s.write_all(&vec![b'x'; n]);
@@ -1989,14 +1852,7 @@ mod tests {
         );
         r.set_reload(Arc::new(|_| Err("never".into())));
         let reg = Arc::new(r);
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
-        let r2 = reg.clone();
-        std::thread::spawn(move || {
-            for s in l.incoming().flatten().take(5) {
-                respond(s, &r2);
-            }
-        });
+        let addr = serve(free_addr(), reg.clone()).unwrap().addr();
         for (req, status) in [
             ("GET /guide.xml", 200),
             ("GET /healthz", 404),
@@ -2005,7 +1861,7 @@ mod tests {
             ("POST /api/modulator/pause", 404),
         ] {
             let mut s = TcpStream::connect(addr).unwrap();
-            write!(s, "{req} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            write!(s, "{req} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
             assert!(
@@ -2061,17 +1917,10 @@ mod tests {
         }));
         assert_eq!(r.health(), "ok\n");
         let reg = Arc::new(r);
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
-        let r2 = reg.clone();
-        std::thread::spawn(move || {
-            for s in l.incoming().flatten().take(3) {
-                respond(s, &r2);
-            }
-        });
+        let addr = serve(free_addr(), reg.clone()).unwrap().addr();
         let ask = |req: &str| {
             let mut s = TcpStream::connect(addr).unwrap();
-            write!(s, "{req} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            write!(s, "{req} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
             out
@@ -2088,7 +1937,7 @@ mod tests {
 
     fn get(addr: SocketAddr, req: &str) -> std::io::Result<String> {
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
-        write!(s, "{req} HTTP/1.1\r\nHost: x\r\n\r\n")?;
+        write!(s, "{req} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?;
         let mut out = String::new();
         s.read_to_string(&mut out)?;
         Ok(out)
@@ -2106,7 +1955,7 @@ mod tests {
     }
 
     fn free_addr() -> SocketAddr {
-        TcpListener::bind("127.0.0.1:0")
+        std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
@@ -2146,7 +1995,7 @@ mod tests {
         assert_eq!(api.lock().unwrap().as_ref().unwrap().addr(), Some(b));
 
         // an address that is taken: nothing changes
-        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let t = taken.local_addr().unwrap();
         let e = api.lock().unwrap().as_mut().unwrap().prepare(Some(t));
         assert!(e.is_err_and(|e| e.contains("cannot listen")));
