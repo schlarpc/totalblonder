@@ -146,10 +146,11 @@ let
       ];
     }
     .${vendor};
-  # The virtual tuner (docs/SPEC.md §13.6), a host table: its TCP port when it is on.
+  # Viewing (docs/SPEC.md §13.6), a host table: the port of its own listener, when it has one
+  # (viewing is otherwise the control API's, which is never opened).
   tuner = written.tuner or { };
-  tunerPorts = lib.optional (tuner.enabled or false) (
-    lib.toInt (lib.last (lib.splitString ":" (tuner.bind or "127.0.0.1:8092")))
+  tunerPorts = lib.optional ((tuner.enabled or true) && tuner ? bind) (
+    lib.toInt (lib.last (lib.splitString ":" tuner.bind))
   );
 in
 {
@@ -358,7 +359,7 @@ in
       default = false;
       description = ''
         Open the firewall for `inputPorts` (TCP for RTMP, UDP for UDP and SRT; HLS pulls and
-        needs none), and the virtual tuner's TCP port when the host file's `tuner.enabled`.
+        needs none), and the viewing listener's TCP port when the host file's `tuner.bind`.
         The control API is never opened: it has no authentication.
       '';
     };

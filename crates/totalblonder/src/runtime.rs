@@ -2110,7 +2110,9 @@ struct RtShared {
     mux_threads: Arc<std::sync::Mutex<Vec<std::thread::JoinHandle<Option<CarrierState>>>>>,
     drained: Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>>,
     tx_stats: Shared<(crate::ids::CarrierId, Arc<pacer::TxStats>, Arc<AtomicBool>)>,
-    /// The virtual tuner's taps on the carriers (SPEC §13.6), while `[tuner]` is on.
+    /// The virtual tuner's taps on the carriers (SPEC §13.6): every carrier has one, so a
+    /// reload can turn viewing on; without a viewer a tap costs its mux a look at an empty
+    /// queue per pump.
     taps: Option<crate::tuner::Taps>,
 }
 
@@ -3256,7 +3258,7 @@ pub fn run_with(
             // What the carriers a reload adds share with those of the start; each carrier's
             // flag, set when its mux thread has ended (a reload took it off).
             let shared = RtShared {
-                taps: plant.tuner.is_some().then(crate::tuner::Taps::default),
+                taps: Some(crate::tuner::Taps::default()),
                 ..RtShared::default()
             };
             let flags: Vec<Arc<AtomicBool>> = plant
@@ -3455,6 +3457,17 @@ pub fn run_with(
             if plant.video != VideoDevice::Ref {
                 register_calibrate(&mut reg, &plant, &state, &Arc::new(AtomicBool::new(false)));
             }
+            // Viewing (SPEC §13.6): routes of the control API, as the plan that runs has them
+            // (a reload turns it on or off, or changes its settings, in place)
+            if let Some(taps) = &shared.taps {
+                let (p, q) = (on_air.clone(), on_air);
+                reg.set_viewing(Arc::new(crate::tuner::Tuner::new(
+                    taps.clone(),
+                    Arc::new(move || locked(&p).tuner.clone()),
+                    Arc::new(move || crate::tuner::channels(&locked(&q))),
+                    reg.handle(),
+                )));
+            }
             let reg = Arc::new(reg);
             // The watcher (SPEC §13.7): the live document, the alarms' conditions, the events.
             {
@@ -3507,15 +3520,11 @@ pub fn run_with(
             // found by the file's path, so it is there whatever `[control]` says.
             let api = crate::control::Api::start(reg.clone(), plant.control);
             let guide_api = crate::control::Api::start(guide_reg, plant.guide_api);
-            // The virtual tuner (SPEC §13.6): a listener of its own; an address that cannot
-            // be bound is a warning, as the control API's is.
-            if let (Some(t), Some(taps)) = (&plant.tuner, &shared.taps) {
-                let channels: crate::tuner::ChannelsFn =
-                    Arc::new(move || crate::tuner::channels(&locked(&on_air)));
-                if let Err(e) = crate::tuner::serve(t, taps.clone(), channels, handle.clone()) {
-                    tracing::warn!(addr = %t.bind, "virtual tuner not started: {e}");
-                }
-            }
+            // The viewing listener (`[tuner] bind`, SPEC §13.6): viewing's routes alone
+            let viewing = crate::control::Api::viewing(
+                reg.clone(),
+                plant.tuner.as_ref().and_then(|t| t.bind),
+            );
             if let Some(path) = &reloads.path
                 && let Err(e) = crate::control::ReloadSocket::serve(path, reg.clone(), api.served())
             {
@@ -3529,6 +3538,7 @@ pub fn run_with(
                 exporters,
                 api,
                 guide_api,
+                viewing,
                 state,
                 supervisor,
             }));
@@ -3961,19 +3971,18 @@ mod tests {
             pacer::run(vec![ctx], epoch, pacer_timing(false, 20), &s2);
         });
         let tuner = crate::config::TunerPlan {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: None,
             max_viewers: 2,
             ring_packets: 8192,
             player_dir: None,
         };
         let on_air = plant.clone();
-        let addr = crate::tuner::serve(
+        let addr = crate::tuner::serve_alone(
             &tuner,
             taps,
             Arc::new(move || crate::tuner::channels(&on_air)),
             group.clone(),
-        )
-        .unwrap();
+        );
         let p = &plan.lineup.programs()[0];
         let mut s = std::net::TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

@@ -4,30 +4,24 @@
 //! - [`Taps`]: each carrier's tap ([`tb_output::tap::Port`]) on its mux thread, by carrier;
 //!   a viewer joins the tap of its carrier. The tap copies the program's packets into the
 //!   viewer's ring, never waiting and never allocating per packet (`tb_output::tap`).
-//! - [`serve`]: the listener, HTTP/1.1 on `[tuner] bind`, served by [`crate::http`] (not the
-//!   control API's listener); a viewer takes no thread:
-//!   - `GET /stream/<carrier>/<program_number>`: the program as a chunked `video/mp2t`
-//!     response, from its single-program PAT on, every chunk whole packets; at most
-//!     `max_viewers` at once (503 over it). [`pump`] moves the viewer's ring into the
-//!     response as the connection takes it: a viewer that does not read fast enough loses
-//!     packets in its ring (counted); nothing else waits for it.
-//!   - `GET /api/channels`: the programs on the air, as JSON ([`Channel`]).
-//!   - the player's files from `player_dir` at `/` (`/` is `index.html`): regular files under
-//!     the directory only (no listing, no `..`, no percent-encoding, no symbolic link out),
-//!     with their content types.
+//! - [`Tuner`]: viewing, as routes of the control API (`crate::control::ROUTES`, its
+//!   OpenAPI document; served on `[control] bind`, and on `[tuner] bind` when one is given, a
+//!   listener that serves these routes alone):
+//!   - `GET /stream/{carrier}/{program}`: the program as a chunked `video/mp2t` response,
+//!     from its single-program PAT on, every chunk whole packets; at most `max_viewers` at
+//!     once (503 over it). [`pump`] moves the viewer's ring into the response as the
+//!     connection takes it: a viewer that does not read fast enough loses packets in its ring
+//!     (counted); nothing else waits for it. A viewer takes a task of the HTTP runtime, not
+//!     a thread.
+//!   - `GET /api/channels`: the programs on the air, as JSON ([`Channel`]); none while
+//!     viewing is off.
+//!   - the player's files from `player_dir` under `/player/` (`/player/` is `index.html`):
+//!     regular files under the directory only (no listing, no `..`, no percent-encoding, no
+//!     symbolic link out), with their content types and [`PLAYER_CSP`].
 //!
-//!   The routes are this listener's, not the control API's (not in `control::ROUTES` nor in
-//!   its OpenAPI document), but answer as it does where that applies: an error is the API's
-//!   JSON form `{"error": {"code", "message"}}` with its codes; HEAD is a GET's head; a
-//!   query on `/api/channels` or a stream is refused (400 `bad_query`), never ignored (a
-//!   player file takes any: the page reads its own); a head over 8 KiB is 431.
-//!
-//!   Every response has `Cross-Origin-Opener-Policy: same-origin`,
-//!   `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy:
-//!   same-origin` (the player's WASM decoder needs a cross-origin isolated page for its shared
-//!   memory).
+//!   What the plan that runs says of viewing is read at each request ([`PlanFn`]): a reload
+//!   turns it on or off, or changes `max_viewers`, `ring_packets` or `player_dir`, in place.
 
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,7 +33,7 @@ use tokio::sync::{mpsc, watch};
 use tb_output::tap::{Consumer, JoinError, Joiner, Port, Viewer};
 
 use crate::config::{Plant, TunerPlan};
-use crate::control::{HttpAnswer, HttpRequest, Payload, Series, SeriesGroup, Value, answer};
+use crate::control::{HttpAnswer, Payload, Series, SeriesGroup, Value, answer};
 use crate::ids::CarrierId;
 use crate::metrics::{Counter, Gauge};
 
@@ -210,14 +204,28 @@ impl Metrics {
     }
 }
 
-/// The listener's state, shared by its requests.
-struct Tuner {
-    plan: TunerPlan,
+/// What the plan that runs says of viewing, asked at each request (`None`: viewing is off,
+/// `[tuner] enabled = false`). A reload changes it in place.
+pub type PlanFn = Arc<dyn Fn() -> Option<TunerPlan> + Send + Sync>;
+
+/// Viewing (SPEC §13.6), as the control API serves it: the routes `GET /api/channels`,
+/// `GET /stream/{carrier}/{program}` and the player's files under `/player/`
+/// (`crate::control::Registry::set_viewing`).
+pub struct Tuner {
+    plan: PlanFn,
     taps: Taps,
     channels: ChannelsFn,
     metrics: Metrics,
     /// Streams served now.
     viewers: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for Tuner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tuner")
+            .field("viewers", &self.viewers.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 /// A count held while it is alive.
@@ -240,34 +248,10 @@ impl Drop for Held {
     }
 }
 
-/// Serves the tuner on `plan.bind` (`crate::http`), until the process ends; the address
-/// bound. Its series go into `group`.
-pub fn serve(
-    plan: &TunerPlan,
-    taps: Taps,
-    channels: ChannelsFn,
-    group: SeriesGroup,
-) -> std::io::Result<SocketAddr> {
-    let t = Arc::new(Tuner {
-        plan: plan.clone(),
-        taps,
-        channels,
-        metrics: Metrics::new(group),
-        viewers: Arc::default(),
-    });
-    let l = crate::http::serve(plan.bind, t)?;
-    let addr = l.addr();
-    // (served until the process ends)
-    std::mem::forget(l);
-    tracing::info!(%addr, player = ?plan.player_dir, "virtual tuner");
-    Ok(addr)
-}
-
 /// An error in the control API's JSON form, `{"error": {"code", "message"}}`, with its codes
 /// (SPEC §13.5.6).
 fn error(status: &'static str, code: &str, message: &str) -> HttpAnswer {
-    let body = serde_json::json!({ "error": { "code": code, "message": message } });
-    answer(status, "application/json", body.to_string())
+    crate::control::json_error(status, code, message)
 }
 
 fn busy(why: &str) -> HttpAnswer {
@@ -278,75 +262,52 @@ fn not_found(why: &str) -> HttpAnswer {
     error("404 Not Found", "not_found", why)
 }
 
-/// The headers every response has.
-const ISOLATION: [(&str, &str); 3] = [
-    ("Cross-Origin-Opener-Policy", "same-origin"),
-    ("Cross-Origin-Embedder-Policy", "require-corp"),
-    ("Cross-Origin-Resource-Policy", "same-origin"),
-];
+/// Why viewing answers nothing.
+const OFF: &str = "viewing is off ([tuner] enabled = false)";
 
-impl crate::http::Site for Tuner {
-    fn label(&self) -> &'static str {
-        "virtual tuner"
-    }
-
-    fn answer(&self, req: &HttpRequest) -> HttpAnswer {
-        let a = self.route(req);
-        self.dress(a)
-    }
-
-    fn dress(&self, mut a: HttpAnswer) -> HttpAnswer {
-        // (405 says what the path takes, RFC 9110 §15.5.6)
-        if a.status.starts_with("405") {
-            a.headers.push(("Allow", "GET, HEAD".to_owned()));
-        }
-        a.headers
-            .extend(ISOLATION.iter().map(|(n, v)| (*n, (*v).to_owned())));
-        if !a.headers.iter().any(|(n, _)| *n == "Cache-Control") {
-            a.headers.push(("Cache-Control", "no-cache".to_owned()));
-        }
-        a
-    }
-}
+/// The Content-Security-Policy of the player's files: its own scripts, its WebAssembly
+/// (`'wasm-unsafe-eval'`, to compile the decoder), its worker and audio worklet, its own style,
+/// and framed only by its own origin (the web UI's viewer embeds it).
+pub const PLAYER_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
+                              worker-src 'self'; style-src 'self'; img-src 'self' data:; \
+                              connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; \
+                              form-action 'none'";
 
 impl Tuner {
-    fn route(&self, req: &HttpRequest) -> HttpAnswer {
-        let (method, path, query) = (req.method.as_str(), req.path.as_str(), req.query.as_str());
-        // (HEAD is a GET's head: the same checks and headers, no body)
-        let head_only = method == "HEAD";
-        if method != "GET" && !head_only {
-            return error(
-                "405 Method Not Allowed",
-                "method",
-                &format!("{method} {path}: this listener takes GET, HEAD"),
-            );
-        }
-        let api = path == "/api/channels" || path.starts_with("/stream/");
-        if api && !query.is_empty() {
-            return error(
-                "400 Bad Request",
-                "bad_query",
-                &format!("{method} {path} takes no query parameter"),
-            );
-        }
-        if let Some(rest) = path.strip_prefix("/stream/") {
-            return self.stream(rest, head_only);
-        }
-        if path == "/api/channels" {
-            let body = serde_json::to_string(&(self.channels)()).unwrap_or_default();
-            return answer("200 OK", "application/json", body);
-        }
-        match &self.plan.player_dir {
-            Some(dir) => player_file(dir, path),
-            None => not_found("the player is not installed (set [tuner] player_dir)"),
+    /// Viewing on `taps`, as `plan` says, of the programs `channels` lists; its series go into
+    /// `group`.
+    pub fn new(taps: Taps, plan: PlanFn, channels: ChannelsFn, group: SeriesGroup) -> Self {
+        Tuner {
+            plan,
+            taps,
+            channels,
+            metrics: Metrics::new(group),
+            viewers: Arc::default(),
         }
     }
 
-    /// `GET /stream/<carrier>/<program>` (`head_only`: its HEAD, which takes no viewer).
-    fn stream(&self, rest: &str, head_only: bool) -> HttpAnswer {
-        let parsed = rest
-            .split_once('/')
-            .and_then(|(c, p)| Some((c.parse::<u8>().ok()?, p.parse::<u16>().ok()?)));
+    /// `GET /api/channels`: the programs on the air; none while viewing is off.
+    pub fn channels(&self) -> HttpAnswer {
+        let list = if (self.plan)().is_some() {
+            (self.channels)()
+        } else {
+            Vec::new()
+        };
+        let mut a = answer(
+            "200 OK",
+            "application/json",
+            serde_json::to_string(&list).unwrap_or_default(),
+        );
+        a.headers.push(("Cache-Control", "no-cache".to_owned()));
+        a
+    }
+
+    /// `GET /stream/{carrier}/{program}` (`head_only`: its HEAD, which takes no viewer).
+    pub fn stream(&self, carrier: &str, program: &str, head_only: bool) -> HttpAnswer {
+        let Some(plan) = (self.plan)() else {
+            return not_found(OFF);
+        };
+        let parsed = carrier.parse::<u8>().ok().zip(program.parse::<u16>().ok());
         let Some((carrier, program)) = parsed else {
             return not_found("no such stream: /stream/<carrier>/<program_number>");
         };
@@ -362,11 +323,11 @@ impl Tuner {
             a.other = Some(Box::new(Payload::StreamHead));
             return a;
         }
-        let Some(held) = Held::take(&self.viewers, usize::from(self.plan.max_viewers)) else {
+        let Some(held) = Held::take(&self.viewers, usize::from(plan.max_viewers)) else {
             self.metrics.refused.inc();
             return busy("too many viewers ([tuner] max_viewers)");
         };
-        let (v, ring) = Viewer::new(program, self.plan.ring_packets as usize);
+        let (v, ring) = Viewer::new(program, plan.ring_packets as usize);
         if let Err(why) = self.taps.join(CarrierId::new(carrier), v) {
             return busy(why);
         }
@@ -386,6 +347,51 @@ impl Tuner {
         })));
         a
     }
+
+    /// `GET /player/…`: the player's file at `path` (under `/player`: `/` is `index.html`),
+    /// with [`PLAYER_CSP`].
+    pub fn player(&self, path: &str) -> HttpAnswer {
+        let Some(plan) = (self.plan)() else {
+            return not_found(OFF);
+        };
+        let mut a = match &plan.player_dir {
+            Some(dir) => player_file(dir, path),
+            None => not_found(
+                "the player is not installed: set [tuner] player_dir (the Nix package sets it)",
+            ),
+        };
+        a.headers.extend([
+            ("Content-Security-Policy", PLAYER_CSP.to_owned()),
+            ("X-Content-Type-Options", "nosniff".to_owned()),
+            ("Referrer-Policy", "no-referrer".to_owned()),
+            ("Cache-Control", "no-cache".to_owned()),
+        ]);
+        a
+    }
+}
+
+/// Viewing as `plan` has it, on taps `taps`, served alone on a listener of 127.0.0.1 (a
+/// viewing listener, as `[tuner] bind`): its address. For tests.
+#[cfg(test)]
+pub(crate) fn serve_alone(
+    plan: &TunerPlan,
+    taps: Taps,
+    channels: ChannelsFn,
+    group: SeriesGroup,
+) -> std::net::SocketAddr {
+    let plan = plan.clone();
+    let mut reg = crate::control::Registry::default();
+    reg.set_viewing(Arc::new(Tuner::new(
+        taps,
+        Arc::new(move || Some(plan.clone())),
+        channels,
+        group,
+    )));
+    let site = Arc::new(crate::control::ViewingOnly(Arc::new(reg)));
+    let l = crate::http::serve(([127, 0, 0, 1], 0).into(), site).unwrap_or_else(|e| panic!("{e}"));
+    let a = l.addr();
+    std::mem::forget(l);
+    a
 }
 
 /// A viewer's stream as its request hands it to the server: its ring, its counters, and its
@@ -470,10 +476,11 @@ pub async fn pump(w: Watching, out: mpsc::Sender<Bytes>, mut retire: watch::Rece
     gauge.set(viewers.load(Ordering::Acquire) as u64);
 }
 
-/// The player's file at request path `path` under `dir` (`crate::files::find`: `/` is
-/// `index.html`, regular files under the directory only).
+/// The player's file at request path `path` (`/player/…`) under `dir` (`crate::files::find`:
+/// `/player/` is `index.html`, regular files under the directory only).
 fn player_file(dir: &Path, path: &str) -> HttpAnswer {
-    match crate::files::find(dir, path, MAX_FILE) {
+    let rel = path.strip_prefix("/player").unwrap_or(path);
+    match crate::files::find(dir, rel, MAX_FILE) {
         Ok((ctype, body)) => {
             let mut a = answer("200 OK", ctype, String::new());
             a.other = Some(Box::new(Payload::Bytes(body)));
@@ -493,6 +500,7 @@ fn player_file(dir: &Path, path: &str) -> HttpAnswer {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::net::SocketAddr;
     use std::net::TcpStream;
     use std::path::PathBuf;
 
@@ -555,7 +563,12 @@ mod tests {
     /// A tuner on 127.0.0.1 with carrier 1 running (a thread that pumps its tap as a mux
     /// thread does, every millisecond, until `stop`).
     struct Bench {
+        /// The control API's listener.
         addr: SocketAddr,
+        /// The viewing listener's (`[tuner] bind`).
+        viewing: SocketAddr,
+        /// Viewing is on (`[tuner] enabled`), as the plan that runs says.
+        on: Arc<std::sync::atomic::AtomicBool>,
         group: SeriesGroup,
         stop: Arc<std::sync::atomic::AtomicBool>,
     }
@@ -589,11 +602,14 @@ mod tests {
         });
         let group = SeriesGroup::default();
         let plan = TunerPlan {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: None,
             max_viewers,
             ring_packets,
             player_dir,
         };
+        let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let o = on.clone();
+        let plan: PlanFn = Arc::new(move || o.load(Ordering::Relaxed).then(|| plan.clone()));
         let list: ChannelsFn = Arc::new(|| {
             [(1, 1, "Alpha"), (1, 2, "Beta"), (2, 1, "Gamma")]
                 .into_iter()
@@ -606,8 +622,22 @@ mod tests {
                 })
                 .collect()
         });
-        let addr = serve(&plan, taps, list, group.clone()).unwrap();
-        Bench { addr, group, stop }
+        let mut reg = crate::control::Registry::default();
+        reg.set_viewing(Arc::new(Tuner::new(taps, plan, list, group.clone())));
+        let reg = Arc::new(reg);
+        let free = || -> SocketAddr { "127.0.0.1:0".parse().unwrap() };
+        let api = crate::control::serve(free(), reg.clone()).unwrap();
+        let viewing =
+            crate::http::serve(free(), Arc::new(crate::control::ViewingOnly(reg))).unwrap();
+        let (addr, v) = (api.addr(), viewing.addr());
+        std::mem::forget((api, viewing));
+        Bench {
+            addr,
+            viewing: v,
+            on,
+            group,
+            stop,
+        }
     }
 
     /// A request; the status line, the headers (lower-cased names) and the stream.
@@ -642,16 +672,18 @@ mod tests {
         b
     }
 
-    fn isolated(h: &[(String, String)]) {
-        assert_eq!(header(h, "cross-origin-opener-policy"), Some("same-origin"));
-        assert_eq!(
-            header(h, "cross-origin-embedder-policy"),
-            Some("require-corp")
-        );
-        assert_eq!(
-            header(h, "cross-origin-resource-policy"),
-            Some("same-origin")
-        );
+    /// The player's headers: its CSP (its WebAssembly, its worker, framed by its own origin
+    /// only), nosniff.
+    fn player_headers(h: &[(String, String)]) {
+        let csp = header(h, "content-security-policy").unwrap();
+        for want in [
+            "'wasm-unsafe-eval'",
+            "worker-src 'self'",
+            "frame-ancestors 'self'",
+        ] {
+            assert!(csp.contains(want), "{csp}");
+        }
+        assert_eq!(header(h, "x-content-type-options"), Some("nosniff"));
     }
 
     /// One chunk of a chunked body: its data (empty at the end).
@@ -690,7 +722,6 @@ mod tests {
         let (status, h, s) = get(b.addr, "/api/channels");
         assert_eq!(status, "HTTP/1.1 200 OK");
         assert_eq!(header(&h, "content-type"), Some("application/json"));
-        isolated(&h);
         let v: serde_json::Value = serde_json::from_slice(&body(&h, s)).unwrap();
         assert_eq!(
             v[1],
@@ -709,7 +740,6 @@ mod tests {
         assert_eq!(status, "HTTP/1.1 200 OK");
         assert_eq!(header(&h, "content-type"), Some("video/mp2t"));
         assert_eq!(header(&h, "transfer-encoding"), Some("chunked"));
-        isolated(&h);
         let mut all = Vec::new();
         while all.len() < 30 * 188 {
             let c = chunk(&mut s);
@@ -754,9 +784,8 @@ mod tests {
         assert_eq!(status, "HTTP/1.1 200 OK");
         let _ = chunk(&mut first);
         assert_eq!(series(&b.group, "tuner_viewers", &[]), Some(1));
-        let (status, h2, _) = get(b.addr, "/stream/1/2");
+        let (status, _, _) = get(b.addr, "/stream/1/2");
         assert_eq!(status, "HTTP/1.1 503 Service Unavailable");
-        isolated(&h2);
         assert_eq!(series(&b.group, "tuner_refused_total", &[]), Some(1));
         drop((h, first));
         // the first viewer's thread sees its socket closed at its next write
@@ -832,11 +861,13 @@ mod tests {
         let b = bench(1, Some(root));
         let fetch = |p: &str| {
             let (status, h, s) = get(b.addr, p);
-            isolated(&h);
+            if status.contains(" 200 ") {
+                player_headers(&h);
+            }
             let ct = header(&h, "content-type").unwrap().to_owned();
             (status, ct, body(&h, s))
         };
-        let (status, ct, page) = fetch("/");
+        let (status, ct, page) = fetch("/player/");
         assert_eq!(
             (status.as_str(), ct.as_str(), page.as_slice()),
             (
@@ -845,17 +876,17 @@ mod tests {
                 b"<html>".as_slice()
             )
         );
-        assert_eq!(fetch("/player.js?v=1").1, "text/javascript");
-        assert_eq!(fetch("/decoder.wasm").1, "application/wasm");
+        assert_eq!(fetch("/player/player.js?v=1").1, "text/javascript");
+        assert_eq!(fetch("/player/decoder.wasm").1, "application/wasm");
         for bad in [
-            "/sub",
-            "/sub/",
-            "/../secret",
-            "/sub/../../secret",
-            "/%2e%2e/secret",
-            "/out",
-            "//etc/passwd",
-            "/nothing",
+            "/player/sub",
+            "/player/sub/",
+            "/player/../secret",
+            "/player/sub/../../secret",
+            "/player/%2e%2e/secret",
+            "/player/out",
+            "/player//etc/passwd",
+            "/player/nothing",
         ] {
             let (status, _, got) = fetch(bad);
             assert!(
@@ -864,19 +895,18 @@ mod tests {
             );
             assert_ne!(got, b"no", "{bad}");
         }
-        let (status, _, _) = get(b.addr, "/../../etc/passwd");
+        let (status, _, _) = get(b.addr, "/player/../../etc/passwd");
         assert!(status.contains("400"));
         // POST: refused
         let mut s = TcpStream::connect(b.addr).unwrap();
-        write!(s, "POST / HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
+        write!(s, "POST /player/ HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         assert!(out.starts_with("HTTP/1.1 405"), "{out}");
         // no directory
         let b = bench(1, None);
-        let (status, h, s) = get(b.addr, "/");
+        let (status, h, s) = get(b.addr, "/player/");
         assert_eq!(status, "HTTP/1.1 404 Not Found");
-        isolated(&h);
         assert!(String::from_utf8(body(&h, s)).unwrap().contains("player"));
     }
 
@@ -923,7 +953,7 @@ mod tests {
         assert!(out.contains("\r\nAllow: GET, HEAD\r\n"), "{out}");
         assert_eq!(code(&out), "method");
         let out = raw(&format!(
-            "GET / HTTP/1.1\r\nX: {}\r\n\r\n",
+            "GET /player/ HTTP/1.1\r\nX: {}\r\n\r\n",
             "a".repeat(9000)
         ));
         assert!(out.starts_with("HTTP/1.1 431"), "{out}");
@@ -948,5 +978,42 @@ mod tests {
             head.starts_with("HTTP/1.1 404") && head.ends_with("\r\n\r\n"),
             "{head}"
         );
+    }
+
+    /// One origin (SPEC §13.6): viewing's routes are the control API's, and the viewing
+    /// listener (`[tuner] bind`) serves them and nothing else. With viewing off (`[tuner]
+    /// enabled = false`, read from the plan that runs at each request) the channels are none
+    /// and a stream or the player is 404; on again, a stream is served at once.
+    #[test]
+    fn viewing_is_the_control_api_s_and_its_own_listener_s() {
+        let b = bench(2, None);
+        for addr in [b.addr, b.viewing] {
+            let (status, h, s) = get(addr, "/api/channels");
+            assert_eq!(status, "HTTP/1.1 200 OK");
+            let v: serde_json::Value = serde_json::from_slice(&body(&h, s)).unwrap();
+            assert_eq!(v.as_array().unwrap().len(), 3);
+            let (status, _, mut s) = get(addr, "/stream/1/2");
+            assert_eq!(status, "HTTP/1.1 200 OK");
+            assert_eq!(chunk(&mut s).len() % 188, 0);
+        }
+        // the viewing listener: nothing of the API
+        for path in ["/healthz", "/api/state", "/ui/", "/guide.xml", "/"] {
+            let (status, _, _) = get(b.viewing, path);
+            assert_eq!(status, "HTTP/1.1 404 Not Found", "{path}");
+        }
+        assert_eq!(get(b.addr, "/healthz").0, "HTTP/1.1 200 OK");
+        // viewing off, then on
+        b.on.store(false, Ordering::Relaxed);
+        let (status, h, s) = get(b.addr, "/api/channels");
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(body(&h, s), b"[]");
+        for path in ["/stream/1/1", "/player/"] {
+            let (status, h, s) = get(b.addr, path);
+            assert_eq!(status, "HTTP/1.1 404 Not Found", "{path}");
+            let text = String::from_utf8(body(&h, s)).unwrap();
+            assert!(text.contains("viewing is off"), "{text}");
+        }
+        b.on.store(true, Ordering::Relaxed);
+        assert_eq!(get(b.addr, "/stream/1/1").0, "HTTP/1.1 200 OK");
     }
 }

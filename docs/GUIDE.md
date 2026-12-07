@@ -150,7 +150,7 @@ picture with the channel's name. §4 adds inputs, sound and more programs.
 | `[statmux]` | Sharing a carrier's bit rate between its programs (§8) |
 | `[overload]` | Stepping a program down to a smaller format when the GPU falls behind (§8) |
 | `[control]` | The metrics and health API (§10) |
-| `[tuner]` | The virtual tuner: watch a channel in a browser (§10) |
+| `[tuner]` | Viewing, the virtual tuner: watch a channel in a browser, on the control API (§10) |
 | `[state]` | The state file: table versions and the source ids given out, kept across restarts |
 | `[telemetry]` | OpenTelemetry export of logs and metrics (§10) |
 | `[modulator]`, `[modulator_plan]`, `[[modulator_plan.rf_module]]` | The modulator supervisor (§9.3) |
@@ -1399,32 +1399,34 @@ The page's files come with the package; `[control] ui_dir` serves another direct
 (a restart takes it).
 
 **Watching a channel in a browser (the virtual tuner).** The server can show any channel to
-a desktop browser, as it goes out on the cable. It is off by default. Turn it on with a
-listener of its own, in the host file (§3.1):
+a desktop browser, as it goes out on the cable. It is on wherever the control API is, at the
+API's own address: the web UI's Watch buttons use it, and so can any browser or player that
+reaches the API. Open `http://<server>:8090/player/` for the player's own page; it lists the
+channels; pick one. The browser decodes the picture and the sound itself. Anyone who
+reaches the API can watch every channel: there is no password. On nixark that is one SSH
+tunnel to the API's port (above). In the host file (§3.1):
 
 ```toml
 [tuner]
-enabled = true
-bind = "0.0.0.0:8092"   # default 127.0.0.1:8092
-max_viewers = 8         # streams at once; one more gets 503
+# enabled = false        # no channel listed, no stream, no player
+# bind = "0.0.0.0:8092"  # also a listener that serves viewing alone (none by default), for
+                         # viewers who must not reach the API
+max_viewers = 8          # streams at once; one more gets 503
 ```
-
-Then open `http://<server>:8092/`. The page lists the channels; pick one. The browser
-decodes the picture and the sound itself. Anyone who reaches the address can watch every
-channel: there is no password.
 
 | Path | What |
 |---|---|
-| `/` | The player: its files from the directory the build names (`TB_PLAYER_DIR`), or from `player_dir`. Without either, `/` answers 404 |
-| `/api/channels` | JSON: each program on the air with its carrier, `program` number, `channel` (`20-1`), `name` and `url` |
-| `/stream/<carrier>/<program>` | The program as an MPEG transport stream. VLC and ffplay play it too: `vlc http://<server>:8092/stream/1/1` |
+| `/player/` | The player: its files from the directory the build names (`TB_PLAYER_DIR`), or from `player_dir`. Without either, it answers 404 |
+| `/api/channels` | JSON: each program on the air with its carrier, `program` number, `channel` (`20-1`), `name` and `url`; `[]` with viewing off |
+| `/stream/<carrier>/<program>` | The program as an MPEG transport stream. VLC and ffplay play it too: `vlc http://<server>:8090/stream/1/1` |
 
 The stream is the program's packets exactly as they go out on the cable (its PMT, video and
 audio), with a PAT that lists this program alone and PSIP that describes this channel alone
 (its name, the time, and 12 hours of its guide). A viewer whose network is too
 slow loses packets (a glitch in the picture), and never slows the cable or the other
 viewers. `ring_packets` (8192, about half a second) is how far a viewer may fall behind
-before it loses packets. A change of `[tuner]` needs a restart. The metrics are
+before it loses packets. A reload takes every change of `[tuner]`: `bind` opens, moves or
+closes its listener, and the other keys count from the next request. The metrics are
 `tuner_viewers`, `tuner_refused_total`, and per program `tuner_packets_sent_total` and
 `tuner_packets_dropped_total`. SPEC §13.6 has the details.
 
@@ -1436,7 +1438,7 @@ have. Check a viewer's stream as a partial transport stream instead, which leave
 checks of arrival time and keeps the checks of content:
 
 ```sh
-curl -s --max-time 20 -o view.ts http://<server>:8092/stream/1/1
+curl -s --max-time 20 -o view.ts http://<server>:8090/stream/1/1
 tb-ts-verify --partial --fail-on S3 view.ts
 ```
 
@@ -1523,8 +1525,8 @@ The flake then holds what runs, and the next switch is a reload that changes not
   server keeps `state.json` and the lineup file there. Table versions, source ids and the
   lineup survive restarts and system updates.
 - **`tasksMax`** (the unit's `TasksMax=`) is 16384 unless you set it: about what the largest
-  plant the modulator takes needs. The server counts what a plan needs (the virtual tuner's
-  threads among it, §10), and refuses a reload that needs more than the unit allows
+  plant the modulator takes needs. The server counts what a plan needs (its HTTP server's
+  threads among it; a viewer takes none), and refuses a reload that needs more than the unit allows
   (`--check --env` prints both numbers).
 - **`gpuVendor`** picks the GPU's device nodes the unit gets. `null`: AMD when
   `tuning.gpu.kind` is `"hip"`, else NVIDIA.
@@ -1543,8 +1545,8 @@ The flake then holds what runs, and the next switch is a reload that changes not
 The module runs the server as a confined systemd service with access to the GPU's device
 nodes, and sets `TB_AVWORKER` and `TB_ENCWORKER` (`encoderWorkerPackage`, `null` for a plant
 without H.264 programs). The control API is never opened in the firewall, as it has no
-authentication. `openFirewall` also opens the virtual tuner's port when the host file's
-`[tuner]` is on (§10). `firewallInterfaces` names the interfaces these ports are opened on:
+authentication. `openFirewall` also opens the viewing listener's port when the host file's
+`[tuner]` names a `bind` (and is not turned off; §10). `firewallInterfaces` names the interfaces these ports are opened on:
 set it, so that they are not open toward the modulator's networks.
 
 ## 12. Passthrough
@@ -2254,7 +2256,7 @@ seconds.
 | Know what a reload will do, in which steps | `--reload --dry-run` |
 | Send logs and metrics somewhere else, or turn them on or off | `[telemetry]`, reload (nothing on air) |
 | Move the control API, or turn it on or off | `[control]`, reload (nothing on air) |
-| Turn the virtual tuner on or off, or change its settings | `[tuner]`, restart (a reload refuses it) |
+| Turn the virtual tuner on or off, give it a listener of its own, or change its settings | `[tuner]`, a reload |
 | Move the state file | `[state] file`, reload (nothing on air; the old file's content goes with it) |
 | Do several of these with a change that takes steps (a carrier's tsid and the control address in one file) | reload once: the control API, the state file and telemetry change at the first step, the supervisor at the last; `--reload` follows it to the end |
 | Point the supervisor at another box, or change its mode | `[modulator]` `url`, or `[modulator_plan]` `mode`, `--reload --dry-run`, read its modulator lines, reload |

@@ -27,6 +27,8 @@ pub struct BesideChange {
     pub control: Option<Option<std::net::SocketAddr>>,
     /// `[control] guide_bind`: the guide listener's address (`Some(None)`: turned off).
     pub guide_api: Option<Option<std::net::SocketAddr>>,
+    /// `[tuner] bind`, `enabled`: the viewing listener's address (`Some(None)`: turned off).
+    pub viewing: Option<Option<std::net::SocketAddr>>,
     /// `[state] file`: the state file's path (`Some(None)`: nothing is kept any more).
     pub state: Option<Option<std::path::PathBuf>>,
     /// `[modulator]`, `[tuning.modulator]`, but what the running supervisor takes in place
@@ -43,6 +45,7 @@ impl BesideChange {
         self.telemetry.is_none()
             && self.control.is_none()
             && self.guide_api.is_none()
+            && self.viewing.is_none()
             && self.state.is_none()
             && self.supervisor.is_none()
     }
@@ -86,6 +89,19 @@ impl BesideChange {
             Some(None) => v.push(
                 "guide listener: turned off (the control API still serves GET /guide.xml); no \
                  carrier is touched"
+                    .to_owned(),
+            ),
+            None => {}
+        }
+        match self.viewing {
+            Some(Some(a)) => v.push(format!(
+                "viewing listener: one on {a} is made and served (the streams, the channels, \
+                 the player), then the old one, if any, is closed (its viewers' streams end); \
+                 no carrier is touched"
+            )),
+            Some(None) => v.push(
+                "viewing listener: turned off (its viewers' streams end; viewing on the control \
+                 API is as [tuner] enabled says); no carrier is touched"
                     .to_owned(),
             ),
             None => {}

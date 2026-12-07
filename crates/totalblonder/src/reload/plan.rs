@@ -1003,6 +1003,15 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         m.guide_api = new.guide_api;
         out.beside.guide_api = Some(new.guide_api);
     }
+    // viewing (SPEC §13.6): its listener beside the signal path; on or off, and its other
+    // settings, are read by the requests from the plan that runs, in place
+    if old.tuner != new.tuner {
+        let bind = |p: &Plant| p.tuner.as_ref().and_then(|t| t.bind);
+        if bind(old) != bind(new) {
+            out.beside.viewing = Some(bind(new));
+        }
+        m.tuner.clone_from(&new.tuner);
+    }
     if old.state != new.state {
         m.state.clone_from(&new.state);
         out.beside.state = Some(new.state.clone());
@@ -1689,6 +1698,29 @@ mod tests {
         assert_eq!(p.beside.control, None);
         assert!(p.describe().iter().any(|l| l.contains("guide listener")));
         assert_eq!(run(&guide, &a).unwrap().beside.guide_api, Some(None));
+        // viewing: its listener moved, turned off, on again, beside; on or off and its
+        // settings in place, no listener touched
+        let v1 = a.replace("[statmux]", "[tuner]\nbind = \"127.0.0.1:9002\"\n[statmux]");
+        let v_off = a.replace("[statmux]", "[tuner]\nenabled = false\n[statmux]");
+        let v_more = a.replace("[statmux]", "[tuner]\nmax_viewers = 3\n[statmux]");
+        assert_eq!(
+            run(&a, &v1).unwrap().beside.viewing,
+            Some("127.0.0.1:9002".parse().ok())
+        );
+        assert!(
+            run(&a, &v1)
+                .unwrap()
+                .describe()
+                .iter()
+                .any(|l| l.contains("viewing listener"))
+        );
+        assert_eq!(run(&v1, &a).unwrap().beside.viewing, Some(None));
+        assert_eq!(run(&v1, &v_off).unwrap().beside.viewing, Some(None));
+        for (x, y) in [(&a, &v_off), (&v_off, &a), (&a, &v_more)] {
+            let p = run(x, y).unwrap();
+            assert_eq!(p.beside.viewing, None);
+            assert!(p.beside.is_empty());
+        }
         // the same address as the control API's is refused
         let same = a.replace(
             "[statmux]",

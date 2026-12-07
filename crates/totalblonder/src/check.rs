@@ -190,6 +190,8 @@ pub fn environment_while_running(plant: &Plant, running: &Plant) -> Vec<Finding>
         })
         .collect();
     held.extend(running.control);
+    held.extend(running.guide_api);
+    held.extend(running.tuner.as_ref().and_then(|t| t.bind));
     environment_with(plant, &held)
 }
 
@@ -318,6 +320,12 @@ fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
     if let Some(a) = plant.control {
         v.push(free_or_held("control API", a, true, held));
     }
+    if let Some(a) = plant.guide_api {
+        v.push(free_or_held("guide listener", a, true, held));
+    }
+    if let Some(a) = plant.tuner.as_ref().and_then(|t| t.bind) {
+        v.push(free_or_held("viewing listener", a, true, held));
+    }
     // the workers
     let live = plant
         .carriers
@@ -371,7 +379,7 @@ mod tests {
         // the virtual tuner's viewers take no thread of their own (SPEC §13.6)
         let mut t = p.clone();
         t.tuner = Some(crate::config::TunerPlan {
-            bind: "127.0.0.1:8092".parse().unwrap(),
+            bind: Some("127.0.0.1:8092".parse().unwrap()),
             max_viewers: 256,
             ring_packets: 8192,
             player_dir: None,
@@ -388,10 +396,14 @@ mod tests {
         std::fs::write(&there, b"x").unwrap();
         let held = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = held.local_addr().unwrap().port();
+        // (and the viewing listener's, which --check --env did not look at before)
+        let held2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = held2.local_addr().unwrap().port();
         let text = format!(
             "[tuning.gpu]\nkind = \"ref\"\n[tuning.output]\npacing = \"thread\"\n\
              [[output.interface]]\naddress = \"192.0.2.77\"\n\
              [control]\nbind = \"127.0.0.1:{port}\"\n\
+             [tuner]\nbind = \"127.0.0.1:{port2}\"\n\
              [guide]\nschedule_file = \"{}/nope.json\"\n\
              [[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n\
              [[carrier.program]]\nnumber = 1\nid = \"s\"\nshort_name = \"S\"\nvirtual_channel = \"20.1\"\nsource_id = 1\nlive_input = \"a\"\nstandby_input = \"b\"\n\
@@ -412,6 +424,10 @@ mod tests {
         assert!(failed("nope.json"), "{f:#?}");
         assert!(failed("192.0.2.77"), "{f:#?}");
         assert!(failed(&format!("127.0.0.1:{port}")), "{f:#?}");
-        drop(held);
+        assert!(
+            failed(&format!("viewing listener TCP 127.0.0.1:{port2}")),
+            "{f:#?}"
+        );
+        drop((held, held2));
     }
 }

@@ -1072,7 +1072,8 @@ spike (§C.7):
   enter plans as device regions outside the arena (an `Op` for a foreign source pointer is
   the one protocol extension C1 / P1 must design).
 - **No async runtime** below the control plane. `tokio` serves the HTTP listeners (the
-  control API, the guide's, the virtual tuner's: hyper on a runtime of its own, rule 7) and the
+  control API with viewing's routes, the guide's, the viewing listener: hyper on a runtime of
+  its own, rule 7) and the
   SRT inputs; it never drives a tick.
 
 ### 8.1 Budget
@@ -1176,7 +1177,7 @@ the SPEC section each implements; `docs/SERVER.md` describes how they run togeth
 | §10 modulator client and supervisor, the program-table patch | `tb-eqam` | `totalblonder::device` (HTTP/1.0; telnet and FTP for the patch, `device::unit_link`) |
 | §11 probe and self-checks | `tb-probe`, `tb-ts-verify` (independent of `tb-ts`/`tb-psip`/`tb-mux`) | CLI `tb-ts-verify`; the probe's adapter waits for the HDHomeRun |
 | §13 control API, configuration, persistence | config types | `totalblonder` binary (control API on std, JSON version file) |
-| §13.6 virtual tuner: a program's packets to a browser | `tb-output::tap` (the lock-free ring, the PID filter that follows the PAT and PMT on the wire) | `totalblonder::tuner` (its HTTP listener on std, a thread per viewer) |
+| §13.6 virtual tuner: a program's packets to a browser | `tb-output::tap` (the lock-free ring, the PID filter that follows the PAT and PMT on the wire) | `totalblonder::tuner` (routes of the control API, served by `http`: a viewer is a task of its runtime) |
 
 `tb-m2v-encoder` is driven by the video hub (`totalblonder::video`) through `tb-engine`, one
 session per program. libav never runs in the server process: the decoder is a sandboxed child

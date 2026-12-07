@@ -1689,7 +1689,7 @@ pub struct Plant {
     /// The web UI's files, served under `/ui/` on the control API (`[control] ui_dir`, else
     /// the build's `TB_UI_DIR`; SPEC §13.8); `None`: `/ui/` answers 404.
     pub ui_dir: Option<PathBuf>,
-    /// The virtual tuner's listener (`[tuner]`, SPEC §13.6); `None`: off.
+    /// Viewing (`[tuner]`, SPEC §13.6); `None`: off (`enabled = false`).
     pub tuner: Option<TunerPlan>,
     /// The state file: table versions and the source ids given out (`[state] file`, by
     /// default in the state directory); `None`: nothing is kept across restarts.
@@ -1725,12 +1725,14 @@ pub struct Plant {
     pub notes: Vec<Note>,
 }
 
-/// The virtual tuner (`[tuner]`, SPEC §13.6): a listener that serves each program of the
-/// carriers to a browser as it goes out on the cable, with the player's files.
+/// Viewing, the virtual tuner (`[tuner]`, SPEC §13.6): each program of the carriers served to
+/// a browser as it goes out on the cable, with the player's files, as routes of the control
+/// API and, when `bind` is given, on a listener of their own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunerPlan {
-    /// Its address (`bind`).
-    pub bind: std::net::SocketAddr,
+    /// A listener that serves viewing alone (`bind`; `None`: none, viewing is on the control
+    /// API's).
+    pub bind: Option<std::net::SocketAddr>,
     /// The most streams served at once; one more is refused with 503 (`max_viewers`).
     pub max_viewers: u16,
     /// Each stream's ring, in packets: what a viewer may fall behind by before its packets

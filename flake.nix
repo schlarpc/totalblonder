@@ -242,7 +242,7 @@
                 srt = [ { id = "d"; bind = "0.0.0.0:9000"; } ];
               };
             };
-            # the virtual tuner on: its port opened, its threads counted
+            # the viewing listener of its own (`[tuner] bind`): its port opened
             tuner = eval {
               openFirewall = true;
               tasksMax = null;
@@ -324,7 +324,7 @@
 
       packages.${system} = repo.flake.packages // {
         default = ws.packages.totalblonder;
-        # the virtual tuner's page, scripts and WebAssembly (served by [tuner], SPEC §13.6)
+        # the virtual tuner's page, scripts and WebAssembly (served at /player/, SPEC §13.6)
         inherit player;
         # the web UI's files (served by the control API at /ui/, SPEC §13.8)
         inherit ui;

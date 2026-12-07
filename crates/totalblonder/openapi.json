@@ -5683,6 +5683,354 @@
      "ui"
     ]
    }
+  },
+  "/api/channels": {
+   "get": {
+    "operationId": "channels",
+    "summary": "The programs on the air",
+    "description": "SPEC \u00a713.6: one element per program of the plan that runs, in carrier and program order; an empty list while viewing is off ([tuner] enabled = false).",
+    "responses": {
+     "200": {
+      "description": "The programs.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/Channel"
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`: it takes no query.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found` (the guide's own listener).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "viewing"
+    ]
+   }
+  },
+  "/stream/{carrier}/{program}": {
+   "parameters": [
+    {
+     "name": "carrier",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     },
+     "description": "The carrier's id."
+    },
+    {
+     "name": "program",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     },
+     "description": "The program's program_number."
+    }
+   ],
+   "get": {
+    "operationId": "stream",
+    "summary": "A program's stream",
+    "description": "SPEC \u00a713.6: the program as it goes out on the cable, as a chunked MPEG transport stream from its own single-program PAT on, every chunk whole 188-byte packets, with PSIP made for this channel alone. A viewer that does not read fast enough loses packets (tuner_packets_dropped_total); one that takes nothing for 10 s is cut off. HEAD checks the program and takes no viewer.",
+    "responses": {
+     "200": {
+      "description": "The stream, until the program or its carrier ends, or the client goes.",
+      "content": {
+       "video/mp2t": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_query`: it takes no query.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found`: no such program on the air, or viewing is off.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     },
+     "503": {
+      "description": "`busy`: over [tuner] max_viewers, or the carrier's mux is not running.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "tags": [
+     "viewing"
+    ]
+   }
+  },
+  "/player": {
+   "get": {
+    "operationId": "playerNoSlash",
+    "summary": "/player: to the player",
+    "description": "SPEC \u00a713.6: 308 to /player/. The query is not looked at.",
+    "responses": {
+     "308": {
+      "description": "To /player/.",
+      "headers": {
+       "Location": {
+        "description": "/player/",
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found` (the guide's own listener).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "viewing"
+    ]
+   }
+  },
+  "/player/": {
+   "get": {
+    "operationId": "playerIndex",
+    "summary": "The player",
+    "description": "SPEC \u00a713.6: index.html of the player's directory ([tuner] player_dir, else the build's). The page reads its own query (?embed&stream=/stream/C/P); the server does not look at it.",
+    "responses": {
+     "200": {
+      "description": "The file, by its extension's type. Content-Security-Policy: its own scripts and WebAssembly ('wasm-unsafe-eval'), its own worker, framed only by its own origin (frame-ancestors 'self'); X-Content-Type-Options nosniff; Cache-Control no-cache.",
+      "content": {
+       "text/html": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "text/javascript": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "text/css": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "application/wasm": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "application/json": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "image/svg+xml": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "image/png": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "image/x-icon": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "application/octet-stream": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found`: the player is not installed, or viewing is off.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "viewing"
+    ]
+   }
+  },
+  "/player/{path}": {
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     },
+     "description": "A file of the player's directory."
+    }
+   ],
+   "get": {
+    "operationId": "playerFile",
+    "summary": "A file of the player",
+    "description": "SPEC \u00a713.6: a regular file under the player's directory: no listing, no traversal, no symbolic link out, no percent-decoding. The query is not looked at.",
+    "responses": {
+     "200": {
+      "description": "The file, by its extension's type. Content-Security-Policy: its own scripts and WebAssembly ('wasm-unsafe-eval'), its own worker, framed only by its own origin (frame-ancestors 'self'); X-Content-Type-Options nosniff; Cache-Control no-cache.",
+      "content": {
+       "text/html": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "text/javascript": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "text/css": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "application/wasm": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "application/json": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "image/svg+xml": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "image/png": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "image/x-icon": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "application/octet-stream": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "`bad_request`: an empty, `.` or `..` segment, `\\`, NUL or `%` in the path.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "`not_found`: no such file, the player is not installed, or viewing is off.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "viewing"
+    ]
+   }
   }
  },
  "components": {
@@ -6426,10 +6774,13 @@
        "ring_packets",
        "player_dir"
       ],
-      "description": "`[tuner]` of the host file, the virtual tuner (SPEC \u00a713.6); null: off. Its listener is not the control API's and is not described here.",
+      "description": "`[tuner]` of the host file, viewing (SPEC \u00a713.6); null: off. Its routes are this document's (tag viewing); bind, when not null, is a listener that serves them alone.",
       "properties": {
        "bind": {
-        "type": "string"
+        "type": [
+         "string",
+         "null"
+        ]
        },
        "max_viewers": {
         "type": "integer",
@@ -9031,6 +9382,50 @@
      }
     },
     "description": "Why the modulator supervisor's writes are halted (SPEC \u00a710.2 guard 5): what the write meant against what the box read back."
+   },
+   "Channel": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "carrier",
+     "program",
+     "channel",
+     "name",
+     "url"
+    ],
+    "description": "A program on the air. The player is written against this shape: fields may be added, none changed.",
+    "properties": {
+     "carrier": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 255,
+      "description": "The carrier's id."
+     },
+     "program": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "Its program_number."
+     },
+     "channel": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "Its virtual channel, major-minor."
+     },
+     "name": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "Its short name (the VCT's)."
+     },
+     "url": {
+      "type": "string",
+      "description": "Where it is watched: /stream/{carrier}/{program}."
+     }
+    }
    }
   },
   "responses": {
@@ -9097,6 +9492,10 @@
   {
    "name": "ui",
    "description": "The operator's web UI (SPEC \u00a713.8): static files on this listener."
+  },
+  {
+   "name": "viewing",
+   "description": "Viewing, the virtual tuner (SPEC \u00a713.6): the programs on the air, a program's stream as it goes out on the cable, and the player's files. Also served alone on [tuner] bind when one is given."
   }
  ]
 }

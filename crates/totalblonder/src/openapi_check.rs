@@ -353,6 +353,8 @@ mod tests {
             include_str!("control.rs"),
             include_str!("lineup.rs"),
             include_str!("runtime.rs"),
+            include_str!("tuner.rs"),
+            include_str!("http.rs"),
         ] {
             let mut rest = src;
             // (an error's code is the string after its status: `"404 Not Found",\n "not_found"`)

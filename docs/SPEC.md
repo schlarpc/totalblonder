@@ -3807,7 +3807,7 @@ runtime of its own: two worker threads and at most 16 for the handlers, all name
 the default policy, kept to the CPUs that take the card's interrupts, which the threads that
 keep the stream's time stay off (`crew::keep_beside`; with no such CPUs, anywhere, below every
 `SCHED_FIFO` thread). Every listener of the server is served by it: the control API, the
-guide's own (`guide_bind`) and the virtual tuner's (§13.6). Each request is answered by the
+guide's own (`guide_bind`) and the viewing listener (`[tuner] bind`, §13.6). Each request is answered by the
 control API's synchronous handler on a thread of the runtime's, so a reload's request, which
 waits for the main thread's report (60 s at most), holds that thread and no other request.
 What a handler reaches is what it reached before: atomics, snapshots, the registry, the
@@ -3873,8 +3873,13 @@ its reload generation and the last reload's report), `POST /api/reload` (§13.4)
 guide_bind` is a second listener that serves `GET /guide.xml` and answers 404 to everything
 else, so a DVR on the network can read the guide while the control API stays on loopback; a
 reload moves it or turns it off as it does the control API's (§13.4, class *beside*), and
-it may not be the control API's own address. `[tuner] bind` is the virtual tuner's own
-listener (§13.6), off by default, and outside the control API and its OpenAPI document. **The API that exists is §13.5.8's table** (and the OpenAPI document). The list below is
+it may not be the control API's own address. **One origin** (2026-12-06): viewing (§13.6)
+is routes of this API, in `control::ROUTES` and the OpenAPI document (tag `viewing`):
+`GET /api/channels`, `GET /stream/{carrier}/{program}` and the player's files under
+`/player/`, so the web UI embeds the player and its streams from its own origin, and one SSH
+tunnel to the API's port reaches all of it. `[tuner] bind`, when given, is a listener that
+serves those routes and nothing else (404 to the rest), for viewers who must not reach the
+API; a reload moves it or turns it off as it does the guide's. **The API that exists is §13.5.8's table** (and the OpenAPI document). The list below is
 **an old proposal, not the API**: nothing in it but the lines marked [built] is served, and
 its configuration endpoints are replaced by §13.5's. Kept as the record of what live state
 the web UI may need (§13.5.7), not as a reference.
@@ -5394,9 +5399,12 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     of the load: STATUS §1.6t.
   - *The control API* (`[control]`: `bind`, `enabled`; `control::Api`). The new address is
     bound and served first (`Api::prepare`): for a moment both addresses answer. Then the
-    old listener is retired: its thread finishes the request it has, accepts no other, and
-    closes the socket within 200 ms. A reload asked through the API is such a request, so
-    the reload that moves the API is answered on the connection it came on. An address that
+    old listener is retired (`http::Listener::retire`): it closes its socket at once, and
+    each of its connections finishes the request it has and closes (a viewer's stream on
+    it ends). A reload asked through the API is such a request, so the reload that moves
+    the API is answered on the connection it came on. The guide's own listener
+    (`guide_bind`) and the viewing listener (`[tuner] bind`, `enabled`; §13.6) move, open
+    and close the same way. An address that
     cannot be bound is found by the host checks (*invalid*) or, if it was taken since, by
     the bind (*failed*); nothing is applied and the old listener serves on. One limit: the
     new address is bound while the old one is, so another address on the port in use
@@ -5642,7 +5650,9 @@ inherited keys are named under `defaults`.
 | `state.file` | beside |  |
 | `lineup.*` | in place |  |
 | `listen.*` | in place |  |
-| `tuner.*` | restart | the virtual tuner's listener is made at start |
+| `tuner.bind` | beside |  |
+| `tuner.enabled` | beside |  |
+| `tuner.*` | in place |  |
 | `statmux.enabled` | restart | turning the statmux on or off changes every carrier's rate model |
 | `overload.enabled` | in place |  |
 | `overload.recover_s` | in place |  |
@@ -6089,7 +6099,7 @@ not known at evaluation, so nothing may be derived from it there:
 - *TasksMax.* It was derived from the carriers, inputs and programs. Now the server
   derives what a plan needs (`check::tasks_needed`, the same count: four, one per carrier
   and per interface, two per input a program uses, the decoder workers' limits, 16 per H.264
-  program, the virtual tuner's `max_viewers` + 33 when it is on (§13.6), 128 for the driver
+  program, the HTTP runtime's 18 threads (§13.1; a viewer takes none), 128 for the driver
   and telemetry) and compares it with the limit of its own
   control group (`pids.max`) at `--check --env` and at every reload: a plan that needs more
   is refused with both numbers. A start over the limit runs, with a warning (a server that
@@ -6264,6 +6274,9 @@ reference; this is its index. Every route is in `control::ROUTES`, and nothing e
 | POST | `/api/alarms/ack[?through=N]`, `/api/alarms/{key}/ack[?seq=N]` | acknowledge all, or one | 200, 404, 409 `changed` |
 | GET | `/api/events[?since=N]` | the event log after an id | 200 |
 | GET | `/`, `/ui`, `/ui/`, `/ui/{path}` | the web UI (§13.8): `/` and `/ui` 308 to `/ui/` | 200 text, 308, 400, 404 |
+| GET | `/api/channels` | the programs on the air (§13.6); `[]` while viewing is off | 200 JSON |
+| GET | `/stream/{carrier}/{program}` | a program's stream as it goes out on the cable (§13.6) | 200 chunked `video/mp2t`, 404, 503 |
+| GET | `/player`, `/player/`, `/player/{path}` | the player's files (§13.6): `/player` 308 to `/player/` | 200, 308, 400, 404 |
 | GET | `/api/lineup` | the whole lineup, JSON | 200 + `ETag` |
 | GET | `/api/lineup.toml` | the lineup file as it is (TOML) | 200 + `ETag` |
 | GET, POST | `/api/lineup/carrier` | the carriers (`Carrier[]`); add one | 200; write answers |
@@ -6309,7 +6322,8 @@ port is checked (the loader's order).
 A desktop browser picks a channel of the headend and watches it live. The browser is sent
 the program's transport-stream packets as they go out on the cable, and decodes them itself
 (a WASM MPEG-2 and AC-3 decoder and a JavaScript player, served as static files). The server
-side is a listener of its own, `[tuner]`, off by default (`tuner.rs`; the tap is
+side is routes of the control API (§13.1, one origin), on unless `[tuner] enabled = false`
+(`tuner.rs`; the tap is
 `tb_output::tap`).
 
 **Where the packets come from.** Each carrier's mux thread shows every packet it makes to its
@@ -6448,32 +6462,39 @@ program_number 0 (§6.3.1), the MGT the PSIP tables included in it (§1.1.2, §6
   with the tap before this change, a difference within the spread of where in the GOP a
   join lands.
 
-**The listener.** HTTP/1.1 on `[tuner] bind`, served by the server's HTTP runtime (§13.1;
-not on the control API's listener); a viewer takes a task of that runtime, not a thread. No
-authentication: the bind address is the access control, as
-for the control API (§13.1). `[tuner]` is a host table (§13.5.1): the lineup cannot turn it
-on or move it. Its routes are not the control API's: they are not in `control::ROUTES` nor in
-the OpenAPI document (§13.5.6), which describes the control listener alone. It serves:
+**The routes** (2026-12-06; before, a listener of its own on `[tuner] bind`, port 8092 by
+default, with the player at `/`). Viewing is routes of the control API (§13.1, §13.5.8, the
+OpenAPI document's tag `viewing`), served wherever the API is, by the server's HTTP runtime; a
+viewer takes a task of that runtime, not a thread. No authentication: the bind address is the
+access control, as for the rest of the API, and whoever may use the API may watch. `[tuner]
+bind`, when given, is a listener of these routes alone (the *viewing listener*, 404 to every
+other path), for viewers who must not reach the API. `[tuner]` is a host table (§13.5.1): the
+lineup cannot turn it on or move it.
 
 | Request | Answer |
 |---|---|
-| `GET /stream/<carrier>/<program_number>` | The program as a chunked `video/mp2t` response, from its PAT on; every chunk is whole 188-byte packets. 404 for a program not on the air; 503 over `max_viewers` (counted in `tuner_refused_total`) or when the carrier's mux thread is not running |
-| `GET /api/channels` | JSON, one element per program of the plan that runs: `{"carrier": <id>, "program": <program_number>, "channel": "<major>-<minor>" or null, "name": <short name or null>, "url": "/stream/<carrier>/<program_number>"}`. The player is written against this shape: fields may be added, none changed |
-| `GET /…` | The player's files from `player_dir`: `/` is `index.html`; `text/html`, `text/javascript` (`.js`, `.mjs`), `application/wasm`, `text/css`, `application/json` and a few image types by extension. Only a regular file whose real path is under the directory's real path: no listing, no `..` or `.` segment, no percent-encoding (refused, 400), no symbolic link out (404). Without a directory, 404 with a message that says the player is not installed |
+| `GET /stream/{carrier}/{program}` | The program as a chunked `video/mp2t` response, from its PAT on; every chunk is whole 188-byte packets. 404 for a program not on the air, or while viewing is off; 503 over `max_viewers` (counted in `tuner_refused_total`) or when the carrier's mux thread is not running |
+| `GET /api/channels` | JSON, one element per program of the plan that runs: `{"carrier": <id>, "program": <program_number>, "channel": "<major>-<minor>" or null, "name": <short name or null>, "url": "/stream/<carrier>/<program_number>"}` (the schema `Channel`); `[]` while viewing is off. The player is written against this shape: fields may be added, none changed |
+| `GET /player/…` | The player's files from `player_dir`: `/player/` is `index.html`, `/player` is 308 to it; `text/html`, `text/javascript` (`.js`, `.mjs`), `application/wasm`, `text/css`, `application/json` and a few image types by extension. Only a regular file whose real path is under the directory's real path: no listing, no `..` or `.` segment, no percent-encoding (refused, 400), no symbolic link out (404). Without a directory, 404 with a message that says the player is not installed; 404 while viewing is off |
 
-It answers as the control API does where that applies (§13.5.6): an error is the API's JSON
-form, `{"error": {"code", "message"}}`, with its codes (`not_found`, `bad_query`,
-`bad_request` for a path the player's files refuse, `method`, `too_large`, `busy` for every
-503); `HEAD` is a `GET`'s head (a stream's `HEAD` checks the program and takes no viewer); a
-query on `/api/channels` or a stream is refused (400 `bad_query`), never ignored, while a
-player file takes any (the page reads its own, `bench.html?file=…`); another method is 405
-with `Allow: GET, HEAD`; a request head over 8 KiB is 431.
+They answer as every route of the API (§13.5.6): an error is the API's JSON form with its codes
+(`not_found`, `bad_query`, `bad_request` for a path the player's files refuse, `method`,
+`too_large`, `busy` for every 503); `HEAD` is a `GET`'s head (a stream's `HEAD` checks the
+program and takes no viewer); a query on `/api/channels` or a stream is refused (400
+`bad_query`), never ignored, while a player file takes any (the page reads its own,
+`?embed&stream=/stream/C/P`, `bench.html?file=…`); another method is 405 with `Allow: GET,
+HEAD`; the limits are the API's (§13.1).
 
-Every response has `Cross-Origin-Opener-Policy: same-origin`,
-`Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy: same-origin`
-(the WASM decoder's shared memory needs a cross-origin isolated page). Connections are kept
-alive, as on the control API (§13.1, which has the listener's limits). `player_dir` is the build's `TB_PLAYER_DIR` (read at compile time, for the Nix
-package to set) unless the file names one.
+The player's files have `Content-Security-Policy: default-src 'self'; script-src 'self'
+'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src
+'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'` (`tuner::PLAYER_CSP`: its
+own scripts, the WebAssembly decoder compiled, its decode worker and audio worklet, framed
+only by its own origin, which the web UI's viewer is), `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer` and `Cache-Control: no-cache`. The listener of the tuner sent
+`Cross-Origin-Opener-Policy`, `-Embedder-Policy` and `-Resource-Policy` with every answer, for a
+cross-origin isolated page; the player is single-threaded and uses no shared memory, and
+isolation would stop the UI from framing it, so they are gone. `player_dir` is the build's
+`TB_PLAYER_DIR` (read at compile time, for the Nix package to set) unless the file names one.
 
 **A slow viewer.** The viewer's stream is the response's body, fed by a task of its own
 (`tuner::pump`): while the body has room for a chunk, it takes what the ring holds as one
@@ -6485,11 +6506,18 @@ another viewer, a request of the API or the mux shares. A viewer whose socket ta
 for 10 s, or whose stream has had nothing for 10 s, is closed.
 The player sees a lost packet as a continuity error and resynchronizes at the next unit.
 
-**Settings.** `[tuner]`: `enabled` (false), `bind` (`127.0.0.1:8092`; refused when it is the
-control API's or the guide listener's address), `max_viewers` (8, 1 to 256), `ring_packets`
-(8192, 64 to 1,048,576: 8192 packets are about 0.6 s of a 19 Mbit/s program, 1.5 MiB),
-`player_dir`. Every key needs a restart (§13.4, class *restart*): the listener and the taps
-are made at start. With the tuner off, no carrier has a tap. The listener has no thread of its
+**Settings.** `[tuner]`: `enabled` (true), `bind` (none; refused when it is the control API's
+or the guide listener's address), `max_viewers` (8, 1 to 256), `ring_packets` (8192, 64 to
+1,048,576: 8192 packets are about 0.6 s of a 19 Mbit/s program, 1.5 MiB), `player_dir`.
+Viewing is on by default (2026-12-06; it was off) because it is the API's: it is served to
+whoever reaches the API, who can already force a program to its slate; it costs nothing
+without a viewer (each carrier's mux looks at an empty queue once per pump, the tap
+allocating nothing) and at most `max_viewers` rings with one; and the web UI's viewer needs
+it. A reload changes every key (§13.4): `bind` and `enabled` move, open or close the viewing
+listener (class *beside*), and `enabled`, `max_viewers`, `ring_packets` and `player_dir` are
+read from the plan that runs at each request (in place: a stream that runs keeps its ring; a
+lower `max_viewers` refuses the next viewer, not those watching). Every carrier has a tap, so
+that a reload can turn viewing on. The listener has no thread of its
 own: its viewers and requests are tasks of the HTTP runtime (§13.1), whose threads are counted
 once in the tasks a plan needs whatever `max_viewers` is.
 
@@ -6609,7 +6637,7 @@ decoder holding 12 to 16 frames out did not stall in either browser. Earlier, wi
 out: the same 1080i program, 40 s at 138 animation frames a second, 1199 shown, none dropped,
 A/V 0 to 8 ms.
 
-**Not done, open.** The listener does not move by a reload. A viewer joins at the next PAT
+**Not done, open.** A viewer joins at the next PAT
 (every 90 ms, §7.2); the player skips pictures until an I-picture (`Stats::skipped`), and the
 browser's H.264 decoder starts at the next key access unit (the server's IDR interval, 0.5 s,
 §8.2). H.264 field pictures (PAFF) are handed over in pairs but were not tried: the server's

@@ -584,18 +584,17 @@ mod tests {
         let taps = crate::tuner::Taps::default();
         let mut port = taps.port(crate::ids::CarrierId::new(1));
         let plan = crate::config::TunerPlan {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: None,
             max_viewers: 2,
             ring_packets: 256,
             player_dir: None,
         };
-        let addr = crate::tuner::serve(
+        let addr = crate::tuner::serve_alone(
             &plan,
             taps,
             crate::http_answers::channels(),
             crate::control::SeriesGroup::default(),
-        )
-        .unwrap();
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let (turns, worst_us) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let (s, t, w) = (stop.clone(), turns.clone(), worst_us.clone());

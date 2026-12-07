@@ -17,6 +17,8 @@ pub struct Parts {
     pub api: crate::control::Api,
     /// The guide's own listener (`[control] guide_bind`).
     pub guide_api: crate::control::Api,
+    /// The viewing listener (`[tuner] bind`).
+    pub viewing: crate::control::Api,
     /// The state file, as its users reach it.
     pub state: crate::tables::StateSlot,
     /// The modulator's supervisor.
@@ -78,6 +80,13 @@ impl Beside for Parts {
                 self.guide_api
                     .prepare(addr)
                     .map_err(|e| format!("[control] guide_bind: {e}"))?,
+            );
+        }
+        if let Some(addr) = change.viewing {
+            commits.push(
+                self.viewing
+                    .prepare(addr)
+                    .map_err(|e| format!("[tuner] bind: {e}"))?,
             );
         }
         if let Some(d) = &change.supervisor {

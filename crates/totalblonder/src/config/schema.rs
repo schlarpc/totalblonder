@@ -121,7 +121,7 @@ pub(super) struct ControlKeys {
     pub ui_dir: O<String>,
 }
 
-/// `[tuner]`: the virtual tuner's listener (SPEC §13.6).
+/// `[tuner]`: viewing, the virtual tuner (SPEC §13.6).
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct TunerKeys {

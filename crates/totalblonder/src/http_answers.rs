@@ -301,18 +301,17 @@ fn servers() -> Servers {
     let stop = Arc::new(AtomicBool::new(false));
     pumped(&taps, &stop);
     let plan = crate::config::TunerPlan {
-        bind: "127.0.0.1:0".parse().unwrap(),
+        bind: None,
         max_viewers: 2,
         ring_packets: 8192,
         player_dir: Some(player),
     };
-    let tuner = crate::tuner::serve(
+    let tuner = crate::tuner::serve_alone(
         &plan,
         taps,
         channels(),
         crate::control::SeriesGroup::default(),
-    )
-    .unwrap();
+    );
     Servers {
         control,
         guide,
@@ -674,9 +673,23 @@ pub(crate) fn answers(s: &Servers) -> Vec<Got> {
                 To::Guide => s.guide,
                 To::Tuner => s.tuner,
             };
-            ask(*to, addr, req)
+            let mut g = ask(*to, addr, &moved(*to, req));
+            g.request = format!("{} {}", to.name(), req.split("\r\n").next().unwrap_or(""));
+            g
         })
         .collect()
+}
+
+/// `req` as it is sent now: the tuner's player files moved under `/player` (2026-12-06, one
+/// origin: the tuner's routes are the control API's, where `/` is the web UI's).
+fn moved(to: To, req: &str) -> String {
+    let Some((method, rest)) = req.split_once(' ') else {
+        return req.to_owned();
+    };
+    if to != To::Tuner || rest.starts_with("/api/") || rest.starts_with("/stream/") {
+        return req.to_owned();
+    }
+    format!("{method} /player{rest}")
 }
 
 fn golden() -> PathBuf {
@@ -733,6 +746,108 @@ fn intended(req: &str, mut w: Got) -> Got {
     w
 }
 
+/// The answer `w` of the server on hyper as one origin gives it (the commit after the move):
+/// viewing's routes are the control API's (SPEC §13.6), and the tuner's listener is the
+/// viewing listener, which serves them alone. Every difference, and why:
+///
+/// - the player's files are under `/player/` (the request is [`moved`]; its messages name
+///   the path asked), with the player's CSP (its WebAssembly, its worker, framed by its own
+///   origin only, as the web UI's viewer frames it), nosniff and no referrer;
+/// - no `Cross-Origin-Opener-Policy`, `-Embedder-Policy` or `-Resource-Policy`: the player
+///   is single-threaded and needs no cross-origin isolation, and the UI's viewer frames it;
+/// - an error is the control API's own: its JSON with a newline, no `Cache-Control`, and the
+///   API's words for a query not taken and a method not taken (the codes are the same);
+/// - `/player/sub/` (an empty segment) is 404 as no route, where `/sub/` was 400 as a file
+///   refused;
+/// - the OpenAPI document has viewing's routes.
+fn one_origin(to: To, req: &str, mut w: Got) -> Got {
+    if req == "GET /api/openapi.json" {
+        w.body = String::new();
+        set(&mut w, "content-length", None);
+        return w;
+    }
+    if to != To::Tuner {
+        return w;
+    }
+    w.headers.retain(|(k, _)| !k.starts_with("cross-origin-"));
+    let error = !w.status.contains(" 2");
+    let path = req
+        .split(' ')
+        .nth(1)
+        .unwrap_or("")
+        .split("\r\n")
+        .next()
+        .unwrap_or("");
+    let file = !path.starts_with("/api/") && !path.starts_with("/stream/") && !req.starts_with("{");
+    if error {
+        w.headers.retain(|(k, _)| k != "cache-control");
+        let at = |m: &str| m.to_owned();
+        let message = match req {
+            "GET /api/channels?x=1" => Some(at(
+                "?x=1: no parameter \\\"x\\\": GET /api/channels takes no query",
+            )),
+            "GET /stream/1/1?from=0" => Some(at(
+                "?from=0: no parameter \\\"from\\\": GET /stream/{carrier}/{program} takes no query",
+            )),
+            "DELETE /api/channels" => Some(at("DELETE /api/channels: this path takes GET, HEAD")),
+            "POST /" => Some(at("POST /player/: this path takes GET, HEAD")),
+            _ => None,
+        };
+        if let Some(m) = message {
+            let (code_part, _) = w.body.split_once("\"message\":").unwrap();
+            w.body = format!("{code_part}\"message\":\"{m}\"}}}}");
+        } else if file {
+            w.body = w
+                .body
+                .replacen(&format!("\"{path}: "), &format!("\"/player{path}: "), 1);
+        }
+        if req == "GET /sub/" {
+            w.status = "HTTP/1.1 404 Not Found".to_owned();
+            w.body =
+                "{\"error\":{\"code\":\"not_found\",\"message\":\"GET /player/sub/: not found\"}}"
+                    .to_owned();
+        }
+        if !w.body.ends_with('\n') && !w.body.is_empty() {
+            w.body.push('\n');
+        }
+        // (a HEAD has no body: its length is the GET's, which gained the newline)
+        if req.starts_with("HEAD ") {
+            let n: usize = w
+                .headers
+                .iter()
+                .find(|(k, _)| k == "content-length")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap_or(0);
+            set(&mut w, "content-length", Some(&(n + 1).to_string()));
+        } else {
+            let n = w.body.len().to_string();
+            set(&mut w, "content-length", Some(&n));
+        }
+    }
+    // (the player's answers; not the listener's 405 or 431, nor no route)
+    if file && !matches!(req, "POST /" | "GET /sub/") && !req.contains("{big-head}") {
+        set(
+            &mut w,
+            "content-security-policy",
+            Some(crate::tuner::PLAYER_CSP),
+        );
+        set(&mut w, "x-content-type-options", Some("nosniff"));
+        set(&mut w, "referrer-policy", Some("no-referrer"));
+        set(&mut w, "cache-control", Some("no-cache"));
+    }
+    w
+}
+
+/// Sets header `h` of `w` to `v` (`None`: takes it out), in [`HEADERS`]' order.
+fn set(w: &mut Got, h: &str, v: Option<&str>) {
+    w.headers.retain(|(k, _)| k != h);
+    if let Some(v) = v {
+        w.headers.push((h.to_owned(), v.to_owned()));
+    }
+    w.headers
+        .sort_by_key(|(k, _)| HEADERS.iter().position(|x| x == k));
+}
+
 /// What differs between `w` and `g`, in a line each.
 fn describe(w: &Got, g: &Got) -> String {
     let mut out = vec![w.request.clone()];
@@ -768,9 +883,28 @@ fn the_answers_are_the_captured_ones() {
     let want: Vec<Got> = captured()
         .into_iter()
         .zip(REQUESTS)
-        .map(|(w, (_, req))| intended(req, w))
+        .map(|(w, (to, req))| one_origin(*to, req, intended(req, w)))
         .collect();
     assert_eq!(want.len(), got.len(), "the requests are the captured ones");
+    let got: Vec<Got> = got
+        .into_iter()
+        .map(|g| {
+            if g.request == "control GET /api/openapi.json" {
+                // (the document itself is held to the routes by openapi_check)
+                Got {
+                    body: String::new(),
+                    headers: g
+                        .headers
+                        .into_iter()
+                        .filter(|(k, _)| k != "content-length")
+                        .collect(),
+                    ..g
+                }
+            } else {
+                g
+            }
+        })
+        .collect();
     let differ: Vec<String> = want
         .iter()
         .zip(&got)

@@ -6,6 +6,9 @@
 //!   read and changed (SPEC §13.5; `crate::lineup`): a write is a reload made by the main
 //!   thread, written to the lineup file when it is accepted
 //! - `GET /api/openapi.json` → the OpenAPI document
+//! - `GET /api/channels`, `GET /stream/{carrier}/{program}`, `GET /player/…` → viewing
+//!   (SPEC §13.6, `crate::tuner`): one origin with the API and the web UI; [`ViewingOnly`]
+//!   serves these alone (`[tuner] bind`)
 //!
 //! - `GET /healthz` → `ok`, or `degraded: ` and why (an experiment is set, the
 //!   configuration file's last reload was refused or invalid, no decoder worker can be
@@ -174,6 +177,8 @@ pub struct Registry {
     modulator: Option<crate::device::view::ModulatorView>,
     /// The web UI's files (`/ui/`, SPEC §13.8).
     ui: Option<std::path::PathBuf>,
+    /// Viewing (SPEC §13.6): `/api/channels`, the streams, the player.
+    viewing: Option<Arc<crate::tuner::Tuner>>,
 }
 
 /// Series added and retired while the server runs (an audio track a reload adds or takes
@@ -418,6 +423,12 @@ pub const ROUTES: &[Route] = &[
             },
         ],
     ),
+    // viewing (SPEC §13.6): the programs on the air, a program's stream, the player's files
+    route("GET", "/api/channels"),
+    route("GET", "/stream/{carrier}/{program}"),
+    route("GET", "/player"),
+    route("GET", "/player/"),
+    route("GET", "/player/{path}"),
     route_q("PUT", "/api/lineup/{path}", WRITE),
     route_q("PATCH", "/api/lineup/{path}", WRITE),
     route_q("POST", "/api/lineup/{path}", WRITE),
@@ -429,7 +440,36 @@ const JSON_ACTIONS: &[&str] = &["/api/program/{id}/source"];
 
 /// Routes outside `/api` whose query is not looked at: a monitor or a DVR may add one to
 /// defeat a cache, and nothing they answer changes anything.
-const QUERY_IGNORED: &[&str] = &["/healthz", "/guide.xml", "/", "/ui", "/ui/", "/ui/{path}"];
+const QUERY_IGNORED: &[&str] = &[
+    "/healthz",
+    "/guide.xml",
+    "/",
+    "/ui",
+    "/ui/",
+    "/ui/{path}",
+    "/player",
+    "/player/",
+    "/player/{path}",
+];
+
+/// The routes of viewing (SPEC §13.6): all that the viewing listener (`[tuner] bind`)
+/// serves.
+pub const VIEWING: &[&str] = &[
+    "/api/channels",
+    "/stream/{carrier}/{program}",
+    "/player",
+    "/player/",
+    "/player/{path}",
+];
+
+/// Which routes a listener serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Every route of [`ROUTES`] (the control API's listener).
+    All,
+    /// The routes of [`VIEWING`] alone (`[tuner] bind`).
+    Viewing,
+}
 
 /// A request's query, checked against its route's parameters ([`Route::query`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -757,6 +797,12 @@ impl Registry {
         self.ui = dir;
     }
 
+    /// Sets viewing: the routes of [`VIEWING`] (`None`: `/api/channels` lists nothing, the
+    /// rest answer 404).
+    pub fn set_viewing(&mut self, t: Arc<crate::tuner::Tuner>) {
+        self.viewing = Some(t);
+    }
+
     /// Sets the modulator's view (`GET /api/modulator`).
     pub fn set_modulator(&mut self, view: crate::device::view::ModulatorView) {
         self.modulator = Some(view);
@@ -1009,6 +1055,11 @@ pub(crate) fn json_error(status: &'static str, code: &str, message: &str) -> Htt
 
 /// The answer to `req` (the dispatch: [`ROUTES`] and the registry's handlers).
 pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
+    handle_in(reg, req, Scope::All)
+}
+
+/// The answer to `req` on a listener that serves `scope`'s routes; any other is 404.
+pub fn handle_in(reg: &Registry, req: &HttpRequest, scope: Scope) -> HttpAnswer {
     // (HEAD is a GET route's head: its body is not sent, `respond`)
     let method = if req.method == "HEAD" {
         "GET"
@@ -1018,7 +1069,7 @@ pub fn handle(reg: &Registry, req: &HttpRequest) -> HttpAnswer {
     if let Some(why) = cross_origin(req) {
         return json_error("403 Forbidden", "cross_origin", &why);
     }
-    let mut a = dispatch(reg, req, method);
+    let mut a = dispatch(reg, req, method, scope);
     // a GET of the lineup, the state or the plan: its ETag, and 304 for `If-None-Match`
     // (RFC 9110 §13.1.2)
     if method == "GET"
@@ -1098,7 +1149,7 @@ pub fn tag_matches(list: &str, etag: &str) -> bool {
     })
 }
 
-fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
+fn dispatch(reg: &Registry, req: &HttpRequest, method: &str, scope: Scope) -> HttpAnswer {
     let not_found = || {
         json_error(
             "404 Not Found",
@@ -1113,7 +1164,8 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
             if allow.contains(&"GET") {
                 allow.push("HEAD");
             }
-            if reg.pages_only {
+            let viewing = VIEWING.iter().any(|t| matches(t, &req.path).is_some());
+            if reg.pages_only || scope == Scope::Viewing && !viewing {
                 return not_found();
             }
             let mut a = json_error(
@@ -1130,6 +1182,10 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
             return a;
         }
     };
+    // the viewing listener: viewing, nothing else
+    if scope == Scope::Viewing && !VIEWING.contains(&r.path) {
+        return not_found();
+    }
     // the guide's own listener: its pages, nothing else
     if reg.pages_only && !(r.method == "GET" && reg.pages.iter().any(|(p, _, _)| *p == r.path)) {
         return not_found();
@@ -1199,6 +1255,33 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
             a
         }
         ("GET", "/ui/" | "/ui/{path}") => ui_file(reg.ui.as_deref(), &req.path),
+        ("GET", "/player") => {
+            let mut a = answer(
+                "308 Permanent Redirect",
+                "text/plain",
+                "/player/\n".to_owned(),
+            );
+            a.headers.push(("Location", "/player/".to_owned()));
+            a
+        }
+        (
+            "GET",
+            "/api/channels" | "/stream/{carrier}/{program}" | "/player/" | "/player/{path}",
+        ) => match (&reg.viewing, r.path) {
+            (Some(t), "/api/channels") => t.channels(),
+            (Some(t), "/stream/{carrier}/{program}") => t.stream(
+                segs.first().map_or("", String::as_str),
+                segs.get(1).map_or("", String::as_str),
+                req.method == "HEAD",
+            ),
+            (Some(t), _) => t.player(&req.path),
+            (None, "/api/channels") => answer("200 OK", "application/json", "[]".to_owned()),
+            (None, _) => json_error(
+                "404 Not Found",
+                "not_found",
+                "viewing is off ([tuner] enabled = false)",
+            ),
+        },
         ("GET", "/api/modulator") => match reg.modulator.as_ref().and_then(|m| m.doc()) {
             Some(doc) => answer("200 OK", "application/json", format!("{doc}\n")),
             None => json_error(
@@ -1508,23 +1591,48 @@ impl Drop for Fresh {
 /// The control API of a running server (`[control]`), as a reload moves it, turns it on or
 /// turns it off (SPEC §13.4, class *beside*).
 pub struct Api {
-    reg: Arc<Registry>,
+    site: Arc<dyn crate::http::Site>,
     serving: Arc<std::sync::Mutex<Option<Serving>>>,
+}
+
+/// The viewing listener (`[tuner] bind`, SPEC §13.6): the registry's routes of [`VIEWING`]
+/// alone, 404 to everything else.
+#[derive(Debug)]
+pub struct ViewingOnly(pub Arc<Registry>);
+
+impl crate::http::Site for ViewingOnly {
+    fn label(&self) -> &'static str {
+        "viewing listener"
+    }
+
+    fn answer(&self, req: &HttpRequest) -> HttpAnswer {
+        handle_in(&self.0, req, Scope::Viewing)
+    }
 }
 
 impl Api {
     /// Serves `reg` on `addr` (`None`: the API is off). An address that cannot be bound at
     /// start is a warning, and the server runs without the API.
     pub fn start(reg: Arc<Registry>, addr: Option<SocketAddr>) -> Api {
-        let serving = addr.and_then(|a| match serve(a, reg.clone()) {
+        Api::of(reg, addr)
+    }
+
+    /// Serves the viewing listener ([`ViewingOnly`]) on `addr` (`None`: none), as
+    /// [`Api::start`] does the control API.
+    pub fn viewing(reg: Arc<Registry>, addr: Option<SocketAddr>) -> Api {
+        Api::of(Arc::new(ViewingOnly(reg)), addr)
+    }
+
+    fn of(site: Arc<dyn crate::http::Site>, addr: Option<SocketAddr>) -> Api {
+        let serving = addr.and_then(|a| match crate::http::serve(a, site.clone()) {
             Ok(s) => Some(s),
             Err(e) => {
-                tracing::warn!(addr = %a, "{} not started: {e}", reg.name());
+                tracing::warn!(addr = %a, "{} not started: {e}", site.label());
                 None
             }
         });
         Api {
-            reg,
+            site,
             serving: Arc::new(std::sync::Mutex::new(serving)),
         }
     }
@@ -1554,18 +1662,19 @@ impl Api {
         new: Option<SocketAddr>,
     ) -> Result<crate::reload::beside::Commit, String> {
         let fresh = match new {
-            Some(a) => Some(serve(a, self.reg.clone()).map_err(|e| {
+            Some(a) => Some(crate::http::serve(a, self.site.clone()).map_err(|e| {
                 format!(
-                    "the control API cannot listen on {a}: {e} (the old listener serves on; \
+                    "the {} cannot listen on {a}: {e} (the old listener serves on; \
                      an address on the port it has now is not free while it serves: move to \
-                     another port, or restart)"
+                     another port, or restart)",
+                    self.site.label()
                 )
             })?),
             None => None,
         };
         let mut fresh = Fresh(fresh);
         let serving = self.serving.clone();
-        let label = self.reg.name();
+        let label = self.site.label();
         Ok(Box::new(move || {
             let new = fresh.0.take();
             match &new {

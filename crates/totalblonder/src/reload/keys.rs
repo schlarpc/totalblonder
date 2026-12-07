@@ -205,10 +205,11 @@ pub const KEYS: &[KeyRule] = &[
     r("lineup.*", InPlace),
     r("listen.*", InPlace),
     // [tuner]
-    r(
-        "tuner.*",
-        Restart("the virtual tuner's listener is made at start"),
-    ),
+    // (the viewing listener beside the signal path; viewing's settings are read by each
+    // request from the plan that runs)
+    r("tuner.bind", Beside),
+    r("tuner.enabled", Beside),
+    r("tuner.*", InPlace),
     // [statmux], [overload]
     r("statmux.enabled", STATMUX),
     r("overload.enabled", InPlace),
