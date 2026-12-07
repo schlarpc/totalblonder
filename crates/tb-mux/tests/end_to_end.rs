@@ -412,6 +412,7 @@ fn switching(script: impl Fn(u64) -> Vec<Push>) -> Switched {
         video_entry: None,
         audio_entries: None,
         audio: vec![Some(eac3(acmod))],
+        ..OnAir::default()
     };
     let tables_in = |acmod: u8, versions: &mut Versions| {
         let cfg = GuideConfig::default();

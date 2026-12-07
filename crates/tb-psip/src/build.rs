@@ -113,6 +113,15 @@ pub struct OnAir {
     /// goes on air one track at a time, each at its frame, while the EIT already describes
     /// the event as planned.
     pub audio_entries: Option<Vec<crate::lineup::Audio>>,
+    /// The caption services the program sends now, if not the lineup's: its PMT's
+    /// caption_service_descriptor, and the EIT's (A/65 §6.9.2). A program whose caption source
+    /// changes in its running stream announces what it sends (the lineup's entry is then the
+    /// most it may announce, for the PMT's size).
+    pub captions: Option<Vec<crate::descriptor::CaptionService>>,
+    /// Caption services it sent and sends no more, each with the time it stopped: an EIT
+    /// event that began before then had it "during some portion of the event", and keeps it in
+    /// its descriptor (A/65 §6.9.2).
+    pub captions_ended: Vec<(crate::descriptor::CaptionService, GpsSeconds)>,
 }
 
 impl OnAir {
@@ -128,6 +137,9 @@ impl OnAir {
         }
         if let Some(a) = &self.audio_entries {
             q.audio = a.clone();
+        }
+        if let Some(c) = &self.captions {
+            q.video.captions = c.clone();
         }
         for (a, on) in q.audio.iter_mut().zip(&self.audio) {
             if let Some(c) = on {
@@ -266,7 +278,9 @@ pub fn build_with_ratings(
 
 /// [`build_with_ratings`] with the programs' streams as `on_air` says (one per program, in
 /// the carrier's order; a program beyond it is as the lineup says): the PMTs and the CVCT's
-/// service location descriptors describe them, the EIT the lineup.
+/// service location descriptors describe them, the EIT the lineup but for its caption
+/// services, which are those sent ([`OnAir::captions`]; with [`OnAir::captions_ended`] in the
+/// events that began before they ended, A/65 §6.9.2).
 #[allow(
     clippy::too_many_arguments,
     reason = "the whole input of a carrier's tables"
@@ -346,7 +360,7 @@ pub fn build_on_air(
         let w = w0.plus(u32::from(k));
         let mut eit_sections: Vec<SectionsFn> = Vec::new();
         let mut all_etms: Vec<(EtmId, Description)> = Vec::new();
-        for p in carrier.programs() {
+        for (i, p) in carrier.programs().iter().enumerate() {
             let src = p.channel.source_id;
             let empty;
             let sched = match schedules.iter().find(|s| s.source() == src) {
@@ -356,9 +370,29 @@ pub fn build_on_air(
                     &empty
                 }
             };
-            let defaults = event_defaults(p);
-            let mut evs = events_in(sched, w, leap, guide.placeholders, &defaults);
+            // The caption services of each event: those sent now, and those that ended after
+            // it began (A/65 §6.9.2: "one or more closed captioning services during some
+            // portion of the event").
+            let air = on_air.get(i);
+            let now_caps = air
+                .and_then(|o| o.captions.clone())
+                .unwrap_or_else(|| p.video.captions.clone());
+            let ended = air.map_or(&[][..], |o| &o.captions_ended[..]);
+            let mut bare = p.clone();
+            bare.video.captions = Vec::new();
+            let base = event_defaults(&bare);
+            let mut evs = events_in(sched, w, leap, guide.placeholders, &base);
             for (e, _) in &mut evs {
+                let mut caps = now_caps.clone();
+                for (c, until) in ended {
+                    if e.start < *until && !caps.contains(c) && caps.len() < 16 {
+                        caps.push(*c);
+                    }
+                }
+                let mut defaults = base.clone();
+                if !caps.is_empty() {
+                    defaults.push(Descriptor::CaptionService(caps));
+                }
                 e.descriptors = with_defaults(std::mem::take(&mut e.descriptors), &defaults);
             }
             // An event whose record cannot be written (its descriptors) is left out alone.
@@ -757,6 +791,7 @@ mod tests {
             audio_entries: None,
             video: None,
             audio: vec![Some(eac3(2))],
+            ..OnAir::default()
         };
         assert_eq!(cvct(stereo, &mut v), a);
         let h264 = OnAir {
@@ -768,10 +803,95 @@ mod tests {
                 level_idc: 40,
             }),
             audio: vec![],
+            ..OnAir::default()
         };
         let b = cvct(h264, &mut v);
         assert_eq!(b.version.get(), a.version.get() + 1);
         assert_ne!(b.sections, a.sections);
+    }
+
+    /// The caption services sent are the PMT's and the EIT's (A/65 §6.9.2): a service sent
+    /// now is in every event; one that ended stays in the events that began before it ended
+    /// ("during some portion of the event") and is in no later one; the PMT lists only what
+    /// is sent, and its version steps with each change.
+    #[test]
+    fn captions_sent_are_announced_in_the_pmt_and_the_eit() {
+        use crate::descriptor::{CaptionKind, CaptionService, ServiceNumber};
+        use crate::text::Lang;
+        let c = carrier();
+        let cfg = GuideConfig::default();
+        let cc1 = CaptionService {
+            lang: Lang::ENG,
+            kind: CaptionKind::Line21 { field2: false },
+            easy_reader: false,
+            wide: true,
+        };
+        let svc1 = CaptionService {
+            kind: CaptionKind::Digital(ServiceNumber::new(1).unwrap()),
+            ..cc1
+        };
+        let bytes = |caps: Vec<CaptionService>| {
+            let mut b = Vec::new();
+            Descriptor::CaptionService(caps).write(&mut b).unwrap();
+            b
+        };
+        let has = |t: &Table, d: &[u8]| {
+            t.sections
+                .iter()
+                .any(|s| s.bytes().windows(d.len()).any(|w| w == d))
+        };
+        // (a descriptor of one or two services: tag, length, '111' and number_of_services)
+        let any_caption = |t: &Table| has(t, &[0x86, 7, 0xE1]) || has(t, &[0x86, 13, 0xE2]);
+        // (the carrier's other programs send none)
+        let all = |o: OnAir| {
+            let mut a = vec![o];
+            a.resize(
+                c.programs().len(),
+                OnAir {
+                    captions: Some(vec![]),
+                    ..OnAir::default()
+                },
+            );
+            a
+        };
+        let mut v = Versions::new();
+        let pmt = TableKind::Pmt(c.programs()[0].number);
+        let get = |set: &TableSet, k: TableKind| set.tables.iter().find(|t| t.kind == k).cloned();
+        // nothing sent: no descriptor in the PMT or the events
+        let none = OnAir {
+            captions: Some(vec![]),
+            ..OnAir::default()
+        };
+        let a = build_on_air(&c, &all(none), &[], &cfg, &[], now(), LEAP, &mut v).unwrap();
+        assert!(!any_caption(&get(&a, pmt).unwrap()));
+        assert!(!any_caption(&get(&a, TableKind::Eit(0)).unwrap()));
+        // CC1 and service 1 sent
+        let both = OnAir {
+            captions: Some(vec![cc1, svc1]),
+            ..OnAir::default()
+        };
+        let b = build_on_air(&c, &all(both), &[], &cfg, &[], now(), LEAP, &mut v).unwrap();
+        let d2 = bytes(vec![cc1, svc1]);
+        assert!(has(&get(&b, pmt).unwrap(), &d2));
+        assert_eq!(get(&b, pmt).unwrap().version.get(), 1);
+        for k in 0..2 {
+            assert!(has(&get(&b, TableKind::Eit(k)).unwrap(), &d2), "EIT-{k}");
+        }
+        // service 1 ended now: the PMT has CC1 alone; EIT-0's event (begun before now) keeps
+        // both, EIT-1's (later) has CC1 alone
+        let ended = OnAir {
+            captions: Some(vec![cc1]),
+            captions_ended: vec![(svc1, now())],
+            ..OnAir::default()
+        };
+        let e = build_on_air(&c, &all(ended), &[], &cfg, &[], now(), LEAP, &mut v).unwrap();
+        let d1 = bytes(vec![cc1]);
+        assert!(has(&get(&e, pmt).unwrap(), &d1));
+        assert!(!has(&get(&e, pmt).unwrap(), &d2));
+        assert_eq!(get(&e, pmt).unwrap().version.get(), 2);
+        assert!(has(&get(&e, TableKind::Eit(0)).unwrap(), &d2));
+        assert!(has(&get(&e, TableKind::Eit(1)).unwrap(), &d1));
+        assert!(!has(&get(&e, TableKind::Eit(1)).unwrap(), &d2));
     }
 
     /// A stream's state on air changes the PMT alone: a switch's PMT made by `pmt_table` gets
@@ -793,6 +913,7 @@ mod tests {
             audio_entries: None,
             video: None,
             audio: vec![Some(eac3(2))],
+            ..OnAir::default()
         };
         let a = build_on_air(
             &c,
@@ -813,6 +934,7 @@ mod tests {
             audio_entries: None,
             video: None,
             audio: vec![Some(eac3(4))],
+            ..OnAir::default()
         };
         let (switch, bare) = pmt_table(&surround.apply(&c.programs()[0]), &mut v).unwrap();
         assert!(!bare);
