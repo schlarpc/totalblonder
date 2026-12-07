@@ -272,6 +272,10 @@ sends nor gives up anything of the carrier: when that datagram comes to its rele
 unclaimed, the start moves on by the lead, by compare-and-swap on the same ledger, so it is
 either claimed by the mux or moved, once. From the first claim on, everything above holds
 unchanged: a mux late after the start costs nulls, a pacer stalled past a window `skipped`.
+A mux is not to be late for memory the server takes meanwhile: the extents made during a
+start (and on air) bring their host pages in without holding the process's memory map
+(§13.4, "The pages come in without holding up the process", fixed 2026-12-07), which held
+carrier 1's mux for 118 ms on the plant's start of 2026-12-07 17:27:21.
 What the modulator sees at a start: no datagram, then the carrier's first datagram at its
 due time `epoch + n·1504/R` for the first slot `n` the mux made (RTP sequence number 0, the
 timestamp of that slot), beginning with the PAT (§5.6), then one datagram every
@@ -5013,9 +5017,28 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     calls. On CUDA a slab is whole huge pages (2 MiB; the arena begins at one; on HIP,
     where huge pages made every tick late, small ones: `Runtime::HOST_HUGE`), and the memory
     thread puts its pages under it before the lock (`HostRange::populate`:
-    `MADV_HUGEPAGE`, `MADV_POPULATE_WRITE`): the runtime's lock holds up the hub's plans
+    `MADV_HUGEPAGE`, then a write to each page): the runtime's lock holds up the hub's plans
     while it runs, and it took 8 to 11 ms for a slab of small pages that it brought in
-    itself, 0.8 ms for one of huge pages that were there (nixark, 2026-12-04). A slab is
+    itself, 0.8 ms for one of huge pages that were there (nixark, 2026-12-04).
+    *The pages come in without holding up the process [fixed 2026-12-07].* Each page is
+    brought in by a fault of its own, under the lock of the slab's own mapping (the
+    kernel's per-VMA lock), never under the process's memory map (`mmap_lock`). Before,
+    `MADV_POPULATE_WRITE` held the map for reading for its whole run, which on nixark,
+    where each huge page had to be compacted first, was up to 276 ms a slab (bpftrace on
+    the `mmap_lock` tracepoints: `do_madvise`, the memory thread). Every thread that
+    changed the map meanwhile (an allocator growing its heap: `mprotect`, `mmap`) waited
+    for the end of it, and the page faults of every other thread queued behind that
+    writer, real-time scheduling or not: the video hub waited 56 ms in `mprotect`, and on
+    the plant's start of 2026-12-07 17:27:21 carrier 1's mux made nothing for 118 ms while
+    extent 2's lock ran 189 ms (3,045 underruns, the self-check's PCR and PAT findings,
+    §4.3). What still holds the map is the runtime's lock itself, for reading, over pages
+    that are there (`os_lock_user_pages`): no hold of the memory thread's over 5 ms in 10
+    starts on nixark, where the madvise had held it 11 to 95 ms four times a start; well
+    within a mux's lead of 20 ms. The slab's lock as the log gives it (`lock_us`) is no
+    shorter, since the pages still come in (and are compacted) first; it is the memory
+    thread's own time, and the start does not wait for it any longer than before.
+    Pinned by `tb_device_gpu::tests::populating_a_range_does_not_hold_up_the_memory_map`;
+    STATUS §1.6zc has the measurements. A slab is
     a holding of its extent: locked once, held while the extent is
     mapped, given back once, with the word whether the lock was taken
     (`memory::tests::a_slab_is_locked_with_its_extent_and_given_back_with_it`). A lock the

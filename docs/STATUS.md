@@ -3060,7 +3060,7 @@ self-check now sees. The two failures before at the same moment (t = 0.084 s) we
 CC-ERROR on the PSIP PID: the stale race at the carrier's start, where the mux's first blocks
 are due at once.
 
-### 1.6zc A carrier's start: whichever thread comes up first (2026-12-07) **[the start fixed and measured on bagel; the plant's findings of that start have a second cause, open]**
+### 1.6zc A carrier's start: whichever thread comes up first (2026-12-07) **[both causes fixed; the start measured on bagel, the memory lock on bagel and beside the plant on nixark]**
 
 The plant's first start of the build with §1.6zb's fixes (nixark, 2026-12-07 17:27:21) logged
 on carrier 1, all within 0.25 s of its first slot: PAT-INTERVAL (none for 109.4 ms, t =
@@ -3081,7 +3081,7 @@ due slots. The journal and the running server's counters said otherwise; two thi
   block (SPEC §4.3): the mux claims nothing until the pacer has opened the carrier, at its
   first turn, at the start given or the lead after that turn if later, and the pacer moves
   the start on, without sending anything, while the first datagram comes due unclaimed.
-- **Carrier 1's mux thread made nothing for 118 ms [open].** `mux_underrun_slots_total` 3045
+- **Carrier 1's mux thread made nothing for 118 ms [fixed, below].** `mux_underrun_slots_total` 3045
   on carrier 1 and 336 on carrier 9 (13 ms), no more `skipped` than the start's 71: the mux
   threads, not the pacers, stopped, 0.14 s to 0.25 s into the carriers, while extent 2 was
   locked for 189 ms (`lock_us=188855`, ended 22.048) and the video hub's tick woke 142 ms
@@ -3089,9 +3089,77 @@ due slots. The journal and the running server's counters said otherwise; two thi
   pacer covers with nulls as SPEC §4.3 says, and the fix of the start does not change them.
   Two earlier starts had extent locks as long (196 ms on 01:48, 222 ms on 04:23) and no
   finding, so the mux thread is held only when it needs the process's memory map while a
-  lock runs (a page fault or an arena's growth waiting behind the lock). Not yet done: the
-  extents' host slabs locked before the carriers start, or locked without holding the
-  threads that keep the stream's time.
+  lock runs (a page fault or an arena's growth waiting behind the lock).
+
+**The memory lock [fixed 2026-12-07].** What held the map, found with bpftrace on the kernel's
+`mmap_lock` tracepoints (waits over 2 ms and holds over 5 ms, with the kernel stack), on a
+second server beside the plant on nixark (the plant's line-up, carriers to files, not
+real-time): the memory thread, in `do_madvise`, the `MADV_POPULATE_WRITE` that
+`HostRange::populate` runs before `cuMemHostRegister`. It held the map for reading for the
+whole populate: 11 to 95 ms, four times a start, and 276 ms once, where each huge page of the
+slab had to be compacted first (nixark had 0.9 GB free and no free block of a huge page's
+size; `defrag` is `madvise`). The runtime's lock itself (`os_lock_user_pages`) was not over
+5 ms. A thread that changes the map meanwhile waits for all of it, and the faults of every
+other thread queue behind that writer (the lock is fair to a waiting writer), real-time or
+not. Caught: the video hub in `mprotect` (its heap growing) 34 to 68 ms in 7 of 10 starts;
+once the watch thread in `mprotect` 42.7 ms and behind it the summaries thread's page fault
+(`lock_mm_and_find_vma`) 42.8 ms, the same 43 ms madvise. On the plant at 17:27:22 the hub
+woke 142 ms late and carrier 1's mux made nothing for 118 ms within extent 2's 189 ms.
+The mux itself was not caught waiting in these 17 starts, nor in 30 on bagel: it needs the
+map in that window only now and then (the plant's two earlier starts had no finding).
+
+Options weighed. Making the extents of the start before the carriers start would cost the
+start the locks (100 to 400 ms more to the first picture) and leave every extent made on air
+(a switch's room, a reload, a step up) to hold the map the same way. Locking in pieces only
+shortens each hold. Keeping every thread that keeps the stream's time off the map (no
+`mmap`, `mprotect`, no first touch of a page, no fault from a system call into a fresh
+buffer) is a rule over glibc's arenas and the kernel's faults that no test could hold, and a
+writer anywhere would still queue their faults. `MAP_POPULATE`, `MAP_LOCKED` and `mlock`
+populate under the same lock, and the host arena is 10 GB of address space. Chosen: the
+pages come in without the map. `HostRange::populate` writes each page (a compare-and-swap of
+0 for 0, which changes no byte), so each comes in by a fault of its own under the lock of
+the slab's own mapping (the kernel's per-VMA lock); the madvise is gone. The runtime's
+register then finds the pages. Pinned by
+`tb_device_gpu::tests::populating_a_range_does_not_hold_up_the_memory_map`: another thread's
+`mmap` and `munmap` made no progress during a populate of 128 MiB (129 to 208 ms on bagel)
+before, and go on throughout it after.
+
+Measured, 10 traced starts each beside the plant on nixark (the plant's line-up), before and
+after:
+
+| | Before | After |
+|---|---|---|
+| Memory thread holds of the map over 10 ms | 40 (11 to 95 ms; 276 ms in an earlier start) | 0 (none over 5 ms) |
+| Waits of other threads over 2 ms | video hub 34 to 68 ms in 7 starts; watch and summaries 43 ms once | none (the memory thread 3.6 and 6.4 ms behind the hub's own register at start) |
+| Self-check findings; mux underruns | 0; 0 | 0; 0 |
+| First picture (median, ms from the process's start) | 1,411 | 1,393 |
+| `lock_us` of an extent | 12 to 97 ms | 3 to 162 ms (the compaction is the memory thread's own time now) |
+
+The plant's counters at 127.0.0.1:8090 (`skipped_datagrams_total` 71 and 71,
+`mux_underrun_slots_total` 3,045 on carrier 1) did not move during either series; carrier
+9's `mux_underrun_slots_total` went from 336 to 490 between them (19:10:52, "GPU at its
+limit", 1 picture given up), when nothing of the test ran on nixark.
+
+On bagel (HIP, small pages: a slab's populate takes 9 to 24 ms there) the stall needs a
+build whose slabs ask for huge pages as on CUDA (a reproduction patch, `TB_REPRO_HUGE`, not
+committed): then a slab's lock took 11 to 406 ms. Starts of the plant's line-up, carriers to
+`udp://127.0.0.1`:
+
+| | Before: starts with findings | After |
+|---|---|---|
+| Plain, 10 starts | 0 | 0 |
+| Huge slabs, 30 starts | 1 (23 findings: PAT none for 119.7 ms, PCR-REPETITION, PCR-DISCONTINUITY of 241 ms, MGT-INTERVAL; underruns 10,311 and 2,352) | 0 |
+| Huge slabs traced, 10 starts: memory thread madvise holds over 10 ms | 18 (10 to 100 ms) | 0 |
+
+After the fix the holds on bagel are the HIP driver's own calls (`hipHostRegister` in
+`amdgpu_ttm_tt_get_user_pages` up to 56 ms with the huge-page patch; the hub's
+`svm_range_set_attr` 13 ms and an allocation 47 ms), with waits of the hub up to 12 ms and of
+a pacer 4 ms: not seen on CUDA, and not the populate. First picture on bagel: median 902 ms
+before and 894 after (plain), 893 and 893 (huge slabs).
+
+Not done: the timing threads are not kept off the map (their own allocations still take it,
+briefly); a writer that holds it long elsewhere (a driver's call) still holds them. The
+HIP register's hold with huge pages was not pursued (HIP slabs are small pages).
 
 Reproduced on bagel with the release build (two carriers into files, a 480i program each,
 the RX 7900 XTX, 4 s a start, 10 starts a row) and the server's own self-check. "Held" is
