@@ -250,6 +250,18 @@ slots it missed. The slot-to-time relation of §5.1, and with it every PCR, ther
 exact even when the mux thread is late; only payload is delayed, and the underrun is counted.
 The pacer never waits for the mux and the mux never waits for the network.
 
+**[fixed 2026-12-06]** Each datagram is decided once, by one holder: the mux claims it before
+it makes its packets, or the pacer gives it up when it is due and unclaimed (nulls). Both
+move one counter by compare-and-swap (`tb_output::pacer::Position`). A datagram claimed and
+not yet queued (the mux thread lost the CPU while it made it) is the one thing the pacer
+waits for, inside the datagram's send window; so every packet the mux makes goes out, unless
+the pacer thread itself stalls past the window. Before, the mux read the pacer's position
+once and filled the ring from it; a mux thread stopped in between made blocks for slots the
+pacer had already sent as nulls, and those were thrown away (`stale`) with packets whose
+continuity counters and PCRs the mux had counted as sent: on bagel under load (no real-time
+scheduling) a carrier file lost 14 packets of a video PID and two programs' PCR-only packets
+(62 ms between PCRs) in 4 stale blocks.
+
 A send error is counted and logged and the datagram is skipped. The socket is reopened after
 `n` consecutive errors. Time is never made up by bursting: a datagram is sent inside a
 window around its own due time (5 ms after it at most) or never. After a stall of the pacer

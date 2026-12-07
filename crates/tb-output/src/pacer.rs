@@ -8,8 +8,17 @@
 //!   on; the mux thread reads the pacer's position ([`Position`]) and skips the slots it
 //!   missed. Every PCR therefore stays exact even when the mux is late; only payload is
 //!   delayed, and the event is counted.
-//! - The pacer never waits for the mux and the mux never waits for the network. A send error
-//!   is counted and the datagram is lost; it is never sent again.
+//! - Which of the two it is, a block or nulls, is decided once per datagram, by whichever
+//!   comes first ([`Position`]): the mux claims a datagram before it makes its packets, the
+//!   pacer gives one up when it is due and unclaimed. A datagram whose block is claimed and
+//!   not yet queued (the mux thread lost the CPU while it made it) is waited for, inside its
+//!   send window. Before, the mux read the position once and filled the queue from it; a
+//!   thread stopped in between made blocks for slots the pacer had already sent as nulls,
+//!   and those blocks were thrown away (`stale`) with their packets, whose continuity
+//!   counters and PCRs the mux had counted as sent (a continuity error and a PCR gap on a
+//!   carrier file written under load, 2026-12-06).
+//! - The pacer never waits for the mux but for a block claimed, and the mux never waits for
+//!   the network. A send error is counted and the datagram is lost; it is never sent again.
 //! - Sleeping: until `wake_early` before the earliest deadline. Lateness is measured and kept
 //!   as a histogram.
 //!
@@ -66,7 +75,8 @@
 //! Counters after a stall of the pacer: the datagrams never sent are in `skipped`. Blocks the
 //! mux had queued for them are dropped at the skip and are part of `skipped`, not of `stale`.
 //! `stale` keeps its meaning: a block that came out of the queue after the pacer had passed
-//! its slot. The mux reads [`Position`], which jumps with the skip, and skips its own slots to
+//! its slot, which now happens only to a block claimed before such a stall and queued after
+//! it. The mux reads [`Position`], which jumps with the skip, and skips its own slots to
 //! there; until its next blocks arrive the pacer sends nulls and counts `underruns` as usual.
 
 use std::sync::Arc;
@@ -89,17 +99,54 @@ pub struct Block {
     pub packets: [[u8; PACKET_LEN]; 7],
 }
 
-/// The pacer's position on a carrier: the next slot it will send. Shared with the mux thread.
+/// The pacer's position on a carrier, shared with the mux thread: the next slot it will send,
+/// and the ledger of who holds each datagram.
+///
+/// Every datagram is decided once, by one of two holders: the mux *claims* it before it
+/// makes its packets (its block is then queued or on its way, and the pacer sends it), or
+/// the pacer *gives it up* when it is due and its block is not here and not claimed (nulls
+/// go out in its place, and the mux skips its slots). Both move the same counter, `decided`
+/// (every slot below it is decided), by compare-and-swap, so a datagram the pacer gave up is
+/// never made and a datagram the mux claimed is never replaced by nulls: a packet the mux
+/// made is lost only when the pacer itself stalls past its window (`skipped`).
 #[derive(Debug, Default)]
-pub struct Position(AtomicU64);
+pub struct Position {
+    next: AtomicU64,
+    decided: AtomicU64,
+}
 
 impl Position {
     /// The next slot the pacer will send.
     pub fn get(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.next.load(Ordering::Acquire)
     }
     fn set(&self, v: u64) {
-        self.0.store(v, Ordering::Release);
+        self.next.store(v, Ordering::Release);
+    }
+    /// The first slot no one has decided.
+    fn decided(&self) -> u64 {
+        self.decided.load(Ordering::Acquire)
+    }
+    /// The mux takes the datagram of `per` slots at `first`, the first undecided one: false
+    /// if the pacer has given it up meanwhile.
+    fn claim(&self, first: u64, per: u64) -> bool {
+        self.decided
+            .compare_exchange(first, first + per, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+    /// The pacer gives up the datagram of `per` slots at `first`: false if the mux has
+    /// claimed it (its block is on its way).
+    fn give_up(&self, first: u64, per: u64) -> bool {
+        self.decided
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                (d <= first).then_some(first + per)
+            })
+            .is_ok()
+    }
+    /// The pacer has moved past every slot before `first` (a stall closed their windows):
+    /// none of them may be claimed any more.
+    fn give_up_before(&self, first: u64) {
+        self.decided.fetch_max(first, Ordering::AcqRel);
     }
 }
 
@@ -204,6 +251,7 @@ pub fn carrier_output(
     let start = start - start % per as u64;
     let pos = Arc::new(Position::default());
     pos.set(start);
+    pos.give_up_before(start);
     let stats = Arc::new(TxStats::default());
     (
         Feeder {
@@ -241,27 +289,44 @@ impl Feeder {
 
     /// As [`Feeder::pump`], showing every packet produced to `tap` (the self-check of SPEC
     /// §11.2 sits here: after the mux, before the pacer).
+    ///
+    /// Each datagram is claimed ([`Position`]) before its packets are made, so a block made
+    /// here is sent whenever this thread queues it: if the thread stops after the claim, the
+    /// pacer waits for the block within the datagram's window instead of sending nulls. The
+    /// pacer's position is read again for every datagram.
     pub fn pump_tap(&mut self, mux: &mut Mux, tap: &mut dyn FnMut(&[u8; PACKET_LEN])) -> usize {
-        let at = self.pos.get();
-        // Keep the mux aligned on datagram boundaries.
-        if mux.stats().slots == 0 {
-            mux.start_at(at);
-        } else if mux.slot() < at {
-            mux.skip_to(at);
-        }
+        let per = self.per as u64;
         let mut made = 0;
-        while mux.slot() < at + self.lead_slots {
+        loop {
+            // The datagrams the pacer gave up went out as nulls: the mux skips their slots.
+            // (The mux stays aligned on datagram boundaries.)
+            let decided = self.pos.decided();
+            if mux.stats().slots == 0 {
+                mux.start_at(decided);
+            } else if mux.slot() < decided {
+                mux.skip_to(decided);
+            }
+            let first = mux.slot();
+            if first >= self.pos.get() + self.lead_slots {
+                break;
+            }
+            if !self.pos.claim(first, per) {
+                // (the pacer gave it up just now)
+                continue;
+            }
             let mut b = Block {
-                first: mux.slot(),
+                first,
                 packets: [[0u8; PACKET_LEN]; 7],
             };
             for p in b.packets.iter_mut().take(self.per) {
                 *p = mux.next_slot().1.0;
                 tap(p);
             }
+            // The queue cannot be full: it holds the claimed blocks the pacer has not taken,
+            // which are within the lead of its position but for the one it may be waiting
+            // for, and it has room for 64 more. A pacer that has ended takes nothing.
             match self.tx.try_send(b) {
                 Ok(()) => made += 1,
-                // The pacer is not draining (stopped or far behind): drop, it will send nulls.
                 Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => break,
             }
         }
@@ -407,6 +472,12 @@ impl Schedule {
         self.next += self.per;
         (skipped, Turn::Send(release))
     }
+
+    /// Takes back a datagram given out and not sent (its block is on its way): it is the
+    /// next one again, and [`Schedule::turn`] gives it out again only inside its window.
+    fn take_back(&mut self, r: Release) {
+        self.next = r.first;
+    }
 }
 
 impl CarrierTx {
@@ -419,24 +490,36 @@ impl CarrierTx {
             timing.max_late = Duration::MAX;
         }
         let (skipped, turn) = self.schedule.turn(epoch, now, timing);
-        self.pos.set(self.schedule.next);
         if skipped > 0 {
             self.stats.skipped.fetch_add(skipped, Ordering::Relaxed);
             // The blocks queued for the skipped datagrams go with them. They were on time;
-            // the pacer was not. So they are not `stale`.
+            // the pacer was not. So they are not `stale`. The mux makes none of them now.
             let resume = match &turn {
                 Turn::Send(r) => r.first,
                 Turn::Wait(_) => self.schedule.next,
             };
+            self.pos.give_up_before(resume);
             self.discard_before(resume, false);
         }
-        match turn {
+        let out = match turn {
             Turn::Send(r) => {
-                self.emit(r);
-                None
+                // The block is here, or the datagram is given up (nulls), or the mux has
+                // claimed it and its block is on its way: then it is waited for, inside its
+                // window, a nap at a time.
+                self.discard_before(r.first, true);
+                let here = self.pending.as_ref().is_some_and(|b| b.first == r.first);
+                if here || self.pos.give_up(r.first, self.per as u64) {
+                    self.emit(r);
+                    None
+                } else {
+                    self.schedule.take_back(r);
+                    Some(now + timing.ahead + timing.wake_early + timing.nap)
+                }
             }
             Turn::Wait(due) => Some(due),
-        }
+        };
+        self.pos.set(self.schedule.next);
+        out
     }
 
     /// Drops queued blocks for slots before `first`, so that `pending` is the block of `first`
@@ -979,8 +1062,6 @@ mod tests {
     /// file lost 14 packets of a video PID (a continuity error) and the PCR-only packets of
     /// two programs (62 ms between PCRs), in 4 stale blocks.
     #[test]
-    #[ignore = "finding: blocks the mux made after the pacer passed their slots are thrown \
-                away (H.222.0 §2.4.3.3; SPEC §6.2, §4.3)"]
     fn a_mux_stalled_while_it_fills_loses_nothing_it_made() {
         let ms = Duration::from_millis;
         let got = Arc::new(Mutex::new(Vec::new()));
