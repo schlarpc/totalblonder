@@ -1,55 +1,60 @@
-// The plant overview: the GPU, the carriers with their programs, the inputs (GET /api/live).
+// The Status page: the plant, the encoder, each carrier with its programs, the inputs
+// (GET /api/live). The alarms and the events are main.js's.
 
-import { esc, mbps, pct, ladder, light, zone } from './fmt.js';
+import { esc, mbps, pct } from './fmt.js';
 import * as viewer from './viewer.js';
 
 const $ = (id) => document.getElementById(id);
-const FILL_SEGS = 64;
-const RATE_SEGS = 32;
+const KEYS = 6;
 
-const gpu = {
-  tick: ladder($('lad-tick'), 40, 34),
-  red: ladder($('lad-red'), 40),
-  dec: ladder($('lad-dec'), 40),
-};
-
-/** Carrier units by id, with their rows, kept while the carrier's programs stay the same. */
+/** Carrier boxes by id, with their rows, kept while the carrier's programs stay the same. */
 const units = new Map();
 let shape = '';
 
+/** A carrier's box: its title, the bar, the key, and one row per program. */
 function build(carriers) {
   const host = $('carriers');
   host.textContent = '';
   units.clear();
   for (const c of carriers) {
-    const u = document.createElement('article');
-    u.className = 'unit';
+    const u = document.createElement('section');
+    u.className = 'box';
     u.setAttribute('aria-label', `Carrier ${c.id}`);
-    const rf = c.rf_channel != null ? `<span class="silk">RF channel ${c.rf_channel}</span>` : '';
-    u.innerHTML = `<div class="unit-head"><h2>Carrier ${c.id}</h2>${rf}</div>
-      <div class="car">
-        <div class="car-id">
-          <dl><dt>Rate</dt><dd>${mbps(c.rate_bps, 3)} Mbit/s</dd><dt>Output</dt><dd>${esc(c.destination)}</dd><dt>TSID</dt><dd>0x${c.tsid.toString(16).padStart(4, '0')}</dd>${c.statmux ? '' : '<dt>Statmux</dt><dd>off</dd>'}</dl></div>
-        <div class="car-main">
-          <div class="fill"><div class="ladder fill-lad" role="img"></div>
-            <div class="fill-cap"><span>committed <b class="f-com">—</b></span><span>pool <b class="f-pool">—</b></span><span>audio + tables <b class="f-aux">—</b></span><span>null <b class="f-null">—</b></span></div></div>
-          <div class="progs"></div>
-        </div></div>`;
-    const progs = u.querySelector('.progs');
+    const said = [
+      c.rf_channel != null ? `RF ${c.rf_channel}` : null,
+      `${mbps(c.rate_bps)} Mb/s`,
+      `TSID 0x${c.tsid.toString(16).padStart(4, '0')}`,
+      c.destination,
+    ].filter(Boolean).join(' · ');
+    const key = c.programs.map((p, i) => `<span><span class="sq k${(i % KEYS) + 1}" aria-hidden="true"></span>${esc(p.virtual_channel)}</span>`).join('');
+    u.innerHTML = `<h2>Carrier ${c.id}<span>${esc(said)}</span></h2>
+      <div class="bar" role="img"></div>
+      <div class="legend">${key}<span><span class="sq kx" aria-hidden="true"></span>audio + tables <b class="f-aux">—</b></span><span><span class="sq k0" aria-hidden="true"></span>null <b class="f-null">—</b></span><span class="f-pool"></span></div>
+      <div class="scroll"><table class="t car">
+        <colgroup><col class="c-ch"><col class="c-nm"><col class="c-fm"><col class="c-src"><col class="c-r"><col class="c-g"><col class="c-mx"><col></colgroup>
+        <thead><tr><th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Format</th><th scope="col">Source</th><th scope="col" class="n">Rate Mb/s</th><th scope="col" class="n">Granted</th><th scope="col" class="n">Max</th><th scope="col"><span class="vh">Watch</span></th></tr></thead>
+        <tbody></tbody></table></div>`;
+    const bar = u.querySelector('.bar');
+    const segs = c.programs.map((p, i) => {
+      const s = document.createElement('i');
+      s.className = `k${(i % KEYS) + 1}`;
+      bar.appendChild(s);
+      return s;
+    });
+    const aux = document.createElement('i');
+    aux.className = 'kx';
+    bar.appendChild(aux);
+    const body = u.querySelector('tbody');
     const rows = c.programs.map((p, i) => {
-      const row = document.createElement('div');
-      row.className = `prog pc${(i % 6) + 1}`;
-      row.innerHTML = `<span class="src-lamp" role="img"></span><span class="vc">${esc(p.virtual_channel)}</span>
-        <span class="nm">${esc(p.short_name)}<small><span class="fmt"></span><span class="tags"></span></small></span>
-        <div class="ladder" role="meter" aria-label="${esc(p.short_name)} rate" aria-valuemin="0" aria-valuemax="${Math.round(p.max_bps / 1000)}"></div>
-        <span class="rate"><span class="r">—</span><small>/ ${mbps(p.max_bps, 1)} Mb/s</small><span class="cx"></span></span>
-        <span class="act">${viewer.button(p.id, `${p.virtual_channel} ${p.short_name}`)}</span>`;
-      progs.appendChild(row);
-      const segs = ladder(row.querySelector('.ladder'), RATE_SEGS, Math.round((p.min_bps / p.max_bps) * RATE_SEGS));
-      return { id: p.id, row, segs };
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td><span class="sq k${(i % KEYS) + 1}" aria-hidden="true"></span>${esc(p.virtual_channel)}</td><td>${esc(p.short_name)}</td>
+        <td class="fmt"></td><td class="src"></td><td class="n r num-live"></td><td class="n g num-live"></td>
+        <td class="n" title="floor ${mbps(p.min_bps)} Mb/s">${mbps(p.max_bps)}</td><td>${viewer.button(p.id, `${p.virtual_channel} ${p.short_name}`)}</td>`;
+      body.appendChild(tr);
+      return { id: p.id, tr };
     });
     host.appendChild(u);
-    units.set(c.id, { u, fill: ladder(u.querySelector('.fill-lad'), FILL_SEGS), rows });
+    units.set(c.id, { u, bar, segs, aux, rows });
   }
 }
 
@@ -58,81 +63,92 @@ export function rebuild() {
   shape = '';
 }
 
-/** Draws the live document; `stale` dims the meters. */
-export function draw(live, stale) {
-  const g = live.gpu;
-  light(gpu.tick, g.tick_use, zone(g.late_at));
-  $('n-tick').textContent = pct(g.tick_use);
-  $('lad-tick').setAttribute('aria-valuenow', Math.round((g.tick_use ?? 0) * 100));
-  light(gpu.red, g.reduced_share, () => 'z-warn');
-  $('n-red').textContent = pct(g.reduced_share);
-  $('lad-red').setAttribute('aria-valuenow', Math.round((g.reduced_share ?? 0) * 100));
-  const dec = g.decoder_card_use_percent;
-  light(gpu.dec, dec == null ? null : dec / 100, zone(0.92));
-  $('n-dec').textContent = dec == null ? '—' : `${dec} %`;
-  $('lad-dec').setAttribute('aria-valuenow', dec ?? 0);
-  // (only what is not normal: late ticks, pictures given up)
-  const note = [
-    g.late_share ? `${pct(g.late_share, 1)} of ticks late` : null,
-    g.given_up ? `${g.given_up} pictures given up in 2 s` : null,
-  ].filter(Boolean).join(' · ');
-  $('gpu-note').hidden = !note;
-  $('gpu-note').textContent = note;
+/** A meter: `frac` of its width, amber from `warn`, red from `bad`. */
+function meter(id, frac, warn, bad) {
+  const el = $(id);
+  el.firstElementChild.style.width = `${Math.round(Math.max(0, Math.min(1, frac ?? 0)) * 100)}%`;
+  el.classList.toggle('is-warn', frac != null && warn != null && frac >= warn && !(bad != null && frac >= bad));
+  el.classList.toggle('is-bad', frac != null && bad != null && frac >= bad);
+  el.setAttribute('aria-label', frac == null ? 'not known' : pct(frac));
+}
 
-  const sig = JSON.stringify(live.carriers.map((c) => [c.id, c.rf_channel, c.programs.map((p) => [p.id, p.number, p.virtual_channel, p.short_name, p.max_bps, p.min_bps])]));
+/** Says a value, marked as not normal or not. */
+function say(id, text, cls = '') {
+  const el = $(id);
+  if (el.textContent !== text) el.textContent = text;
+  if (el.className !== cls) el.className = cls;
+}
+
+/** The modulator's word on the Status page (modulator.js's summary). */
+export function modulatorSaid(s) {
+  say('pl-mod', s.text, s.cls);
+}
+
+/** Draws the live document; `stale` dims the numbers (main.js). */
+export function draw(live) {
+  const g = live.gpu;
+  meter('b-tick', g.tick_use, 0.8, g.late_at ?? 0.85);
+  say('n-tick', pct(g.tick_use));
+  meter('b-red', g.reduced_share, 0.5);
+  say('n-red', pct(g.reduced_share));
+  const dec = g.decoder_card_use_percent;
+  meter('b-dec', dec == null ? null : dec / 100, 0.92);
+  say('n-dec', dec == null ? '—' : `${dec} %`);
+  say('n-late', pct(g.late_share, 1), g.late_share ? 'is-warn' : '');
+  say('n-gup', g.given_up ? `${g.given_up} in 2 s` : 'none', g.given_up ? 'is-bad' : '');
+
+  const progs = live.carriers.flatMap((c) => c.programs);
+  const stepped = progs.filter((p) => p.rung > 0).length;
+  say('n-step', stepped ? `${stepped} program${stepped > 1 ? 's' : ''}` : 'none', stepped ? 'is-warn' : '');
+  say('pl-progs', String(progs.length));
+  const off = progs.filter((p) => p.source !== 'live' && p.source !== 'none').length;
+  say('pl-off', off ? String(off) : 'none', off ? 'is-warn' : '');
+  say('pl-gen', live.generation == null ? '—' : String(live.generation));
+
+  const sig = JSON.stringify(live.carriers.map((c) => [c.id, c.rf_channel, c.rate_bps, c.tsid, c.destination, c.programs.map((p) => [p.id, p.number, p.virtual_channel, p.short_name, p.max_bps, p.min_bps])]));
   if (sig !== shape) { shape = sig; build(live.carriers); }
   let out = 0;
   for (const c of live.carriers) {
     const e = units.get(c.id);
     if (!e) continue;
-    // the fill: each program's share in its color, audio and tables gray, then null unlit
-    const used = c.null_share == null ? null : 1 - c.null_share;
-    const parts = c.programs.map((p, i) => [p.produced_bps ?? p.granted_bps ?? 0, `pc${(i % 6) + 1}`]);
+    // the bar, to scale: each program's rate in its key color, audio and tables gray, null white
+    const share = (b) => `${Math.max(0, Math.min(100, (b / c.rate_bps) * 100)).toFixed(2)}%`;
+    c.programs.forEach((p, i) => { e.segs[i].style.width = share(p.produced_bps ?? p.granted_bps ?? 0); });
     const aux = (c.audio_bps ?? 0) + (c.tables_bps ?? 0);
-    parts.push([aux, 'aux']);
-    const sum = parts.reduce((s, [b]) => s + b, 0);
-    const litSegs = used == null ? 0 : Math.round(used * FILL_SEGS);
-    let acc = 0;
-    const bounds = parts.map(([b, cls]) => { acc += b; return [sum ? (acc / sum) * litSegs : 0, cls]; });
-    e.fill.forEach((s, i) => {
-      const b = bounds.find(([edge]) => i + 0.5 <= edge);
-      s.className = b && i < litSegs ? `on ${b[1]}` : '';
-    });
-    e.u.querySelector('.fill-lad').setAttribute('aria-label', `Carrier ${c.id}: ${pct(used, 1)} filled, null ${pct(c.null_share, 1)}`);
-    e.u.querySelector('.fill-lad').classList.toggle('is-stale', stale);
-    e.u.querySelector('.f-com').textContent = c.committed_bps == null ? '—' : `${mbps(c.committed_bps)} Mbit/s`;
-    e.u.querySelector('.f-pool').textContent = c.pool_bps == null ? '—' : `${mbps(c.pool_bps)} Mbit/s`;
-    e.u.querySelector('.f-aux').textContent = `${mbps(aux)} Mbit/s`;
-    e.u.querySelector('.f-null').textContent = pct(c.null_share, 1);
+    e.aux.style.width = share(aux);
+    const used = c.null_share == null ? null : 1 - c.null_share;
+    e.bar.setAttribute('aria-label', `Carrier ${c.id}: ${pct(used, 1)} filled, null ${pct(c.null_share, 1)}`);
+    e.u.querySelector('.f-aux').textContent = mbps(aux);
+    e.u.querySelector('.f-null').textContent = c.null_share == null ? '—' : `${mbps(c.null_share * c.rate_bps)} (${pct(c.null_share, 1)})`;
+    e.u.querySelector('.f-pool').textContent = c.statmux ? (c.pool_bps == null ? '' : `pool ${mbps(c.pool_bps)}`) : 'statmux off';
     if (used != null) out += used * c.rate_bps;
     for (const r of e.rows) {
       const p = c.programs.find((x) => x.id === r.id);
       if (!p) continue;
-      r.row.classList.remove('src-live', 'src-standby', 'src-slate', 'src-none');
-      r.row.classList.add(`src-${p.source}`);
-      r.row.querySelector('.src-lamp').setAttribute('aria-label', `source: ${p.source}`);
-      r.row.querySelector('.fmt').textContent = `${p.format}${p.codec === 'h264' ? ' · H.264' : ''}`;
-      const tags = [];
-      if (p.rung > 0) tags.push(`<span class="tag warn">${esc(p.formats[0])} → ${esc(p.format)}</span>`);
-      if (p.source === 'standby' || p.source === 'slate') tags.push(`<span class="tag">${p.source}</span>`);
-      if (p.forced !== 'auto') tags.push(`<span class="tag warn">forced ${p.forced}</span>`);
-      const t = tags.join('');
-      const th = r.row.querySelector('.tags');
-      if (th.innerHTML !== t) th.innerHTML = t;
+      const fmt = r.tr.querySelector('.fmt');
+      const codec = p.codec === 'h264' ? ' H.264' : '';
+      // (a step-down: the format on the air, marked, and the configured one beside it)
+      const f = p.rung > 0
+        ? `<span class="is-warn">${esc(p.format)}</span>${codec} <span class="dim">(${esc(p.formats[0])})</span>`
+        : `${esc(p.format)}${codec}`;
+      if (fmt.innerHTML !== f) fmt.innerHTML = f;
+      const src = r.tr.querySelector('.src');
+      const word = p.forced !== 'auto' ? `${p.source}, forced` : p.source === 'live' || p.source === 'none' ? (p.source === 'none' ? '—' : 'live') : p.source;
+      const cls = `src${p.source === 'slate' ? ' is-bad' : p.source === 'standby' || p.forced !== 'auto' ? ' is-warn' : ''}`;
+      if (src.textContent !== word) src.textContent = word;
+      if (src.className !== cls) src.className = cls;
       const rate = p.produced_bps ?? p.granted_bps;
-      light(r.segs, rate == null ? null : rate / p.max_bps);
-      r.row.querySelector('.ladder').setAttribute('aria-valuenow', Math.round((rate ?? 0) / 1000));
-      r.row.querySelector('.ladder').classList.toggle('is-stale', stale);
-      r.row.querySelector('.cx').textContent = p.granted_bps != null ? `granted ${mbps(p.granted_bps)}` : '';
-      r.row.querySelector('.cx').title = p.complexity != null ? `statmux complexity ${(p.complexity / 1e6).toFixed(1)} M` : '';
-      r.row.querySelector('.r').textContent = rate == null ? '—' : mbps(rate);
+      const rc = r.tr.querySelector('.r');
+      rc.textContent = mbps(rate);
+      rc.title = p.complexity != null ? `statmux complexity ${(p.complexity / 1e6).toFixed(1)} M` : '';
+      r.tr.querySelector('.g').textContent = mbps(p.granted_bps);
     }
   }
   $('ro-out').textContent = `${(out / 1e6).toFixed(1)} Mb/s`;
   const ins = live.inputs.map((i) => {
-    const cls = i.present === false ? 'in-no' : '';
-    const word = i.present === false ? ' · away' : i.present == null ? ' · not used' : '';
-    return `<li class="${cls}">${esc(i.id)}<span class="sub">${esc(i.kind)}${word}</span></li>`;
+    const st = i.present === false ? '<td class="is-warn"><span class="sq a" aria-hidden="true"></span>away</td>'
+      : i.present == null ? '<td class="dim">not used</td>' : '<td>delivering</td>';
+    return `<tr><td>${esc(i.id)}</td><td>${esc(i.kind)}</td>${st}</tr>`;
   }).join('');
   if ($('inputs').innerHTML !== ins) $('inputs').innerHTML = ins;
 }

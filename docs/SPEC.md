@@ -6922,48 +6922,70 @@ the statmux by up to 2 s. An input that delivers bytes that do not decode counts
 ### 13.8 The web UI **[built 2026-12-06]**
 
 **What.** An operator's page, served by the control API itself under `/ui/` (`/` and `/ui`
-are 308 to it), same-origin with the API: two screens. *Plant*: the GPU's tick use, reduced
-ticks and decoder card as LED ladders; the alarms, each with its acknowledge (or reset, for a
-cleared one) and an Ack all that names the highest `seq` shown; per carrier its fill split by
-program (each program's produced rate in its color, audio and tables gray, null unlit), the
-pool, committed rate, audio and tables and null share; per program its channel, name, format,
-the rate ladder with the statmux floor marked, the rate produced and the rate granted (the
-statmux's complexity in its tooltip); the inputs; the event log.
+are 308 to it), same-origin with the API. It is laid out as an appliance's admin page (the
+owner's choice, 2026-12-06: a home router's setup pages crossed with a server's management
+console): a navy band with the uptime and the time of the last answer; under it one thin
+strip with the carriers in use, the plant's output, and only what is not normal (each
+`/healthz` reason as "Degraded: …", the inputs away, the alarms as a link); a tree of pages
+on the left; the page in white boxes with gray title bars. The pages, on the URL's hash:
+
+- *Status* (`#status`). The plant (its programs, how many are off their live input, the
+  line-up's generation, the modulator's mode in a few words); the encoder (tick use, reduced
+  ticks and the decoder card as small bars, the late ticks, the pictures given up, how many
+  programs are stepped down); the alarms in a table, each with its acknowledge (or reset,
+  for a cleared one), and an Acknowledge all that names the highest `seq` shown; per carrier
+  a bar of its rate to scale (each program's produced rate in its key color, audio and
+  tables gray, null white), the key with audio and tables and null in Mb/s, the pool, and a
+  table of its programs with the same columns on every carrier: channel, name, format (a
+  step-down shows the format on the air, marked, with the configured one beside it:
+  `720p (1080i)`), source, the rate produced, the rate granted (the statmux's complexity in
+  the rate's tooltip), the ceiling (the floor in its tooltip), Watch; the inputs; the last
+  five events.
+- *Event Log* (`#events`): the last 200 events, newest first.
+- *Line-up* (`#lineup`): the programs from `GET /api/lineup` in an editable table (channel,
+  name, carrier, format, max rate in Mb/s, live and standby input; a key the program does not
+  set shows its default in gray, or `Default (…)` in a select), the source on the air when it
+  is not live, the force, Edit and Watch. Edit opens one program's form (`#lineup/<id>`):
+  sections Identity, Placement, Video and Sources with their labels on the left, a help
+  column on the right, a changed field on a pale yellow row with what it was. The table and
+  the form edit the same pending changes. Under them: the pending changes as a table
+  (program, field, from, to); Check sends them as one JSON Patch with `?dry_run=1` and
+  shows the report as the API gives it (result, changes with their classes and impact,
+  errors placed by line, refusals, actions, waits, notes); Apply, enabled only after a Check
+  of exactly these changes planned, sends the same patch with `If-Match` the ETag the table
+  was read with, and follows a reload in steps through `Location` (`/api/reloads/{id}`)
+  until it is no longer in flight; Cancel Changes; Re-read (the pending changes stay, to be
+  checked again). The page says when the line-up changed under pending changes, by the live
+  document's generation and the server's start (`started_at_unix_ms`): another client's
+  write, or a restart. The source force (`POST /api/program/{id}/source`) acts at once from
+  the table: it is not part of the file.
+- *Modulator* (`#modulator`): its mode (or paused, or unreachable), the drift count while
+  there is drift, the last read's age when it is late; its 16 slots in one table by RF
+  module, the plan against the box, each marked only when it drifts (being corrected, or
+  the write held back) or was not read; the RF settings that differ, folded; the mode (a
+  pending change of `modulator_plan.mode`, as any edit) and pause or resume (at once).
+  Halted writes (§10.2 guard 5) are shown only while they stand: when and why, a table of
+  each value the write meant against what the box read back, and a Resume writes button
+  (`POST /api/modulator/writes/resume`, disabled while a resume is asked and not yet
+  taken); the mode reads "writes halted".
 
 *Only what is not normal is marked* (the owner's rule, 2026-12-06: a flourish must say state or
-hierarchy). A program on its live input has no lamp and no tag; standby, slate, a force and a
-step-down have both. An input is marked only when it is away, a modulator slot only when it
-differs or was not read, an RF module only when it is not locked; health is said only when it
-is degraded (its reasons in the header), the alarm button only while there are alarms. Title
-bars carry the title alone (a carrier's RF channel beside it); no label names an endpoint, a
-key path or a reload class: a pending change reads `20.1 WALL: max rate 14.0 → 12.0 Mbit/s`
-(the key path in its tooltip), a result's change reads the program, the field and what viewers
-see (`that program's picture freezes or goes black for about 1 s`). Motion is kept where it is
-state: an unacknowledged alarm's lamp flashes, a cleared one flashes slowly, a slot whose
-drift is being corrected flashes its mark (one held back does not), the meters move with the
-rates. The rates are shown exact, as the 2 s averages the server gives, not gliding between
-polls: a number in motion blurs the reading an operator compares with a limit. *Line-up and modulator*:
-the programs from `GET /api/lineup` in an editable table (channel, name, carrier, format,
-ceiling, live and standby input; a key the program does not set shows what it inherits); an
-edit waits under Changes; Check sends the pending changes as one JSON Patch with
-`?dry_run=1` and shows the report as the API gives it (result, changes with their classes and
-impact, errors placed by line, refusals, actions, waits, notes); Apply, enabled only after a
-Check of exactly these changes planned, sends the same patch with `If-Match` the ETag the
-table was read with, and follows a reload in steps through `Location` (`/api/reloads/{id}`)
-until it is no longer in flight; Discard; Re-read (the pending changes stay, to be checked
-again). The page says when the line-up changed under pending changes, by the live document's
-generation and the server's start (`started_at_unix_ms`): another client's write, or a restart. The source force (`POST /api/program/{id}/source`) acts at once from the table: it is
-not part of the file. The modulator: its mode (or paused, or unreachable), the drift count while there
-is drift, the last read's age when it is late; its 16 slots in one table by RF module, the plan
-against the box, each marked only when it drifts (being corrected, or the write held back) or
-was not read; the RF settings that differ, folded; the mode (a pending change of `modulator_plan.mode`, as any edit) and pause or resume (at
-once). Halted writes (§10.2 guard 5) are shown only while they stand: when and why, a table of
-each value the write meant against what the box read back, and a Resume writes button
-(`POST /api/modulator/writes/resume`, disabled while a resume is asked and not yet taken); the
-mode readout says "writes halted".
+hierarchy). Amber is a fault that stands, red one that takes something off the air, pale
+yellow an edit not yet applied; a program's key color in a carrier's bar is a key to its
+row and nothing more. A program on its live input has no mark; standby, slate, a force and
+a step-down are marked. An input is marked only when it is away, a modulator slot only when
+it differs or was not read, an RF module only when it is not locked; health is said only
+when it is degraded. Rates are in Mb/s everywhere, the unit in each column's head. No label
+names an endpoint, a key path or a reload class: a pending change reads its program, field,
+from and to (the key path in its tooltip), a result's change reads the program, the field
+and what viewers see (`that program's picture freezes or goes black for about 1 s`). Motion
+is kept where it is state: an unacknowledged alarm's lamp flashes, a cleared one flashes
+slowly, a slot whose drift is being corrected flashes its mark (one held back does not). The
+rates are shown exact, as the 2 s averages the server gives, not gliding between polls: a
+number in motion blurs the reading an operator compares with a limit.
 
-*The viewer.* A Watch control on each program (on *Plant*, and in the line-up table by where
-the program is on the air now) opens a panel above both screens that plays that channel
+*The viewer.* A Watch control on each program (on *Status*, and in the line-up table by where
+the program is on the air now) opens a panel above the page that plays that channel
 live: the tuner's player (§13.6) in a frame of the UI's own origin,
 `/player/?embed&stream=/stream/<id>`, beside its readouts as the player posts
 them (picture format and codec, frames shown and dropped, the A/V offset against the audio
@@ -6989,17 +7011,17 @@ where the UI's own pages have `'none'`), and under a Content-Security-Policy als
 
 **How it is made** (`crates/totalblonder/ui/`). Plain HTML, CSS and JavaScript modules, no
 framework, no bundler, nothing built: `api.js` (requests, a poll kept with `If-None-Match`),
-`overview.js`, `lineup.js`, `modulator.js`, `viewer.js`, `main.js`, `fmt.js` (the tabs on the URL's hash, the header,
-the alarms, the events, the polling). It polls `GET /api/live` every 500 ms with one request at
+`overview.js` (Status), `lineup.js`, `modulator.js`, `viewer.js`, `fmt.js`, `main.js` (the pages on the URL's
+hash, the band and the strip, the alarms, the events, the polling). It polls `GET /api/live` every 500 ms with one request at
 a time, reads `/api/events?since=` when `events_last` moves (and from 0 when
-`started_at_unix_ms` says the server restarted), and `GET /api/modulator` every 2 s while its
-screen is shown. An answer later than 3 s is said, and the values are shown as old. An error
-of the API is shown as the API states it (`code: message`, or the report). The look is the
-owner's choice (an equipment admin page: beveled gray panels with navy title bars, bordered
-tables, Verdana and Courier) with live meters in sunken wells; animation stops with
-`prefers-reduced-motion`. The line-up table scrolls in its own box; the page has no
-horizontal scroll down to a phone's width. Keyboard: every control is a button, a select or
-an input with a label; the tabs take the arrow keys; focus is shown.
+`started_at_unix_ms` says the server restarted), and `GET /api/modulator` every 2 s (the Status
+page says its mode). An answer later than 3 s is said, and the values are shown as old. An error
+of the API is shown as the API states it (`code: message`, or the report). Styles are a file
+and the page sets widths through the CSS object model only (the bars), so `style-src 'self'`
+holds; animation stops with `prefers-reduced-motion`. The tree of pages stacks above the page
+at a phone's width; wide tables scroll in their own box; the page has no horizontal scroll
+down to a phone's width. Keyboard: every control is a link, a button, a select or an input
+with a label; focus is shown.
 
 **Served** (`control::ui_file`, `files::find`, the tuner's rules, SPEC §13.6): regular files
 under the UI's directory only, no listing, no `..`, no percent-decoding, no symbolic link out,

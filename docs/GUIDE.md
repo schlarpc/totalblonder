@@ -1372,15 +1372,18 @@ Set `logs_url`, `metrics_url` or both. `[tuning.telemetry]` sets `metrics_interv
 `summary_interval_s` (10 when logs are exported, else never) and `timeout_s` (5).
 
 **The operator's web UI** (SPEC §13.8) is on the control API's own address:
-`http://127.0.0.1:8090/` (it sends you to `/ui/`). *Plant* shows the GPU, the alarms, each
-carrier's fill and programs, the inputs and the event log, live; *Line-up & modulator* edits
-the lineup (each edit waits under Changes: Check is a dry run with the reload's report, Apply
-applies exactly what was checked, with `If-Match`, so a lineup changed meanwhile is refused
-with 412 and Re-read takes it up), forces a program's source at once, and shows the
-modulator's 16 slots, desired against observed, with pause and resume, and, when the box did
-not take a write, why the writes halted and a Resume writes button (§9.3). **Watch** beside
-a program (on *Plant* and in the line-up table) plays that channel live in a panel above the
-screens, picture and sound, as it goes out on the cable, with its picture format and codec,
+`http://127.0.0.1:8090/` (it sends you to `/ui/`). The tree on the left picks the page.
+*Status* shows the plant, the encoder's load, the alarms (Acknowledge, or Reset for one that
+cleared), each carrier's fill and programs, the inputs and the last events, live; the strip
+under the title says only what is wrong. *Event Log* has the last 200 events. *Line-up* edits
+the lineup in a table, or one program at a time with Edit; each edit waits under Pending
+changes: Check is a dry run with the reload's report, Apply applies exactly what was
+checked, with `If-Match`, so a lineup changed meanwhile is refused with 412 and Re-read
+takes it up. The table also forces a program's source at once. *Modulator* shows the box's
+16 slots, desired against observed, with pause and resume, and, when the box did not take a
+write, why the writes halted and a Resume writes button (§9.3). **Watch** beside a program
+(on *Status* and in the line-up table) plays that channel live in a panel above the page,
+picture and sound, as it goes out on the cable, with its picture format and codec,
 frames shown and dropped, the A/V offset, the audio buffer, the decode time, what was
 received and transport errors; Watch on another program switches to it, Close (or Watch
 again on the same program) stops it. One channel at a time. The browser decodes it: MPEG-2

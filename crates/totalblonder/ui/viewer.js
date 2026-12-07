@@ -33,7 +33,7 @@ export function button(id, label) {
   const url = urlOf(id);
   if (!url) return '';
   const on = watching?.url === url;
-  return `<button type="button" class="push watch" data-watch="${esc(url)}" data-label="${esc(label)}" aria-pressed="${on}" aria-label="Watch ${esc(label)}">Watch</button>`;
+  return `<button type="button" class="btn watch" data-watch="${esc(url)}" data-label="${esc(label)}" aria-pressed="${on}" aria-label="Watch ${esc(label)}">Watch</button>`;
 }
 
 function mark() {
@@ -47,7 +47,7 @@ function open(url, label) {
   $('viewer').hidden = false;
   $('viewer-t').textContent = `Watching ${label}`;
   $('viewer-err').hidden = true;
-  for (const el of $('viewer-ro').querySelectorAll('dd')) el.textContent = '—';
+  for (const el of $('viewer-ro').querySelectorAll('td')) el.textContent = '—';
   if (frame) {
     // (the player switches in place: its decoder and audio stay open)
     frame.contentWindow?.postMessage({ type: 'watch', url }, location.origin);

@@ -1,11 +1,11 @@
-// The operator's UI (SPEC §13.8): two screens over the control API of this same server, and
-// a viewer above them that plays one channel live (viewer.js).
-// GET /api/live is polled about twice a second (one request at a time, If-None-Match); the
-// events are read when its `events_last` moves; the modulator every two seconds while its
-// screen is shown.
+// The operator's UI (SPEC §13.8): pages over the control API of this same server, chosen in the
+// tree on the left (the URL's hash), and a viewer above them that plays one channel live
+// (viewer.js). GET /api/live is polled about twice a second (one request at a time,
+// If-None-Match); the events are read when its `events_last` moves; the modulator every two
+// seconds (the Status page says its mode).
 
-import { call, Polled } from './api.js';
-import { esc, clock } from './fmt.js';
+import { Polled, call } from './api.js';
+import { esc, clock, duration } from './fmt.js';
 import * as overview from './overview.js';
 import * as lineup from './lineup.js';
 import * as modulator from './modulator.js';
@@ -16,77 +16,88 @@ const live = new Polled('/api/live');
 const LIVE_EVERY = 500;
 const STALE_AFTER = 3000;
 const LOG_KEPT = 200;
+const RECENT = 5;
 let lastEvent = 0;
 let lastLive = null;
 let wasStale = false;
 let started = null; // the server's start, as the live document says it
 let lastGeneration; // the plan's generation the channels were read at
 
-// ---------------------------------------------------------------- tabs, on the URL's hash
-const tabs = { overview: $('tab-overview'), lineup: $('tab-lineup') };
-function show(name) {
-  if (!tabs[name]) name = 'overview';
-  for (const [k, b] of Object.entries(tabs)) {
-    b.setAttribute('aria-selected', String(k === name));
-    b.tabIndex = k === name ? 0 : -1;
-    $(k).hidden = k !== name;
+// ---------------------------------------------------------------- pages, on the URL's hash
+const PAGES = ['status', 'events', 'lineup', 'modulator'];
+function show(hash) {
+  const [name, ...rest] = hash.split('/');
+  const page = PAGES.includes(name) ? name : 'status';
+  for (const p of PAGES) $(`page-${p}`).hidden = p !== page;
+  for (const a of document.querySelectorAll('.nav a[data-page]')) {
+    if (a.dataset.page === page) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
   }
-  if (name === 'lineup') { lineup.load(); modulator.poll(); }
+  if (page === 'lineup') lineup.open(rest.length ? decodeURIComponent(rest.join('/')) : null);
+  if (page === 'modulator') modulator.poll();
 }
-for (const [k, b] of Object.entries(tabs)) b.addEventListener('click', () => { location.hash = k; });
-$('tab-overview').parentElement.addEventListener('keydown', (e) => {
-  if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(e.key)) return;
-  e.preventDefault();
-  const next = document.activeElement === tabs.overview ? tabs.lineup : tabs.overview;
-  next.focus();
-  location.hash = next.id.slice(4);
-});
 addEventListener('hashchange', () => show(location.hash.slice(1)));
 
-// ---------------------------------------------------------------- header and alarms
+// ---------------------------------------------------------------- the band and the strip
 function header(d, stale) {
+  $('m-up').textContent = duration(Math.round((d.at_unix_ms - d.started_at_unix_ms) / 1000));
+  $('m-at').textContent = clock(d.at_unix_ms);
   // (health is said only when it is not ok)
-  const reasons = d.health.reasons.map((r) => `<li>Degraded: ${esc(r)}</li>`).join('');
+  const reasons = d.health.reasons.map((r) => `<span><span class="sq a" aria-hidden="true"></span>Degraded: <b class="is-warn">${esc(r)}</b></span>`).join('');
   if ($('health').innerHTML !== reasons) $('health').innerHTML = reasons;
   $('ro-car').textContent = `${d.carriers.length} of 16`;
-  for (const id of ['ro-car', 'ro-out']) $(id).classList.toggle('is-stale', stale);
+  const away = d.inputs.filter((i) => i.present === false).length;
+  $('st-away').hidden = away === 0;
+  $('st-away').innerHTML = `<span class="sq a" aria-hidden="true"></span>Inputs <b class="is-warn">${away} away</b>`;
+  document.querySelector('.strip').classList.toggle('is-stale', stale);
+  document.body.classList.toggle('is-stale', stale);
 }
 
-const STATE = { new: '', acknowledged: ' · acknowledged', cleared: ' · cleared' };
-const items = new Map(); // key → its <li>, updated in place so a button stays under the pointer
+// ---------------------------------------------------------------- alarms
+const SEV = { major: ['r', 'Major'], minor: ['a', 'Minor'], info: ['', 'Info'] };
+const STATE = { new: 'New', acknowledged: 'Acknowledged', cleared: 'Cleared' };
+const rows = new Map(); // key → its <tr>, updated in place so a button stays under the pointer
 function setText(el, t) { if (el.textContent !== t) el.textContent = t; }
 function alarms(a) {
   const list = a.alarms;
   $('alarms-none').hidden = list.length > 0;
+  $('alarms-t').hidden = list.length === 0;
   const host = $('alarms');
-  for (const [k, li] of items) {
-    if (!list.some((x) => x.key === k)) { li.remove(); items.delete(k); }
+  for (const [k, tr] of rows) {
+    if (!list.some((x) => x.key === k)) { tr.remove(); rows.delete(k); }
   }
   list.forEach((x, i) => {
-    let li = items.get(x.key);
-    if (!li) {
-      li = document.createElement('li');
-      li.innerHTML = '<span class="lamp" aria-hidden="true"></span><span class="t"><span class="tt"></span> <span class="st"></span></span><span class="d"></span><span class="when"></span><button type="button" class="push">Acknowledge</button>';
-      li.querySelector('button').dataset.ack = x.key;
-      items.set(x.key, li);
+    let tr = rows.get(x.key);
+    if (!tr) {
+      tr = document.createElement('tr');
+      tr.innerHTML = '<td class="sev"><span class="sq" aria-hidden="true"></span><span class="sw"></span></td><td class="tt"></td><td class="d"></td><td class="when n"></td><td class="st"></td><td><button type="button" class="btn">Acknowledge</button></td>';
+      tr.querySelector('button').dataset.ack = x.key;
+      rows.set(x.key, tr);
     }
-    const st = x.state === 'cleared' ? 'ringback' : x.state === 'acknowledged' ? 'ack' : 'new';
-    const cls = `alarm sev-${x.severity} st-${st}`;
-    if (li.className !== cls) li.className = cls;
-    setText(li.querySelector('.tt'), x.title);
-    setText(li.querySelector('.st'), `${x.severity}${STATE[x.state]}`);
-    setText(li.querySelector('.d'), x.detail);
-    setText(li.querySelector('.when'), `raised ${clock(x.raised_at_unix_ms)}${x.count > 1 ? ` · ${x.count} times` : ''}${x.cleared_at_unix_ms ? ` · cleared ${clock(x.cleared_at_unix_ms)}` : ''}`);
-    const b = li.querySelector('button');
+    const [lamp, word] = SEV[x.severity] ?? ['', x.severity];
+    // (an unacknowledged alarm's lamp flashes, a cleared one slowly; an acknowledged one is steady)
+    const blink = x.state === 'new' ? ' blink' : x.state === 'cleared' ? ' blink-slow' : '';
+    const cls = `sq ${lamp}${blink}`;
+    const sq = tr.querySelector('.sq');
+    if (sq.className !== cls) sq.className = cls;
+    setText(tr.querySelector('.sw'), word);
+    setText(tr.querySelector('.tt'), x.title);
+    setText(tr.querySelector('.d'), x.detail);
+    setText(tr.querySelector('.when'), `${clock(x.raised_at_unix_ms)}${x.count > 1 ? ` ×${x.count}` : ''}`);
+    const st = tr.querySelector('.st');
+    setText(st, `${STATE[x.state] ?? x.state}${x.cleared_at_unix_ms ? ` ${clock(x.cleared_at_unix_ms)}` : ''}`);
+    st.className = `st${x.state === 'acknowledged' ? ' dim' : ''}`;
+    const b = tr.querySelector('button');
     b.hidden = x.state === 'acknowledged';
+    b.textContent = x.state === 'cleared' ? 'Reset' : 'Acknowledge';
     b.dataset.seq = x.seq;
-    b.setAttribute('aria-label', `Acknowledge ${x.title}`);
-    if (host.children[i] !== li) host.insertBefore(li, host.children[i] ?? null);
+    b.setAttribute('aria-label', `${b.textContent} ${x.title}`);
+    if (host.children[i] !== tr) host.insertBefore(tr, host.children[i] ?? null);
   });
-  const b = $('alarm-btn');
-  b.hidden = list.length === 0;
-  b.className = `push alarm-btn${a.new ? ' has-new' : a.cleared ? ' has-ring' : list.length ? ' has-ack' : ''}`;
-  $('alarm-btn-t').textContent = list.length ? `${list.length} alarm${list.length > 1 ? 's' : ''}${a.new ? ` · ${a.new} new` : ''}` : 'No alarms';
+  const n = list.length;
+  $('alarms-sum').textContent = n ? [a.new && `${a.new} new`, a.cleared && `${a.cleared} cleared`, (n - (a.new ?? 0) - (a.cleared ?? 0)) && `${n - (a.new ?? 0) - (a.cleared ?? 0)} acknowledged`].filter(Boolean).join(', ') : '';
+  $('st-alarms').hidden = n === 0;
+  $('alarm-btn').textContent = a.new ? `${a.new} new alarm${a.new > 1 ? 's' : ''}` : `${n} alarm${n > 1 ? 's' : ''}`;
   $('ack-all').hidden = !(a.new || a.cleared);
 }
 
@@ -103,24 +114,25 @@ $('alarms').addEventListener('click', (e) => {
 });
 const shownSeq = () => Math.max(0, ...(lastLive?.alarms.alarms ?? []).map((x) => x.seq));
 $('ack-all').addEventListener('click', () => ack(`/api/alarms/ack?through=${shownSeq()}`));
-$('alarm-btn').addEventListener('click', () => {
-  location.hash = 'overview';
-  $('alarms').closest('.unit').scrollIntoView({ block: 'center' });
-  if (lastLive?.alarms.new || lastLive?.alarms.cleared) ack(`/api/alarms/ack?through=${shownSeq()}`);
+$('alarm-btn').addEventListener('click', (e) => {
+  e.preventDefault();
+  location.hash = 'status';
+  $('alarms-box').scrollIntoView({ block: 'start' });
 });
 
 // ---------------------------------------------------------------- the event log
+const evRow = (tm, cls, text) => `<tr><td>${tm}</td><td class="${cls}">${esc(text)}</td></tr>`;
+function logPut(html) {
+  $('log').insertAdjacentHTML('afterbegin', html);
+  $('log-recent').insertAdjacentHTML('afterbegin', html);
+  while ($('log').children.length > LOG_KEPT) $('log').lastElementChild.remove();
+  while ($('log-recent').children.length > RECENT) $('log-recent').lastElementChild.remove();
+}
 async function events() {
   const a = await call('GET', `/api/events?since=${lastEvent}`);
   if (!a.ok) return;
-  const log = $('log');
-  if (a.body.lost && lastEvent > 0) {
-    log.insertAdjacentHTML('afterbegin', '<li><span class="tm">…</span><span class="sev-minor">Some events were missed here.</span></li>');
-  }
-  for (const e of a.body.events) {
-    log.insertAdjacentHTML('afterbegin', `<li><span class="tm">${clock(e.at_unix_ms)}</span><span class="sev-${e.level}">${esc(e.text)}</span></li>`);
-  }
-  while (log.children.length > LOG_KEPT) log.lastElementChild.remove();
+  if (a.body.lost && lastEvent > 0) logPut(evRow('…', 'sev-minor', 'Some events were missed here.'));
+  for (const e of a.body.events) logPut(evRow(clock(e.at_unix_ms), `sev-${e.level}`, e.text));
   lastEvent = a.body.last;
 }
 
@@ -150,7 +162,7 @@ async function tick() {
     }
     if (d.events_last < lastEvent || (started && d.started_at_unix_ms !== started)) {
       // (the ids start again with the server: it restarted)
-      $('log').insertAdjacentHTML('afterbegin', `<li><span class="tm">${clock(d.at_unix_ms)}</span><span class="sev-minor">The server restarted. The events below are from before.</span></li>`);
+      logPut(evRow(clock(d.at_unix_ms), 'sev-minor', 'The server restarted. The events below are from before.'));
       lastEvent = 0;
     }
     // (what can be watched follows the plan that runs: read again when it changes)
@@ -163,16 +175,19 @@ async function tick() {
   }
 }
 
-let devTimer = 0;
+let devTimer = -Infinity;
 async function loop() {
   const t = performance.now();
   await tick();
-  if (!$('lineup').hidden && t - devTimer > 2000) { devTimer = t; modulator.poll(); }
+  if (t - devTimer > 2000) {
+    devTimer = t;
+    modulator.poll().then(() => overview.modulatorSaid(modulator.summary()));
+  }
   setTimeout(loop, Math.max(0, LIVE_EVERY - (performance.now() - t)));
 }
 
 lineup.bind();
-modulator.bind(() => lineup.draw());
+modulator.bind(() => lineup.drawPending());
 viewer.bind(() => {
   overview.rebuild();
   if (lastLive) overview.draw(lastLive, wasStale);

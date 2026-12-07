@@ -1,6 +1,7 @@
 // The line-up editor (SPEC §13.5): the programs from GET /api/lineup, edits staged as pending
 // changes, Check (a dry run of one JSON Patch), Apply (the same patch with If-Match, a reload
-// in steps followed through /api/reloads/{id}), Discard. Force (POST /api/program/{id}/source)
+// in steps followed through /api/reloads/{id}), Cancel Changes. Shown as a table of every program,
+// or as one program's form (#lineup/<id>). Force (POST /api/program/{id}/source)
 // acts at once: it is not part of the line-up file.
 
 import { call, seg, quoted } from './api.js';
@@ -164,7 +165,7 @@ export function onLive(live) {
     if (pending().length === 0 && !S.busy) { load(); return; }
     if (!S.changedUnder) {
       S.changedUnder = true;
-      showErr('The line-up changed since it was read here (a change elsewhere, or the server restarted). Apply will be refused. Re-read line-up keeps your changes; then check again.');
+      showErr('The line-up changed since it was read here (a change elsewhere, or the server restarted). Apply will be refused. Re-read keeps your changes; then check again.');
       drawActions();
     }
   }
@@ -175,13 +176,42 @@ export function onLive(live) {
 
 const opt = (v, cur, label = v) => `<option value="${esc(v)}"${String(v) === String(cur) ? ' selected' : ''}>${esc(label)}</option>`;
 
+/** A field's value as it is shown and typed: rates in Mb/s (the line-up keeps kbit/s). */
+const shown = (f, v) => (f === 'max_kbps' && v !== '' && v != null ? String(Number(v) / 1000) : v);
+/** What a typed value is in the line-up. */
+const typed = (f, v) => {
+  const t = v.trim();
+  if (f !== 'max_kbps' || t === '' || !Number.isFinite(Number(t))) return t;
+  return String(Math.round(Number(t) * 1000));
+};
+
 function cell(changed, html) {
   return `<td class="${changed ? 'is-changed' : ''}">${html}</td>`;
 }
 
+/** The program a form shows (by id), or null for the table. */
+let view = null;
+
+/** Shows the table (`id` null) or one program's form; reads the line-up the first time. */
+export function open(id) {
+  view = id;
+  if (!S.lineup) { load(); return; }
+  draw();
+}
+
 export function draw() {
+  const form = view != null && S.lineup ? programs().find((e) => e.p.id === view) : null;
+  $('lineup-list').hidden = !!form;
+  $('lineup-form').hidden = !form;
+  $('lineup-crumb').hidden = !form;
+  $('h-lineup').textContent = form ? `Program ${programLabel(form.p.id)}` : 'Line-up';
+  if (form) drawForm(form.c, form.p); else drawTable();
+  drawPending();
+}
+
+function drawTable() {
   const host = $('lineup-table');
-  if (!S.lineup) { host.innerHTML = '<p class="empty">Reading the line-up…</p>'; return; }
+  if (!S.lineup) { host.innerHTML = '<p class="quiet">Reading the line-up…</p>'; return; }
   const focus = document.activeElement && host.contains(document.activeElement) ? document.activeElement.id : null;
   const pend = pending();
   const isChanged = (id, f) => pend.some((x) => x.id === id && x.field === f);
@@ -190,30 +220,78 @@ export function draw() {
   const carriers = S.lineup.carrier ?? [];
   const rows = programs().map(({ c, p }) => {
     const id = p.id;
-    const v = (f) => value(c, p, f);
+    const v = (f) => shown(f, value(c, p, f));
     const dirty = pend.some((x) => x.id === id);
     const fid = (f) => `f-${f}-${id}`.replace(/[^A-Za-z0-9_-]/g, '_');
-    const inh = (f) => inherited(id, f);
+    const inh = (f) => shown(f, inherited(id, f));
     const lp = liveProgram(id);
-    return `<tr data-id="${esc(id)}" class="${dirty ? 'row-dirty' : ''}">
-      ${cell(isChanged(id, 'virtual_channel'), `<input id="${fid('vc')}" class="f-vc" aria-label="${esc(id)} virtual channel" value="${esc(v('virtual_channel'))}" data-f="virtual_channel" size="6">`)}
-      ${cell(isChanged(id, 'short_name'), `<input id="${fid('sn')}" class="f-sn" aria-label="${esc(id)} short name" value="${esc(v('short_name'))}" data-f="short_name" size="7">`)}
-      <td class="c-id"><code>${esc(id)}</code><span class="sub">number ${p.number} · source ${esc(p.source_id ?? '—')}</span></td>
-      ${cell(isChanged(id, 'carrier'), `<select id="${fid('ca')}" aria-label="${esc(id)} carrier" data-f="carrier">${carriers.map((k) => opt(k.id, v('carrier'), `carrier ${k.id}`)).join('')}</select>`)}
-      ${cell(isChanged(id, 'format'), `<select id="${fid('fm')}" aria-label="${esc(id)} format" data-f="format">${opt('', v('format'), `inherit (${inh('format')})`)}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
-      ${cell(isChanged(id, 'max_kbps'), `<input id="${fid('mk')}" aria-label="${esc(id)} max kbit/s" type="number" step="500" min="0" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}" data-f="max_kbps" class="f-num">`)}
-      ${cell(isChanged(id, 'live_input'), `<select id="${fid('li')}" aria-label="${esc(id)} live input" data-f="live_input">${inputOpts(v('live_input'), '— none —')}</select>`)}
-      ${cell(isChanged(id, 'standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOpts(v('standby_input'), `inherit (${inh('standby_input')})`)}</select>`)}
-      <td class="c-now"><span class="src src-${lp?.source ?? 'none'}">${esc(nowWord(lp))}</span></td>
+    return `<tr data-id="${esc(id)}">
+      ${cell(isChanged(id, 'virtual_channel'), `<input id="${fid('vc')}" class="f-vc" aria-label="${esc(id)} virtual channel" value="${esc(v('virtual_channel'))}" data-f="virtual_channel">`)}
+      ${cell(isChanged(id, 'short_name'), `<input id="${fid('sn')}" class="f-sn" aria-label="${esc(id)} short name" value="${esc(v('short_name'))}" data-f="short_name" maxlength="7">`)}
+      ${cell(isChanged(id, 'carrier'), `<select id="${fid('ca')}" aria-label="${esc(id)} carrier" data-f="carrier">${carriers.map((k) => opt(k.id, value(c, p, 'carrier'), String(k.id))).join('')}</select>`)}
+      ${cell(isChanged(id, 'format'), `<select id="${fid('fm')}" aria-label="${esc(id)} format" data-f="format">${opt('', v('format'), `Default (${inh('format')})`)}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
+      ${cell(isChanged(id, 'max_kbps'), `<input id="${fid('mk')}" aria-label="${esc(id)} max rate, Mb/s" type="number" step="0.5" min="0" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}" data-f="max_kbps" class="f-num">`)}
+      ${cell(isChanged(id, 'live_input'), `<select id="${fid('li')}" aria-label="${esc(id)} live input" data-f="live_input">${inputOpts(v('live_input'), 'None')}</select>`)}
+      ${cell(isChanged(id, 'standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOpts(v('standby_input'), `Default (${inh('standby_input')})`)}</select>`)}
+      <td class="c-now"><span class="src ${lp?.source === 'slate' ? 'is-bad' : 'is-warn'}">${esc(nowWord(lp))}</span></td>
       <td><select id="${fid('fo')}" class="f-force" aria-label="${esc(id)} force source (acts now)" data-force="${esc(id)}">${['auto', 'standby', 'slate'].map((f) => opt(f, lp?.forced ?? 'auto')).join('')}</select></td>
-      <td class="c-act">${watchOf(id)}${dirty ? `<button type="button" class="btn-revert" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
+      <td class="c-act"><a href="#lineup/${encodeURIComponent(id)}">Edit</a> ${watchOf(id)}${dirty ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
     </tr>`;
   }).join('');
-  host.innerHTML = `<table class="lineup"><thead><tr>
-    <th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Program id</th><th scope="col">Carrier</th><th scope="col">Format</th><th scope="col">Max kbit/s</th><th scope="col">Live input</th><th scope="col">Standby</th><th scope="col">On air</th><th scope="col">Force</th><th scope="col"><span class="vh">Actions</span></th>
-    </tr></thead><tbody>${rows || '<tr><td colspan="11">No programs.</td></tr>'}</tbody></table>`;
+  host.innerHTML = `<table class="t lineup"><thead><tr>
+    <th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Carrier</th><th scope="col">Format</th><th scope="col">Max Mb/s</th><th scope="col">Live input</th><th scope="col">Standby</th><th scope="col">On air</th><th scope="col">Force</th><th scope="col"><span class="vh">Actions</span></th>
+    </tr></thead><tbody>${rows || '<tr><td colspan="10">No programs.</td></tr>'}</tbody></table>`;
   if (focus) document.getElementById(focus)?.focus();
-  drawPending();
+}
+
+/** One program's settings, WRT-style: sections with their labels, a help column. */
+function drawForm(c, p) {
+  const host = $('lineup-form');
+  const focus = document.activeElement && host.contains(document.activeElement) ? document.activeElement.id : null;
+  const id = p.id;
+  const pend = pending();
+  const ch = (f) => pend.find((x) => x.id === id && x.field === f);
+  const v = (f) => shown(f, value(c, p, f));
+  const inh = (f) => shown(f, inherited(id, f));
+  const inputs = S.live?.inputs ?? [];
+  const inputOpts = (cur, none) => opt('', cur, none) + inputs.map((i) => opt(i.id, cur, `${i.id} (${i.kind})`)).join('');
+  const carriers = S.lineup.carrier ?? [];
+  const was = (f) => {
+    const x = ch(f);
+    return x ? `<span class="was">was ${esc(showValue(x, x.from))}</span>` : '';
+  };
+  const row = (f, label, control, unit = '') => `<div class="row${ch(f) ? ' is-changed' : ''}"><label for="pf-${f}">${label}</label>${control}${unit ? `<span class="unit">${unit}</span>` : ''}${was(f)}</div>`;
+  $('lineup-crumb').innerHTML = `<a href="#lineup">Line-up</a> › Carrier ${esc(c.id)} › ${esc(p.virtual_channel ?? id)}`;
+  host.dataset.id = id;
+  host.innerHTML = `<div class="form">
+    <div class="fields">
+      <div class="sec"><h3>Identity</h3><div class="rows">
+        ${row('virtual_channel', 'Virtual channel', `<input id="pf-virtual_channel" data-f="virtual_channel" value="${esc(v('virtual_channel'))}">`)}
+        ${row('short_name', 'Short name', `<input id="pf-short_name" data-f="short_name" maxlength="7" value="${esc(v('short_name'))}">`)}
+        <div class="row"><span class="lbl">Program number</span><span>${esc(p.number)}</span></div>
+        <div class="row"><span class="lbl">Program id</span><code>${esc(id)}</code></div>
+      </div></div>
+      <div class="sec"><h3>Placement</h3><div class="rows">
+        ${row('carrier', 'Carrier', `<select id="pf-carrier" data-f="carrier">${carriers.map((k) => opt(k.id, value(c, p, 'carrier'), String(k.id))).join('')}</select>`)}
+      </div></div>
+      <div class="sec"><h3>Video</h3><div class="rows">
+        ${row('format', 'Format', `<select id="pf-format" data-f="format">${opt('', v('format'), `Default (${inh('format')})`)}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
+        ${row('max_kbps', 'Max rate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="0" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')}
+      </div></div>
+      <div class="sec"><h3>Sources</h3><div class="rows">
+        ${row('live_input', 'Live input', `<select id="pf-live_input" data-f="live_input">${inputOpts(v('live_input'), 'None')}</select>`)}
+        ${row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${inputOpts(v('standby_input'), `Default (${inh('standby_input')})`)}</select>`)}
+      </div></div>
+    </div>
+    <aside class="help" aria-label="Help">
+      <h4>Defaults</h4><p>An empty field takes the plant's default, shown in gray.</p>
+      <h4>Short name</h4><p>Up to 7 characters. Receivers show it in the guide.</p>
+      <h4>Max rate</h4><p>The most the statmux grants this program. Under load the encoder may lower the format first.</p>
+      <h4>Carrier</h4><p>A move takes the program off one carrier and onto another. Check says what viewers see.</p>
+      <h4>Check</h4><p>Plans the pending changes and says what Apply would do. Nothing goes to air.</p>
+    </aside>
+  </div>`;
+  if (focus) document.getElementById(focus)?.focus();
 }
 
 function updateNow() {
@@ -221,7 +299,7 @@ function updateNow() {
   host.querySelectorAll('tr[data-id]').forEach((tr) => {
     const lp = liveProgram(tr.dataset.id);
     const el = tr.querySelector('.src');
-    if (lp && el && el.textContent !== nowWord(lp)) { el.className = `src src-${lp.source}`; el.textContent = nowWord(lp); }
+    if (lp && el && el.textContent !== nowWord(lp)) { el.className = `src ${lp.source === 'slate' ? 'is-bad' : 'is-warn'}`; el.textContent = nowWord(lp); }
     const f = tr.querySelector('[data-force]');
     if (lp && f && document.activeElement !== f && f.value !== lp.forced) f.value = lp.forced;
   });
@@ -231,34 +309,35 @@ function updateNow() {
 const nowWord = (lp) => (!lp || lp.source === 'live' ? '' : lp.source);
 
 const FIELD_NAME = {
-  virtual_channel: 'channel', short_name: 'name', carrier: 'carrier', format: 'format',
-  max_kbps: 'max rate', live_input: 'live input', standby_input: 'standby input',
-  min_kbps: 'floor rate', long_name: 'long name', source_id: 'source id', number: 'program number',
+  virtual_channel: 'Channel', short_name: 'Name', carrier: 'Carrier', format: 'Format',
+  max_kbps: 'Max rate', live_input: 'Live input', standby_input: 'Standby input',
+  min_kbps: 'Floor rate', long_name: 'Long name', source_id: 'Source id', number: 'Program number',
 };
 const FIELD_KEY = {
   virtual_channel: 'virtual_channel', short_name: 'short_name', carrier: '(moved)', format: 'video.format',
   max_kbps: 'video.max_kbps', live_input: 'live_input', standby_input: 'standby_input',
 };
 
-function drawPending() {
+/** A pending change's value as the operator reads it. */
+function showValue(x, v) {
+  if (v === '') return x.field === 'live_input' ? 'None' : `Default (${shown(x.field, inherited(x.id, x.field))})`;
+  if (x.field === 'max_kbps') return `${(Number(v) / 1000).toFixed(1)} Mb/s`;
+  return v;
+}
+
+export function drawPending() {
   const pend = pending();
   const { notes } = patch();
   const host = $('pending');
   if (!pend.length) {
-    host.innerHTML = '<p class="empty">No changes.</p>';
+    host.innerHTML = '<p class="quiet">No changes.</p>';
   } else {
-    host.innerHTML = `<ul class="pending">${pend.map((x) => {
+    host.innerHTML = `<div class="scroll"><table class="t pend"><thead><tr><th scope="col">Program</th><th scope="col">Field</th><th scope="col">From</th><th scope="col">To</th></tr></thead><tbody>${pend.map((x) => {
       const key = x.field === 'mode' ? 'modulator_plan.mode' : `carrier.${x.carrier}.program.${x.id}.${FIELD_KEY[x.field]}`;
-      const show = (v) => {
-        if (v === '') return x.field === 'live_input' ? 'none' : `as inherited (${inherited(x.id, x.field)})`;
-        if (x.field === 'max_kbps') return `${(Number(v) / 1000).toFixed(1)} Mbit/s`;
-        if (x.field === 'carrier') return `carrier ${v}`;
-        return v;
-      };
       const who = x.field === 'mode' ? 'Modulator' : programLabel(x.id);
-      const what = x.field === 'mode' ? 'mode' : FIELD_NAME[x.field];
-      return `<li title="${esc(key)}"><span class="who">${esc(who)}: ${esc(what)}</span><span class="from">${esc(show(x.from))}</span><span aria-hidden="true">→</span><span class="to">${esc(show(x.to))}</span></li>`;
-    }).join('')}${notes.map((n) => `<li><span class="derived">${esc(n)}</span></li>`).join('')}</ul>`;
+      const what = x.field === 'mode' ? 'Mode' : FIELD_NAME[x.field];
+      return `<tr title="${esc(key)}"><td>${esc(who)}</td><td>${esc(what)}</td><td>${esc(showValue(x, x.from))}</td><td>${esc(showValue(x, x.to))}</td></tr>`;
+    }).join('')}</tbody></table></div>${notes.map((n) => `<p class="note">${esc(n)}</p>`).join('')}`;
   }
   drawActions();
 }
@@ -384,18 +463,21 @@ export function stageMode(mode) {
 export const stagedMode = () => (S.drafts.has('@mode') ? S.drafts.get('@mode') : null);
 
 export function bind() {
-  const host = $('lineup-table');
-  host.addEventListener('change', (e) => {
+  const page = $('page-lineup');
+  page.addEventListener('change', (e) => {
     const t = e.target;
     if (t.dataset.force) { force(t.dataset.force, t.value, t); return; }
     const f = t.dataset.f;
     if (!f) return;
-    const id = t.closest('tr').dataset.id;
-    S.drafts.set(`${id}|${f}`, t.value.trim());
+    const id = t.closest('[data-id]')?.dataset.id;
+    if (id == null) return;
+    S.drafts.set(`${id}|${f}`, typed(f, t.value));
     S.checked = null;
     draw();
   });
-  host.addEventListener('click', (e) => {
+  // (the form is a box of fields, not a submission: Enter does not send it anywhere)
+  $('lineup-form').addEventListener('submit', (e) => e.preventDefault());
+  page.addEventListener('click', (e) => {
     const b = e.target.closest('[data-revert]');
     if (!b) return;
     for (const f of FIELDS) S.drafts.delete(`${b.dataset.revert}|${f}`);

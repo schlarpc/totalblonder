@@ -12,15 +12,32 @@ const dev = new Polled('/api/modulator');
 let lastDrift = ''; // (compared as made: a <details> opened by a person stays open)
 const FORM = { statusedit: 'stream table', qamconfig: 'RF plan' };
 
+let supervised = null; // false: this server does not supervise one (404)
+
+/** The modulator in a few words, for the Status page: `{text, cls}`. */
+export function summary() {
+  if (supervised === false) return { text: 'not supervised', cls: 'dim' };
+  return dev.body ? said(dev.body) : { text: '—', cls: '' };
+}
+
+function said(d) {
+  const text = !d.reachable ? 'unreachable' : d.paused ? `paused ${duration(d.paused_left_s)}` : d.halted ? `${d.mode}, writes halted`
+    : d.drift.length ? `${d.mode}, ${d.drift.length} drift` : `${d.mode}, in sync`;
+  const cls = !d.reachable || d.halted ? 'is-bad' : d.paused || d.drift.length ? 'is-warn' : '';
+  return { text, cls };
+}
+
 export async function poll() {
   const a = await dev.poll();
   if (!a) return;
   if (a.status === 404) {
+    supervised = false;
     $('dev-on').hidden = true;
     $('dev-off').hidden = false;
     $('dev-off').textContent = 'The modulator is not supervised by this server.';
     return;
   }
+  supervised = true;
   if (!a.ok && a.status !== 304) { showErr(a.error); return; }
   $('dev-on').hidden = false;
   $('dev-off').hidden = true;
@@ -40,7 +57,7 @@ function draw(d) {
   if (!d) return;
   const sup = $('dev-sup');
   sup.textContent = !d.reachable ? 'unreachable' : d.paused ? `paused ${duration(d.paused_left_s)}` : d.halted ? `${d.mode}, writes halted` : d.mode;
-  sup.className = `v ${!d.reachable || d.halted ? 'is-bad' : d.paused ? 'is-warn' : ''}`;
+  sup.className = !d.reachable || d.halted ? 'is-bad' : d.paused ? 'is-warn' : '';
   drawHalt(d.halted, d.resume_asked);
   $('dev-drift-ro').hidden = d.drift.length === 0;
   $('dev-drift').textContent = `${d.drift.length} item${d.drift.length === 1 ? '' : 's'}`;
