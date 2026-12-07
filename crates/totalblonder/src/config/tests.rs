@@ -242,7 +242,10 @@ fn example_loads() {
     assert_eq!(p.carriers[1].programs[0].format, Format::F1080i);
     assert_eq!(p.carriers[1].programs[0].audio[0].kbps, 384);
     assert_eq!(p.carriers[0].interface, Some(0));
-    assert!(p.carriers[0].programs[0].source_captions);
+    assert_eq!(
+        p.carriers[0].programs[0].captions_from,
+        crate::config::CaptionsFrom::Input
+    );
 }
 
 /// Errors name the full key, the program's service id, the line and column, and what is legal.
@@ -358,7 +361,10 @@ fn programs_inherit_from_the_carrier_and_the_defaults() {
     assert_eq!(a.audio.len(), 1);
     assert_eq!(b.audio.len(), 2);
     assert_eq!(a.audio[0].lang, Lang::new("spa").unwrap());
-    assert!(a.source_captions && b.source_captions);
+    assert!(
+        a.captions_from == crate::config::CaptionsFrom::Input
+            && b.captions_from == crate::config::CaptionsFrom::Input
+    );
     assert_eq!(a.psip.video.captions[0].lang, Lang::new("spa").unwrap());
 }
 
@@ -1388,8 +1394,13 @@ fn tables_that_cannot_keep_their_intervals_are_refused() {
     let long = ["n".repeat(247), "o".repeat(247), "p".repeat(247)]
         .map(|n| format!("{{ layout = \"mono\", label = \"{n}\" }}"))
         .join(", ");
-    let fat = format!("video = {{ format = \"480i\", max_kbps = 2000 }}\naudio = [ {long} ]");
-    let thin = "video = { format = \"480i\", max_kbps = 2000 }";
+    // (no captions: a program that may pass its input's own is held to a PMT with eight
+    // caption services, which this arithmetic leaves out)
+    let fat = format!(
+        "video = {{ format = \"480i\", max_kbps = 2000 }}\naudio = [ {long} ]\n\
+         captions = {{ from = \"off\" }}"
+    );
+    let thin = "video = { format = \"480i\", max_kbps = 2000 }\ncaptions = { from = \"off\" }";
     // the longest guide loads with six programs of one track, and with one of three named ones
     load(&plant(&guide(384), &[thin; 6], "")).unwrap();
     load(&plant(&guide(384), &[&fat], "")).unwrap();
@@ -2281,7 +2292,11 @@ fn captions_from_an_input_subtitle_track() {
             input_track: Some(2)
         })
     );
-    assert!(a.captioned() && a.subtitles.is_none() && !a.source_captions);
+    assert!(
+        a.captioned()
+            && a.subtitles.is_none()
+            && a.captions_from == crate::config::CaptionsFrom::InputSubtitles
+    );
     assert_eq!(a.psip.video.captions.len(), 2);
     assert_eq!(a.psip.video.captions[0].lang, Lang::new("spa").unwrap());
     let j = crate::config::explain::json(&p);

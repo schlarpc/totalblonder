@@ -2072,6 +2072,7 @@ impl Reloader {
                     .zip(&m.plan.psip.audio)
                     .map(|(a, la)| crate::on_air::mode_codec(a, &la.codec, 2))
                     .collect(),
+                captions: Some(crate::captions::initial(&m.plan)),
                 ..Default::default()
             };
             tables(m.carrier)?.hold_add(m.plan.psip.number, on);

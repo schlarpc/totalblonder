@@ -1037,11 +1037,10 @@ pub struct ProgramPlan {
     /// Timed text to caption, if any.
     pub subtitles: Option<PathBuf>,
     /// A text subtitle track of the live input to caption, if any (`captions.from =
-    /// "input_subtitles"`).
+    /// "input_subtitles"`, and `"auto"` where the input's pictures carry no captions).
     pub input_subtitles: Option<SubtitlePick>,
-    /// The live input's own captions are carried into the program (`captions = true`
-    /// without a subtitle file, whose captions would take their place).
-    pub source_captions: bool,
+    /// Where its captions come from (`captions.from`): the source decided, or one source.
+    pub captions_from: CaptionsFrom,
     /// Film mode (`film = "auto"`).
     pub film: bool,
     /// The standby input, if any.
@@ -1071,11 +1070,78 @@ impl ProgramPlan {
         self.passthrough.is_some() || self.audio.iter().any(|a| a.passthrough.is_some())
     }
 
-    /// Whether the server makes its captions (from a subtitle file or a subtitle track of
-    /// its input), as opposed to none or the input's own.
+    /// Whether the server makes its captions whenever it has any (from a subtitle file, or a
+    /// subtitle track of its input), as opposed to none, the input's own, or `auto`, which
+    /// makes them only where the input has none (`crate::captions`).
     pub fn captioned(&self) -> bool {
-        self.subtitles.is_some() || self.input_subtitles.is_some()
+        matches!(
+            self.captions_from,
+            CaptionsFrom::File | CaptionsFrom::InputSubtitles
+        )
     }
+}
+
+/// Where a program's captions come from (`captions.from`, GUIDE "Captions";
+/// `crate::captions` decides and switches them in the running stream).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptionsFrom {
+    /// The CEA-608/708 of the live input's pictures while it carries them; else its text
+    /// subtitle track in the caption language (else its first); else none.
+    #[default]
+    Auto,
+    /// None.
+    Off,
+    /// The live input's own CEA-608/708, while it carries them.
+    Input,
+    /// A text subtitle track of the live input.
+    InputSubtitles,
+    /// A caption file.
+    File,
+}
+
+impl CaptionsFrom {
+    /// Its name in the configuration file.
+    pub fn name(self) -> &'static str {
+        match self {
+            CaptionsFrom::Auto => "auto",
+            CaptionsFrom::Off => "off",
+            CaptionsFrom::Input => "input",
+            CaptionsFrom::InputSubtitles => "input_subtitles",
+            CaptionsFrom::File => "file",
+        }
+    }
+}
+
+/// The caption_service_descriptor entries of `services` in `lang` (A/65 §6.9.2): CEA-608 by
+/// field, then the DTVCC services. `wide_aspect_ratio` is set, as the program's captions have
+/// always been announced.
+pub fn caption_services(
+    services: tb_captions::switch::Services,
+    lang: tb_psip::text::Lang,
+) -> Vec<tb_psip::descriptor::CaptionService> {
+    use tb_psip::descriptor::{CaptionKind, CaptionService, ServiceNumber};
+    let mut v = Vec::new();
+    for (i, on) in services.field.iter().enumerate() {
+        if *on {
+            v.push(CaptionService {
+                lang,
+                kind: CaptionKind::Line21 { field2: i == 1 },
+                easy_reader: false,
+                wide: true,
+            });
+        }
+    }
+    for n in services.dtvcc_services() {
+        if let Some(sn) = ServiceNumber::new(n) {
+            v.push(CaptionService {
+                lang,
+                kind: CaptionKind::Digital(sn),
+                easy_reader: false,
+                wide: true,
+            });
+        }
+    }
+    v
 }
 
 /// Which text subtitle track of its live input a program captions (GUIDE "Captions"): the

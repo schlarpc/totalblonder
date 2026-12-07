@@ -88,10 +88,12 @@ pub struct ProgramChange {
     /// the EITs and ETTs), which are rebuilt; its streams, its PIDs and its PMT are not
     /// touched. The hub takes the channel number for the program's slate and its events.
     pub identity: bool,
-    /// Its subtitle file changes, or its captions are turned on or off: the hub takes the
-    /// new captioner with the switch when `video`, else at once.
+    /// Its captions change (`captions.*`: where they come from, their language, track or
+    /// file): the hub's caption feed takes the new setting and captioner at once, in the
+    /// running stream (`crate::captions`: the source that stops is erased, the PMT and EIT
+    /// announce what is sent).
     pub captions: bool,
-    /// Its PMT's video entry changes (codec, level, caption service descriptor): the PMT
+    /// Its PMT's video entry changes (codec, level, STD_descriptor): the PMT
     /// changes at the new stream's first access unit (SPEC §7.8), and until then every table
     /// keeps the entry on air (`on_air::CarrierTables::hold_video`).
     pub pmt_video: bool,
@@ -452,14 +454,13 @@ fn refuse(what: impl Into<String>, why: impl Into<String>) -> Refusal {
 }
 
 /// Whether `new`'s video is another stream than `old`'s (an encoder switch): its format,
-/// ceiling, buffer, film mode, ladder, raster, aspect, codec, its PMT entry (but for the
-/// STD_descriptor that follows passthrough) or whether it carries captions.
+/// ceiling, buffer, film mode, ladder, raster, aspect, codec, or its PMT entry (but for the
+/// STD_descriptor that follows passthrough, and the caption services, which the program
+/// announces as it sends them in its running stream: `crate::captions`).
 pub(crate) fn video_differs(old: &ProgramPlan, new: &ProgramPlan) -> bool {
-    // (a subtitle track of the input is chosen with the stream, as its language is)
-    let captions_on =
-        |p: &ProgramPlan| (p.subtitles.is_some(), p.input_subtitles, p.source_captions);
     let mut entry = old.psip.video.clone();
     entry.leak_valid = new.psip.video.leak_valid;
+    entry.captions.clone_from(&new.psip.video.captions);
     old.format != new.format
         || old.max_bps != new.max_bps
         || old.vbv_bits != new.vbv_bits
@@ -469,7 +470,6 @@ pub(crate) fn video_differs(old: &ProgramPlan, new: &ProgramPlan) -> bool {
         || old.aspect != new.aspect
         || old.codec != new.codec
         || entry != new.psip.video
-        || captions_on(old) != captions_on(new)
 }
 
 /// `old`'s tracks with the passthrough settings and the channel's service type of `new`'s,
@@ -590,8 +590,6 @@ fn program(
     let pass_pmt = m.psip.video.leak_valid != new.psip.video.leak_valid;
     m.psip.video.leak_valid = new.psip.video.leak_valid;
     // the video
-    // (captions turned on or off, or from the input: a new stream, whose PMT entry and
-    // pictures change together at its first access unit)
     if video_differs(old, new) {
         let what = format!("service {:?}: video", old.service);
         if old.passthrough.is_some() || new.passthrough.is_some() {
@@ -609,10 +607,11 @@ fn program(
         m.raster_source = new.raster_source;
         m.aspect = new.aspect;
         m.codec = new.codec;
-        m.source_captions = new.source_captions;
-        m.input_subtitles = new.input_subtitles;
-        c.pmt_video = old.psip.video != new.psip.video;
-        m.psip.video = new.psip.video.clone();
+        let mut entry = old.psip.video.clone();
+        entry.captions.clone_from(&new.psip.video.captions);
+        c.pmt_video = entry != new.psip.video;
+        m.psip.video.codec = new.psip.video.codec;
+        m.psip.video.leak_valid = new.psip.video.leak_valid;
         c.video = true;
     } else if pass_stream || pass_pmt {
         c.pmt_video = pass_pmt;
@@ -653,11 +652,21 @@ fn program(
         m.standby = new.standby.clone();
         c.inputs = true;
     }
-    if (old.subtitles != new.subtitles || old.input_subtitles != new.input_subtitles)
-        && (c.video || old.subtitles.is_some() == new.subtitles.is_some())
-    {
+    // captions: in the running stream, whatever changes (`crate::captions`); the lineup's
+    // entry is the most the program may announce
+    let captions = |p: &ProgramPlan| {
+        (
+            p.captions_from,
+            p.subtitles.clone(),
+            p.input_subtitles,
+            p.psip.video.captions.clone(),
+        )
+    };
+    if captions(old) != captions(new) {
+        m.captions_from = new.captions_from;
         m.subtitles = new.subtitles.clone();
         m.input_subtitles = new.input_subtitles;
+        m.psip.video.captions = new.psip.video.captions.clone();
         c.captions = true;
     }
     let any = names
@@ -1353,21 +1362,6 @@ fn carrier(a: &CarrierPlan, b: &CarrierPlan, v: &mut Vec<Refusal>) {
             passthrough,
             "passthrough",
             "passthrough's gates are made at start"
-        );
-        field!(
-            source_captions,
-            "captions",
-            "the PMT's caption service descriptor changes (a PMT switch at a frame)"
-        );
-        field!(
-            subtitles,
-            "captions",
-            "captions on or off change the PMT's caption service descriptor"
-        );
-        field!(
-            input_subtitles,
-            "captions",
-            "captions on or off change the PMT's caption service descriptor"
         );
         if p.psip.channel != q.psip.channel {
             v.push(refuse(
@@ -2237,7 +2231,9 @@ mod tests {
     }
 
     /// A change of the PMT's video entry is a switch whose PMT changes at the new stream's
-    /// first access unit: the codec (the program takes a picture slot), captions off.
+    /// first access unit: the codec (the program takes a picture slot). Captions turned off
+    /// are not: they change in the running stream, the PMT with what is sent
+    /// (`crate::captions`).
     #[test]
     fn the_video_entry_switches() {
         let a = base("", "");
@@ -2248,7 +2244,7 @@ mod tests {
         let off = a.replace("captions = { from = \"file\", file = \"/x.srt\" }\n", "");
         let p = run(&a, &off).unwrap();
         let c = &p.programs[0];
-        assert!(c.video && c.captions && c.pmt_video, "{p:?}");
+        assert!(!c.video && c.captions && !c.pmt_video, "{p:?}");
         // H.264 programs are not counted against picture memory of the start (until
         // 2026-12-03: `[tuning.gpu] spare_sessions` more than the H.264 programs then, and
         // a reload past it was refused, "H.264 picture memory"): both programs made H.264,

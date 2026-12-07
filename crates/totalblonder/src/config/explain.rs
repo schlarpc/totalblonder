@@ -135,15 +135,14 @@ fn program(p: &ProgramPlan, pcr_ms: u64) -> Value {
             })),
         },
         "audio": audio,
-        "captions": if p.subtitles.is_some() {
-            "file"
-        } else if p.input_subtitles.is_some() {
-            "input_subtitles"
-        } else if p.source_captions {
-            "input"
-        } else {
-            "off"
-        },
+        "captions": p.captions_from.name(),
+        // (the services the program may announce, each as it sends it: `crate::captions`)
+        "caption_language": p
+            .psip
+            .video
+            .captions
+            .first()
+            .map(|c| String::from_utf8_lossy(&c.lang.bytes()).into_owned()),
         "caption_file": p.subtitles.as_ref().map(|s| s.display().to_string()),
         "caption_track": p.input_subtitles.map(|s| json!({
             "language": String::from_utf8_lossy(&s.language).into_owned(),

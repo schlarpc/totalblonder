@@ -184,6 +184,36 @@ pub struct Parsed {
     pub has_608: [bool; 2],
 }
 
+impl Parsed {
+    /// What the file sends ([`crate::switch::Sent`]): its CEA-608 fields and the data channels
+    /// of their control codes, and the standard DTVCC services (1 to 6) of its packets'
+    /// blocks.
+    pub fn sent(&self) -> crate::switch::Sent {
+        let mut s = crate::switch::Sent::default();
+        for (_, item) in &self.items {
+            match item {
+                Item::Pairs { field, pairs } => {
+                    let f = if *field == 0 {
+                        crate::cea608::Field::One
+                    } else {
+                        crate::cea608::Field::Two
+                    };
+                    s.services = s.services.with_608(f);
+                    for p in pairs.iter().filter(|p| p.is_control()) {
+                        s.channels[f.index()] |= if p.values()[0] & 0x08 != 0 { 2 } else { 1 };
+                    }
+                }
+                Item::Dtvcc(k) => {
+                    for b in crate::cea708::packet::blocks(k.bytes()) {
+                        s.services = s.services.with_dtvcc(b.service);
+                    }
+                }
+            }
+        }
+        s
+    }
+}
+
 /// A part of a file that was skipped.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("line {line}: {what}")]

@@ -1286,10 +1286,7 @@ fn hub_session(
         },
         None => Box::new(SlateProvider(slate)),
     };
-    let captioner = video::captioner(p).map(|mut c| {
-        c.attach(provider.cues());
-        c
-    });
+    let captions = crate::captions::Feed::new(p, video::captioner(p), provider.cues());
     HubSession {
         p0,
         carrier,
@@ -1299,7 +1296,7 @@ fn hub_session(
         provider,
         dropped: Counter::default(),
         delivered: Counter::default(),
-        captioner,
+        captions,
         ladder: p.ladder.iter().map(|&f| p.at(f)).collect(),
         rung_gauge: crate::metrics::Gauge::default(),
         complexity: crate::metrics::Reading::default(),

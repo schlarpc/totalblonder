@@ -36,6 +36,9 @@ struct Inbox {
     cues: VecDeque<(u32, Cue)>,
     /// Cues dropped because the inbox was full.
     dropped: u64,
+    /// The input's text subtitle tracks, by language, as it last announced its streams (none:
+    /// not yet announced).
+    tracks: Option<Vec<Option<[u8; 3]>>>,
 }
 
 /// Where the input's decoder thread leaves a program's cues (see the module documentation).
@@ -90,6 +93,17 @@ impl CueInbox {
     pub fn take(&self) -> Vec<(u32, Cue)> {
         self.lock().cues.drain(..).collect()
     }
+
+    /// The live input's text subtitle tracks (their languages, in order) as it last
+    /// announced its streams; none before it has (`crate::captions`: whether `auto` has a
+    /// track to translate).
+    pub fn tracks(&self) -> Option<Vec<Option<[u8; 3]>>> {
+        self.lock().tracks.clone()
+    }
+
+    pub(crate) fn set_tracks(&self, tracks: Vec<Option<[u8; 3]>>) {
+        self.lock().tracks = Some(tracks);
+    }
 }
 
 /// The decoder thread's side of one program's track: which stream it is, read how.
@@ -106,8 +120,18 @@ pub struct TrackFeed {
 }
 
 impl TrackFeed {
-    /// The input announced `streams`: the track is chosen again at its next packet.
-    pub fn streams(&mut self, streams: &[StreamInfo]) {
+    /// The input announced `streams`: the track is chosen again at its next packet, and the
+    /// program's inbox (if any) knows its text tracks.
+    pub fn streams(&mut self, streams: &[StreamInfo], inbox: Option<&CueInbox>) {
+        if let Some(i) = inbox {
+            i.set_tracks(
+                streams
+                    .iter()
+                    .filter(|s| s.codec == CodecId::Text)
+                    .map(|s| s.language)
+                    .collect(),
+            );
+        }
         self.chosen = None;
         self.waiting.clear();
         self.bad_logged = false;
@@ -208,7 +232,7 @@ impl TrackFeed {
     ) {
         if self.readers.is_empty() {
             // (a program attached to an input that had announced its streams already)
-            self.streams(streams);
+            self.streams(streams, Some(inbox));
         }
         if !self.readers.contains_key(&p.stream) {
             return;
@@ -317,7 +341,7 @@ mod tests {
             input_track: None,
         }));
         let mut feed = TrackFeed::default();
-        feed.streams(&streams);
+        feed.streams(&streams, Some(&inbox));
         let mut cont = crate::continuity::Continuity::new();
         cont.announced();
         // (each packet arrives at its time: the input's clock runs with the wall clock)

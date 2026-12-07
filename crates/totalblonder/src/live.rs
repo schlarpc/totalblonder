@@ -1054,7 +1054,7 @@ pub fn run_decoder(
                         InputEvent::Streams(s) => {
                             cont.announced();
                             for t in taps.iter_mut() {
-                                t.subs.streams(s);
+                                t.subs.streams(s, t.t.cues.as_ref());
                             }
                             arr_open = true;
                             arr_streams = Some(s.clone());

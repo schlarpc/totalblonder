@@ -47,6 +47,7 @@ impl Files {
         for f in ["files/a.srt", "files/b.srt", "files2/c.srt"] {
             std::fs::write(d.join(f), "1\n00:00:01,000 --> 00:00:02,000\nx\n").unwrap();
         }
+
         std::fs::write(d.join("eqam"), "Admin\npw\nGuest\npw\n").unwrap();
         let p = d.display();
         let host = format!(
@@ -286,6 +287,45 @@ fn captions(s: &Server, _: &Report, hub: &[HubReload]) {
     );
 }
 
+/// The program's captions line (`captions = { from = "file", ... }`, at whichever level) made
+/// `to`.
+fn set_captions(f: &mut Files, to: &str) {
+    let a = f.lineup.find("captions = { from = \"file\"").unwrap();
+    let b = a + f.lineup[a..].find('}').unwrap() + 1;
+    f.lineup.replace_range(a..b, to);
+}
+
+fn captions_from(s: &Server, _: &Report, hub: &[HubReload]) {
+    program_change(hub, |c| c.captions && !c.video);
+    let p = &s.running().carriers[0].programs[0];
+    assert_eq!(p.captions_from, crate::config::CaptionsFrom::Input);
+    assert_eq!(p.subtitles, None);
+}
+
+fn captions_language(s: &Server, _: &Report, hub: &[HubReload]) {
+    program_change(hub, |c| c.captions && !c.video);
+    let p = &s.running().carriers[0].programs[0];
+    assert!(
+        p.psip
+            .video
+            .captions
+            .iter()
+            .all(|c| c.lang == tb_psip::text::Lang::new("spa").unwrap())
+    );
+}
+
+fn captions_track(s: &Server, _: &Report, hub: &[HubReload]) {
+    program_change(hub, |c| c.captions && !c.video);
+    let p = &s.running().carriers[0].programs[0];
+    assert_eq!(
+        p.input_subtitles,
+        Some(crate::config::SubtitlePick {
+            language: *b"eng",
+            input_track: Some(2)
+        })
+    );
+}
+
 fn statmux(s: &Server, _: &Report, hub: &[HubReload]) {
     let want = s.running().statmux;
     assert!(want.is_some());
@@ -406,6 +446,40 @@ fn cases() -> Vec<Case> {
         "files/b.srt",
         captions
     ));
+    v.extend(at_levels!(
+        "captions.language",
+        "from = \"file\", ",
+        "from = \"file\", language = \"spa\", ",
+        captions_language
+    ));
+    for (level, from, track) in [
+        (0, "defaults.captions.from", "defaults.captions.input_track"),
+        (
+            1,
+            "carrier[].captions.from",
+            "carrier[].captions.input_track",
+        ),
+        (
+            2,
+            "carrier[].program[].captions.from",
+            "carrier[].program[].captions.input_track",
+        ),
+    ] {
+        v.push(Case {
+            key: from,
+            level,
+            change: |f| set_captions(f, "captions = { from = \"input\" }"),
+            taken: captions_from,
+        });
+        v.push(Case {
+            key: track,
+            level,
+            change: |f| {
+                set_captions(f, "captions = { from = \"auto\", input_track = 2 }");
+            },
+            taken: captions_track,
+        });
+    }
     v.extend([
         Case {
             level: 2,

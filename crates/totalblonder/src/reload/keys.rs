@@ -14,7 +14,8 @@ pub enum Effect {
     /// by one at its next cycle. No viewer impact.
     Tables,
     /// Applied in place by the thread that uses it (statmux limits and weights, importance,
-    /// the overload governor, the subtitle file): no viewer impact.
+    /// the overload governor, the captions: `crate::captions`): no viewer impact but what
+    /// the change itself is.
     InPlace,
     /// Applied through the program's encoder switch (SPEC §12.1): the new encoder first, the
     /// old stream ends cleanly, the video PID never runs dry. The program freezes for about
@@ -259,10 +260,10 @@ pub const KEYS: &[KeyRule] = &[
     r("defaults.audio[].passthrough", Gates),
     r("defaults.audio[].trusted_dialnorm", Gates),
     r("defaults.standby_input", Input),
-    r("defaults.captions.from", Switch),
+    r("defaults.captions.from", InPlace),
     r("defaults.captions.file", InPlace),
-    r("defaults.captions.language", Switch),
-    r("defaults.captions.input_track", Switch),
+    r("defaults.captions.language", InPlace),
+    r("defaults.captions.input_track", InPlace),
     r("defaults.passthrough", Gates),
     r("defaults.importance", InPlace),
     // [[carrier]]

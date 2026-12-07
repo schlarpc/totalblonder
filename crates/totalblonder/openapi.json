@@ -6098,22 +6098,23 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 255,
-      "description": "With from = \"input_subtitles\": the input's text subtitle track by number, from 1, instead of by language."
+      "description": "With from = \"input_subtitles\" or \"auto\": the input's text subtitle track by number, from 1, instead of by language."
      },
      "from": {
       "type": "string",
       "enum": [
+       "auto",
        "off",
        "input",
        "input_subtitles",
        "file"
       ],
-      "description": "Where the captions come from: none, the input's (CEA-708 in the video), a text subtitle track of the input, or a file."
+      "description": "Where the captions come from: auto (the default: the input's own CEA-608/708 while its pictures carry captions, else its text subtitle track in the caption language, else its first, else none), none, the input's own, a text subtitle track of the input, or a file. A change takes effect in the running stream."
      },
      "language": {
       "type": "string",
       "pattern": "^[a-z]{3}$",
-      "description": "ISO 639-2 code of the caption service; with from = \"input_subtitles\", also the language of the input's subtitle track taken."
+      "description": "ISO 639-2 code of the caption services; with from = \"input_subtitles\" or \"auto\", also the language of the input's subtitle track taken."
      }
     },
     "description": "A program's captions, set at any level, key by key."
@@ -6139,7 +6140,7 @@
       ],
       "minimum": 1,
       "maximum": 255,
-      "description": "With from = \"input_subtitles\": the input's text subtitle track by number, from 1, instead of by language."
+      "description": "With from = \"input_subtitles\" or \"auto\": the input's text subtitle track by number, from 1, instead of by language."
      },
      "from": {
       "type": [
@@ -6147,12 +6148,13 @@
        "null"
       ],
       "enum": [
+       "auto",
        "off",
        "input",
        "input_subtitles",
        "file"
       ],
-      "description": "Where the captions come from: none, the input's (CEA-708 in the video), a text subtitle track of the input, or a file."
+      "description": "Where the captions come from: auto (the default: the input's own CEA-608/708 while its pictures carry captions, else its text subtitle track in the caption language, else its first, else none), none, the input's own, a text subtitle track of the input, or a file. A change takes effect in the running stream."
      },
      "language": {
       "type": [
@@ -6160,7 +6162,7 @@
        "null"
       ],
       "pattern": "^[a-z]{3}$",
-      "description": "ISO 639-2 code of the caption service; with from = \"input_subtitles\", also the language of the input's subtitle track taken."
+      "description": "ISO 639-2 code of the caption services; with from = \"input_subtitles\" or \"auto\", also the language of the input's subtitle track taken."
      }
     },
     "description": "A JSON merge patch (RFC 7396) of a Captions: the keys given are set, null removes one (back to its inherited or default value), a list is replaced whole. A program's captions, set at any level, key by key."

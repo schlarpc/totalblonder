@@ -199,7 +199,7 @@ fn rows(r: tb_timeline::select::Rows) -> Rows {
 
 /// A carrier of the input's own captions into a program of `format`
 /// ([`tb_timeline::captions`]).
-fn caption_carrier(format: Format) -> tb_timeline::captions::CaptionCarrier {
+pub(crate) fn caption_carrier(format: Format) -> tb_timeline::captions::CaptionCarrier {
     use tb_timeline::captions::{CaptionCarrier, CaptionCfg, CcRate};
     let rate = if format.fps().0 == 60_000 {
         CcRate::F5994
@@ -290,8 +290,9 @@ pub struct HubSession {
     pub dropped: Counter,
     /// Access units delivered.
     pub delivered: Counter,
-    /// Captions to write into the pictures, if any.
-    pub captioner: Option<Subtitles>,
+    /// Its captions: the source that feeds its pictures' `cc_data()`, changed in the running
+    /// stream (`crate::captions`).
+    pub captions: crate::captions::Feed,
     /// The program at each rung of its ladder (`plan` is the one it is on).
     pub ladder: Vec<ProgramPlan>,
     /// Its rung now (metric).
@@ -534,6 +535,8 @@ pub struct Subtitles {
     raw: Vec<(tb_subtitles::Millis, tb_captions::bytes::Item)>,
     /// The bytes before this index are with the captioner (or past).
     raw_fed: usize,
+    /// What it sends: its services and CEA-608 data channels (`crate::captions`).
+    sent: tb_captions::switch::Sent,
 }
 
 /// Gives one item of an SCC or MCC file to the captioner at `at` of its clock; how late it
@@ -666,6 +669,18 @@ impl Subtitles {
         }
         self.capt.picture(fields, top_first, out);
         self.odd ^= fields % 2 == 1;
+    }
+
+    /// What it sends: its caption services and CEA-608 data channels.
+    pub fn sent(&self) -> tb_captions::switch::Sent {
+        self.sent
+    }
+
+    /// Starts anew from the next picture, as from a change of source (`crate::captions`): its
+    /// own erase first, then the cues from the time it is at.
+    pub fn restart_now(&mut self) {
+        let at = (!self.follow || self.run.is_some()).then(|| self.base + self.capt.position().0);
+        self.restart(at);
     }
 
     /// A new captioner whose first picture is at `at` of the cues' clock (none: no cues),
@@ -824,6 +839,12 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
             }),
             raw: Vec::new(),
             raw_fed: 0,
+            sent: tb_captions::switch::Sent {
+                services: tb_captions::switch::Services::NONE
+                    .with_608(tb_captions::cea608::Field::One)
+                    .with_dtvcc(1),
+                channels: [1, 0],
+            },
         });
     }
     let path = p.subtitles.as_ref()?;
@@ -865,6 +886,7 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
             cea708 = b.has_dtvcc,
             "caption bytes loaded"
         );
+        let sent = b.sent();
         let mut raw = b.items;
         raw.sort_by_key(|(t, _)| *t);
         let mut c = tb_captions::Captioner::new(cfg.clone()).ok()?;
@@ -887,6 +909,7 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
             track: None,
             raw,
             raw_fed: if follow { 0 } else { n },
+            sent,
         });
     }
     // SubRip, WebVTT or ASS/SSA, by the content
@@ -945,6 +968,12 @@ pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
         track: None,
         raw: Vec::new(),
         raw_fed: 0,
+        sent: tb_captions::switch::Sent {
+            services: tb_captions::switch::Services::NONE
+                .with_608(tb_captions::cea608::Field::One)
+                .with_dtvcc(1),
+            channels: [1, 0],
+        },
     })
 }
 
@@ -1596,6 +1625,22 @@ fn record(sent: &mut VecDeque<(i64, Instant)>, pts: i64) {
         sent.pop_front();
     }
     sent.push_back((pts, Instant::now()));
+}
+
+/// The `cc_data()` of program `s`'s next picture from its caption feed (`crate::captions`),
+/// the program's tables told of each change of the services it sends (`unix`: now, seconds).
+fn feed_picture(s: &mut HubSession, p: &crate::captions::Picture, unix: i64, cc: &mut Vec<u8>) {
+    let (tables, tx, id, number) = (&s.tables, &s.tx, s.plan.id, s.plan.psip.number);
+    let mut announce = |svc: tb_captions::switch::Services, lang: tb_psip::text::Lang| {
+        tables.switch_captions(
+            id,
+            number,
+            crate::config::caption_services(svc, lang),
+            unix,
+            tx,
+        )
+    };
+    s.captions.picture(p, &mut announce, cc);
 }
 
 /// Hands a coded picture to its program's carrier, its times moved onto the carrier's STC.
@@ -2738,12 +2783,10 @@ struct Per {
     /// A reload changed its stream, and from when its switch may be made.
     reload_switch: Vec<Option<u64>>,
     /// Its PMT's video entry on air; the program whose entry goes on air with the next
-    /// access unit of its new stream (SPEC §7.8), with the carrier's table slot it holds; a
-    /// reload's captions, taken with the next switch.
+    /// access unit of its new stream (SPEC §7.8), with the carrier's table slot it holds.
     on_air_video: Vec<tb_psip::lineup::Video>,
     pmt_pending: Vec<Option<tb_psip::lineup::Program>>,
     pmt_tag: Vec<Option<u64>>,
-    capt_pending: Vec<Option<Option<Subtitles>>>,
     /// The presentation time before which a reload does not switch it again.
     settled: Vec<u64>,
     /// Each encoder's counters when last copied out.
@@ -2778,8 +2821,6 @@ struct Per {
     film: Vec<Option<FilmTrack<FieldSrc>>>,
     /// Which rows of which picture make each frame when not in film mode.
     chans: Vec<tb_timeline::select::Channel>,
-    /// The live input's own captions on their way into it, and the feed they are of.
-    carried: Vec<Option<(tb_timeline::captions::CaptionCarrier, i64)>>,
     /// A reload takes it off ([`Leave`]).
     leaving: Vec<Option<Leave>>,
     /// A reload's new program, not yet announced: its mux configuration and the carrier's
@@ -2799,7 +2840,6 @@ impl Per {
             on_air_video: Vec::new(),
             pmt_pending: Vec::new(),
             pmt_tag: Vec::new(),
-            capt_pending: Vec::new(),
             settled: Vec::new(),
             enc_last: Vec::new(),
             resume: Vec::new(),
@@ -2819,7 +2859,6 @@ impl Per {
             exp_next: Vec::new(),
             film: Vec::new(),
             chans: Vec::new(),
-            carried: Vec::new(),
             leaving: Vec::new(),
             announce: Vec::new(),
         }
@@ -2837,7 +2876,6 @@ impl Per {
             on_air_video,
             pmt_pending,
             pmt_tag,
-            capt_pending,
             settled,
             enc_last,
             resume,
@@ -2857,7 +2895,6 @@ impl Per {
             exp_next,
             film,
             chans,
-            carried,
             leaving,
             announce,
         } = self;
@@ -2872,7 +2909,6 @@ impl Per {
         on_air_video.push(s.plan.psip.video.clone());
         pmt_pending.push(None);
         pmt_tag.push(None);
-        capt_pending.push(None);
         settled.push(0);
         enc_last.push([0; 7]);
         resume.push(None);
@@ -2897,7 +2933,6 @@ impl Per {
         );
         film.push(s.plan.film.then(|| FilmTrack::new(s.plan.format, s.p0, t)));
         chans.push(channel(s.plan.format));
-        carried.push(None);
         leaving.push(None);
         announce.push(None);
     }
@@ -2913,7 +2948,6 @@ impl Per {
             on_air_video,
             pmt_pending,
             pmt_tag,
-            capt_pending,
             settled,
             enc_last,
             resume,
@@ -2933,7 +2967,6 @@ impl Per {
             exp_next,
             film,
             chans,
-            carried,
             leaving,
             announce,
         } = self;
@@ -2948,7 +2981,6 @@ impl Per {
         on_air_video.remove(i);
         pmt_pending.remove(i);
         pmt_tag.remove(i);
-        capt_pending.remove(i);
         settled.remove(i);
         enc_last.remove(i);
         resume.remove(i);
@@ -2968,7 +3000,6 @@ impl Per {
         exp_next.remove(i);
         film.remove(i);
         chans.remove(i);
-        carried.remove(i);
         leaving.remove(i);
         announce.remove(i);
     }
@@ -3663,7 +3694,6 @@ pub fn run<D: SurfaceDevice>(
             on_air_video,
             pmt_pending,
             pmt_tag,
-            capt_pending,
             settled,
             enc_last,
             resume,
@@ -3683,7 +3713,6 @@ pub fn run<D: SurfaceDevice>(
             exp_next,
             film,
             chans,
-            carried,
             leaving,
             announce,
         } = &mut per;
@@ -3862,15 +3891,10 @@ pub fn run<D: SurfaceDevice>(
                     encs[i].set_priority(&mut cx, c.plan.priority);
                 }
                 if c.captions {
-                    if c.video {
-                        // (with the new stream: its pictures and its PMT entry together)
-                        capt_pending[i] = Some(capt);
-                    } else {
-                        s.captioner = capt.map(|mut c| {
-                            c.attach(s.provider.cues());
-                            c
-                        });
-                    }
+                    // (in the running stream: `crate::captions`; the services it announces
+                    // are the tables', not the video entry's)
+                    s.captions.reconfigure(&c.plan.at(s.plan.format), capt);
+                    on_air_video[i].captions = c.plan.psip.video.captions.clone();
                 }
                 if c.limits
                     && let Some(ctl) = sm.as_mut().and_then(|m| m.ctl_mut(s.carrier))
@@ -4269,6 +4293,8 @@ pub fn run<D: SurfaceDevice>(
             let il = format.interlaced();
             let scene_at = Instant::now();
             let scene = s.provider.scene(t);
+            // (the time a change of caption services is stamped with, for the guide)
+            let unix_s = clock.unix_nanos_at(t).div_euclid(1_000_000_000) as i64;
             scene_time += scene_at.elapsed();
             // The live input's shape (feed 0: not the standby's, not the slate's), for the
             // program that follows its raster or its display aspect.
@@ -4283,22 +4309,10 @@ pub fn run<D: SurfaceDevice>(
                     raster_refused[i] = None;
                 }
             }
-            // The input's captions of every frame since the last frame period go to the
-            // carrier, which hands them out at the program's rate. A carrier is of one feed:
-            // another feed's frame indices start anew.
-            if s.plan.source_captions
-                && let Scene::Live { now, cc: fresh, .. } = &scene
-            {
-                let feed = now.idx >> 48;
-                if carried[i].as_ref().is_none_or(|(_, f)| *f != feed) {
-                    carried[i] = Some((caption_carrier(format), feed));
-                }
-                if let Some((carrier, _)) = carried[i].as_mut() {
-                    for (idx, bytes) in fresh {
-                        carrier.push(*idx, bytes);
-                    }
-                }
-            }
+            // The live input's captions of every frame since the last frame period go to the
+            // program's caption feed (`crate::captions`), which hands them out at the
+            // program's rate when they are its source.
+            s.captions.scene(t, &scene);
             // What to give the encoder when a picture cannot be converted: the frame before
             // again, or black for a program's first frame, which cannot be a repeat.
             let instead = |enc: &mut Box<dyn ProgramEncoder<D>>,
@@ -4399,8 +4413,7 @@ pub fn run<D: SurfaceDevice>(
                 first[i] = false;
                 let (fn_, fd) = format.fps();
                 let upf: u64 = if il { 2 } else { 1 };
-                cc.clear();
-                if let Some(capt) = s.captioner.as_mut() {
+                {
                     let frc = tb_m2v_syntax::profile::frame_rate_code(fn_, fd).unwrap_or(4);
                     let (count, _) =
                         tb_m2v_syntax::captions::shown_counts(frc, pic.units, upf as u8);
@@ -4416,13 +4429,23 @@ pub fn run<D: SurfaceDevice>(
                     // came up one or two frames after its cue's flash (33 or 67 ms), on the others
                     // never. Not looked into; `tools/rfprobe/sync.py` prints "caption minus flash".
                     let wide = format.aspect() == crate::config::DisplayAspect::SixteenByNine;
-                    capt.picture(media, (count / 10) as u8, tf, wide, &mut cc);
-                } else if let Some((carrier, _)) = carried[i].as_mut() {
                     // up to the newest frame the picture shows (the slate: whatever waits)
                     let newest = first_unit.idx.max(second_unit.map_or(-1, |d| d.idx));
                     let up_to = if newest >= 0 { newest } else { i64::MAX };
-                    carrier.take_shown(up_to, pic.units, il.then_some(pic.top_first), &mut cc);
+                    let pic_in = crate::captions::Picture {
+                        media,
+                        fields: (count / 10) as u8,
+                        top_first: tf,
+                        wide,
+                        input: crate::captions::InputTake::Shown {
+                            up_to,
+                            units: pic.units,
+                            top_first: tf,
+                        },
+                    };
+                    feed_picture(s, &pic_in, unix_s, &mut cc);
                 }
+                s.captions.submitted(pts90, &cc);
                 record(&mut sent_at[i], pts90);
                 last_t[i] = t;
                 // H.264 before passthrough: the encoder ends on an IDR picture (one of the
@@ -4521,9 +4544,7 @@ pub fn run<D: SurfaceDevice>(
             first[i] = false;
             let pts90 = (t / 300) as i64;
             cc.clear();
-            if let Some(capt) = s.captioner.as_mut()
-                && let Some(sh) = enc.shown(&cx)
-            {
+            if let Some(sh) = enc.shown(&cx) {
                 let (n, d) = format.fps();
                 let frc = tb_m2v_syntax::profile::frame_rate_code(n, d).unwrap_or(4);
                 let (count, _) = tb_m2v_syntax::captions::shown_counts(frc, sh.units, sh.units);
@@ -4533,10 +4554,16 @@ pub fn run<D: SurfaceDevice>(
                     _ => None,
                 };
                 let wide = format.aspect() == crate::config::DisplayAspect::SixteenByNine;
-                capt.picture(media, (count / 10) as u8, tf, wide, &mut cc);
-            } else if let Some((carrier, _)) = carried[i].as_mut() {
-                carrier.take(shown_idx, &mut cc);
+                let pic_in = crate::captions::Picture {
+                    media,
+                    fields: (count / 10) as u8,
+                    top_first: tf,
+                    wide,
+                    input: crate::captions::InputTake::Frame(shown_idx),
+                };
+                feed_picture(s, &pic_in, unix_s, &mut cc);
             }
+            s.captions.submitted(pts90, &cc);
             record(&mut sent_at[i], pts90);
             last_t[i] = t;
             // H.264 before passthrough: the encoder ends on an IDR picture
@@ -4747,6 +4774,7 @@ pub fn run<D: SurfaceDevice>(
                     p.set_grant(wake, granted);
                 }
                 while let Some(au) = enc.take(&mut cx) {
+                    s.captions.coded(au.pts);
                     if passed {
                         deliver(s, au, reconfig[i].take());
                         continue;
@@ -4880,7 +4908,8 @@ pub fn run<D: SurfaceDevice>(
                     if let Some(tail) = fill_tail.get_mut(o).and_then(Option::as_mut) {
                         tail.push((au.dts.max(0) as u64 * 300, au.data.len()));
                     }
-                    if let Some(s) = sessions.get(o) {
+                    if let Some(s) = sessions.get_mut(o) {
+                        s.captions.coded(au.pts);
                         if s.exp.as_ref().is_some_and(|e| !e.end_code) {
                             strip_end_code(&mut au.data);
                         }
@@ -5507,13 +5536,9 @@ pub fn run<D: SurfaceDevice>(
                 let Some(want) = s.ladder.get(r).map(|p| p.with_source(src_shape[i])) else {
                     continue;
                 };
-                // (a new PMT video entry, or captions turned on or off, come with a new
-                // stream: its first access unit carries both)
-                if same_stream(&want, &s.plan)
-                    && want.psip.video == on_air_video[i]
-                    && want.source_captions == s.plan.source_captions
-                    && capt_pending[i].is_none()
-                {
+                // (a new PMT video entry comes with a new stream: its first access unit
+                // carries it)
+                if same_stream(&want, &s.plan) && want.psip.video == on_air_video[i] {
                     s.plan = want;
                     s.plan.rung.set(r);
                     s.rung_gauge.set(r as u64);
@@ -5982,7 +6007,6 @@ pub fn run<D: SurfaceDevice>(
                         }
                         every[i] = ev;
                         chans[i] = channel(new_plan.format);
-                        carried[i] = None;
                         // (the new session's pictures go on the program's grid where it starts)
                         film[i] = new_plan
                             .film
@@ -6002,20 +6026,14 @@ pub fn run<D: SurfaceDevice>(
                             },
                         );
                         step_ev.set("start_bps", es);
-                        // the PMT's video entry changes with the new stream (SPEC §7.8), and
-                        // a reload's captions come with it
+                        // the PMT's video entry changes with the new stream (SPEC §7.8)
                         if new_plan.psip.video != on_air_video[i] {
                             on_air_video[i] = new_plan.psip.video.clone();
                             pmt_pending[i] = Some(new_plan.psip.clone());
                             pmt_tag[i] = step_tag.take().map(|(tag, _)| tag);
                             step_ev.set("pmt_video", true);
                         }
-                        if let Some(c) = capt_pending[i].take() {
-                            s.captioner = c.map(|mut c| {
-                                c.attach(s.provider.cues());
-                                c
-                            });
-                        }
+                        s.captions.reformat(new_plan.format);
                         s.plan = new_plan;
                         s.plan.rung.set(to);
                         s.rung_gauge.set(to as u64);
@@ -6536,6 +6554,7 @@ mod subtitle_tests {
             track: None,
             raw: Vec::new(),
             raw_fed: 0,
+            sent: tb_captions::switch::Sent::default(),
         }
     }
 

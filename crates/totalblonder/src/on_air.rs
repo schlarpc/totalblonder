@@ -142,6 +142,17 @@ impl BuildInputs {
         on_air: &[OnAir],
         versions: &Versions,
     ) -> Option<(Vec<tb_psip::build::Table>, Vec<VersionStamp>)> {
+        self.psip_tables_of(on_air, versions, false)
+    }
+
+    /// [`BuildInputs::psip_tables`], with the EITs when `eit` (their events' caption services
+    /// follow what the programs send, `OnAir::captions`).
+    fn psip_tables_of(
+        &self,
+        on_air: &[OnAir],
+        versions: &Versions,
+        eit: bool,
+    ) -> Option<(Vec<tb_psip::build::Table>, Vec<VersionStamp>)> {
         let mut v = versions.clone();
         let set = tb_psip::build::build_on_air(
             &self.lineup,
@@ -161,14 +172,17 @@ impl BuildInputs {
                 matches!(
                     t.kind,
                     tb_psip::build::TableKind::Mgt | tb_psip::build::TableKind::Cvct
-                )
+                ) || (eit && matches!(t.kind, tb_psip::build::TableKind::Eit(_)))
             })
             .collect();
-        // (the MGT, table_id 0xC7, and the CVCT, 0xC9, on the base PID)
+        // (the MGT, table_id 0xC7, and the CVCT, 0xC9, on the base PID; the EITs, 0xCB)
         let stamps = v
             .export()
             .into_iter()
-            .filter(|(k, _)| k.pid == 0x1FFB && matches!(k.table_id, 0xC7 | 0xC9))
+            .filter(|(k, _)| {
+                (k.pid == 0x1FFB && matches!(k.table_id, 0xC7 | 0xC9))
+                    || (eit && k.table_id == 0xCB)
+            })
             .collect();
         Some((tables, stamps))
     }
@@ -253,15 +267,14 @@ impl CarrierTables {
             .iter()
             .zip(plan.lineup.programs())
             .map(|(p, lp)| OnAir {
-                video: None,
-                video_entry: None,
-                audio_entries: None,
                 audio: p
                     .audio
                     .iter()
                     .zip(&lp.audio)
                     .map(|(a, la)| mode_codec(a, &la.codec, 2))
                     .collect(),
+                captions: Some(crate::captions::initial(p)),
+                ..OnAir::default()
             })
             .collect();
         Arc::new(CarrierTables {
@@ -415,7 +428,11 @@ impl CarrierTables {
                     .find(|(m, _)| *m == n)
                     .map(|(_, o)| o.clone())
                     .or_else(|| inner.adding.get(&n).cloned())
-                    .unwrap_or_default()
+                    // (no caption service announced before the program says it sends one)
+                    .unwrap_or_else(|| OnAir {
+                        captions: Some(Vec::new()),
+                        ..OnAir::default()
+                    })
             })
             .collect();
         inner.programs = members.to_vec();
@@ -732,6 +749,117 @@ impl CarrierTables {
             if let (Some(before), Some(o)) = (entry_before, i.and_then(|i| on_air.get_mut(i))) {
                 o.video_entry = before;
             }
+            *versions = saved;
+        }
+        sent
+    }
+
+    /// From the next access unit of program `program`'s video on, its PMT and its EIT events
+    /// announce the caption services `captions` (A/65 §6.9.2; a new version of each table
+    /// whose content changes, H.222.0 §2.4.4.9 and A/65 §6.3): the PMT is stamped and tied to
+    /// that access unit (`CarrierMsg::PmtAt`), sent once every byte of the video before it
+    /// has gone (`tb_mux::Mux::pmt_at`), with the MGT, CVCT and EITs of the same state, and
+    /// every later build keeps it. A service no longer listed is kept in the EIT events that
+    /// began before `unix` (seconds), when it stopped (`OnAir::captions_ended`). The caption
+    /// feed (`crate::captions`) calls it before the first picture with a new service's bytes,
+    /// and after the access units of the last picture with an old one's bytes have gone to
+    /// the carrier. It takes the carrier's slot for itself; false, with nothing changed, when
+    /// the slot is taken, the program is not on air in the tables (not announced yet), the
+    /// table thread has not built, the tables cannot be built or the carrier's queue is full:
+    /// the caller tries again with its next picture.
+    pub fn switch_captions(
+        &self,
+        program: crate::ids::ProgramId,
+        number: ProgramNumber,
+        captions: Vec<tb_psip::descriptor::CaptionService>,
+        unix: i64,
+        tx: &SyncSender<CarrierMsg>,
+    ) -> bool {
+        let Some(slot) = self.reserve() else {
+            return false;
+        };
+        let sent = self.switch_captions_in(program, number, captions, unix, slot, tx);
+        if !sent {
+            self.release(slot);
+        }
+        sent
+    }
+
+    fn switch_captions_in(
+        &self,
+        program: crate::ids::ProgramId,
+        number: ProgramNumber,
+        captions: Vec<tb_psip::descriptor::CaptionService>,
+        unix: i64,
+        slot: u64,
+        tx: &SyncSender<CarrierMsg>,
+    ) -> bool {
+        let mut g = self.lock();
+        let Inner {
+            versions,
+            programs,
+            on_air,
+            inputs,
+            ..
+        } = &mut *g;
+        let Some(inputs) = inputs.as_ref() else {
+            return false;
+        };
+        let Some(i) = programs.iter().position(|q| q.number == number) else {
+            return false;
+        };
+        let (Some(base), Some(o)) = (programs.get(i), on_air.get_mut(i)) else {
+            return false;
+        };
+        let before = o.clone();
+        let now = tb_psip::gps::GpsSeconds::from_unix(unix, inputs.leap).unwrap_or(inputs.now);
+        let old = o
+            .captions
+            .clone()
+            .unwrap_or_else(|| base.video.captions.clone());
+        for c in old {
+            if !captions.contains(&c) {
+                o.captions_ended.push((c, now));
+            }
+        }
+        // (a day is longer than any event; a service sent again is listed as sent)
+        o.captions_ended
+            .retain(|(c, t)| !captions.contains(c) && now.0.saturating_sub(t.0) < 86_400);
+        let excess = o.captions_ended.len().saturating_sub(32);
+        o.captions_ended.drain(..excess);
+        o.captions = Some(captions);
+        let p = o.apply(base);
+        let saved = versions.clone();
+        let also = inputs.psip_tables_of(on_air, versions, true);
+        let sent = match (also, pmt_table(&p, versions)) {
+            (Some((also, stamps)), Ok((t, _))) => {
+                let ok = tx
+                    .try_send(CarrierMsg::Tagged(
+                        Box::new(CarrierMsg::PmtAt(program, Stream::Video, t, also)),
+                        slot,
+                    ))
+                    .is_ok();
+                if ok {
+                    for (k, s) in stamps {
+                        versions.put(k, s);
+                    }
+                }
+                ok
+            }
+            (None, _) => {
+                tracing::error!(
+                    program = number.get(),
+                    "PMT switch of the captions: its MGT, CVCT and EITs cannot be built"
+                );
+                false
+            }
+            (_, Err(e)) => {
+                tracing::error!(program = number.get(), "PMT switch of the captions: {e}");
+                false
+            }
+        };
+        if !sent {
+            on_air[i] = before;
             *versions = saved;
         }
         sent

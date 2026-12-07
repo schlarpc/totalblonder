@@ -10,9 +10,7 @@ use std::path::PathBuf;
 use tb_mux::{QAM256_PAYLOAD, TsRate};
 use tb_output::frame::PerDatagram;
 use tb_psip::build::GuideConfig;
-use tb_psip::descriptor::{
-    Ac3Descriptor, CaptionKind, CaptionService, Eac3Descriptor, ServiceNumber,
-};
+use tb_psip::descriptor::{Ac3Descriptor, Eac3Descriptor};
 use tb_psip::gps::{DstRule, LeapSeconds};
 use tb_psip::lineup::{
     Audio, AudioCodec, Carrier, Channel, ChannelNumber, EsPid, EtmLocation, Program, ProgramNumber,
@@ -1805,9 +1803,16 @@ fn program(
         Some((s, _)) => one_of(
             &cloc,
             s.get_ref(),
-            &["off", "input", "input_subtitles", "file"],
+            &["auto", "off", "input", "input_subtitles", "file"],
         )?,
-        None => "off",
+        None => "auto",
+    };
+    let captions_from = match from {
+        "off" => CaptionsFrom::Off,
+        "input" => CaptionsFrom::Input,
+        "input_subtitles" => CaptionsFrom::InputSubtitles,
+        "file" => CaptionsFrom::File,
+        _ => CaptionsFrom::Auto,
     };
     let cfile = lv.captions(|c| &c.file);
     let subtitles = match (from, cfile) {
@@ -1831,8 +1836,8 @@ fn program(
     };
     let ctrack = lv.captions(|c| &c.input_track);
     let input_subtitles = match (from, ctrack) {
-        ("input_subtitles", t) => {
-            if live.is_none() {
+        ("input_subtitles" | "auto", t) => {
+            if live.is_none() && from == "input_subtitles" {
                 return Err(cloc.err(
                     "\"input_subtitles\" captions a subtitle track of the live input: the \
                      program has no live_input",
@@ -1854,44 +1859,37 @@ fn program(
         (_, Some(_)) => {
             return Err(inherited(ploc, "captions.input_track", ctrack).err(format!(
                 "a subtitle track with captions.from = {from:?}: set captions.from = \
-                 \"input_subtitles\""
+                 \"input_subtitles\" or \"auto\""
             )));
         }
         _ => None,
     };
-    // An SCC file is CEA-608 alone (field 1): its program announces CC1 only. Told by the
-    // file's first line, as the captioner tells it; a file not readable now is announced as
-    // any subtitle file (the check of the paths says it cannot be read).
-    let scc_only = subtitles.as_ref().is_some_and(|p| {
-        use std::io::Read;
-        let mut head = [0u8; 64];
-        let n = std::fs::File::open(p)
-            .and_then(|mut f| f.read(&mut head))
-            .unwrap_or(0);
-        tb_captions::bytes::sniff(&String::from_utf8_lossy(&head[..n]))
-            == Some(tb_captions::bytes::Format::Scc)
-    });
-    let captions = if from != "off" {
-        let mut v = vec![CaptionService {
-            lang: caption_lang,
-            kind: CaptionKind::Line21 { field2: false },
-            easy_reader: false,
-            wide: true,
-        }];
-        if !scc_only {
-            v.push(CaptionService {
-                lang: caption_lang,
-                kind: CaptionKind::Digital(
-                    ServiceNumber::new(1).ok_or_else(|| ploc.err("caption service 1"))?,
-                ),
-                easy_reader: false,
-                wide: true,
-            });
-        }
-        v
-    } else {
-        Vec::new()
+    // The caption services the program may announce: its PMT is held to its size with them
+    // (`tb_psip::lineup::Carrier::new`), and it announces those it sends as it sends them
+    // (`tb_psip::build::OnAir::captions`, `crate::captions`). A caption file's are what it
+    // sends, told by its content as the captioner tells it (an SCC file is CEA-608 alone); a
+    // file not readable now is announced as any subtitle file (the check of the paths says
+    // it cannot be read).
+    use tb_captions::switch::Services;
+    let primary = Services::NONE
+        .with_608(tb_captions::cea608::Field::One)
+        .with_dtvcc(1);
+    let services = match captions_from {
+        CaptionsFrom::Off => Services::NONE,
+        CaptionsFrom::File => subtitles
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| tb_captions::bytes::parse(&t))
+            .map_or(primary, |b| b.sent().services),
+        CaptionsFrom::InputSubtitles => primary,
+        // (the input's own: both fields and the standard services; with auto, its text
+        // track's are among them)
+        CaptionsFrom::Input | CaptionsFrom::Auto => Services {
+            field: [true, true],
+            dtvcc: 0x3F,
+        },
     };
+    let captions = caption_services(services, caption_lang);
     let psip = Program {
         number,
         pmt_pid: EsPid::new(base).map_err(|e| ploc.wrap(e))?,
@@ -2065,7 +2063,7 @@ fn program(
         live: live.map(|(s, _)| s),
         subtitles,
         input_subtitles,
-        source_captions: from == "input",
+        captions_from,
         standby: standby.map(|(s, _)| s),
         ladder,
         passthrough,
