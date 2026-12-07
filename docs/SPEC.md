@@ -5989,13 +5989,16 @@ resolved with its default and why, in `GET /api/config` (the explained plan, §1
 
 Nothing else is in the schema; the test of §13.5.6 fails when a key is added without a row
 in the OpenAPI document. `GET /api/config` is data (`config::explain::json`): the file's spellings (`digital_tv`,
-`256b`, `udp`), times in seconds or named `_ms`, each input, the GPU, the decoder, the
-statmux, the overload governor, the guide, `lineup` and `listen` as objects, a carrier's
+`256b`, `udp`), times in seconds or named `_ms`, each input, the GPU, the decoder (with
+`ready_workers`), the statmux, the overload governor, the guide, `lineup` and `listen`, the
+modulator (with `program_table` in the file's keys and units) as objects, a carrier's
 budget and the defaults and derived values as items (`{bps, what}`, `{key, value, why}`); no
 value is a Rust `Debug` text. `--check --explain` prints the same, the budget and the
 defaults one line each. (Until 2026-12-06 several members were `Debug` texts, the overload
 governor's times in 27 MHz ticks, and `lineup.*` and `listen.*` were missing: the review's
-eighteenth finding.)
+eighteenth finding. Until 2026-12-06 `[tuning.decode] ready_workers` and
+`[modulator.program_table]` were missing too, though a reload changes them in place, so
+`/api/config` showed neither the value nor its change: `reload::in_place`.)
 
 **The other endpoints** keep their paths and answers (§13.1):
 `GET /healthz`, `GET /api/metrics`, `GET /api/state`, `GET /api/config`, `POST

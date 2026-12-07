@@ -193,12 +193,17 @@ pub fn json(plant: &Plant) -> Value {
             VideoDevice::Hip(i) => json!({ "device": "hip", "index": i }),
             VideoDevice::Ref => json!({ "device": "ref", "index": null }),
         },
-        "decode": match &plant.decode {
-            DecodePlan::Host => json!({ "where": "cpu", "hardware": null }),
-            DecodePlan::Device { hw } => json!({
-                "where": "gpu",
-                "hardware": snake(&format!("{hw:?}")),
-            }),
+        "decode": {
+            "where": match &plant.decode {
+                DecodePlan::Host => "cpu",
+                DecodePlan::Device { .. } => "gpu",
+            },
+            "hardware": match &plant.decode {
+                DecodePlan::Host => None,
+                DecodePlan::Device { hw } => Some(snake(&format!("{hw:?}"))),
+            },
+            // (a reload changes it in place, SPEC §13.4)
+            "ready_workers": plant.ready_workers,
         },
         "statmux": plant.statmux.map(|s| json!({
             "alpha": s.alpha,
@@ -258,6 +263,12 @@ pub fn json(plant: &Plant) -> Value {
                     "channel_plan": format!("{:?}", m.map).to_lowercase(),
                     "carriers_on": m.carriers_on,
                 })).collect::<Vec<_>>(),
+            },
+            // (the file's keys and units; a reload changes them in place, SPEC §13.4)
+            "program_table": {
+                "patch": d.table_patch.enabled,
+                "check_interval_min": d.table_patch.check_interval.as_secs() / 60,
+                "alarm_after_h": d.supervisor.table_uncleared_limit.map_or(0, |t| t.as_secs() / 3600),
             },
         })),
         "telemetry": {

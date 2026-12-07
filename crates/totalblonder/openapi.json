@@ -6595,7 +6595,8 @@
       "additionalProperties": false,
       "required": [
        "where",
-       "hardware"
+       "hardware",
+       "ready_workers"
       ],
       "properties": {
        "where": {
@@ -6617,6 +6618,12 @@
          "off",
          null
         ]
+       },
+       "ready_workers": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 64,
+        "description": "`[tuning.decode] ready_workers`: decoder workers kept ready ahead (a reload changes it in place, SPEC \u00a713.4)."
        }
       }
      },
@@ -6749,6 +6756,40 @@
         ],
         "items": {
          "type": "integer"
+        }
+       }
+      }
+     },
+     "modulator": {
+      "type": [
+       "object",
+       "null"
+      ],
+      "description": "The modulator's supervisor as `[modulator]` and `[modulator_plan]` give it (SPEC \u00a710.2); null: off.",
+      "properties": {
+       "program_table": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "patch",
+         "check_interval_min",
+         "alarm_after_h"
+        ],
+        "description": "`[modulator.program_table]` (SPEC \u00a710.4), in the file's units; a reload changes it in place (SPEC \u00a713.4).",
+        "properties": {
+         "patch": {
+          "type": "boolean"
+         },
+         "check_interval_min": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 720
+         },
+         "alarm_after_h": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "0: no alarm."
+         }
         }
        }
       }

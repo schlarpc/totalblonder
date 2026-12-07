@@ -10,10 +10,11 @@
 //! inherits it from; a key classed in place with no case here fails
 //! `every_in_place_key_has_a_case`, so a new one cannot be left out.
 //!
-//! Found by these tests on 2026-12-06: a key that `plan::plan` takes into the plan it checks
-//! but puts nowhere in the `Plan` it returns gives an empty plan, which the transaction
-//! reports `unchanged` and never puts where the server reads it (as `[tuner]`'s keys were
-//! before fffed621).
+//! Found by these tests on 2026-12-06: `[lineup]` and `[listen]`, which `plan::plan` took into
+//! the plan it checks and put nowhere in the `Plan` it returns, so a reload that changed one
+//! alone was `unchanged` and never reached the plan that runs (as `[tuner]`'s keys before
+//! fffed621); and `[tuning.decode] ready_workers` and `[modulator.program_table]`, applied but
+//! missing from `GET /api/config`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 
@@ -25,20 +26,6 @@ use super::{Outcome, Reloader, Report};
 use crate::config::{Host, Plant, source};
 use crate::reload::keys::{Effect, effect_of};
 use crate::video::HubReload;
-
-/// The keys classed in place that a reload does not yet carry to what runs (rule 11: each
-/// pinned by `the_keys_not_carried`, which is ignored until they are fixed):
-///
-/// `[tuning.decode] ready_workers` and `[modulator.program_table]`: applied, but `GET
-/// /api/config` (SPEC §13.1: the plan the server runs, every default and derived value;
-/// §13.5.2: `tuning.*` and `modulator.program_table.*` are read there) does not show them,
-/// before or after.
-const NOT_CARRIED: &[&str] = &[
-    "tuning.decode.ready_workers",
-    "modulator.program_table.patch",
-    "modulator.program_table.check_interval_min",
-    "modulator.program_table.alarm_after_h",
-];
 
 /// The files of a server: a host file with a lineup file, the modulator's supervisor on in
 /// report mode, statmux on, one carrier of one program with a subtitle file. The keys a
@@ -680,23 +667,14 @@ fn every_in_place_key_has_a_case() {
         .filter(|c| !keys.iter().any(|k| k == *c))
         .collect();
     assert!(stale.is_empty(), "cases of no key in place: {stale:#?}");
-    for k in NOT_CARRIED {
-        assert!(cases.contains(k), "{k}");
-    }
 }
 
-/// Each key the reload takes in place, but those [`NOT_CARRIED`], is applied, reported and
-/// taken by its thread; the same files again change nothing.
+/// Each key the reload takes in place is applied, reported and taken by its thread; the same
+/// files again change nothing. Every case is run, and every failure named.
 #[test]
 fn every_in_place_key_is_carried() {
-    check_all(|k| !NOT_CARRIED.contains(&k));
-}
-
-/// [`check`] of every case whose key `pick` takes: each one, and every failure named.
-fn check_all(pick: impl Fn(&str) -> bool) {
     let failed: Vec<String> = cases()
         .iter()
-        .filter(|c| pick(c.key))
         .filter_map(|c| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(c)))
                 .err()
@@ -711,15 +689,6 @@ fn check_all(pick: impl Fn(&str) -> bool) {
         })
         .collect();
     assert!(failed.is_empty(), "not carried:\n{}", failed.join("\n"));
-}
-
-/// The keys of [`NOT_CARRIED`]. SPEC §13.4: an in-place key is taken now by the thread that
-/// uses it; §13.1: `GET /api/config` is the plan the server runs.
-#[test]
-#[ignore = "ready_workers and the program table's settings are not in /api/config (SPEC §13.1, \
-            §13.5.2)"]
-fn the_keys_not_carried() {
-    check_all(|k| NOT_CARRIED.contains(&k));
 }
 
 /// A path the lineup names must be inside `[lineup] file_dirs` as the reload's own host file
