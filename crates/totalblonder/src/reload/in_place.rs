@@ -29,19 +29,11 @@ use crate::video::HubReload;
 /// The keys classed in place that a reload does not yet carry to what runs (rule 11: each
 /// pinned by `the_keys_not_carried`, which is ignored until they are fixed):
 ///
-/// - `[lineup]` and `[listen]` (SPEC §13.5.1): `plan::plan` takes them into the plan it
-///   checks and puts nothing in the `Plan`, so a reload that changes one of them alone is
-///   `unchanged`, the generation stays, and the plan that runs (`GET /api/config`) keeps the
-///   old values;
-/// - `[tuning.decode] ready_workers` and `[modulator.program_table]`: applied, but `GET
-///   /api/config` (SPEC §13.1: the plan the server runs, every default and derived value)
-///   does not show them, before or after.
+/// `[tuning.decode] ready_workers` and `[modulator.program_table]`: applied, but `GET
+/// /api/config` (SPEC §13.1: the plan the server runs, every default and derived value;
+/// §13.5.2: `tuning.*` and `modulator.program_table.*` are read there) does not show them,
+/// before or after.
 const NOT_CARRIED: &[&str] = &[
-    "lineup.file",
-    "lineup.seed",
-    "lineup.file_dirs",
-    "listen.tcp_ports",
-    "listen.udp_ports",
     "tuning.decode.ready_workers",
     "modulator.program_table.patch",
     "modulator.program_table.check_interval_min",
@@ -724,9 +716,8 @@ fn check_all(pick: impl Fn(&str) -> bool) {
 /// The keys of [`NOT_CARRIED`]. SPEC §13.4: an in-place key is taken now by the thread that
 /// uses it; §13.1: `GET /api/config` is the plan the server runs.
 #[test]
-#[ignore = "lineup.* and listen.* are reported unchanged and never reach the plan that runs; \
-            ready_workers and the program table's settings are not in /api/config (SPEC §13.4, \
-            §13.1)"]
+#[ignore = "ready_workers and the program table's settings are not in /api/config (SPEC §13.1, \
+            §13.5.2)"]
 fn the_keys_not_carried() {
     check_all(|k| NOT_CARRIED.contains(&k));
 }

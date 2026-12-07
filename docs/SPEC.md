@@ -5887,6 +5887,19 @@ whose port is not in `udp_ports`, is refused at load: "port 1936 is not open on 
 (`[listen] tcp_ports`)". Without it, any port. This replaces the module's derivation of the
 firewall from the inputs at evaluation, which the API would leave behind (§13.5.4).
 
+**A reload that changes `[lineup]` or `[listen]`** applies it in place (§13.4): no thread
+holds these keys, and the reload that changes them is the first to use them. It reads the
+lineup from where the new host file says (`file`, or the seed when that file does not exist,
+made into the file once the reload is accepted, as above), so a new `file` makes the new
+file's lineup the one that runs, diffed against the lineup that ran as any reload's is; the
+old file is left as it is and no longer read. It checks that lineup against the new
+`file_dirs` and `[listen]`, and so does every load after it (each later reload, each write
+of the API). The API reads and writes the new `file` from then on. The reload is reported
+`applied` with a line that says the new places and fences, the generation steps by one, and
+`GET /api/config` shows the new `lineup` and `listen`. (Until 2026-12-06 such a reload was
+reported `unchanged` with the key listed, the generation stayed, and `/api/config` kept the
+old values, while the API already wrote the new file: `reload::in_place`.)
+
 #### 13.5.2 The resource map
 
 **One model, two encodings.** A resource is a part of the lineup file, addressed by its key

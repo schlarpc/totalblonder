@@ -164,6 +164,12 @@ pub struct Plan {
     /// The names the HTTP listeners answer to (`[control] hosts`, SPEC §13.1), when they
     /// change: read by every request from the plan that runs.
     pub hosts: Option<Vec<String>>,
+    /// Where the lineup is kept and what the host allows it (`[lineup]`, `[listen]`, SPEC
+    /// §13.5.1), when they change. No thread holds them: this reload has read the lineup from
+    /// the new place and checked it against the new fence, and the control API writes the
+    /// lineup file the accepted reload names. Put in the plan that runs, which `GET
+    /// /api/config` explains.
+    pub lineup: Option<crate::config::LineupPlan>,
     /// The tables, when what they are built from changes.
     pub tables: Option<TablesChange>,
     /// The inputs, or the programs' inputs, change (`crate::inputs::InputSet::apply`).
@@ -216,6 +222,7 @@ impl Plan {
             && self.overload.is_none()
             && self.viewing.is_none()
             && self.hosts.is_none()
+            && self.lineup.is_none()
             && self.tables.is_none()
             && !self.inputs
             && !self.gates
@@ -351,6 +358,39 @@ impl Plan {
                 } else {
                     h.join(", ")
                 }
+            ));
+        }
+        if let Some(l) = &self.lineup {
+            let paths = |v: &[std::path::PathBuf]| {
+                if v.is_empty() {
+                    "none".to_owned()
+                } else {
+                    v.iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            };
+            let ports = |v: &Option<Vec<u16>>| match v {
+                None => "any".to_owned(),
+                Some(v) if v.is_empty() => "none".to_owned(),
+                Some(v) => v.iter().map(u16::to_string).collect::<Vec<_>>().join(", "),
+            };
+            v.push(format!(
+                "where the lineup is kept and what the host allows it: the lineup file {}, the \
+                 seed {}; paths in {}; input ports TCP {}, UDP {} (this reload's lineup was \
+                 read and checked so; the API's writes from now on)",
+                l.file
+                    .as_ref()
+                    .map_or("none (the single-file mode)".to_owned(), |p| p
+                        .display()
+                        .to_string()),
+                l.seed
+                    .as_ref()
+                    .map_or("none".to_owned(), |p| p.display().to_string()),
+                paths(&l.file_dirs),
+                ports(&l.tcp_ports),
+                ports(&l.udp_ports)
             ));
         }
         if self.tables.is_some() {
@@ -1085,9 +1125,15 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
     }
     // the hub's arenas, sized at start, must hold the new plan's sessions and pictures
     refused.extend(limits.fit(new));
+    // where the lineup is kept and what the host allows it (SPEC §13.5.1): no thread holds
+    // it (this reload read the lineup from the new place and checked it against the new
+    // fence), but it is a change: in the plan, so the reload is applied and puts the new
+    // plan where `GET /api/config` reads it (an empty plan would be "unchanged")
+    if old.lineup != new.lineup {
+        m.lineup.clone_from(&new.lineup);
+        out.lineup = Some(new.lineup.clone());
+    }
     // whatever is still different cannot be applied live
-    // (where the lineup is kept: no thread takes it; the reload has read it, SPEC §13.5.1)
-    m.lineup.clone_from(&new.lineup);
     m.warnings.clone_from(&new.warnings);
     m.notes.clone_from(&new.notes);
     if m != *new {
