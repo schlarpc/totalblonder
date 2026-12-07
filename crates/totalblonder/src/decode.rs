@@ -441,11 +441,27 @@ impl Place {
         if level == self.level {
             return None;
         }
-        if self.level == Some(Level::KeyFrames) {
+        // Leaving key frames, the decoder gets nothing until the next one; so after a move
+        // between the card and software, where the worker opens the decoder anew in the other
+        // place and its pictures stop until the next key frame (SPEC §10.7: the wait keeps
+        // the input on the air, which the thread says to its programs while packets are not
+        // passed). Until 2026-12-06 only the first: a clip with key frames 8.3 s apart moved
+        // off the card left its program without a picture and on the slate for seconds.
+        let reopened = matches!((self.level, level), (Some(a), Some(b))
+            if placement_of(a) != placement_of(b));
+        if self.level == Some(Level::KeyFrames) || reopened {
             self.need_key = true;
         }
         self.level = level;
         level
+    }
+
+    /// The worker is told the input's streams again within a session (where it is decoded,
+    /// or which streams its programs take, changed): it opens the decoders anew, and the
+    /// video's pictures stop until the next key frame. Nothing goes to the decoder until
+    /// that key frame, so the input's programs are told it is sparse (SPEC §10.7).
+    pub fn reopened(&mut self) {
+        self.need_key = true;
     }
 
     /// The picture the decoder just delivered came this long before it is needed, 27 MHz
@@ -658,8 +674,6 @@ mod tests {
     /// 8.3 s apart moved from the card to software while every packet still went to the
     /// reopened decoder; its program had no picture for 1 s and went to the slate for 5 s.)
     #[test]
-    #[ignore = "FAILS: SPEC §10.7 (the wait for a key frame after a move): after a move between \
-                the card and software every packet still goes to the reopened decoder"]
     fn a_move_between_the_card_and_software_waits_for_a_key_frame() {
         // (spare cores below any machine's: software has room whatever the load)
         let a = Admission::new(

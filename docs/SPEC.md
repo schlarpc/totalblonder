@@ -3229,6 +3229,19 @@ Without that word an input with key frames more than a second apart went to its 
 its sound with it, each time its decoder was spared packets. An input that stops altogether
 ends its session as before, and that ends the allowance.
 
+The wait after a move is every move that changes where the input is decoded (the card or
+software, either way) and every time the worker is told the streams again within a session
+(the input admitted again as another kind, a program attached that takes another stream):
+the worker opens the decoders anew, and the video's pictures stop until the next key frame.
+Nothing goes to the decoder until that key frame (`decode::Place::pass`), and the thread
+says so. (Until 2026-12-06 only leaving key frames was such a wait. On bagel a clip with key
+frames 8.3 s apart, moved from the card to software, still had every packet sent to the
+reopened decoder and its program was told nothing: no picture for a second, then the slate
+for 5 s; a standby moved so lost its run, and its program showed the slate with the standby
+delivering. `decode::tests::a_move_between_the_card_and_software_waits_for_a_key_frame`.)
+The program then shows the input's last picture until the key frame: a freeze of up to a
+key-frame interval, not the slate.
+
 Measured on nixark, 50 inputs on looping clips (a third of 1080 lines), eight to a worker: all
 start on the card, whose decoder is at 100 %; after 90 s and 15 moves 36 are on the card and
 14 in software, none at key frames, the decoder at 75 %, and no picture is decoded late after

@@ -1016,6 +1016,7 @@ pub fn run_decoder(
             {
                 let (o, _) = tap_opens(list, &mut taps, st.placement(), modes);
                 if o != announced {
+                    load.reopened();
                     announce(
                         &mut dec,
                         list,
@@ -1606,6 +1607,9 @@ pub fn run_decoder(
             reannounce |= st.placement() != was;
         }
         if reannounce && let (Some(list), Some(st)) = (&streams, &seat) {
+            // (the worker opens the decoders anew: the video waits for its next key frame,
+            // and the programs are told so while it waits)
+            load.reopened();
             announce(
                 &mut dec,
                 list,
