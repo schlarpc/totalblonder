@@ -2886,6 +2886,23 @@ input (480i MPEG-2 and 720p H.264), control API on 127.0.0.1:18190, `[tuner] max
 - `reload_beside` on the card: `the_control_api_moves` and `the_guide_is_served_as_xmltv` pass;
   `a_reload_in_steps_carries_what_is_beside` fails at its first assertion (the stand-in box
   never sees a Guest login), as it does at f7951b1d, before this work: not this change's.
+  Bisected (HIP on bagel): it passes at 1f4c4844 and fails from 92a0a9ea, which made apply
+  the default mode. The test's files named no mode, so every supervisor ran in apply mode
+  and logged in as the Administrator (`runtime::read_credentials` gives the Guest only in
+  report mode). With the logins printed instead of asserted, the rest held on main: the old
+  box was logged out once, the new box was not contacted before the last step, and the
+  replaced flight's box was never contacted. The server was right and the test had the old
+  default. Its files now name report mode, which its "no form is posted" needs (in apply mode
+  that would hold only because no supervisor lives for two polls), and it passes.
+  Both hand-run files, one test at a time on HIP (2026-12-06, with other sessions' servers
+  encoding on the same card): every test of `tests/reload.rs` passes except the known fault
+  `a_program_added_steps_no_version_of_an_unchanged_table`. Each test of `reload_beside` passed
+  in at least one run. The failed runs all failed in the carriers' part, after the test's own
+  checks had passed: the server's PCR-ACCURACY self-check (both carriers drifting at the same
+  moment), or a gap with CC-ERROR and interval findings. This is the busy machine of the
+  module's header. 92a0a9ea broke no other test. `the_state_file_moves` failed twice in a row
+  with the same CC-ERROR (packet 2156, PID 0x1FFB, t = 0.084 s), then passed in three of four
+  runs (the fourth failed on PCR-ACCURACY): watch for it.
 
 ### 1.6za Streams by program, names the server answers to, VLC (2026-12-06) **[built; run in a real-time server on bagel, not yet on the plant]**
 

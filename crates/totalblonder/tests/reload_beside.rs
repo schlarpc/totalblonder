@@ -1052,6 +1052,11 @@ fn the_modulators_supervisor_follows_its_settings() {
 ///
 /// Carrier 1 is clean over the whole run, and each stream of carrier 2 as far as its file
 /// holds it (a carrier made anew writes its file anew).
+///
+/// Every file names report mode (since 92a0a9ea apply is the default). With apply, each
+/// supervisor would log in as the Administrator, and "no form is posted" would hold only
+/// because no supervisor here lives for the two polls before a write. Writes in apply mode
+/// across a reload are tested in `the_modulators_supervisor_follows_its_settings`.
 #[test]
 #[ignore = "a real-time server: run by hand, see the module documentation (about 1 minute)"]
 fn a_reload_in_steps_carries_what_is_beside() {
@@ -1075,7 +1080,8 @@ fn a_reload_in_steps_carries_what_is_beside() {
         let head = format!(
             "[control]\nbind = \"{control}\"\n[state]\nfile = \"{}\"\n\
              [modulator]\nenabled = true\nurl = \"{}\"\ncredentials_file = \"{}\"\n\
-             [modulator_plan]\nlevel_dbmv = 40\n[modulator.program_table]\npatch = false\n\
+             [modulator_plan]\nmode = \"report\"\nlevel_dbmv = 40\n\
+             [modulator.program_table]\npatch = false\n\
              [[modulator_plan.rf_module]]\nfirst_rf_channel = 2\n\
              [[modulator_plan.rf_module]]\nfirst_rf_channel = 10\n\
              [[modulator_plan.rf_module]]\nfirst_rf_channel = 6\n\
