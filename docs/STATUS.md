@@ -2948,6 +2948,57 @@ track, from one file input (720p30 test pattern), control API on 127.0.0.1:18490
   200, exit 0, whole packets. `/stream/avc` then began with a PAT of transport_stream_id 258
   listing program 1 (carrier 2), H.264 and AC-3.
 
+### 1.6za The overload governor counts this plant's work, not the machine's (2026-12-06) **[fixed; measured on bagel, not on the plant]**
+
+Two agents saw the governor step programs down on bagel with the ticks at a tenth to a
+third of their limit. Reproduced on bagel (RX 7900 XTX, HIP; 16 CPUs shared with other
+agents' builds, tests and servers, the card often at 100 % `gpu_busy_percent` from them): a
+carrier of a 1080i and a 720p program from one file input (fed 1920×1080) and a carrier of
+two 480i programs, one of them a UDP relay of the first carrier's output, decoded in
+software. Each run 60 s of the condition after 60 s (the governor turned on by reload 15 s
+before it, so that the start's own decisions are apart, where marked).
+
+| Run | Build | Steps (format switches by the governor) |
+|---|---|---|
+| the start (5 runs) | main | 720p → 480i within 30 s in 4, the 1080i program too in 2 (`seconds=4 load=250`, `seconds=7 load=1000`) |
+| 16 busy loops (governor late) | main | 720p at 20 s, 1080i at 31 s (`seconds=5 load=889`, `seconds=9`) |
+| relay's decoder worker stopped 0.25 s of every 0.4 s | main | 720p and 1080i (`seconds=2 load=321`, `seconds=7 load=1000`); once none (governor late) |
+| `--bench --mix 1080i` beside it (governor late) | main | 720p at 3 s (`seconds=3`), 1080i at 18 s (`seconds=7 load=1000`) |
+| start, nothing added (2 runs) | with the fixes (all; all but the last) | none |
+| 16 busy loops, from the start and governor late | with the fixes (all; all but the last) | none |
+| decoder worker stopped, from the start | with the fixes (all) | none |
+| `--bench --mix 1080i` beside it | with the fixes (all but the last) | none (`lost, not steadily` in at most 4 s of 10, no tick over) |
+
+What was counted (SPEC §12.1 "Work that did not fit"), each now pinned by a test and fixed
+in its own commit:
+
+- **Pictures given up for a late start**. Single ticks held 100 to 400 ms
+  (`plans_wait_us`), and the eight to twenty ticks after each began past their deadline and
+  gave everything up; with four programs that is 2 % of a window's pictures.
+- **Time the hub's thread waited for a CPU**: ticks of 41.9 ms with 34.7 ms
+  waited, 47.6 ms with 43.5 ms (`waited_us`, the thread's run_delay; it was read as waits for
+  the device).
+- **A burst**: a step that costs picture was made for 2 % of a window in however
+  few of its seconds; with the two fixes above, the device slow for two to four seconds
+  under other processes stepped the 1080i program (`seconds=4 load=99`).
+- **Pictures the policy gave up for CPU waits**: its throughput is in wall time,
+  so under CPU contention it gives up pictures the device had time for (`deficit=12575
+  overrun=0 seconds=6`); and **for a wait before the coding**: preparations of
+  14.6 ms with 19.6 ms waited at a start (`seconds=5`).
+
+Another process on the card (SPEC §12.1): a hold of the device is one tick that runs over
+and is counted; a tenant that slows the ticks in most seconds is a steady loss and steps, as
+it should (the card does less of this plant's work: a step is what the governor has to make
+it fit). The bench beside the server at 24 to 32 × 1080i did not slow the ticks past their
+budget in this plant of four programs. Not separated: a tenant's long kernels from a share
+of the card taken (a tick's device time is not measured in the server; `GpuDevice::set_timing`
+exists, off).
+
+Not measured: genuine overload on the card in a live server (the governor's tests:
+`work_that_does_not_fit_steps_down_still`, the plant tests). The H.264 program that the
+player showed at 853×480i in §1.6z was not looked at (its encoder is on the CPU, where CPU
+contention is that program's own load; a burst no longer steps it).
+
 ### 1.7 The modulator
 
 | Item | State |
