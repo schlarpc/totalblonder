@@ -1,0 +1,2924 @@
+[
+  {
+    "request": "control GET /healthz",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/plain"
+      ],
+      [
+        "content-length",
+        "38"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "degraded: an experiment is set for e1\n"
+  },
+  {
+    "request": "control HEAD /healthz",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/plain"
+      ],
+      [
+        "content-length",
+        "38"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": ""
+  },
+  {
+    "request": "control GET /healthz?cache=1",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/plain"
+      ],
+      [
+        "content-length",
+        "38"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "degraded: an experiment is set for e1\n"
+  },
+  {
+    "request": "control DELETE /healthz",
+    "status": "HTTP/1.1 405 Method Not Allowed",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "83"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "allow",
+        "GET, HEAD"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"method\",\"message\":\"DELETE /healthz: this path takes GET, HEAD\"}}\n"
+  },
+  {
+    "request": "control GET /api/metrics",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/plain; version=0.0.4"
+      ],
+      [
+        "content-length",
+        "135"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "# TYPE ts_packets_total counter\nts_packets_total{carrier=\"1\",class=\"null\"} 5\n# TYPE program_source gauge\nprogram_source{program=\"2\"} 3\n"
+  },
+  {
+    "request": "control GET /api/metrics?x=1",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "101"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"?x=1: no parameter \\\"x\\\": GET /api/metrics takes no query\"}}\n"
+  },
+  {
+    "request": "control GET /api/state",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "181"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"11d37bd42be18f4b\""
+      ]
+    ],
+    "body": "{\"passthrough\":{\"programs\":[]},\"series\":[{\"labels\":{\"carrier\":\"1\",\"class\":\"null\"},\"name\":\"ts_packets_total\",\"value\":5},{\"labels\":{\"program\":\"2\"},\"name\":\"program_source\",\"value\":3}]}"
+  },
+  {
+    "request": "control HEAD /api/state",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "181"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"11d37bd42be18f4b\""
+      ]
+    ],
+    "body": ""
+  },
+  {
+    "request": "control GET /api/state",
+    "status": "HTTP/1.1 304 Not Modified",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "0"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"11d37bd42be18f4b\""
+      ]
+    ],
+    "body": ""
+  },
+  {
+    "request": "control GET /api/state",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "181"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"11d37bd42be18f4b\""
+      ]
+    ],
+    "body": "{\"passthrough\":{\"programs\":[]},\"series\":[{\"labels\":{\"carrier\":\"1\",\"class\":\"null\"},\"name\":\"ts_packets_total\",\"value\":5},{\"labels\":{\"program\":\"2\"},\"name\":\"program_source\",\"value\":3}]}"
+  },
+  {
+    "request": "control GET /api/config",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "27"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"e8790148cf7906b9\""
+      ]
+    ],
+    "body": "{\"carriers\":[],\"reload\":{}}"
+  },
+  {
+    "request": "control GET /api/openapi.json",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "257473"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "257473 bytes, etag \"18988496949e8b3e\""
+  },
+  {
+    "request": "control POST /api/reload",
+    "status": "HTTP/1.1 202 Accepted",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "379"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "location",
+        "/api/reloads/7"
+      ]
+    ],
+    "body": "{\"actions\":[],\"at_unix\":0,\"changes\":[],\"error\":\"the server was not started from a configuration file\",\"errors\":[{\"column\":null,\"file\":null,\"line\":null,\"message\":\"the server was not started from a configuration file\",\"path\":[],\"url\":\"\"}],\"generation\":1,\"id\":7,\"keys\":[],\"notes\":[],\"pending\":[],\"refusals\":[],\"refused\":[],\"result\":\"started\",\"steps\":{\"done\":0,\"of\":1},\"waiting\":[]}\n"
+  },
+  {
+    "request": "control POST /api/reload?dry_run=1",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "382"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"actions\":[],\"at_unix\":0,\"changes\":[],\"error\":\"the server was not started from a configuration file\",\"errors\":[{\"column\":null,\"file\":null,\"line\":null,\"message\":\"the server was not started from a configuration file\",\"path\":[],\"url\":\"\"}],\"generation\":1,\"id\":null,\"keys\":[],\"notes\":[],\"pending\":[],\"refusals\":[],\"refused\":[],\"result\":\"planned\",\"steps\":{\"done\":0,\"of\":1},\"waiting\":[]}\n"
+  },
+  {
+    "request": "control POST /api/reload?dry_run=2",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "123"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"?dry_run=2: dry_run is not \\\"2\\\": POST /api/reload takes dry_run=1|true|0|false\"}}\n"
+  },
+  {
+    "request": "control POST /api/reload?dry_run=1&dry_run=1",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "132"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"?dry_run=1&dry_run=1: dry_run given twice: POST /api/reload takes dry_run=1|true|0|false\"}}\n"
+  },
+  {
+    "request": "control POST /api/reload?x",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "113"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"?x: no parameter \\\"x\\\": POST /api/reload takes dry_run=1|true|0|false\"}}\n"
+  },
+  {
+    "request": "control GET /api/reload",
+    "status": "HTTP/1.1 405 Method Not Allowed",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "78"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "allow",
+        "POST"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"method\",\"message\":\"GET /api/reload: this path takes POST\"}}\n"
+  },
+  {
+    "request": "control GET /api/reloads",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "24"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"kept\":32,\"reloads\":[]}"
+  },
+  {
+    "request": "control GET /api/reloads/5",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "99"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"no reload 5 is kept (the last 32 are: GET /api/reloads)\"}}\n"
+  },
+  {
+    "request": "control GET /api/reloads/x",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "99"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"no reload x is kept (the last 32 are: GET /api/reloads)\"}}\n"
+  },
+  {
+    "request": "control POST /api/program/news/source?force=slate",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "41"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"program\":\"news\",\"query\":\"force=slate\"}\n"
+  },
+  {
+    "request": "control POST /api/program/news/source?force=bogus",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "142"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"?force=bogus: force is not \\\"bogus\\\": POST /api/program/{id}/source takes force=standby|slate|auto\"}}\n"
+  },
+  {
+    "request": "control POST /api/program/news/source?force=slate",
+    "status": "HTTP/1.1 403 Forbidden",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "230"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"cross_origin\",\"message\":\"POST /api/program/news/source: Origin http://evil.example is not this server's (http://t): the control API takes changes only from its own pages and from clients that are not browsers\"}}\n"
+  },
+  {
+    "request": "control POST /api/program/news/source?force=slate",
+    "status": "HTTP/1.1 403 Forbidden",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "254"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"cross_origin\",\"message\":\"POST /api/program/news/source: the browser says this request comes from another site (Sec-Fetch-Site: cross-site); the control API takes changes only from its own pages and from clients that are not browsers\"}}\n"
+  },
+  {
+    "request": "control POST /api/program/news/source?force=slate",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "41"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"program\":\"news\",\"query\":\"force=slate\"}\n"
+  },
+  {
+    "request": "control POST /api/program/news/source?force=slate",
+    "status": "HTTP/1.1 403 Forbidden",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "215"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"cross_origin\",\"message\":\"POST /api/program/news/source: Origin null is not this server's (http://t): the control API takes changes only from its own pages and from clients that are not browsers\"}}\n"
+  },
+  {
+    "request": "control POST /api/modulator/pause?minutes=5",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/plain"
+      ],
+      [
+        "content-length",
+        "32"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "/api/modulator/pause: minutes=5\n"
+  },
+  {
+    "request": "control POST /api/modulator/resume",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/plain"
+      ],
+      [
+        "content-length",
+        "24"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "/api/modulator/resume: \n"
+  },
+  {
+    "request": "control POST /api/modulator/writes/resume",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/plain"
+      ],
+      [
+        "content-length",
+        "31"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "/api/modulator/writes/resume: \n"
+  },
+  {
+    "request": "control POST /api/gpu/calibrate",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/plain"
+      ],
+      [
+        "content-length",
+        "21"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "/api/gpu/calibrate: \n"
+  },
+  {
+    "request": "control GET /api/gpu/calibrate",
+    "status": "HTTP/1.1 405 Method Not Allowed",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "85"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "allow",
+        "POST"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"method\",\"message\":\"GET /api/gpu/calibrate: this path takes POST\"}}\n"
+  },
+  {
+    "request": "control GET /api/live",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "15"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"59422502ef91ba20\""
+      ]
+    ],
+    "body": "{\"carriers\":[]}"
+  },
+  {
+    "request": "control GET /api/live",
+    "status": "HTTP/1.1 304 Not Modified",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "0"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"59422502ef91ba20\""
+      ]
+    ],
+    "body": ""
+  },
+  {
+    "request": "control GET /api/alarms",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "433"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"eb8fdf4b5d6bb17d\""
+      ]
+    ],
+    "body": "{\"acknowledged\":0,\"alarms\":[{\"acknowledged_at_unix_ms\":null,\"cleared_at_unix_ms\":null,\"count\":1,\"detail\":\"d\",\"key\":\"gpu\",\"origin\":\"program\",\"raised_at_unix_ms\":1,\"seq\":2,\"severity\":\"major\",\"state\":\"new\",\"title\":\"t\"},{\"acknowledged_at_unix_ms\":null,\"cleared_at_unix_ms\":null,\"count\":1,\"detail\":\"d\",\"key\":\"source:a/b\",\"origin\":\"program\",\"raised_at_unix_ms\":1,\"seq\":1,\"severity\":\"major\",\"state\":\"new\",\"title\":\"t\"}],\"cleared\":0,\"new\":2}\n"
+  },
+  {
+    "request": "control POST /api/alarms/ack?through=x",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "81"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"?through=x: through is a whole number\"}}\n"
+  },
+  {
+    "request": "control POST /api/alarms/ack?through=0",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "433"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"acknowledged\":0,\"alarms\":[{\"acknowledged_at_unix_ms\":null,\"cleared_at_unix_ms\":null,\"count\":1,\"detail\":\"d\",\"key\":\"gpu\",\"origin\":\"program\",\"raised_at_unix_ms\":1,\"seq\":2,\"severity\":\"major\",\"state\":\"new\",\"title\":\"t\"},{\"acknowledged_at_unix_ms\":null,\"cleared_at_unix_ms\":null,\"count\":1,\"detail\":\"d\",\"key\":\"source:a/b\",\"origin\":\"program\",\"raised_at_unix_ms\":1,\"seq\":1,\"severity\":\"major\",\"state\":\"new\",\"title\":\"t\"}],\"cleared\":0,\"new\":2}\n"
+  },
+  {
+    "request": "control POST /api/alarms/nothing/ack",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "97"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"no alarm \\\"nothing\\\" is on the list (GET /api/alarms)\"}}\n"
+  },
+  {
+    "request": "control POST /api/alarms/gpu/ack?seq=x",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "73"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"?seq=x: seq is a whole number\"}}\n"
+  },
+  {
+    "request": "control GET /api/events?since=0",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "229"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"events\":[{\"at_unix_ms\":1,\"id\":1,\"key\":\"source:a/b\",\"kind\":\"alarm\",\"level\":\"major\",\"text\":\"alarm: t: d\"},{\"at_unix_ms\":1,\"id\":2,\"key\":\"gpu\",\"kind\":\"alarm\",\"level\":\"major\",\"text\":\"alarm: t: d\"}],\"kept\":512,\"last\":2,\"lost\":false}\n"
+  },
+  {
+    "request": "control GET /api/events?since=-1",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "78"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"?since=-1: since is a whole number\"}}\n"
+  },
+  {
+    "request": "control GET /api/events?after=1",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "109"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"?after=1: no parameter \\\"after\\\": GET /api/events takes since=…\"}}\n"
+  },
+  {
+    "request": "control GET /api/modulator",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "131"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"the modulator's supervisor is off ([modulator] enabled = false), or has not started yet\"}}\n"
+  },
+  {
+    "request": "control GET /guide.xml",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/xml; charset=utf-8"
+      ],
+      [
+        "content-length",
+        "6"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "<tv/>\n"
+  },
+  {
+    "request": "control GET /guide.xml?x=1",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/xml; charset=utf-8"
+      ],
+      [
+        "content-length",
+        "6"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "<tv/>\n"
+  },
+  {
+    "request": "control HEAD /guide.xml",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/xml; charset=utf-8"
+      ],
+      [
+        "content-length",
+        "6"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": ""
+  },
+  {
+    "request": "control GET /",
+    "status": "HTTP/1.1 308 Permanent Redirect",
+    "headers": [
+      [
+        "content-type",
+        "text/plain"
+      ],
+      [
+        "content-length",
+        "5"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "location",
+        "/ui/"
+      ]
+    ],
+    "body": "/ui/\n"
+  },
+  {
+    "request": "control GET /ui",
+    "status": "HTTP/1.1 308 Permanent Redirect",
+    "headers": [
+      [
+        "content-type",
+        "text/plain"
+      ],
+      [
+        "content-length",
+        "5"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "location",
+        "/ui/"
+      ]
+    ],
+    "body": "/ui/\n"
+  },
+  {
+    "request": "control GET /ui/",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/html; charset=utf-8"
+      ],
+      [
+        "content-length",
+        "16"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+      ],
+      [
+        "x-content-type-options",
+        "nosniff"
+      ],
+      [
+        "referrer-policy",
+        "no-referrer"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ]
+    ],
+    "body": "<html>ui</html>\n"
+  },
+  {
+    "request": "control GET /ui/?v=2",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/html; charset=utf-8"
+      ],
+      [
+        "content-length",
+        "16"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+      ],
+      [
+        "x-content-type-options",
+        "nosniff"
+      ],
+      [
+        "referrer-policy",
+        "no-referrer"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ]
+    ],
+    "body": "<html>ui</html>\n"
+  },
+  {
+    "request": "control GET /ui/main.js",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/javascript"
+      ],
+      [
+        "content-length",
+        "11"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+      ],
+      [
+        "x-content-type-options",
+        "nosniff"
+      ],
+      [
+        "referrer-policy",
+        "no-referrer"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ]
+    ],
+    "body": "export {};\n"
+  },
+  {
+    "request": "control HEAD /ui/main.js",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/javascript"
+      ],
+      [
+        "content-length",
+        "11"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+      ],
+      [
+        "x-content-type-options",
+        "nosniff"
+      ],
+      [
+        "referrer-policy",
+        "no-referrer"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ]
+    ],
+    "body": ""
+  },
+  {
+    "request": "control GET /ui/sub",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "62"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+      ],
+      [
+        "x-content-type-options",
+        "nosniff"
+      ],
+      [
+        "referrer-policy",
+        "no-referrer"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"/ui/sub: not found\"}}\n"
+  },
+  {
+    "request": "control GET /ui/%2e%2e/secret",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "122"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+      ],
+      [
+        "x-content-type-options",
+        "nosniff"
+      ],
+      [
+        "referrer-policy",
+        "no-referrer"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_request\",\"message\":\"/ui/%2e%2e/secret: no empty, `.` or `..` segment, `\\\\`, NUL or `%` in a path\"}}\n"
+  },
+  {
+    "request": "control GET /ui/../secret",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "118"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+      ],
+      [
+        "x-content-type-options",
+        "nosniff"
+      ],
+      [
+        "referrer-policy",
+        "no-referrer"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_request\",\"message\":\"/ui/../secret: no empty, `.` or `..` segment, `\\\\`, NUL or `%` in a path\"}}\n"
+  },
+  {
+    "request": "control GET /ui/out",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "62"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+      ],
+      [
+        "x-content-type-options",
+        "nosniff"
+      ],
+      [
+        "referrer-policy",
+        "no-referrer"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"/ui/out: not found\"}}\n"
+  },
+  {
+    "request": "control GET /ui/nothing",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "66"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+      ],
+      [
+        "x-content-type-options",
+        "nosniff"
+      ],
+      [
+        "referrer-policy",
+        "no-referrer"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"/ui/nothing: not found\"}}\n"
+  },
+  {
+    "request": "control GET /ui/blob.png",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "73"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+      ],
+      [
+        "x-content-type-options",
+        "nosniff"
+      ],
+      [
+        "referrer-policy",
+        "no-referrer"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"/ui/blob.png: not a text file\"}}\n"
+  },
+  {
+    "request": "control POST /ui/main.js",
+    "status": "HTTP/1.1 405 Method Not Allowed",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "84"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "allow",
+        "GET, HEAD"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"method\",\"message\":\"POST /ui/main.js: this path takes GET, HEAD\"}}\n"
+  },
+  {
+    "request": "control GET /api/lineup",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "23"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"1a3fa454e99ea5c8\""
+      ]
+    ],
+    "body": "{\"carrier\":[{\"id\":1}]}\n"
+  },
+  {
+    "request": "control GET /api/lineup?format=toml",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "165"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"?format=toml: format is not \\\"toml\\\" (the lineup file as TOML is GET /api/lineup.toml): GET /api/lineup takes format=json\"}}\n"
+  },
+  {
+    "request": "control GET /api/lineup?format=json",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "23"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"1a3fa454e99ea5c8\""
+      ]
+    ],
+    "body": "{\"carrier\":[{\"id\":1}]}\n"
+  },
+  {
+    "request": "control GET /api/lineup.toml",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/toml"
+      ],
+      [
+        "content-length",
+        "19"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"1a3fa454e99ea5c8\""
+      ]
+    ],
+    "body": "[[carrier]]\nid = 1\n"
+  },
+  {
+    "request": "control GET /api/lineup",
+    "status": "HTTP/1.1 304 Not Modified",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "0"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"1a3fa454e99ea5c8\""
+      ]
+    ],
+    "body": ""
+  },
+  {
+    "request": "control GET /api/lineup/carrier",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "11"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"1a3fa454e99ea5c8\""
+      ]
+    ],
+    "body": "[{\"id\":1}]\n"
+  },
+  {
+    "request": "control GET /api/lineup/carrier/1",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "9"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"1a3fa454e99ea5c8\""
+      ]
+    ],
+    "body": "{\"id\":1}\n"
+  },
+  {
+    "request": "control GET /api/lineup/carrier/9",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "84"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"/api/lineup/carrier/9: not in the lineup\"}}\n"
+  },
+  {
+    "request": "control GET /api/lineup/a%2Fb?resolved=1",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "78"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"/api/lineup/a/b: not in the lineup\"}}\n"
+  },
+  {
+    "request": "control PUT /api/lineup?dry_run=1",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "130"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"e1\""
+      ]
+    ],
+    "body": "{\"body\":\"{\\\"carrier\\\":[\",\"dry\":true,\"guessed\":false,\"if_match\":\"\\\"e0\\\"\",\"json_patch\":false,\"method\":\"Put\",\"path\":[],\"toml\":false}\n"
+  },
+  {
+    "request": "control PUT /api/lineup",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "128"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"e1\""
+      ]
+    ],
+    "body": "{\"body\":\"[[carrier]]\\nid=\",\"dry\":false,\"guessed\":false,\"if_match\":null,\"json_patch\":false,\"method\":\"Put\",\"path\":[],\"toml\":true}\n"
+  },
+  {
+    "request": "control PUT /api/lineup/carrier/1",
+    "status": "HTTP/1.1 415 Unsupported Media Type",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "128"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"unsupported_media_type\",\"message\":\"TOML is taken for a whole lineup only (PUT /api/lineup); a part is JSON\"}}\n"
+  },
+  {
+    "request": "control PATCH /api/lineup",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "117"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"e1\""
+      ]
+    ],
+    "body": "{\"body\":\"{}\",\"dry\":false,\"guessed\":false,\"if_match\":null,\"json_patch\":false,\"method\":\"Patch\",\"path\":[],\"toml\":false}\n"
+  },
+  {
+    "request": "control PATCH /api/lineup",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "116"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"e1\""
+      ]
+    ],
+    "body": "{\"body\":\"[]\",\"dry\":false,\"guessed\":false,\"if_match\":null,\"json_patch\":true,\"method\":\"Patch\",\"path\":[],\"toml\":false}\n"
+  },
+  {
+    "request": "control PATCH /api/lineup/carrier/1",
+    "status": "HTTP/1.1 415 Unsupported Media Type",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "173"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"unsupported_media_type\",\"message\":\"a JSON Patch (application/json-patch+json) is taken by PATCH /api/lineup, the whole lineup: its paths name the parts\"}}\n"
+  },
+  {
+    "request": "control PUT /api/lineup",
+    "status": "HTTP/1.1 415 Unsupported Media Type",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "166"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"unsupported_media_type\",\"message\":\"Content-Type text/plain: application/json, application/merge-patch+json, or application/toml (a whole lineup)\"}}\n"
+  },
+  {
+    "request": "control POST /api/lineup/carrier",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "133"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"e1\""
+      ]
+    ],
+    "body": "{\"body\":\"{\\\"id\\\": 2}\",\"dry\":false,\"guessed\":true,\"if_match\":null,\"json_patch\":false,\"method\":\"Post\",\"path\":[\"carrier\"],\"toml\":false}\n"
+  },
+  {
+    "request": "control POST /api/lineup/carrier",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "133"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"e1\""
+      ]
+    ],
+    "body": "{\"body\":\"{\\\"id\\\": 2}\",\"dry\":false,\"guessed\":true,\"if_match\":null,\"json_patch\":false,\"method\":\"Post\",\"path\":[\"carrier\"],\"toml\":false}\n"
+  },
+  {
+    "request": "control DELETE /api/lineup/carrier/1",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "128"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"e1\""
+      ]
+    ],
+    "body": "{\"body\":\"\",\"dry\":false,\"guessed\":true,\"if_match\":null,\"json_patch\":false,\"method\":\"Delete\",\"path\":[\"carrier\",\"1\"],\"toml\":false}\n"
+  },
+  {
+    "request": "control DELETE /api/lineup/carrier/1/program/2?dry_run=true",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "141"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"e1\""
+      ]
+    ],
+    "body": "{\"body\":\"\",\"dry\":true,\"guessed\":true,\"if_match\":null,\"json_patch\":false,\"method\":\"Delete\",\"path\":[\"carrier\",\"1\",\"program\",\"2\"],\"toml\":false}\n"
+  },
+  {
+    "request": "control DELETE /api/lineup/carrier/1?force=1",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "143"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"?force=1: no parameter \\\"force\\\": DELETE /api/lineup/carrier/{carrier} takes dry_run=1|true|0|false\"}}\n"
+  },
+  {
+    "request": "control OPTIONS /api/lineup",
+    "status": "HTTP/1.1 405 Method Not Allowed",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "99"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "allow",
+        "GET, PUT, PATCH, HEAD"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"method\",\"message\":\"OPTIONS /api/lineup: this path takes GET, PUT, PATCH, HEAD\"}}\n"
+  },
+  {
+    "request": "control PUT /api/lineup",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "113"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"e1\""
+      ]
+    ],
+    "body": "{\"body\":\"\",\"dry\":false,\"guessed\":false,\"if_match\":null,\"json_patch\":false,\"method\":\"Put\",\"path\":[],\"toml\":false}\n"
+  },
+  {
+    "request": "control PUT /api/lineup",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "76"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_request\",\"message\":\"Content-Length is not a number\"}}\n"
+  },
+  {
+    "request": "control {raw}nonsense",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "64"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"nonsense : not found\"}}\n"
+  },
+  {
+    "request": "control GET /nothing",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "67"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"GET /nothing: not found\"}}\n"
+  },
+  {
+    "request": "control GET /healthz",
+    "status": "HTTP/1.1 431 Request Header Fields Too Large",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "76"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"too_large\",\"message\":\"the request's head is over 8 KiB\"}}\n"
+  },
+  {
+    "request": "control PUT /api/lineup",
+    "status": "HTTP/1.1 413 Content Too Large",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "66"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"too_large\",\"message\":\"the body is over 1 MiB\"}}\n"
+  },
+  {
+    "request": "control PUT /api/lineup",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "1048691"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "etag",
+        "\"e1\""
+      ]
+    ],
+    "body": "1048691 bytes, etag \"f884bd217bed2648\""
+  },
+  {
+    "request": "guide GET /guide.xml",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/xml; charset=utf-8"
+      ],
+      [
+        "content-length",
+        "6"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "<tv/>\n"
+  },
+  {
+    "request": "guide HEAD /guide.xml",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/xml; charset=utf-8"
+      ],
+      [
+        "content-length",
+        "6"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": ""
+  },
+  {
+    "request": "guide GET /healthz",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "67"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"GET /healthz: not found\"}}\n"
+  },
+  {
+    "request": "guide POST /api/reload",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "71"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"POST /api/reload: not found\"}}\n"
+  },
+  {
+    "request": "guide DELETE /guide.xml",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "72"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"DELETE /guide.xml: not found\"}}\n"
+  },
+  {
+    "request": "guide GET /ui/",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "63"
+      ],
+      [
+        "connection",
+        "close"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"GET /ui/: not found\"}}\n"
+  },
+  {
+    "request": "tuner GET /api/channels",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "234"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "[{\"carrier\":1,\"program\":1,\"channel\":\"20-1\",\"name\":\"Alpha\",\"url\":\"/stream/1/1\"},{\"carrier\":1,\"program\":2,\"channel\":\"20-2\",\"name\":\"Beta\",\"url\":\"/stream/1/2\"},{\"carrier\":2,\"program\":1,\"channel\":\"20-1\",\"name\":\"Gamma\",\"url\":\"/stream/2/1\"}]"
+  },
+  {
+    "request": "tuner HEAD /api/channels",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "234"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": ""
+  },
+  {
+    "request": "tuner GET /api/channels?x=1",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "85"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"GET /api/channels takes no query parameter\"}}"
+  },
+  {
+    "request": "tuner DELETE /api/channels",
+    "status": "HTTP/1.1 405 Method Not Allowed",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "91"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "allow",
+        "GET, HEAD"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"method\",\"message\":\"DELETE /api/channels: this listener takes GET, HEAD\"}}"
+  },
+  {
+    "request": "tuner POST /",
+    "status": "HTTP/1.1 405 Method Not Allowed",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "77"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "allow",
+        "GET, HEAD"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"method\",\"message\":\"POST /: this listener takes GET, HEAD\"}}"
+  },
+  {
+    "request": "tuner GET /",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/html; charset=utf-8"
+      ],
+      [
+        "content-length",
+        "20"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "<html>player</html>\n"
+  },
+  {
+    "request": "tuner GET /player.js?v=1",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/javascript"
+      ],
+      [
+        "content-length",
+        "11"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "import {};\n"
+  },
+  {
+    "request": "tuner GET /tb_player.wasm",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "application/wasm"
+      ],
+      [
+        "content-length",
+        "8"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "\u0000asm\u0001\u0000\u0000\u0000"
+  },
+  {
+    "request": "tuner HEAD /player.js",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "text/javascript"
+      ],
+      [
+        "content-length",
+        "11"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": ""
+  },
+  {
+    "request": "tuner GET /sub",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "58"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"/sub: not found\"}}"
+  },
+  {
+    "request": "tuner GET /sub/",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "109"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_request\",\"message\":\"/sub/: no empty, `.` or `..` segment, `\\\\`, NUL or `%` in a path\"}}"
+  },
+  {
+    "request": "tuner GET /../secret",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "114"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_request\",\"message\":\"/../secret: no empty, `.` or `..` segment, `\\\\`, NUL or `%` in a path\"}}"
+  },
+  {
+    "request": "tuner GET /%2e%2e/secret",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "118"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_request\",\"message\":\"/%2e%2e/secret: no empty, `.` or `..` segment, `\\\\`, NUL or `%` in a path\"}}"
+  },
+  {
+    "request": "tuner GET /out",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "58"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"/out: not found\"}}"
+  },
+  {
+    "request": "tuner GET /nothing",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "62"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"/nothing: not found\"}}"
+  },
+  {
+    "request": "tuner GET /stream/1/9",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "100"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"no such program on the air (GET /api/channels lists them)\"}}"
+  },
+  {
+    "request": "tuner GET /stream/x/1",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "93"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"no such stream: /stream/<carrier>/<program_number>\"}}"
+  },
+  {
+    "request": "tuner GET /stream/1/1?from=0",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "83"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"GET /stream/1/1 takes no query parameter\"}}"
+  },
+  {
+    "request": "tuner HEAD /stream/1/1",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "video/mp2t"
+      ],
+      [
+        "transfer-encoding",
+        "chunked"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-store"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": ""
+  },
+  {
+    "request": "tuner HEAD /stream/1/9",
+    "status": "HTTP/1.1 404 Not Found",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "100"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": ""
+  },
+  {
+    "request": "tuner GET /stream/2/1",
+    "status": "HTTP/1.1 503 Service Unavailable",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "64"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"busy\",\"message\":\"the carrier is not running\"}}"
+  },
+  {
+    "request": "tuner GET /stream/1/2",
+    "status": "HTTP/1.1 200 OK",
+    "headers": [
+      [
+        "content-type",
+        "video/mp2t"
+      ],
+      [
+        "transfer-encoding",
+        "chunked"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-store"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "first chunk: whole packets: true, sync bytes: true, the first PID 0x0"
+  },
+  {
+    "request": "tuner GET /",
+    "status": "HTTP/1.1 431 Request Header Fields Too Large",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "75"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"too_large\",\"message\":\"the request's head is over 8 KiB\"}}"
+  },
+  {
+    "request": "tuner {raw}nonsense",
+    "status": "HTTP/1.1 400 Bad Request",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "content-length",
+        "68"
+      ],
+      [
+        "connection",
+        "close"
+      ],
+      [
+        "cache-control",
+        "no-cache"
+      ],
+      [
+        "cross-origin-opener-policy",
+        "same-origin"
+      ],
+      [
+        "cross-origin-embedder-policy",
+        "require-corp"
+      ],
+      [
+        "cross-origin-resource-policy",
+        "same-origin"
+      ]
+    ],
+    "body": "{\"error\":{\"code\":\"bad_request\",\"message\":\"not an HTTP/1.1 request\"}}"
+  }
+]

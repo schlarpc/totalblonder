@@ -1,0 +1,707 @@
+//! The HTTP servers' answers, pinned (CLAUDE.md rule 15: a rewrite is a refactor, and is
+//! proven as one).
+//!
+//! A fixed set of requests, every route of the control API and of the virtual tuner and their
+//! error paths, is sent over TCP to servers of fixed content (a registry with a stand-in for
+//! each handler, a tuner with a carrier pumped as a mux thread does). Each answer's status
+//! line, the headers that matter and the body are compared with those the servers gave when
+//! the file `testdata/http_answers.json` was captured.
+//!
+//! `TB_HTTP_CAPTURE=1` writes the file anew from the servers as they are; the file of the
+//! commit that captured it is the hand-rolled servers' (control.rs and tuner.rs before hyper).
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use crate::control::{Call, Registry};
+
+/// The headers compared (lower case). `Date` and the like are not.
+const HEADERS: &[&str] = &[
+    "content-type",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "etag",
+    "allow",
+    "location",
+    "content-security-policy",
+    "x-content-type-options",
+    "referrer-policy",
+    "cache-control",
+    "cross-origin-opener-policy",
+    "cross-origin-embedder-policy",
+    "cross-origin-resource-policy",
+];
+
+/// A body longer than this is compared by its length and hash.
+const WHOLE: usize = 4096;
+
+/// Which listener a request goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum To {
+    Control,
+    Guide,
+    Tuner,
+}
+
+impl To {
+    fn name(self) -> &'static str {
+        match self {
+            To::Control => "control",
+            To::Guide => "guide",
+            To::Tuner => "tuner",
+        }
+    }
+}
+
+/// The servers under test.
+pub(crate) struct Servers {
+    pub control: SocketAddr,
+    pub guide: SocketAddr,
+    pub tuner: SocketAddr,
+    /// Stops the carrier's pump.
+    pub stop: Arc<AtomicBool>,
+    /// The UI's and the player's files (kept while the servers run).
+    pub _dirs: tempfile::TempDir,
+}
+
+impl Drop for Servers {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A lineup of the stand-in.
+const LINEUP: &str = "[[carrier]]\nid = 1\n";
+
+/// The registry of the control API under test: a stand-in for every handler, each answer
+/// fixed.
+pub(crate) fn registry(ui: PathBuf) -> Registry {
+    use crate::alarms::{Condition, Operator, Severity};
+    let mut r = Registry::default();
+    r.counter(
+        "ts_packets_total",
+        vec![("carrier", "1".into()), ("class", "null".into())],
+    )
+    .add(5);
+    r.gauge("program_source", vec![("program", "2".into())])
+        .set(3);
+    r.add_doc(
+        "passthrough",
+        Arc::new(|| serde_json::json!({"programs": []})),
+    );
+    r.degraded("an experiment is set for e1");
+    r.set_config(Arc::new(
+        || serde_json::json!({"carriers": [], "reload": {}}),
+    ));
+    r.set_reload(Arc::new(|dry| {
+        let mut rep = crate::reload::Report::no_file(0);
+        rep.result = if dry {
+            crate::reload::Outcome::Planned
+        } else {
+            rep.id = Some(7);
+            crate::reload::Outcome::Started
+        };
+        Ok(rep)
+    }));
+    r.set_status(crate::reload::SharedStatus::default());
+    for path in [
+        "/api/program/{id}/source",
+        "/api/modulator/pause",
+        "/api/modulator/resume",
+        "/api/modulator/writes/resume",
+        "/api/gpu/calibrate",
+    ] {
+        r.add_action(
+            path,
+            Arc::new(move |c: &Call<'_>| {
+                let body = if path == "/api/program/{id}/source" {
+                    format!(
+                        "{}\n",
+                        serde_json::json!({"program": c.id, "query": c.query})
+                    )
+                } else {
+                    format!("{path}: {}\n", c.query)
+                };
+                ("200 OK", body)
+            }),
+        );
+    }
+    r.set_lineup(Arc::new(std::sync::Mutex::new(crate::reload::LineupNow {
+        file: Some("/lineup.toml".into()),
+        text: LINEUP.to_owned(),
+        host: String::new(),
+        unsaved: None,
+    })));
+    r.set_lineup_write(Arc::new(|q: crate::lineup::Request| {
+        Ok(crate::lineup::Answer {
+            status: "200 OK",
+            content_type: "application/json",
+            body: format!(
+                "{}\n",
+                serde_json::json!({
+                    "method": format!("{:?}", q.method),
+                    "path": q.path,
+                    "body": String::from_utf8_lossy(&q.body),
+                    "toml": q.toml,
+                    "guessed": q.guessed,
+                    "json_patch": q.json_patch,
+                    "if_match": q.if_match,
+                    "dry": q.dry,
+                })
+            ),
+            etag: Some("\"e1\"".into()),
+            location: None,
+        })
+    }));
+    let op = Operator::default();
+    let cond = |key: &str| Condition {
+        key: key.into(),
+        severity: Severity::Major,
+        origin: "program",
+        title: "t".into(),
+        detail: "d".into(),
+    };
+    op.sync_at(&[cond("source:a/b"), cond("gpu")], 1);
+    r.set_operator(op);
+    let live = crate::watch::Live::default();
+    live.set_body("{\"carriers\":[]}".into());
+    r.set_live(live);
+    r.set_ui(Some(ui));
+    r.add_page(
+        "/guide.xml",
+        crate::xmltv::CONTENT_TYPE,
+        Arc::new(|| Some("<tv/>\n".into())),
+    );
+    r
+}
+
+/// The UI's and the player's files under `d`.
+pub(crate) fn files(d: &std::path::Path) -> (PathBuf, PathBuf) {
+    let ui = d.join("ui");
+    std::fs::create_dir_all(ui.join("sub")).unwrap();
+    std::fs::write(ui.join("index.html"), "<html>ui</html>\n").unwrap();
+    std::fs::write(ui.join("main.js"), "export {};\n").unwrap();
+    std::fs::write(ui.join("blob.png"), [0xff, 0xfe, 0x00]).unwrap();
+    let player = d.join("player");
+    std::fs::create_dir_all(player.join("sub")).unwrap();
+    std::fs::write(player.join("index.html"), "<html>player</html>\n").unwrap();
+    std::fs::write(player.join("player.js"), "import {};\n").unwrap();
+    std::fs::write(player.join("tb_player.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    std::fs::write(d.join("secret"), "no").unwrap();
+    std::os::unix::fs::symlink(d.join("secret"), ui.join("out")).unwrap();
+    std::os::unix::fs::symlink(d.join("secret"), player.join("out")).unwrap();
+    (ui, player)
+}
+
+/// The programs the tuner lists.
+pub(crate) fn channels() -> crate::tuner::ChannelsFn {
+    Arc::new(|| {
+        [(1, 1, "Alpha"), (1, 2, "Beta"), (2, 1, "Gamma")]
+            .into_iter()
+            .map(|(c, p, n)| crate::tuner::Channel {
+                carrier: c,
+                program: p,
+                channel: Some(format!("20-{p}")),
+                name: Some(n.into()),
+                url: format!("/stream/{c}/{p}"),
+            })
+            .collect()
+    })
+}
+
+/// A section with its CRC in one packet of `pid`.
+fn psi(pid: u16, table_id: u8, ext: u16, body: &[u8]) -> [u8; 188] {
+    let len = 5 + body.len() + 4;
+    let mut s = vec![
+        table_id,
+        0xB0 | (len >> 8) as u8,
+        len as u8,
+        (ext >> 8) as u8,
+        ext as u8,
+        0xC1,
+        0,
+        0,
+    ];
+    s.extend_from_slice(body);
+    let crc = tb_ts::crc32_mpeg2(&s);
+    s.extend_from_slice(&crc.to_be_bytes());
+    let mut p = [0xFF; 188];
+    p[..5].copy_from_slice(&[0x47, 0x40 | (pid >> 8) as u8, pid as u8, 0x10, 0]);
+    p[5..5 + s.len()].copy_from_slice(&s);
+    p
+}
+
+fn es(pid: u16, cc: u8) -> [u8; 188] {
+    let mut p = [cc; 188];
+    p[..4].copy_from_slice(&[0x47, 0x40 | (pid >> 8) as u8, pid as u8, 0x10 | (cc & 15)]);
+    p
+}
+
+/// Carrier 1's tap, pumped every millisecond as a mux thread does (programs 1 and 2), until
+/// `stop`.
+pub(crate) fn pumped(taps: &crate::tuner::Taps, stop: &Arc<AtomicBool>) {
+    let mut port = taps.port(crate::ids::CarrierId::new(1));
+    let s = stop.clone();
+    std::thread::spawn(move || {
+        let mut cc = 0u8;
+        while !s.load(Ordering::Relaxed) {
+            if port.poll() {
+                let mut v = vec![
+                    psi(0, 0x00, 7, &[0, 1, 0xE0, 0x30, 0, 2, 0xE0, 0x40]),
+                    psi(
+                        0x30,
+                        0x02,
+                        1,
+                        &[0xE0, 0x31, 0xF0, 0, 0x02, 0xE0, 0x31, 0xF0, 0],
+                    ),
+                    psi(
+                        0x40,
+                        0x02,
+                        2,
+                        &[0xE0, 0x41, 0xF0, 0, 0x02, 0xE0, 0x41, 0xF0, 0],
+                    ),
+                ];
+                for k in 0..10 {
+                    v.extend([es(0x31, cc.wrapping_add(k)), es(0x41, cc.wrapping_add(k))]);
+                }
+                for p in v {
+                    port.feed(&p);
+                }
+                cc = cc.wrapping_add(1);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+}
+
+/// The servers as they are built now.
+fn servers() -> Servers {
+    let dirs = tempfile::tempdir().unwrap();
+    let (ui, player) = files(dirs.path());
+    let reg = Arc::new(registry(ui));
+    let control = crate::control::serve(free(), reg).unwrap();
+    let mut g = Registry::pages_only();
+    g.add_page(
+        "/guide.xml",
+        crate::xmltv::CONTENT_TYPE,
+        Arc::new(|| Some("<tv/>\n".into())),
+    );
+    let guide = crate::control::serve(free(), Arc::new(g)).unwrap();
+    let (control, guide) = (bound(control), bound(guide));
+    let taps = crate::tuner::Taps::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    pumped(&taps, &stop);
+    let plan = crate::config::TunerPlan {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        max_viewers: 2,
+        ring_packets: 8192,
+        player_dir: Some(player),
+    };
+    let tuner = crate::tuner::serve(
+        &plan,
+        taps,
+        channels(),
+        crate::control::SeriesGroup::default(),
+    )
+    .unwrap();
+    Servers {
+        control,
+        guide,
+        tuner,
+        stop,
+        _dirs: dirs,
+    }
+}
+
+/// An address of 127.0.0.1 free now.
+pub(crate) fn free() -> SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+/// The address a listener of the control API serves, kept serving for the test's life.
+fn bound(s: crate::control::Serving) -> SocketAddr {
+    let a = s.addr();
+    std::mem::forget(s);
+    a
+}
+
+/// The requests: to which listener, and the request's bytes (`{big-head}` and `{big-body}`
+/// are made at run time). Every request but a stream's asks the server to close the
+/// connection after its answer.
+pub(crate) const REQUESTS: &[(To, &str)] = &[
+    // health, metrics, state, config, the document
+    (To::Control, "GET /healthz"),
+    (To::Control, "HEAD /healthz"),
+    (To::Control, "GET /healthz?cache=1"),
+    (To::Control, "DELETE /healthz"),
+    (To::Control, "GET /api/metrics"),
+    (To::Control, "GET /api/metrics?x=1"),
+    (To::Control, "GET /api/state"),
+    (To::Control, "HEAD /api/state"),
+    (To::Control, "GET /api/state\r\nIf-None-Match: *"),
+    (To::Control, "GET /api/state\r\nIf-None-Match: \"nope\""),
+    (To::Control, "GET /api/config"),
+    (To::Control, "GET /api/openapi.json"),
+    // reloads
+    (To::Control, "POST /api/reload"),
+    (To::Control, "POST /api/reload?dry_run=1"),
+    (To::Control, "POST /api/reload?dry_run=2"),
+    (To::Control, "POST /api/reload?dry_run=1&dry_run=1"),
+    (To::Control, "POST /api/reload?x"),
+    (To::Control, "GET /api/reload"),
+    (To::Control, "GET /api/reloads"),
+    (To::Control, "GET /api/reloads/5"),
+    (To::Control, "GET /api/reloads/x"),
+    // actions, and the cross-origin refusal
+    (To::Control, "POST /api/program/news/source?force=slate"),
+    (To::Control, "POST /api/program/news/source?force=bogus"),
+    (
+        To::Control,
+        "POST /api/program/news/source?force=slate\r\nOrigin: http://evil.example",
+    ),
+    (
+        To::Control,
+        "POST /api/program/news/source?force=slate\r\nSec-Fetch-Site: cross-site",
+    ),
+    (
+        To::Control,
+        "POST /api/program/news/source?force=slate\r\nOrigin: http://t\r\nSec-Fetch-Site: same-origin",
+    ),
+    (
+        To::Control,
+        "POST /api/program/news/source?force=slate\r\nOrigin: null",
+    ),
+    (To::Control, "POST /api/modulator/pause?minutes=5"),
+    (To::Control, "POST /api/modulator/resume"),
+    (To::Control, "POST /api/modulator/writes/resume"),
+    (To::Control, "POST /api/gpu/calibrate"),
+    (To::Control, "GET /api/gpu/calibrate"),
+    // the operator's view
+    (To::Control, "GET /api/live"),
+    (To::Control, "GET /api/live\r\nIf-None-Match: *"),
+    (To::Control, "GET /api/alarms"),
+    (To::Control, "POST /api/alarms/ack?through=x"),
+    (To::Control, "POST /api/alarms/ack?through=0"),
+    (To::Control, "POST /api/alarms/nothing/ack"),
+    (To::Control, "POST /api/alarms/gpu/ack?seq=x"),
+    (To::Control, "GET /api/events?since=0"),
+    (To::Control, "GET /api/events?since=-1"),
+    (To::Control, "GET /api/events?after=1"),
+    (To::Control, "GET /api/modulator"),
+    // the guide, and the UI
+    (To::Control, "GET /guide.xml"),
+    (To::Control, "GET /guide.xml?x=1"),
+    (To::Control, "HEAD /guide.xml"),
+    (To::Control, "GET /"),
+    (To::Control, "GET /ui"),
+    (To::Control, "GET /ui/"),
+    (To::Control, "GET /ui/?v=2"),
+    (To::Control, "GET /ui/main.js"),
+    (To::Control, "HEAD /ui/main.js"),
+    (To::Control, "GET /ui/sub"),
+    (To::Control, "GET /ui/%2e%2e/secret"),
+    (To::Control, "GET /ui/../secret"),
+    (To::Control, "GET /ui/out"),
+    (To::Control, "GET /ui/nothing"),
+    (To::Control, "GET /ui/blob.png"),
+    (To::Control, "POST /ui/main.js"),
+    // the lineup
+    (To::Control, "GET /api/lineup"),
+    (To::Control, "GET /api/lineup?format=toml"),
+    (To::Control, "GET /api/lineup?format=json"),
+    (To::Control, "GET /api/lineup.toml"),
+    (To::Control, "GET /api/lineup\r\nIf-None-Match: *"),
+    (To::Control, "GET /api/lineup/carrier"),
+    (To::Control, "GET /api/lineup/carrier/1"),
+    (To::Control, "GET /api/lineup/carrier/9"),
+    (To::Control, "GET /api/lineup/a%2Fb?resolved=1"),
+    (
+        To::Control,
+        "PUT /api/lineup?dry_run=1\r\nContent-Type: application/json\r\nIf-Match: \"e0\"\r\nContent-Length: 12\r\n\r\n{\"carrier\":[",
+    ),
+    (
+        To::Control,
+        "PUT /api/lineup\r\nContent-Type: application/toml\r\nContent-Length: 15\r\n\r\n[[carrier]]\nid=1",
+    ),
+    (
+        To::Control,
+        "PUT /api/lineup/carrier/1\r\nContent-Type: application/toml\r\nContent-Length: 2\r\n\r\n{}",
+    ),
+    (
+        To::Control,
+        "PATCH /api/lineup\r\nContent-Type: application/merge-patch+json\r\nContent-Length: 2\r\n\r\n{}",
+    ),
+    (
+        To::Control,
+        "PATCH /api/lineup\r\nContent-Type: application/json-patch+json\r\nContent-Length: 2\r\n\r\n[]",
+    ),
+    (
+        To::Control,
+        "PATCH /api/lineup/carrier/1\r\nContent-Type: application/json-patch+json\r\nContent-Length: 2\r\n\r\n[]",
+    ),
+    (
+        To::Control,
+        "PUT /api/lineup\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}",
+    ),
+    (
+        To::Control,
+        "POST /api/lineup/carrier\r\nContent-Length: 9\r\n\r\n{\"id\": 2}",
+    ),
+    (
+        To::Control,
+        "POST /api/lineup/carrier\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\n{\"id\": 2}",
+    ),
+    (To::Control, "DELETE /api/lineup/carrier/1"),
+    (
+        To::Control,
+        "DELETE /api/lineup/carrier/1/program/2?dry_run=true",
+    ),
+    (To::Control, "DELETE /api/lineup/carrier/1?force=1"),
+    (To::Control, "OPTIONS /api/lineup"),
+    (
+        To::Control,
+        "PUT /api/lineup\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+    ),
+    (To::Control, "PUT /api/lineup\r\nContent-Length: abc"),
+    (To::Control, "{raw}nonsense"),
+    // the limits, and requests that are not right
+    (To::Control, "GET /nothing"),
+    (To::Control, "GET /healthz\r\n{big-head}"),
+    (
+        To::Control,
+        "PUT /api/lineup\r\nContent-Length: 1048586\r\n\r\n{big-body}",
+    ),
+    (
+        To::Control,
+        "PUT /api/lineup\r\nContent-Length: 1048576\r\nContent-Type: application/json\r\n\r\n{max-body}",
+    ),
+    // the guide's own listener
+    (To::Guide, "GET /guide.xml"),
+    (To::Guide, "HEAD /guide.xml"),
+    (To::Guide, "GET /healthz"),
+    (To::Guide, "POST /api/reload"),
+    (To::Guide, "DELETE /guide.xml"),
+    (To::Guide, "GET /ui/"),
+    // the virtual tuner
+    (To::Tuner, "GET /api/channels"),
+    (To::Tuner, "HEAD /api/channels"),
+    (To::Tuner, "GET /api/channels?x=1"),
+    (To::Tuner, "DELETE /api/channels"),
+    (To::Tuner, "POST /"),
+    (To::Tuner, "GET /"),
+    (To::Tuner, "GET /player.js?v=1"),
+    (To::Tuner, "GET /tb_player.wasm"),
+    (To::Tuner, "HEAD /player.js"),
+    (To::Tuner, "GET /sub"),
+    (To::Tuner, "GET /sub/"),
+    (To::Tuner, "GET /../secret"),
+    (To::Tuner, "GET /%2e%2e/secret"),
+    (To::Tuner, "GET /out"),
+    (To::Tuner, "GET /nothing"),
+    (To::Tuner, "GET /stream/1/9"),
+    (To::Tuner, "GET /stream/x/1"),
+    (To::Tuner, "GET /stream/1/1?from=0"),
+    (To::Tuner, "HEAD /stream/1/1"),
+    (To::Tuner, "HEAD /stream/1/9"),
+    (To::Tuner, "GET /stream/2/1"),
+    (To::Tuner, "GET /stream/1/2"),
+    (To::Tuner, "GET /\r\n{big-head}"),
+    (To::Tuner, "{raw}nonsense"),
+];
+
+/// One answer as compared.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Got {
+    /// The listener and the request's first line.
+    pub request: String,
+    /// The status line (empty: none came).
+    pub status: String,
+    /// The headers of [`HEADERS`] that came, names in lower case, in that order.
+    pub headers: Vec<(String, String)>,
+    /// The body, or `{len} bytes, etag {etag}` when it is longer than [`WHOLE`]; a stream's
+    /// is what its first chunk was.
+    pub body: String,
+}
+
+/// The bytes of a request (`{raw}`: these bytes, and the head's end).
+fn bytes(req: &str) -> Vec<u8> {
+    if let Some(raw) = req.strip_prefix("{raw}") {
+        return format!("{raw}\r\n\r\n").into_bytes();
+    }
+    let (head, body) = match req.split_once("\r\n\r\n") {
+        Some((h, b)) => (h.to_owned(), b.to_owned()),
+        None => (req.to_owned(), String::new()),
+    };
+    let stream = head.starts_with("GET /stream/");
+    let mut out = head.replace("{big-head}", &format!("X-Big: {}", "y".repeat(9000)));
+    let (first, rest) = out.split_once("\r\n").unwrap_or((out.as_str(), ""));
+    let mut h = format!("{first} HTTP/1.1\r\nHost: t\r\n");
+    if !stream {
+        h.push_str("Connection: close\r\n");
+    }
+    if !rest.is_empty() {
+        h.push_str(rest);
+        h.push_str("\r\n");
+    }
+    h.push_str("\r\n");
+    out = h;
+    let mut b = out.into_bytes();
+    match body.as_str() {
+        "{big-body}" => b.extend(std::iter::repeat_n(b'x', 1_048_586)),
+        "{max-body}" => {
+            let mut m = b"\"".to_vec();
+            m.extend(std::iter::repeat_n(b'x', 1_048_574));
+            m.push(b'"');
+            b.extend(m);
+        }
+        _ => b.extend(body.as_bytes()),
+    }
+    b
+}
+
+/// Sends `req` to `addr`; the answer as compared.
+fn ask(to: To, addr: SocketAddr, req: &str) -> Got {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let b = bytes(req);
+    // (a server that answers before it has read all may close: what it did not read is lost)
+    let _ = s.write_all(&b);
+    let mut raw = Vec::new();
+    let first = req.split("\r\n").next().unwrap_or("").to_owned();
+    let mut buf = [0u8; 65536];
+    let stream = first.starts_with("GET /stream/");
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+        // (a stream: its head and its first chunk)
+        if stream && let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let rest = &raw[at + 4..];
+            if let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") {
+                let n = std::str::from_utf8(&rest[..eol])
+                    .ok()
+                    .and_then(|x| usize::from_str_radix(x, 16).ok());
+                if n.is_some_and(|n| rest.len() >= eol + 2 + n + 2) {
+                    break;
+                }
+            }
+            if !raw.starts_with(b"HTTP/1.1 200") {
+                // (not a stream: read to the end)
+                continue;
+            }
+        }
+    }
+    parse(&format!("{} {first}", to.name()), &raw, stream)
+}
+
+/// An answer as compared, from its bytes.
+fn parse(request: &str, raw: &[u8], stream: bool) -> Got {
+    let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Got {
+            request: request.to_owned(),
+            status: String::from_utf8_lossy(raw).into_owned(),
+            headers: vec![],
+            body: String::new(),
+        };
+    };
+    let head = String::from_utf8_lossy(&raw[..at]).into_owned();
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap_or("").to_owned();
+    let all: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    let headers = HEADERS
+        .iter()
+        .filter_map(|h| {
+            all.iter()
+                .find(|(k, _)| k == h)
+                .map(|(k, v)| (k.clone(), v.clone()))
+        })
+        .collect();
+    let rest = &raw[at + 4..];
+    let body = if stream && status.starts_with("HTTP/1.1 200") {
+        // the first chunk: whole packets, from the program's PAT
+        let eol = rest.windows(2).position(|w| w == b"\r\n").unwrap();
+        let n = usize::from_str_radix(std::str::from_utf8(&rest[..eol]).unwrap(), 16).unwrap();
+        let data = &rest[eol + 2..eol + 2 + n];
+        let pids: Vec<u16> = data
+            .chunks(188)
+            .map(|p| u16::from_be_bytes([p[1] & 0x1F, p[2]]))
+            .collect();
+        format!(
+            "first chunk: whole packets: {}, sync bytes: {}, the first PID {:#x}",
+            n > 0 && n.is_multiple_of(188),
+            data.chunks(188).all(|p| p[0] == 0x47),
+            pids.first().copied().unwrap_or(0xFFFF)
+        )
+    } else if rest.len() > WHOLE {
+        format!(
+            "{} bytes, etag {}",
+            rest.len(),
+            crate::config::source::etag(&String::from_utf8_lossy(rest))
+        )
+    } else {
+        String::from_utf8_lossy(rest).into_owned()
+    };
+    Got {
+        request: request.to_owned(),
+        status,
+        headers,
+        body,
+    }
+}
+
+/// Every request of [`REQUESTS`], answered by `s`.
+pub(crate) fn answers(s: &Servers) -> Vec<Got> {
+    REQUESTS
+        .iter()
+        .map(|(to, req)| {
+            let addr = match to {
+                To::Control => s.control,
+                To::Guide => s.guide,
+                To::Tuner => s.tuner,
+            };
+            ask(*to, addr, req)
+        })
+        .collect()
+}
+
+fn golden() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/testdata/http_answers.json")
+}
+
+/// The answers as captured.
+pub(crate) fn captured() -> Vec<Got> {
+    serde_json::from_str(&std::fs::read_to_string(golden()).unwrap()).unwrap()
+}
+
+/// Every answer is the one captured.
+#[test]
+fn the_answers_are_the_captured_ones() {
+    let s = servers();
+    let got = answers(&s);
+    if std::env::var_os("TB_HTTP_CAPTURE").is_some() {
+        std::fs::write(golden(), serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
+        return;
+    }
+    let want = captured();
+    assert_eq!(want.len(), got.len(), "the requests are the captured ones");
+    let differ: Vec<String> = want
+        .iter()
+        .zip(&got)
+        .filter(|(w, g)| w != g)
+        .map(|(w, g)| format!("captured: {w:#?}\nnow: {g:#?}"))
+        .collect();
+    assert!(differ.is_empty(), "{}", differ.join("\n\n"));
+}

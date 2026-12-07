@@ -55,6 +55,8 @@ pub mod encode;
 pub mod files;
 pub mod guide;
 pub mod hls_input;
+#[cfg(test)]
+mod http_answers;
 pub mod ids;
 pub mod ingest;
 pub mod inputs;
