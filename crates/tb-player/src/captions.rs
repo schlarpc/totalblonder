@@ -19,20 +19,22 @@
 //!   and XDS are not captions). A CEA-708 service is present once a service block of it came
 //!   (CTA-708-E §6.2). The PMT's `caption_service_descriptor` names the services it announces
 //!   ([`crate::program`]); the list is both.
-//! - **What is drawn** is what the decoders keep: CEA-608 rows 1 to 15 of 32 columns, with
-//!   italics and underline, in pop-on, roll-up and paint-on (the decoder's memories);
-//!   CEA-708 windows, visible ones, with their anchor, position, size and priority and the
-//!   pen's place in them, italics and underline. Colors, opacity, borders, fonts, sizes,
-//!   justification, flashing and smooth scrolling are not modeled by the decoders
-//!   (`tb_captions::cea608::decode`, `tb_captions::cea708::decode`), so not drawn.
+//! - **What is drawn** is what the decoders keep (`tb_captions::cea608::decode`,
+//!   `tb_captions::cea708::decode`): CEA-608 rows 1 to 15 of 32 columns in pop-on, roll-up
+//!   and paint-on, each character with its color, italics, underline, flash and background
+//!   color and opacity; CEA-708's visible windows with their anchor, position, size,
+//!   priority, justification, directions, fill and border, each character with its pen
+//!   (colors and opacities, edge, font style, size, offset, italics, underline, text tag).
+//!   The JSON is [`Captions::screen`]'s; `web/captions.js` draws it. Smooth scrolling and
+//!   the display effects (fade, wipe) are not drawn.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
 use tb_captions::ccdata::Parser;
-use tb_captions::cea608::decode::{Decoder as Decoder608, ScreenRow};
+use tb_captions::cea608::decode::{Attrs as Attrs608, BgOpacity, Decoder as Decoder608};
 use tb_captions::cea608::{Channel, Field, Pair};
-use tb_captions::cea708::decode::ServiceDecoder;
+use tb_captions::cea708::decode::{Pen, ServiceDecoder};
 use tb_captions::cea708::packet::blocks;
 
 /// Pictures waiting for their display order when no DTS says when to stop waiting: more than
@@ -276,16 +278,37 @@ impl Captions {
     /// - off: `{"kind":"off"}`;
     /// - CEA-608: `{"kind":"608","rows":[{"row":1-15,"col":0-31,"spans":[...]}]}`;
     /// - CEA-708: `{"kind":"708","windows":[{"id":0-7,"priority":0-7,"anchor":0-8,"av":..,
-    ///   "ah":..,"relative":bool,"rows":n,"cols":n,"lines":[{"row":..,"col":..,"spans":[...]}]}]}`;
+    ///   "ah":..,"relative":bool,"rows":n,"cols":n,"justify":0-3,"print":0-3,"scroll":0-3,
+    ///   "ww":bool,"effect":0-2,"ed":0-3,"es":0-15,"fill":"#rrggbb","fo":0-3,"border":0-5,
+    ///   "bc":"#rrggbb","lines":[{"row":..,"col":..,"spans":[...]}]}]}` (the values are
+    ///   CTA-708-E's codes, §8.10.5.8);
     ///
-    /// a span being `{"t":"text","i":italic,"u":underline}`.
+    /// a span being `{"t":"text","i":italic,"u":underline,"fg":"#rrggbb","fo":0-3,
+    /// "bg":"#rrggbb","bo":0-3,"edge":0-5,"ec":"#rrggbb","font":0-7,"size":0-2,"off":0-2,
+    /// "tag":0-15}`: opacities as CTA-708-E codes them (0 solid, 1 flash, 2 translucent, 3
+    /// transparent; §8.10.5.10), edge type, font style, pen size and offset likewise
+    /// (§8.10.5.9). A CEA-608 span has its color (Table 30's for the eight names, so the two
+    /// services look alike), flash as opacity 1, its background's color and opacity
+    /// (semi-transparent as translucent), and the rest at pen style 1's values.
     pub fn screen(&self) -> String {
         let mut s = String::new();
         match self.chosen {
             None => s.push_str(OFF),
             Some(Service::Cc(n)) => {
                 s.push_str(r#"{"kind":"608","rows":["#);
-                let rows = self.cc[usize::from(n - 1)].screen();
+                let rows: Vec<Row> = self.cc[usize::from(n - 1)]
+                    .screen()
+                    .iter()
+                    .map(|r| Row {
+                        row: r.row,
+                        col: r.col,
+                        cells: r
+                            .cells
+                            .iter()
+                            .map(|c| (c.ch, SpanStyle::of_608(&c.style)))
+                            .collect(),
+                    })
+                    .collect();
                 rows_json(&mut s, &rows);
                 s.push_str("]}");
             }
@@ -297,27 +320,38 @@ impl Captions {
                         if k > 0 {
                             s.push(',');
                         }
+                        let a = &w.attrs;
                         let _ = write!(
                             s,
-                            r#"{{"id":{id},"priority":{},"anchor":{},"av":{},"ah":{},"relative":{},"rows":{},"cols":{},"lines":["#,
-                            w.priority, w.anchor as u8, w.av, w.ah, w.relative, w.rows, w.cols
+                            r#"{{"id":{id},"priority":{},"anchor":{},"av":{},"ah":{},"relative":{},"rows":{},"cols":{},"justify":{},"print":{},"scroll":{},"ww":{},"effect":{},"ed":{},"es":{},"fill":"{}","fo":{},"border":{},"bc":"{}","lines":["#,
+                            w.priority,
+                            w.anchor as u8,
+                            w.av,
+                            w.ah,
+                            w.relative,
+                            w.rows,
+                            w.cols,
+                            a.justify as u8,
+                            a.print as u8,
+                            a.scroll as u8,
+                            a.wordwrap,
+                            a.effect as u8,
+                            a.effect_dir as u8,
+                            a.effect_speed,
+                            css(a.fill.rgb()),
+                            a.fill_opacity as u8,
+                            a.border as u8,
+                            css(a.border_color.rgb()),
                         );
-                        let rows: Vec<ScreenRow> = rows
+                        let rows: Vec<Row> = rows
                             .iter()
-                            .map(|r| ScreenRow {
+                            .map(|r| Row {
                                 row: r.row,
                                 col: r.col,
                                 cells: r
                                     .cells
                                     .iter()
-                                    .map(|c| tb_captions::cea608::decode::Cell {
-                                        ch: c.ch,
-                                        style: tb_captions::cea608::decode::Attrs {
-                                            italic: c.pen.attrs.italics,
-                                            underline: c.pen.attrs.underline,
-                                            ..Default::default()
-                                        },
-                                    })
+                                    .map(|c| (c.ch, SpanStyle::of_708(&c.pen)))
                                     .collect(),
                             })
                             .collect();
@@ -330,6 +364,80 @@ impl Captions {
         }
         s
     }
+}
+
+/// The CSS color of a CTA-708-E color (§8.8): each two-bit level to 8 bits. Table 31 names the
+/// levels: 1 "dark" (Gray is (1,1,1)), 2 the color itself (White, Red, ... of Table 30, the
+/// colors of CEA-608 and of predefined pen style 1), 3 "bright"; so 2 is drawn near full
+/// intensity (0xE0) for white to read as white, 3 at full, 1 at half.
+fn css((r, g, b): (u8, u8, u8)) -> String {
+    const LEVEL: [u8; 4] = [0x00, 0x80, 0xE0, 0xFF];
+    let l = |v: u8| LEVEL[usize::from(v & 3)];
+    format!("#{:02x}{:02x}{:02x}", l(r), l(g), l(b))
+}
+
+/// How a run of characters is drawn (see [`Captions::screen`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SpanStyle {
+    italic: bool,
+    underline: bool,
+    fg: String,
+    fg_opacity: u8,
+    bg: String,
+    bg_opacity: u8,
+    edge: u8,
+    edge_color: String,
+    font: u8,
+    size: u8,
+    offset: u8,
+    tag: u8,
+}
+
+impl SpanStyle {
+    fn of_608(a: &Attrs608) -> Self {
+        Self {
+            italic: a.italic,
+            underline: a.underline,
+            fg: css(a.fg.rgb2()),
+            fg_opacity: u8::from(a.flash),
+            bg: css(a.bg.rgb2()),
+            bg_opacity: match a.bg_opacity {
+                BgOpacity::Opaque => 0,
+                BgOpacity::SemiTransparent => 2,
+                BgOpacity::Transparent => 3,
+            },
+            edge: 0,
+            edge_color: css((0, 0, 0)),
+            font: 0,
+            size: 1,
+            offset: 1,
+            tag: 0,
+        }
+    }
+
+    fn of_708(p: &Pen) -> Self {
+        Self {
+            italic: p.attrs.italics,
+            underline: p.attrs.underline,
+            fg: css(p.color.fg.rgb()),
+            fg_opacity: p.color.fg_opacity as u8,
+            bg: css(p.color.bg.rgb()),
+            bg_opacity: p.color.bg_opacity as u8,
+            edge: p.attrs.edge as u8,
+            edge_color: css(p.color.edge.rgb()),
+            font: p.attrs.font,
+            size: p.attrs.size as u8,
+            offset: p.attrs.offset as u8,
+            tag: p.attrs.tag,
+        }
+    }
+}
+
+/// A row of either service with each character's style.
+struct Row {
+    row: u8,
+    col: u8,
+    cells: Vec<(char, SpanStyle)>,
 }
 
 /// The channel (0 to 3: CC1 to CC4) a CEA-608 pair addresses, if it is a command that starts
@@ -347,29 +455,42 @@ fn caption_style_command(field: Field, raw: [u8; 2]) -> Option<usize> {
         .then(|| field.index() * 2 + usize::from(second))
 }
 
-fn rows_json(s: &mut String, rows: &[ScreenRow]) {
+fn rows_json(s: &mut String, rows: &[Row]) {
     for (k, r) in rows.iter().enumerate() {
         if k > 0 {
             s.push(',');
         }
         let _ = write!(s, r#"{{"row":{},"col":{},"spans":["#, r.row, r.col);
-        let mut first = true;
         let mut i = 0;
         while i < r.cells.len() {
-            let style = r.cells[i].style;
+            let style = &r.cells[i].1;
             let mut j = i;
             let mut text = String::new();
-            while j < r.cells.len() && r.cells[j].style == style {
-                text.push(r.cells[j].ch);
+            while j < r.cells.len() && r.cells[j].1 == *style {
+                text.push(r.cells[j].0);
                 j += 1;
             }
-            if !first {
+            if i > 0 {
                 s.push(',');
             }
-            first = false;
             s.push_str(r#"{"t":"#);
             json_string(s, &text);
-            let _ = write!(s, r#","i":{},"u":{}}}"#, style.italic, style.underline);
+            let _ = write!(
+                s,
+                r#","i":{},"u":{},"fg":"{}","fo":{},"bg":"{}","bo":{},"edge":{},"ec":"{}","font":{},"size":{},"off":{},"tag":{}}}"#,
+                style.italic,
+                style.underline,
+                style.fg,
+                style.fg_opacity,
+                style.bg,
+                style.bg_opacity,
+                style.edge,
+                style.edge_color,
+                style.font,
+                style.size,
+                style.offset,
+                style.tag
+            );
             i = j;
         }
         s.push_str("]}");
@@ -668,6 +789,56 @@ mod tests {
         assert_eq!(Service::parse("cc5"), None);
     }
 
+    /// A styled subtitle through the server's captioner reaches the page with its styles: on
+    /// CC1 the yellow of CEA-608 (Table 30's (2,2,0)) and italics, each after the space of its
+    /// mid-row code; on service 1 the nearest
+    /// two-bit levels (bright yellow (3,3,0)), and a right-aligned cue's window anchored at its
+    /// bottom right and right justified.
+    #[test]
+    fn styles_reach_the_page() {
+        let mut c =
+            Captioner::new(CaptionerCfg::new(vec![Track::primary(Presentation::PopOn)])).unwrap();
+        let cues = tb_captions::srt::parse(
+            "1\n00:00:01,000 --> 00:00:02,000\n{\\an3}<font color=yellow>Gold</font> <i>it</i>\n",
+        )
+        .cues;
+        c.add_cues(0, &cues);
+        let mut out = Vec::new();
+        let pics: Vec<Vec<u8>> = (0..at(1500.0))
+            .map(|_| {
+                c.picture(2, Some(true), &mut out);
+                out.clone()
+            })
+            .collect();
+        let last = |service| {
+            let mut k = Captions::new();
+            k.choose(Some(service));
+            for (i, cc) in pics.iter().enumerate() {
+                k.shown(T0 + FRAME * i as f64, cc);
+            }
+            k.out.back().unwrap().screen.clone()
+        };
+        let cc1 = last(Service::Cc(1));
+        assert!(
+            cc1.contains(r##"{"t":" Gold","i":false,"u":false,"fg":"#e0e000","fo":0,"##),
+            "{cc1}"
+        );
+        assert!(
+            cc1.contains(r##"{"t":" it","i":true,"u":false,"fg":"#e0e0e0","##),
+            "{cc1}"
+        );
+        let s1 = last(Service::Dtvcc(1));
+        assert!(
+            s1.contains(r#""anchor":8,"#) && s1.contains(r#""justify":1,"#),
+            "{s1}"
+        );
+        assert!(s1.contains(r##""fill":"#000000","fo":3,"##), "{s1}");
+        assert!(
+            s1.contains(r##"{"t":"Gold ","i":false,"u":false,"fg":"#ffff00","fo":0,"bg":"#000000","bo":0,"edge":0,"ec":"#000000","font":0,"size":1,"off":1,"tag":0}"##),
+            "{s1}"
+        );
+    }
+
     /// Paint-on (RDC) on CC2, data channel 2 of field 1, a caption channel of its own: its
     /// text shows as its pairs come, styles kept per span (the mid-row code that starts the
     /// italics takes a cell, the space before them, and shows as a space in the new style,
@@ -718,11 +889,11 @@ mod tests {
         assert_eq!(updates.last().unwrap(), "Hi there");
         let last = &c.out.back().unwrap().screen;
         assert!(
-            last.contains(r#"{"row":2,"col":4,"spans":[{"t":"Hi","i":false,"u":false}"#),
+            last.contains(r##"{"row":2,"col":4,"spans":[{"t":"Hi","i":false,"u":false,"fg":"#e0e0e0","fo":0,"bg":"#000000","bo":0,"##),
             "{last}"
         );
         assert!(
-            last.contains(r#"{"t":" there","i":true,"u":false}"#),
+            last.contains(r#"{"t":" there","i":true,"u":false,"#),
             "{last}"
         );
     }

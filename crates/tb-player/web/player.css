@@ -14,11 +14,24 @@ section { position: relative; }
 #tracks select { background: #222; color: var(--fg); border: 1px solid #333; padding: .2rem; font: inherit; }
 /* captions over the picture (captions.js places the box and each window and row in it) */
 #captions { position: absolute; pointer-events: none; overflow: hidden; }
-.cc-window { position: absolute; }
+.cc-window { position: absolute; box-sizing: border-box; }
 .cc-line { position: absolute; white-space: pre; font-family: ui-monospace, "DejaVu Sans Mono", monospace; }
 .cc-line span { background: #000; color: #fff; }
 .cc-line .cc-i { font-style: italic; }
 .cc-line .cc-u { text-decoration: underline; }
+.cc-line.cc-center { text-align: center; }
+.cc-line.cc-right { text-align: right; }
+.cc-line.cc-full { text-align: justify; text-align-last: justify; }
+/* flash (CTA-608-E FON, CTA-708-E opacity FLASH): off half of every second; an animation
+   wins over the colors captions.js sets on the element */
+@keyframes cc-blink { 50% { color: transparent; text-shadow: none; text-decoration-color: transparent; } }
+@keyframes cc-blink-bg { 50% { background-color: transparent; border-color: transparent; box-shadow: none; } }
+.cc-flash { animation: cc-blink 1s step-end infinite; }
+.cc-flash-bg { animation: cc-blink-bg 1s step-end infinite; }
+.cc-flash.cc-flash-bg { animation: cc-blink 1s step-end infinite, cc-blink-bg 1s step-end infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .cc-flash, .cc-flash-bg, .cc-flash.cc-flash-bg { animation: none; }
+}
 #sound { display: none; }
 table { border-collapse: collapse; width: 100%; }
 th { text-align: left; font-weight: normal; color: var(--dim); padding: .15rem .5rem .15rem 0; }
