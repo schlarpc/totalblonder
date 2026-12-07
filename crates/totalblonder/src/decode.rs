@@ -649,6 +649,64 @@ mod tests {
         assert_eq!((p.pass(true), p.pass(false)), (Pass::Yes, Pass::Yes));
     }
 
+    /// SPEC §10.7: a move between the card and software makes the worker open the input's
+    /// decoder anew in the other place, and its pictures stop until the next key frame. That
+    /// wait keeps the input on the air ("the wait for a key frame after a move",
+    /// `LiveEvent::Sparse`): the decoder is given nothing until the key frame, which is what
+    /// makes the input's thread say so to its programs. Down from the card to software, and
+    /// back up, as when leaving key frames. (Seen on bagel, 2026-12-06: a clip with key frames
+    /// 8.3 s apart moved from the card to software while every packet still went to the
+    /// reopened decoder; its program had no picture for 1 s and went to the slate for 5 s.)
+    #[test]
+    #[ignore = "FAILS: SPEC §10.7 (the wait for a key frame after a move): after a move between \
+                the card and software every packet still goes to the reopened decoder"]
+    fn a_move_between_the_card_and_software_waits_for_a_key_frame() {
+        // (spare cores below any machine's: software has room whatever the load)
+        let a = Admission::new(
+            DecodePlan::Device {
+                hw: HwDecode::Vaapi,
+            },
+            AdmissionGauges::default(),
+            -1000.0,
+        );
+        let k = InputKind::new(Codec::H264, 1280, 720, 30000.0 / 1001.0);
+        let mut p = a.enter("clip", Priority::default(), true);
+        p.admitted(Placement::Device, Some(k));
+        assert_eq!(p.level(), Some(Level::Card));
+        assert_eq!((p.pass(true), p.pass(false)), (Pass::Yes, Pass::Yes));
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + Duration::from_secs(n);
+        // late on the card past its first ten seconds: the governor moves it to software
+        let mut n = 11;
+        let down = loop {
+            for _ in 0..30 {
+                p.picture(true);
+            }
+            if let Some(l) = p.poll(at(n)) {
+                break l;
+            }
+            n += 1;
+            assert!(n < 60, "never moved off the card");
+        };
+        assert_eq!(down, Level::Software);
+        assert_eq!(p.pass(false), Pass::No, "a packet before the key frame, moved down");
+        assert_eq!((p.pass(true), p.pass(false)), (Pass::Yes, Pass::Yes));
+        // on time in software: once its hold is over, back up to the card
+        let up = loop {
+            n += 1;
+            for _ in 0..30 {
+                p.picture(false);
+            }
+            if let Some(l) = p.poll(at(n)) {
+                break l;
+            }
+            assert!(n < 400, "never moved back up");
+        };
+        assert_eq!(up, Level::Card);
+        assert_eq!(p.pass(false), Pass::No, "a packet before the key frame, moved up");
+        assert_eq!((p.pass(true), p.pass(false)), (Pass::Yes, Pass::Yes));
+    }
+
     #[test]
     fn an_unannounced_size_is_assumed_large_until_a_picture_shows_it() {
         let i = info(CodecId::H264, VideoHint::default());

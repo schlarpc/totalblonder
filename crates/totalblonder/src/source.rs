@@ -1007,6 +1007,74 @@ mod tests {
         assert_eq!(at_end, 3);
     }
 
+    /// SPEC §9.5 and §10.7: an input at key frames only stays on the air with the picture it
+    /// has, but only while it is there. When it stops altogether, its program moves to its
+    /// standby within `hold` and a GOP of the input's last picture, as for any input. Here
+    /// the decoder thread's words as they come for a UDP input whose sender stops while it is
+    /// given key frames only: the pictures end, and the session's end (`Closed`) follows only
+    /// after the transport's idle timeout (5 s) and the packet hold (0.6 s). (Seen on bagel,
+    /// 2026-12-06: a relay stopped under load; its program stayed on the frozen picture for
+    /// 7 s before it moved down.)
+    #[test]
+    #[ignore = "FAILS: SPEC §9.5 (hold, then the next GOP): a key-frames-only input that stops \
+                keeps its program until the session's end, 5.6 s later"]
+    fn an_input_at_key_frames_only_that_stops_gives_way_within_hold() {
+        let (live_tx, live_rx) = channel();
+        let (standby_tx, standby_rx) = channel();
+        let cad = Cadence {
+            p0: 0,
+            period: P,
+            gop: 15,
+            phase: 0,
+            delay: 0,
+            units: 1,
+        };
+        let stats = SourceStats::default();
+        let mut p = LiveProvider::new(
+            Some(live_rx),
+            Some(standby_rx),
+            Slate::new(64, 32, "T"),
+            cad,
+            FallbackTimes::default(),
+            stats.clone(),
+        );
+        // pictures are shown a second after they come (the map's depth)
+        let frame = |k: u64, n: u8| LiveEvent::Frame {
+            at: k * P + 27_000_000,
+            pic: picture(n),
+        };
+        // the input stops at frame period 600, the session's end follows 5.6 s later
+        let stop = 600u64;
+        let closed = stop + 168;
+        let mut on = Vec::new();
+        for k in 0..1200u64 {
+            // every picture for 10 s, then key frames only, 2 s apart
+            if k == 300 {
+                live_tx.send(LiveEvent::Sparse(true)).unwrap();
+            }
+            if k < 300 || (300..stop).contains(&k) && k % 60 == 0 {
+                live_tx.send(frame(k, 1)).unwrap();
+            }
+            if k == closed {
+                live_tx.send(LiveEvent::Closed).unwrap();
+            }
+            standby_tx.send(frame(k, 2)).unwrap();
+            p.scene(k * P);
+            on.push(stats.source.get());
+        }
+        // on its live input through the key frames
+        assert!(on[150..stop as usize].iter().all(|&s| s == 1));
+        // then the standby, never the slate: within the map's second, `hold` and a GOP
+        let down = (stop as usize..on.len())
+            .find(|&k| on[k] != 1)
+            .expect("the program left its input");
+        assert_eq!(on[down], 2, "the standby delivers");
+        assert!(
+            down <= stop as usize + 30 + 30 + 15,
+            "on the input that stopped until frame period {down} (it stopped at {stop})"
+        );
+    }
+
     /// An interlaced program's frame has a choice per field: of a 59.94 Hz input, two
     /// pictures one after the other.
     #[test]

@@ -1916,6 +1916,94 @@ pub type SocketStats = InputStats;
 mod tests {
     use super::*;
 
+    /// SPEC §10.7: an input whose stream the card's decoder does not take is decoded in
+    /// software (libav's fallback, which the worker reports in every picture), and the
+    /// governor must count it there: its late pictures are a software decoder's, and they
+    /// must not move another input, on time on the card, off it. (Seen on bagel, 2026-12-06:
+    /// a relayed MPEG-2 stream, admitted to the card and decoded in software since VA-API
+    /// refuses its profile, was late under load; the governor read "the card's decoder is
+    /// behind" and moved the clips of two other programs off the card, one every 4 s, each
+    /// time reopening their decoders: one of them, on the other carrier, went to its slate.)
+    #[test]
+    #[ignore = "FAILS: SPEC §10.7: an input decoded in software by the fallback is counted on \
+                the card, and its late pictures move the other inputs off the card"]
+    fn a_stream_the_card_does_not_take_is_counted_in_software() {
+        use crate::decode::{Admission, AdmissionGauges, Priority};
+        use crate::placement::Level;
+        use tb_media::{AudioHint, CodecId, SourcePicture, StreamInfo, VideoHint};
+        use tb_timeline::admission::{Codec, InputKind};
+        // (spare cores below any machine's: software has room whatever the load)
+        let a = Admission::new(
+            crate::config::DecodePlan::Device {
+                hw: tb_decoder_client::proto::wire::HwDecode::Vaapi,
+            },
+            AdmissionGauges::default(),
+            -1000.0,
+        );
+        let mpeg2 = StreamInfo {
+            index: StreamIndex(0),
+            codec: CodecId::Mpeg2Video,
+            time_base: Rational::MPEG_90K,
+            extradata: vec![],
+            video: VideoHint::default(),
+            audio: AudioHint::default(),
+            language: None,
+        };
+        // the relay, admitted to the card as its stream announced it
+        let mut feed = a.enter("feed", Priority::default(), true);
+        let announced = decode::announced(&mpeg2);
+        let mut seat = a.seat_with(announced, true);
+        assert_eq!(seat.placement(), Placement::Device);
+        feed.admitted(seat.placement(), announced);
+        // a clip on the card
+        let mut clip = a.enter("clip", Priority::default(), true);
+        clip.admitted(
+            Placement::Device,
+            Some(InputKind::new(Codec::H264, 1280, 720, 30000.0 / 1001.0)),
+        );
+        // the relay's first picture: decoded in software, the card refused the stream
+        let src = SourcePicture {
+            width: 1920,
+            height: 1080,
+            interlaced: true,
+            ten_bit: false,
+            frame_rate: Some(Rational::new(30000, 1001).unwrap()),
+            decoded_on: DecodeOn::Host,
+        };
+        let stats = LiveStats::default();
+        let mut fell_back = false;
+        let _ = seat_by_picture(
+            "feed",
+            &mut seat,
+            &mut feed,
+            false,
+            Some(&mpeg2),
+            &src,
+            &mut fell_back,
+            &stats,
+        );
+        assert!(fell_back);
+        assert_eq!(stats.fallback_pictures.get(), 1);
+        // a busy machine: the relay's software decoder is late, the clip's pictures on time
+        let t0 = Instant::now();
+        for n in 11..60 {
+            for _ in 0..30 {
+                feed.picture(true);
+                clip.picture(false);
+            }
+            let now = t0 + Duration::from_secs(n);
+            let _ = feed.poll(now);
+            assert_eq!(
+                clip.poll(now),
+                None,
+                "the clip, decoded on the card in time, was moved at {n} s"
+            );
+        }
+        assert_eq!(clip.level(), Some(Level::Card));
+        // the relay, late in software by itself, is given key frames only
+        assert_eq!(feed.level(), Some(Level::KeyFrames));
+    }
+
     #[test]
     fn millisecond_times_snap_to_the_film_grid() {
         let rate = Rational::new(24_000, 1001).unwrap();
