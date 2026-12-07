@@ -21,6 +21,8 @@
 //! {result}` and `config_generation`.
 
 pub mod beside;
+#[cfg(test)]
+mod in_place;
 pub mod keys;
 pub mod plan;
 pub mod stage;

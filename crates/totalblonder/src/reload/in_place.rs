@@ -1,0 +1,752 @@
+//! Every key the reload classes table marks *in place* (`keys::KEYS`, SPEC §13.4) is carried
+//! from the file to what runs: a reload that changes that key alone is reported as a change
+//! (`applied`, with an action), the generation steps by one, the plan that runs
+//! (`Targets::running`, what `GET /api/config` explains) is the new file's, and the thread
+//! that uses the key has it. And the other way: a reload of the same files, or of files that
+//! differ only in a comment, is `unchanged`, with no action, no step and no new generation, and
+//! gives no thread anything.
+//!
+//! The cases are one per key the schema walk names (`schema_keys`), at each level a program
+//! inherits it from; a key classed in place with no case here fails
+//! `every_in_place_key_has_a_case`, so a new one cannot be left out.
+//!
+//! Found by these tests on 2026-12-06: a key that `plan::plan` takes into the plan it checks
+//! but puts nowhere in the `Plan` it returns gives an empty plan, which the transaction
+//! reports `unchanged` and never puts where the server reads it (as `[tuner]`'s keys were
+//! before fffed621).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+
+use super::{Outcome, Reloader, Report};
+use crate::config::{Host, Plant, source};
+use crate::reload::keys::{Effect, effect_of};
+use crate::video::HubReload;
+
+/// The keys classed in place that a reload does not yet carry to what runs (rule 11: each
+/// pinned by `the_keys_not_carried`, which is ignored until they are fixed):
+///
+/// - `[lineup]` and `[listen]` (SPEC §13.5.1): `plan::plan` takes them into the plan it
+///   checks and puts nothing in the `Plan`, so a reload that changes one of them alone is
+///   `unchanged`, the generation stays, and the plan that runs (`GET /api/config`) keeps the
+///   old values;
+/// - `[tuning.decode] ready_workers` and `[modulator.program_table]`: applied, but `GET
+///   /api/config` (SPEC §13.1: the plan the server runs, every default and derived value)
+///   does not show them, before or after.
+const NOT_CARRIED: &[&str] = &[
+    "lineup.file",
+    "lineup.seed",
+    "lineup.file_dirs",
+    "listen.tcp_ports",
+    "listen.udp_ports",
+    "tuning.decode.ready_workers",
+    "modulator.program_table.patch",
+    "modulator.program_table.check_interval_min",
+    "modulator.program_table.alarm_after_h",
+];
+
+/// The files of a server: a host file with a lineup file, the modulator's supervisor on in
+/// report mode, statmux on, one carrier of one program with a subtitle file. The keys a
+/// program inherits (its floor and weight, importance, subtitle file) are given at `level`
+/// alone (0: `[defaults]`, 1: the carrier, 2: the program).
+struct Files {
+    dir: tempfile::TempDir,
+    host: String,
+    lineup: String,
+}
+
+impl Files {
+    fn new(level: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        for sub in ["files", "files2", "player", "player2"] {
+            std::fs::create_dir(d.join(sub)).unwrap();
+        }
+        for f in ["files/a.srt", "files/b.srt", "files2/c.srt"] {
+            std::fs::write(d.join(f), "1\n00:00:01,000 --> 00:00:02,000\nx\n").unwrap();
+        }
+        std::fs::write(d.join("eqam"), "Admin\npw\nGuest\npw\n").unwrap();
+        let p = d.display();
+        let host = format!(
+            "[tuning.gpu]\nkind = \"ref\"\n\
+             [tuning.decode]\nready_workers = 4\n\
+             [tuning.statmux]\nalpha = 0.85\nmax_step_share = 0.15\nmin_change_share = 0.03\n\
+             [tuning.overload]\nwindow_s = 10.0\nthreshold_share = 0.05\nheadroom_share = 0.1\n\
+             [control]\nhosts = [\"headend.lan\"]\n\
+             [tuner]\nmax_viewers = 8\nring_packets = 8192\nplayer_dir = \"{p}/player\"\n\
+             [modulator]\nenabled = true\nurl = \"http://127.0.0.1:1\"\n\
+             credentials_file = \"{p}/eqam\"\n\
+             [modulator.program_table]\npatch = true\ncheck_interval_min = 360\n\
+             alarm_after_h = 24\n\
+             [lineup]\nfile = \"{p}/lineup.toml\"\nfile_dirs = [\"{p}/files\"]\n\
+             [listen]\ntcp_ports = [47101]\nudp_ports = [47102]\n"
+        );
+        // (the keys a program inherits, given at `level` alone)
+        let limits = "min_kbps = 1000, weight = 1.0";
+        let given = |l: usize| {
+            if l == level {
+                format!(
+                    "importance = 0\n\
+                     captions = {{ from = \"file\", file = \"{p}/files/a.srt\" }}\n"
+                )
+            } else {
+                String::new()
+            }
+        };
+        let video = |l: usize| if l == level { limits } else { "" };
+        let mut lineup = format!(
+            "[statmux]\nenabled = true\n\
+             [overload]\nenabled = true\nrecover_s = 300.0\n\
+             [defaults]\n{}video = {{ {} }}\n\
+             [modulator_plan]\nmode = \"report\"\nlevel_dbmv = 40\n",
+            given(0),
+            video(0)
+        );
+        for ch in [2, 10, 6, 140] {
+            lineup += &format!("[[modulator_plan.rf_module]]\nfirst_rf_channel = {ch}\n");
+        }
+        lineup += &format!(
+            "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n{}\
+             video = {{ {} }}\n\
+             [[carrier.program]]\nnumber = 1\nid = \"s\"\nshort_name = \"S\"\n\
+             virtual_channel = \"20.1\"\nsource_id = 1\n{}\
+             video = {{ format = \"480i\", max_kbps = 4000{}{} }}\n",
+            given(1),
+            video(1),
+            given(2),
+            if level == 2 { ", " } else { "" },
+            video(2)
+        );
+        let f = Files { dir, host, lineup };
+        f.write();
+        f
+    }
+
+    fn path(&self, p: &str) -> PathBuf {
+        self.dir.path().join(p)
+    }
+
+    fn host_path(&self) -> PathBuf {
+        self.path("config.toml")
+    }
+
+    fn write(&self) {
+        std::fs::write(self.host_path(), &self.host).unwrap();
+        std::fs::write(self.path("lineup.toml"), &self.lineup).unwrap();
+    }
+
+    /// The plan of the files as they are, loaded as a start loads them.
+    fn plant(&self) -> Plant {
+        let r = source::read(&self.host_path()).unwrap();
+        crate::config::load_with(&r.text, &Host::default()).unwrap()
+    }
+}
+
+/// `text` with `from` replaced by `to`, once; `from` must be there.
+fn edit(text: &mut String, from: &str, to: &str) {
+    assert!(text.contains(from), "{from:?} is not in\n{text}");
+    *text = text.replacen(from, to, 1);
+}
+
+/// A server's reload transaction on [`Files`], with every thread it gives changes to
+/// replaced by what a test can read.
+struct Server {
+    files: Files,
+    r: Reloader,
+    running: Arc<Mutex<Plant>>,
+    status: super::SharedStatus,
+    hub: Receiver<HubReload>,
+    priority: crate::decode::Priority,
+    table: crate::device::DeviceDesired,
+}
+
+impl Server {
+    fn new(level: usize) -> Self {
+        let files = Files::new(level);
+        let read = source::read(&files.host_path()).unwrap();
+        let plant = crate::config::load_with(&read.text, &Host::default()).unwrap();
+        let (hub, hub_rx) = std::sync::mpsc::sync_channel(64);
+        let (audio, audio_rx) = std::sync::mpsc::channel();
+        let (car, car_rx) = std::sync::mpsc::sync_channel(64);
+        std::mem::forget((audio_rx, car_rx));
+        let c = &plant.carriers[0];
+        let service = c.programs[0].service.clone();
+        let priority = crate::decode::Priority::new(c.programs[0].priority);
+        let d = plant.device.clone().unwrap();
+        let table = crate::device::DeviceDesired::new(
+            d.desired.clone(),
+            crate::device::TableSettings::of(&d),
+        );
+        let job = (
+            crate::device::Supervised {
+                base: d.base_url.clone(),
+                credentials: tb_eqam::types::Credentials::new("Guest", "pw").unwrap(),
+                admin: None,
+                supervisor: d.supervisor.clone(),
+                unit: None,
+            },
+            table.clone(),
+        );
+        let running = Arc::new(Mutex::new(plant.clone()));
+        let status = super::SharedStatus::default();
+        let mut r = Reloader::new(
+            read.text,
+            plant.clone(),
+            super::Targets {
+                hub: Some(hub),
+                tables: crate::tables::TablesMailbox::default(),
+                priorities: [(service, priority.clone())].into_iter().collect(),
+                running: running.clone(),
+                carriers: vec![(
+                    c.id,
+                    crate::on_air::CarrierTables::new(c, tb_psip::version::Versions::new()),
+                )],
+                audio: Some(super::AudioTargets {
+                    tx: audio,
+                    carriers: vec![super::AudioCarrier {
+                        id: c.id,
+                        tx: car,
+                        stc0: 0,
+                        flex: None,
+                    }],
+                    wiring: std::collections::HashMap::new(),
+                    busy: std::collections::HashMap::new(),
+                    pass_busy: std::collections::HashMap::new(),
+                    removed: Vec::new(),
+                }),
+                inputs: None,
+                factory: None,
+                services: None,
+                device: Some(crate::device::Supervision::new(Some(job))),
+                carrier_factory: None,
+                table_joins: None,
+                ended: Vec::new(),
+            },
+            super::ReloadStats::default(),
+            status.clone(),
+            1_800_000_000,
+        );
+        r.host = Some(Host::default());
+        Server {
+            files,
+            r,
+            running,
+            status,
+            hub: hub_rx,
+            priority,
+            table,
+        }
+    }
+
+    fn reload(&mut self) -> Report {
+        self.files.write();
+        self.r.reload(&self.files.host_path(), 1_800_000_000)
+    }
+
+    fn generation(&self) -> u64 {
+        self.status.lock().unwrap().generation
+    }
+
+    fn running(&self) -> Plant {
+        self.running.lock().unwrap().clone()
+    }
+
+    /// The messages the video hub was sent since the last call.
+    fn hub_sent(&self) -> Vec<HubReload> {
+        self.hub.try_iter().collect()
+    }
+}
+
+/// What a case changes, and what the thread that uses the key must have afterwards.
+struct Case {
+    /// The key as the schema walk names it.
+    key: &'static str,
+    /// Where the files give the keys a program inherits ([`Files::new`]).
+    level: usize,
+    /// The change, made to the files.
+    change: fn(&mut Files),
+    /// What the server has afterwards (the plan that runs is checked for every case).
+    taken: fn(&Server, &Report, &[HubReload]),
+}
+
+fn program_change(hub: &[HubReload], what: fn(&super::ProgramChange) -> bool) {
+    assert!(
+        hub.iter()
+            .flat_map(|m| &m.programs)
+            .any(|(c, _)| c.service == "s" && what(c)),
+        "the hub was not given the program's change"
+    );
+}
+
+fn limits(s: &Server, _: &Report, hub: &[HubReload]) {
+    program_change(hub, |c| c.limits);
+    let q = &s.running().carriers[0].programs[0];
+    let got = hub
+        .iter()
+        .flat_map(|m| &m.programs)
+        .map(|(c, _)| (c.plan.min_bps, c.plan.weight.to_bits()))
+        .next_back()
+        .unwrap();
+    assert_eq!(got, (q.min_bps, q.weight.to_bits()));
+}
+
+fn importance(s: &Server, _: &Report, hub: &[HubReload]) {
+    program_change(hub, |c| c.priority);
+    assert_eq!(s.priority.get(), 7);
+    assert_eq!(s.running().carriers[0].programs[0].priority, 7);
+}
+
+fn captions(s: &Server, _: &Report, hub: &[HubReload]) {
+    program_change(hub, |c| c.captions);
+    assert_eq!(
+        s.running().carriers[0].programs[0].subtitles.as_deref(),
+        Some(s.files.path("files/b.srt").as_path())
+    );
+}
+
+fn statmux(s: &Server, _: &Report, hub: &[HubReload]) {
+    let want = s.running().statmux;
+    assert!(want.is_some());
+    assert!(hub.iter().any(|m| m.statmux == want), "the hub's statmux");
+}
+
+fn overload(s: &Server, _: &Report, hub: &[HubReload]) {
+    let want = Some(s.running().overload);
+    assert!(hub.iter().any(|m| m.overload == want), "the hub's governor");
+}
+
+fn program_table(s: &Server, _: &Report, _: &[HubReload]) {
+    let d = s.running().device.unwrap();
+    let (generation, t) = s.table.table();
+    assert_eq!(
+        generation, 1,
+        "the supervisor was given the table's settings once"
+    );
+    assert_eq!(t, crate::device::TableSettings::of(&d));
+}
+
+fn hosts(s: &Server, _: &Report, _: &[HubReload]) {
+    assert_eq!(s.running().hosts, vec!["other.lan".to_owned()]);
+}
+
+/// Viewing's settings, which each request reads from the plan that runs (SPEC §13.6).
+fn tuner(s: &Server, _: &Report, _: &[HubReload]) {
+    let t = s.running().tuner.unwrap();
+    assert!(
+        (t.max_viewers, t.ring_packets, t.player_dir) != (8, 8192, Some(s.files.path("player")))
+    );
+}
+
+fn ready_workers(s: &Server, r: &Report, _: &[HubReload]) {
+    assert_eq!(s.running().ready_workers, 2);
+    assert!(
+        r.actions
+            .iter()
+            .any(|a| a.contains("decoder workers kept ready ahead: 2")),
+        "{:?}",
+        r.actions
+    );
+}
+
+fn lineup_file(s: &Server, _: &Report, _: &[HubReload]) {
+    let want = s.files.path("lineup2.toml");
+    assert_eq!(s.running().lineup.file.as_deref(), Some(want.as_path()));
+    // (the API reads and writes the new file from now on)
+    let now = s.r.lineup();
+    assert_eq!(now.lock().unwrap().file.as_deref(), Some(want.as_path()));
+}
+
+fn lineup_seed(s: &Server, _: &Report, _: &[HubReload]) {
+    let want = s.files.path("seed.toml");
+    assert_eq!(s.running().lineup.seed.as_deref(), Some(want.as_path()));
+}
+
+fn file_dirs(s: &Server, _: &Report, _: &[HubReload]) {
+    assert_eq!(
+        s.running().lineup.file_dirs,
+        vec![s.files.path("files"), s.files.path("files2")]
+    );
+}
+
+fn listen(s: &Server, _: &Report, _: &[HubReload]) {
+    let l = s.running().lineup;
+    assert!((l.tcp_ports, l.udp_ports) != (Some(vec![47101]), Some(vec![47102])));
+}
+
+macro_rules! at_levels {
+    ($key:literal, $from:literal, $to:literal, $taken:ident) => {
+        [
+            Case {
+                key: concat!("defaults.", $key),
+                level: 0,
+                change: |f| edit(&mut f.lineup, $from, $to),
+                taken: $taken,
+            },
+            Case {
+                key: concat!("carrier[].", $key),
+                level: 1,
+                change: |f| edit(&mut f.lineup, $from, $to),
+                taken: $taken,
+            },
+            Case {
+                key: concat!("carrier[].program[].", $key),
+                level: 2,
+                change: |f| edit(&mut f.lineup, $from, $to),
+                taken: $taken,
+            },
+        ]
+    };
+}
+
+fn cases() -> Vec<Case> {
+    let mut v = Vec::new();
+    v.extend(at_levels!(
+        "video.min_kbps",
+        "min_kbps = 1000",
+        "min_kbps = 1500",
+        limits
+    ));
+    v.extend(at_levels!(
+        "video.weight",
+        "weight = 1.0",
+        "weight = 2.0",
+        limits
+    ));
+    v.extend(at_levels!(
+        "importance",
+        "importance = 0",
+        "importance = 7",
+        importance
+    ));
+    v.extend(at_levels!(
+        "captions.file",
+        "files/a.srt",
+        "files/b.srt",
+        captions
+    ));
+    v.extend([
+        Case {
+            level: 2,
+            key: "control.hosts",
+            change: |f| edit(&mut f.host, "\"headend.lan\"", "\"other.lan\""),
+            taken: hosts,
+        },
+        Case {
+            level: 2,
+            key: "tuner.max_viewers",
+            change: |f| edit(&mut f.host, "max_viewers = 8", "max_viewers = 3"),
+            taken: tuner,
+        },
+        Case {
+            level: 2,
+            key: "tuner.ring_packets",
+            change: |f| edit(&mut f.host, "ring_packets = 8192", "ring_packets = 4096"),
+            taken: tuner,
+        },
+        Case {
+            level: 2,
+            key: "tuner.player_dir",
+            change: |f| edit(&mut f.host, "/player\"", "/player2\""),
+            taken: tuner,
+        },
+        Case {
+            level: 2,
+            key: "overload.enabled",
+            change: |f| {
+                edit(
+                    &mut f.lineup,
+                    "[overload]\nenabled = true",
+                    "[overload]\nenabled = false",
+                )
+            },
+            taken: overload,
+        },
+        Case {
+            level: 2,
+            key: "overload.recover_s",
+            change: |f| edit(&mut f.lineup, "recover_s = 300.0", "recover_s = 120.0"),
+            taken: overload,
+        },
+        Case {
+            level: 2,
+            key: "tuning.overload.window_s",
+            change: |f| edit(&mut f.host, "window_s = 10.0", "window_s = 20.0"),
+            taken: overload,
+        },
+        Case {
+            level: 2,
+            key: "tuning.overload.threshold_share",
+            change: |f| {
+                edit(
+                    &mut f.host,
+                    "threshold_share = 0.05",
+                    "threshold_share = 0.1",
+                )
+            },
+            taken: overload,
+        },
+        Case {
+            level: 2,
+            key: "tuning.overload.headroom_share",
+            change: |f| edit(&mut f.host, "headroom_share = 0.1", "headroom_share = 0.2"),
+            taken: overload,
+        },
+        Case {
+            level: 2,
+            key: "tuning.statmux.alpha",
+            change: |f| edit(&mut f.host, "alpha = 0.85", "alpha = 0.5"),
+            taken: statmux,
+        },
+        Case {
+            level: 2,
+            key: "tuning.statmux.max_step_share",
+            change: |f| edit(&mut f.host, "max_step_share = 0.15", "max_step_share = 0.3"),
+            taken: statmux,
+        },
+        Case {
+            level: 2,
+            key: "tuning.statmux.min_change_share",
+            change: |f| {
+                edit(
+                    &mut f.host,
+                    "min_change_share = 0.03",
+                    "min_change_share = 0.05",
+                )
+            },
+            taken: statmux,
+        },
+        Case {
+            level: 2,
+            key: "tuning.decode.ready_workers",
+            change: |f| edit(&mut f.host, "ready_workers = 4", "ready_workers = 2"),
+            taken: ready_workers,
+        },
+        Case {
+            level: 2,
+            key: "modulator.program_table.patch",
+            change: |f| edit(&mut f.host, "patch = true", "patch = false"),
+            taken: program_table,
+        },
+        Case {
+            level: 2,
+            key: "modulator.program_table.check_interval_min",
+            change: |f| {
+                edit(
+                    &mut f.host,
+                    "check_interval_min = 360",
+                    "check_interval_min = 60",
+                )
+            },
+            taken: program_table,
+        },
+        Case {
+            level: 2,
+            key: "modulator.program_table.alarm_after_h",
+            change: |f| edit(&mut f.host, "alarm_after_h = 24", "alarm_after_h = 0"),
+            taken: program_table,
+        },
+        Case {
+            level: 2,
+            key: "lineup.file",
+            change: |f| {
+                std::fs::write(f.path("lineup2.toml"), &f.lineup).unwrap();
+                edit(&mut f.host, "/lineup.toml\"", "/lineup2.toml\"");
+            },
+            taken: lineup_file,
+        },
+        Case {
+            level: 2,
+            key: "lineup.seed",
+            change: |f| {
+                std::fs::write(f.path("seed.toml"), &f.lineup).unwrap();
+                let seed = format!("seed = \"{}\"\nfile_dirs", f.path("seed.toml").display());
+                edit(&mut f.host, "file_dirs", &seed);
+            },
+            taken: lineup_seed,
+        },
+        Case {
+            level: 2,
+            key: "lineup.file_dirs",
+            change: |f| {
+                let to = format!("/files\", \"{}\"]", f.path("files2").display());
+                edit(&mut f.host, "/files\"]", &to);
+            },
+            taken: file_dirs,
+        },
+        Case {
+            level: 2,
+            key: "listen.tcp_ports",
+            change: |f| edit(&mut f.host, "[47101]", "[47101, 47103]"),
+            taken: listen,
+        },
+        Case {
+            level: 2,
+            key: "listen.udp_ports",
+            change: |f| edit(&mut f.host, "[47102]", "[47102, 47104]"),
+            taken: listen,
+        },
+    ]);
+    v
+}
+
+/// The keys the schema walk names that a reload takes in place.
+fn in_place_keys() -> Vec<String> {
+    let schema: Vec<String> = crate::config::typed_keys().into_keys().collect();
+    schema
+        .iter()
+        .filter(|k| !schema.iter().any(|s| s.starts_with(&format!("{k}."))))
+        // (a list of values is one key: `lineup.file_dirs`, not its elements)
+        .filter(|k| {
+            !k.strip_suffix("[]")
+                .is_some_and(|l| schema.iter().any(|s| s == l))
+        })
+        .filter(|k| effect_of(k) == Effect::InPlace)
+        .cloned()
+        .collect()
+}
+
+/// One case: the change alone is applied, reported and taken; the same files again change
+/// nothing.
+fn check(case: &Case) {
+    let key = case.key;
+    let mut s = Server::new(case.level);
+    let before = s.running();
+    let generation = s.generation();
+    // (the files as they are: nothing to do, and no thread is given anything)
+    let r = s.reload();
+    assert_eq!(r.result, Outcome::Unchanged, "{key}: the same files: {r:?}");
+    assert!(r.actions.is_empty() && r.keys.is_empty(), "{key}: {r:?}");
+    assert_eq!(s.generation(), generation, "{key}: the same files");
+    assert!(s.hub_sent().is_empty(), "{key}: the same files");
+    (case.change)(&mut s.files);
+    s.files.write();
+    let want = s.files.plant();
+    assert_ne!(want, before, "{key}: the case changes nothing in the plan");
+    let r = s.reload();
+    // reported: the key, in place, and nothing else
+    assert!(
+        r.changes.iter().any(|c| c.key == key),
+        "{key}: not among the changed keys: {:?}",
+        r.keys
+    );
+    assert!(
+        r.changes.iter().all(|c| c.effect == Effect::InPlace),
+        "{key}: {:?}",
+        r.keys
+    );
+    // applied, with what it does said, the generation one more
+    assert_eq!(r.result, Outcome::Applied, "{key}: {r:?}");
+    assert!(!r.actions.is_empty(), "{key}: no action: {r:?}");
+    assert_eq!(s.generation(), generation + 1, "{key}: the generation");
+    // the plan that runs is the new file's, and `GET /api/config` explains it
+    let runs = s.running();
+    assert!(runs == want, "{key}: the plan that runs is not the file's");
+    assert!(*s.r.plant() == want, "{key}: the reload's own plan");
+    assert_ne!(
+        crate::config::explain::json(&runs),
+        crate::config::explain::json(&before),
+        "{key}: /api/config shows no change"
+    );
+    // the thread that uses it has it
+    let hub = s.hub_sent();
+    (case.taken)(&s, &r, &hub);
+    // the same files again: nothing more
+    let table = s.table.table().0;
+    let r = s.reload();
+    assert_eq!(r.result, Outcome::Unchanged, "{key}: again: {r:?}");
+    assert!(
+        r.actions.is_empty() && r.keys.is_empty(),
+        "{key}: again: {r:?}"
+    );
+    assert_eq!(s.generation(), generation + 1, "{key}: again");
+    assert!(s.hub_sent().is_empty(), "{key}: again");
+    assert_eq!(s.table.table().0, table, "{key}: again");
+    // a comment is no change
+    s.files.host.push_str("# a comment\n");
+    s.files.lineup.push_str("# a comment\n");
+    let r = s.reload();
+    assert_eq!(r.result, Outcome::Unchanged, "{key}: a comment: {r:?}");
+    assert_eq!(s.generation(), generation + 1, "{key}: a comment");
+    assert!(s.hub_sent().is_empty(), "{key}: a comment");
+}
+
+/// Each key the reload takes in place has a case.
+#[test]
+fn every_in_place_key_has_a_case() {
+    let cases: Vec<&str> = cases().iter().map(|c| c.key).collect();
+    let keys = in_place_keys();
+    let missing: Vec<&String> = keys
+        .iter()
+        .filter(|k| !cases.contains(&k.as_str()))
+        .collect();
+    assert!(missing.is_empty(), "in place, with no case: {missing:#?}");
+    let stale: Vec<&&str> = cases
+        .iter()
+        .filter(|c| !keys.iter().any(|k| k == *c))
+        .collect();
+    assert!(stale.is_empty(), "cases of no key in place: {stale:#?}");
+    for k in NOT_CARRIED {
+        assert!(cases.contains(k), "{k}");
+    }
+}
+
+/// Each key the reload takes in place, but those [`NOT_CARRIED`], is applied, reported and
+/// taken by its thread; the same files again change nothing.
+#[test]
+fn every_in_place_key_is_carried() {
+    check_all(|k| !NOT_CARRIED.contains(&k));
+}
+
+/// [`check`] of every case whose key `pick` takes: each one, and every failure named.
+fn check_all(pick: impl Fn(&str) -> bool) {
+    let failed: Vec<String> = cases()
+        .iter()
+        .filter(|c| pick(c.key))
+        .filter_map(|c| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(c)))
+                .err()
+                .map(|e| {
+                    let why = e
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                        .unwrap_or_default();
+                    format!("{}: {}", c.key, why.lines().next().unwrap_or(""))
+                })
+        })
+        .collect();
+    assert!(failed.is_empty(), "not carried:\n{}", failed.join("\n"));
+}
+
+/// The keys of [`NOT_CARRIED`]. SPEC §13.4: an in-place key is taken now by the thread that
+/// uses it; §13.1: `GET /api/config` is the plan the server runs.
+#[test]
+#[ignore = "lineup.* and listen.* are reported unchanged and never reach the plan that runs; \
+            ready_workers and the program table's settings are not in /api/config (SPEC §13.4, \
+            §13.1)"]
+fn the_keys_not_carried() {
+    check_all(|k| NOT_CARRIED.contains(&k));
+}
+
+/// A path the lineup names must be inside `[lineup] file_dirs` as the reload's own host file
+/// gives them, and a port inside `[listen]`: the fence moves with the reload that moves it.
+#[test]
+fn the_fence_is_the_new_files() {
+    let mut s = Server::new(2);
+    let p = s.files.path("files2/c.srt").display().to_string();
+    let a = s.files.path("files/a.srt").display().to_string();
+    edit(&mut s.files.lineup, &a, &p);
+    let r = s.reload();
+    assert_eq!(r.result, Outcome::Invalid, "{r:?}");
+    let to = format!("/files\", \"{}\"]", s.files.path("files2").display());
+    edit(&mut s.files.host, "/files\"]", &to);
+    let r = s.reload();
+    assert_eq!(r.result, Outcome::Applied, "{r:?}");
+    assert_eq!(
+        s.running().carriers[0].programs[0].subtitles.as_deref(),
+        Some(Path::new(&p))
+    );
+}
