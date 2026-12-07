@@ -36,7 +36,13 @@ fn open_or_refused(
     rate: FrameRate,
     scan: Scan,
 ) -> Result<Encoder, String> {
-    let mut p = params(f.width, f.height, rate, scan, f.level.max_bps().min(8_000_000));
+    let mut p = params(
+        f.width,
+        f.height,
+        rate,
+        scan,
+        f.level.max_bps().min(8_000_000),
+    );
     p.preset = preset;
     let mut e = pool.open("preset", p).map_err(|e| format!("{e}"))?;
     let end = Instant::now() + Duration::from_secs(60);
@@ -55,7 +61,6 @@ fn open_or_refused(
 }
 
 #[test]
-#[ignore = "SCTE 128-1 §7.2, Table 6: ultrafast makes x264 write a Constrained Baseline SPS (profile_idc 66) and the worker is killed in a loop"]
 fn every_preset_opens_at_high_profile_on_every_format() {
     let pool = EncoderPool::new(config()).unwrap();
     let mut failed = Vec::new();

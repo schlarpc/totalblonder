@@ -1570,6 +1570,13 @@ and the packet with its first slice sets `elementary_stream_priority_indicator`.
   1080i, 1080p29.97 and 720p59.94, 3.0 for 480i. MBAFF, top field first, for the interlaced
   ones. The PMT's `AVC_video_descriptor` says High at the highest level of the program's
   ladder (a stream may use a lower one, H.222.0 §2.6.65).
+- High profile with every preset (SCTE 128-1 Table 6 allows `profile_idc` 100 or 77 on cable,
+  not Baseline's 66; the server signals and buffers 100). x264 says in its SPS the lowest
+  profile whose tools are on, and `ultrafast` turns all of High's and Main's off: it wrote
+  Constrained Baseline at progressive formats and Main at interlaced ones, which the parent
+  refused, so the worker restarted in a loop and the program had no video. The worker turns
+  the 8x8 transform on for every preset (the slower ones have it already), and the SPS then
+  says High (`tb-encworker/tests/presets.rs`: each preset on each row of Tables 9A-9C).
 - An IDR picture every half second (the MPEG-2 GOP), at the program's GOP phase (SPEC §8.4),
   closed, no scene cuts. `D` = 0.5 s; no NAL HRD (x264 cannot change the buffer of a stream
   that signals one, and the statmux must), so the T-STD is the leak method (H.222.0

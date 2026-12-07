@@ -333,7 +333,8 @@ H.264 instead:
   Ryzen 7 5800X), less for 720p and 480i. Set `TB_ENCWORKER` to the binary, or put it beside
   `totalblonder` (the NixOS module does this).
 - `preset` is x264's: `ultrafast`, `superfast`, `veryfast` (the default), `faster`, `fast` or
-  `medium`. Slower presets look better at the same rate and need more CPU.
+  `medium`. Slower presets look better at the same rate and need more CPU. Every preset makes
+  High profile, as cable requires (at `ultrafast` the server adds x264's 8x8 transform for it).
 - `threads` is x264's frame threads, 1 or 2. Each adds about a frame of delay, which must fit
   in `[output] delay_ms`. By default the server takes the most that fit, two at most. It
   refuses a number that does not fit.

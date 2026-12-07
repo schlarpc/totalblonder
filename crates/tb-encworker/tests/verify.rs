@@ -11,10 +11,25 @@
 mod common;
 
 use common::*;
-use tb_encoder_client::proto::params::{FrameRate, RateCap, Scan};
+use tb_encoder_client::proto::params::{FrameRate, Preset, RateCap, Scan};
 
 fn case(w: u32, h: u32, rate: FrameRate, scan: Scan, bps: u64, frames: u64, origin_27: i64) {
+    case_at(Preset::Veryfast, w, h, rate, scan, bps, frames, origin_27);
+}
+
+#[allow(clippy::too_many_arguments, reason = "a test's case")]
+fn case_at(
+    preset: Preset,
+    w: u32,
+    h: u32,
+    rate: FrameRate,
+    scan: Scan,
+    bps: u64,
+    frames: u64,
+    origin_27: i64,
+) {
     let mut p = params(w, h, rate, scan, bps);
+    p.preset = preset;
     let low = RateCap::with_standard_delay(bps / 3);
     p.crf = 12;
     let mut e = open(config(), p);
@@ -36,8 +51,33 @@ fn case(w: u32, h: u32, rate: FrameRate, scan: Scan, bps: u64, frames: u64, orig
     let (n, d) = rate.rational();
     let field_ticks = 27_000_000 * i64::from(d) / i64::from(n) / 2;
     let (bad, seen) = verify(&r.aus, field_ticks);
-    eprintln!("{w}x{h} {scan:?}: expected findings seen: {seen:?}");
-    assert!(bad.is_empty(), "{w}x{h} {scan:?}:\n{}", bad.join("\n"));
+    let at = format!("{} {w}x{h} {scan:?}", preset.name());
+    eprintln!("{at}: expected findings seen: {seen:?}");
+    assert!(bad.is_empty(), "{at}:\n{}", bad.join("\n"));
+}
+
+/// The fastest preset, which turns off every tool x264 would otherwise say High by (it wrote
+/// Constrained Baseline before the worker turned the 8x8 transform on), on the server's four
+/// formats.
+#[test]
+fn ultrafast_passes_the_cable_verifier() {
+    let fps = FrameRate::Fps29_97;
+    let i = Scan::InterlacedTff;
+    let p = Scan::Progressive;
+    let u = Preset::Ultrafast;
+    case_at(u, 1920, 1080, fps, i, 12_000_000, 60, 0);
+    case_at(u, 1920, 1080, fps, p, 10_000_000, 60, 0);
+    case_at(
+        u,
+        1280,
+        720,
+        FrameRate::Fps59_94,
+        p,
+        8_000_000,
+        120,
+        1_234_567,
+    );
+    case_at(u, 704, 480, fps, i, 3_000_000, 60, 0);
 }
 
 #[test]

@@ -5,6 +5,7 @@
 //! | Setting | Value | Why |
 //! |---|---|---|
 //! | profile | High (`x264_param_apply_profile "high"`), checked in the SPS | SCTE 128-1 §7.2, Table 6: `profile_idc` 100 |
+//! | `analyse.b_transform_8x8` | 1, whatever the preset | x264 writes `profile_idc` 100 only when a High tool is on; see below |
 //! | `i_level_idc` | 30, 40 or 42 by the format | SCTE 128-1 Tables 9A-9C (480: 3.0; 1080, 720p, 480p60: 4.0; 1080p60: 4.2) |
 //! | `i_dpb_size`, `i_frame_reference` | `MaxFrameBuffers`; refs at most that | SCTE 128-1 §7.2.1.5: `num_ref_frames` ≤ MaxFrameBuffers, `max_dec_frame_buffering` = MaxFrameBuffers (x264 writes it, as `num_ref_frames`) |
 //! | `i_keyint_max` | N (the caller's IDR interval) | SCTE 128-2 §6.4.2.3: SRAPs at most 1 s apart; SPEC §8.2: 0.5 s |
@@ -36,6 +37,19 @@
 //! buffering period SEI optional ("duplicates the functionality defined in the MPEG-2
 //! transport level") and allows a picture timing SEI with only `pic_struct`. A session with
 //! `hrd` on signals `nal_hrd_parameters` (VBR, `cbr_flag` 0) at its cap and has a fixed rate.
+//!
+//! **Profile.** x264 does not write the profile it is asked for: `x264_param_apply_profile`
+//! only turns off what the profile lacks, and the SPS says the lowest profile whose tools are
+//! on (`x264_sps_init`, `encoder/set.c`: High with the 8x8 transform or a quantization
+//! matrix, else Main with CABAC, B pictures, interlaced coding or weighted prediction, else
+//! Baseline with `constraint_set0` and `constraint_set1`). The `ultrafast` preset turns all of
+//! these off, so its SPS was Constrained Baseline (`profile_idc` 66) on a progressive format
+//! and Main on an interlaced one, which the parent refused ("opened with another profile or
+//! level") and its worker was restarted in a loop. SCTE 128-1 Table 6 allows only 100 or 77
+//! on cable, and the server signals and buffers High (`AVC_video_descriptor`, the T-STD's
+//! cpbBrNalFactor). A stream that meets the High constraints is High whether or not it uses
+//! a High tool (H.264 §A.2.4), so the 8x8 transform is turned on for every preset (the other
+//! presets have it already): then the SPS says High, and `ultrafast` stays the fastest.
 //!
 //! **Film mode.** A picture shown for more than a frame period (two or three fields, two or
 //! three frame periods, `SessionParams::film`) is given to x264 with its `pic_struct`; with
@@ -204,6 +218,9 @@ impl X264 {
         }
         let (fps_n, fps_d) = params.rate.rational();
         let mfb = c_int::from(signaled.format.max_frame_buffers);
+        // the High tool by which x264 says High in the SPS (see the module's text: `ultrafast`
+        // turns it off and wrote Constrained Baseline, which SCTE 128-1 Table 6 does not allow)
+        p.analyse.b_transform_8x8 = 1;
         p.i_threads = c_int::from(params.threads);
         p.b_sliced_threads = 0;
         p.i_width = params.width as c_int;
