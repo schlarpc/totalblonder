@@ -641,11 +641,7 @@ fn the_state_file_moves() {
     assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(std::fs::read(&b).unwrap(), b_bytes, "B is left as it is");
-    // (the program added: the self-check notes, below S3, that the EITs of the program that
-    // stayed on its carrier step their version with the same content. A reload that only
-    // adds a program does the same with no state file moved; it is the add's, not the
-    // move's, and is recorded in docs/STATUS.md §1.6t; its failing test is in tests/reload.rs)
-    server.stop_and_check(&["S4 SECT-VERSION-NOOP"]);
+    server.stop_and_check(&[]);
 }
 
 /// One request the stand-in for the modulator took.
@@ -1635,7 +1631,5 @@ fn a_program_a_reload_adds_has_its_source_control() {
         }),
         "a program taken off keeps a source control"
     );
-    // (a program added or taken off steps the EITs of the programs that stay with no change:
-    // the known fault of tests/reload.rs a_program_added_steps_no_version_of_an_unchanged_table)
-    server.stop_and_check(&["S4 SECT-VERSION-NOOP"]);
+    server.stop_and_check(&[]);
 }

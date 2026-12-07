@@ -1211,8 +1211,33 @@ PAT: the carrier's TSID and its programs. PMT per program (standards-digest §4.
   (A/53-3 §5.8.1.3); mainid is the track's index, as for AC-3. For an `auto` track the PMT's
   channels change with the frame (§7.8, §8.3); the EIT's are those of its widest mode.
 
-A changed table gets `version_number + 1 mod 32`. Version counters are stored in SQLite so
-they keep incrementing across restarts (standards-digest §1.3).
+A changed table gets `version_number + 1 mod 32`, and a table whose content did not change
+keeps its version. Version counters are stored in SQLite so they keep incrementing across
+restarts (standards-digest §1.3). What one table is, and so what steps together:
+
+| Table | One version for | Steps when | Source |
+|---|---|---|---|
+| PAT | the carrier (transport_stream_id) | its program list changes | H.222.0 §2.4.4.5 |
+| PMT | each program, alone | that program's PMT changes (its streams on air, its captions, its current rating) | H.222.0 §2.4.4.9: "Version number refers to the definition of a single program" |
+| CVCT | the carrier | any channel's entry changes | A/65 §6.3.1 |
+| EIT-k | **every instance on EIT-k's PID** (one per source_id) | any field of any instance changes | A/65 §6.5, p.42–43 |
+| Event ETT-k | every ETM on ETT-k's PID | any ETM changes | A/65 §6.6, p.45 |
+| RRT | each rating region | that region's table changes | A/65 §6.4; Annex D.4.4 |
+| MGT | the carrier | any field of its loop changes: a version, a PID, a byte count | A/65 §6.2, p.26 |
+
+An EIT-k is one table, not one per channel. A/65 §6.5: "version_number – This 5-bit field
+is the version number of EIT-i. The version number shall be incremented by 1 modulo 32 when
+any field in the EIT-i changes. [...] The value of this field shall be identical to that of
+the corresponding entry in the MGT", and the MGT has one entry per EIT-k (§6.2,
+table_type_version_number: "the value of this field for EIT-3 will be the same as that of
+the version_number that appears in the actual EIT-3"). So when one program's events change
+(a caption source starts or stops, a schedule changes, a program is added or taken off),
+every channel's instance of each EIT-k that changed takes the new version, with its content
+as it was, and the MGT steps with the new entries. A version per instance would leave the
+MGT entry unequal to all but one of them. The scope of a version is the PID (§6.2, Annex
+D.9): at a window boundary EIT-1 becomes EIT-0 by the MGT's PIDs, and each table keeps its
+version. `tb-ts-verify` judges `SECT-VERSION-NOOP` for an EIT or ETT over the table on its
+PID: a new version is a no-op only when no instance changed.
 
 ### 7.4 MGT, CVCT, STT
 

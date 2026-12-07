@@ -195,7 +195,7 @@ elementary stream (the framing the buffer model depends on).
 | `SECT-VERSION-STALE` | S2 | H.222.0 §2.4.4.5, §2.4.4.9; A/65 §6.2, §6.3.1, §6.5, §6.6 | 48, 51; 27, 31, 42, 45 | The content of a table changes only together with a new version_number (the STT, whose version is always 0, excepted). | yes |
 | `SECT-TABLE-PID` | S2 | H.222.0 §2.4.4.4, Table 2-31; A/65 §5, §6.1-§6.6 | 47; 20-45 | Each table is on its PID: PMT only on PMT PIDs, STT, MGT, VCT and RRT only on 0x1FFB, EIT only on EIT PIDs and ETT only on ETT PIDs of the MGT, and no PAT, CAT or PMT on 0x1FFB. | yes |
 | `SECT-CURRENT-NEXT` | S3 | A/65 §6.1, §6.2, §6.5, §6.6, §6.4 | 24, 27, 43, 45, 38 | current_next_indicator is 1 in STT, MGT, EIT, ETT and RRT sections ("next" tables exist only for PAT, CAT, PMT and VCT). | yes |
-| `SECT-VERSION-NOOP` | S4 | H.222.0 §2.4.4.5 | 48 | version_number changed although the content of the table is identical: receivers re-acquire the table for nothing. | yes |
+| `SECT-VERSION-NOOP` | S4 | H.222.0 §2.4.4.5; A/65 §6.2, §6.5, §6.6, Annex D.9 | 48; 26-27, 42-43, 45, 123-124 | version_number changed although the content of the table is identical: receivers re-acquire the table for nothing. An EIT-k or an ETT is one table on its PID, its instances (one per source_id or ETM) sharing its version and its MGT entry: a new version of it is a no-op only when no instance changed. | yes |
 
 ## Scope: PSI
 

@@ -3124,23 +3124,22 @@ fn a_carrier_is_made_anew_in_one_reload() {
     }
 }
 
-/// **A finding, not fixed** (2026-12-03): a program added to a running carrier steps the
-/// version of the EITs of the program that stays, with the same content.
+/// A program added to a running carrier steps no version of a table whose content stayed.
 ///
 /// H.222.0 §2.4.4.5: the version_number "shall be incremented by 1 modulo 32 whenever the
-/// definition of the [table] changes" (and so only then); A/65 §6.5 carries the same field
-/// in the EIT; SPEC §7.3: "versions increment across restarts and stay unchanged when
-/// content is unchanged". A receiver that sees a new version reads the table again and
-/// finds what it had. `tb-ts-verify` names it `SECT-VERSION-NOOP` (S4), which the reload
-/// tests' count at S1 to S3 does not see; the server's self-check logs it in real time
-/// (8 notes at one program added; a program taken off gives them too, docs/STATUS.md
-/// §1.6r). This test: 8 sections, EITs of both programs that stay, at the reload.
+/// definition of the [table] changes" (and so only then); SPEC §7.3. The EIT's table is EIT-k
+/// as a whole, every instance on its PID (A/65 §6.5, p.42–43: "the version number of EIT-i
+/// [...] incremented by 1 modulo 32 when any field in the EIT-i changes [...] identical to
+/// that of the corresponding entry in the MGT"; §6.2, Annex D.9): the program added has an
+/// instance in each, so each steps, the other programs' instances with it and with the
+/// content they had. `tb-ts-verify` judges `SECT-VERSION-NOOP` (S4) so. Until 2026-12-07 it
+/// judged each instance alone, and this test failed on the EITs of the programs that stayed
+/// (8 sections): the checker's error, not the server's.
 ///
-/// Offline: carrier 1 has programs a and b; a reload adds d. No section of the carrier may
+/// Offline: carrier 1 has programs a and b; a reload adds d. No table of the carrier may
 /// take a new version with the content it had.
 #[test]
-#[ignore = "a known fault, not fixed: H.222.0 §2.4.4.5 (EIT versions step with identical \
-            content when a program is added); also slow on the reference kernels"]
+#[ignore = "slow on the reference kernels: run by hand, see the module documentation"]
 fn a_program_added_steps_no_version_of_an_unchanged_table() {
     let (gpu, _card) = gpu();
     let dir = tempfile::tempdir().unwrap();

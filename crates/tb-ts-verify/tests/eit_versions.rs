@@ -41,7 +41,7 @@ fn two() -> Spec {
 /// Version 1 of EIT-0 (every instance) and of the MGT, whose EIT-0 entry says 1. The
 /// MGT's body is 1 byte of protocol_version, 2 of tables_defined, then 11 bytes per entry:
 /// the CVCT's, then EIT-0's, whose version byte is the fifth (A/65 Table 6.2).
-fn eit0_version_1(s: &mut Vec<u8>) {
+fn eit0_version_1(s: &mut [u8]) {
     match s[0] {
         0xCB => s[5] = 0xC1 | (1 << 1),
         0xC7 => {
@@ -55,7 +55,7 @@ fn eit0_version_1(s: &mut Vec<u8>) {
 
 /// As [`eit0_version_1`], and the event of source 2 is a second shorter (its
 /// length_in_seconds, the low bits of the event's sixth to eighth bytes).
-fn eit0_version_1_source_2_changed(s: &mut Vec<u8>) {
+fn eit0_version_1_source_2_changed(s: &mut [u8]) {
     eit0_version_1(s);
     if s[0] == 0xCB && s[3..5] == [0, 2] && s[9] > 0 {
         s[18] -= 1;
@@ -71,12 +71,10 @@ fn ids(r: &tb_ts_verify::Report) -> Vec<&'static str> {
 /// One channel's events change: EIT-0 takes version 1 on every instance (A/65 §6.5), the
 /// other channel's as it was. Nothing is wrong.
 #[test]
-#[ignore = "a finding, not fixed: SECT-VERSION-NOOP is judged per instance, while A/65 §6.5 \
-            and §6.2 version EIT-k as a whole"]
 fn one_instance_changed_steps_every_instance_and_is_no_noop() {
     let a = two();
     let b = Spec {
-        hook: Some(eit0_version_1_source_2_changed),
+        hook: Some(|s| eit0_version_1_source_2_changed(s)),
         ..two()
     };
     let r = check(&splice(&a, &b, 1.5).bytes(), &opts(&a));
@@ -89,7 +87,7 @@ fn one_instance_changed_steps_every_instance_and_is_no_noop() {
 fn no_instance_changed_is_a_noop_of_the_table() {
     let a = two();
     let b = Spec {
-        hook: Some(eit0_version_1),
+        hook: Some(|s| eit0_version_1(s)),
         ..two()
     };
     let r = check(&splice(&a, &b, 1.5).bytes(), &opts(&a));

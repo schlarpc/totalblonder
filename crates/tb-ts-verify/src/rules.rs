@@ -236,8 +236,8 @@ rules! {
         "version_number changes by +1 modulo 32 (a single jump is allowed after discontinuity_indicator on the table's PID).";
     SectVersionStale, "SECT-VERSION-STALE", Section, S2, Yes, "H.222.0 §2.4.4.5, §2.4.4.9; A/65 §6.2, §6.3.1, §6.5, §6.6", "48, 51; 27, 31, 42, 45",
         "The content of a table changes only together with a new version_number (the STT, whose version is always 0, excepted).";
-    SectVersionNoop, "SECT-VERSION-NOOP", Section, S4, Yes, "H.222.0 §2.4.4.5", "48",
-        "version_number changed although the content of the table is identical: receivers re-acquire the table for nothing.";
+    SectVersionNoop, "SECT-VERSION-NOOP", Section, S4, Yes, "H.222.0 §2.4.4.5; A/65 §6.2, §6.5, §6.6, Annex D.9", "48; 26-27, 42-43, 45, 123-124",
+        "version_number changed although the content of the table is identical: receivers re-acquire the table for nothing. An EIT-k or an ETT is one table on its PID, its instances (one per source_id or ETM) sharing its version and its MGT entry: a new version of it is a no-op only when no instance changed.";
     SectCurrentNext, "SECT-CURRENT-NEXT", Section, S3, Yes, "A/65 §6.1, §6.2, §6.5, §6.6, §6.4", "24, 27, 43, 45, 38",
         "current_next_indicator is 1 in STT, MGT, EIT, ETT and RRT sections (\"next\" tables exist only for PAT, CAT, PMT and VCT).";
     SectTablePid, "SECT-TABLE-PID", Section, S2, Yes, "H.222.0 §2.4.4.4, Table 2-31; A/65 §5, §6.1-§6.6", "47; 20-45",

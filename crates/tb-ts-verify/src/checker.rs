@@ -205,6 +205,38 @@ struct TState {
     last_pos: u64,
 }
 
+/// A table whose instances share one version_number: EIT-k and the ETTs, all instances on
+/// one PID (A/65 §6.5, p.42-43: "the version number of EIT-i [...] incremented by 1 modulo
+/// 32 when any field in the EIT-i changes [...] identical to that of the corresponding entry
+/// in the MGT"; §6.6, p.45, the same for the channel ETT and event ETT-i; §6.2, p.26, and
+/// Annex D.9: the scope of a version is the table's PID). A new version is a no-op only when
+/// no instance changed: the same instances, each with the content it had.
+#[derive(Debug, Clone, Default)]
+struct Shared {
+    version: u8,
+    /// Each instance of this version: the digest of its section when it has one section,
+    /// `None` when it has several (not compared).
+    cur: BTreeMap<u32, Option<u64>>,
+    /// The sections of this version seen, by instance and section_number.
+    seen: BTreeSet<(u32, u8)>,
+    /// The version before, with its instances, while the new one is not yet judged.
+    prev: Option<(u8, BTreeMap<u32, Option<u64>>)>,
+    last_pos: u64,
+}
+
+impl Shared {
+    /// The version before and the number of its instances, when it and this one hold the same
+    /// instances, each with the same single section.
+    fn noop(&self) -> Option<(u8, usize)> {
+        let (v, prev) = self.prev.as_ref()?;
+        let same = prev.len() == self.cur.len()
+            && prev
+                .iter()
+                .all(|(i, a)| a.is_some() && self.cur.get(i) == Some(a));
+        same.then_some((*v, prev.len()))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PmtInfo {
     pmt: Pmt,
@@ -286,6 +318,8 @@ pub struct Checker {
     pid_slot: Vec<u16>,
     pids: Vec<PidState>,
     tables: HashMap<TKey, TState>,
+    /// EIT and ETT tables by PID, table_id and current_next_indicator ([`Shared`]).
+    shared: HashMap<(u16, u8, bool), Shared>,
     repeats: BTreeMap<(u16, u8, u32, u8), Repeat>,
     pat: PatState,
     pat_seen: bool,
@@ -367,6 +401,7 @@ impl Checker {
             pid_slot: vec![u16::MAX; 8192],
             pids: Vec::new(),
             tables: HashMap::new(),
+            shared: HashMap::new(),
             repeats: BTreeMap::new(),
             pat: PatState::default(),
             pat_seen: false,
@@ -1136,6 +1171,11 @@ impl Checker {
         hash = fnv(&[d[5] & 0xC1], hash);
         hash = fnv(&d[6..7], hash);
         hash = fnv(&d[8..d.len() - 4], hash);
+        // EIT and ETT: the version is the table's on the PID, judged by `shared_version`.
+        let shared = matches!(tid, 0xCB | 0xCC);
+        if shared {
+            self.shared_version(pid, inst, h, hash, end_pos);
+        }
         let key = TKey {
             pid,
             table_id: tid,
@@ -1176,7 +1216,11 @@ impl Checker {
                     format!("table_id 0x{tid:02X} instance {inst}: version_number {old} -> {new}")
                 });
             }
-            if h.last == 0 && st.last == 0 && st.sections.get(&0).is_some_and(|s| s.hash == hash) {
+            if !shared
+                && h.last == 0
+                && st.last == 0
+                && st.sections.get(&0).is_some_and(|s| s.hash == hash)
+            {
                 self.sink.emit(Rule::SectVersionNoop, p, || {
                     format!(
                         "table_id 0x{tid:02X} instance {inst}: version_number {} -> {} with identical content",
@@ -1240,6 +1284,54 @@ impl Checker {
             }
         }
         changed
+    }
+
+    /// Follows the version of a [`Shared`] table through a section of instance `inst`; a new
+    /// version is judged when it has been seen whole: at the first repeat of one of its
+    /// instances (a carousel has then sent every one), at the next version, or at the end.
+    fn shared_version(&mut self, pid: u16, inst: u32, h: &Hdr, hash: u64, end_pos: u64) {
+        let snap = (h.last == 0).then_some(hash);
+        let g = self
+            .shared
+            .entry((pid, h.table_id, h.current))
+            .or_insert_with(|| Shared {
+                version: h.version,
+                ..Shared::default()
+            });
+        g.last_pos = end_pos;
+        if h.version == g.version {
+            g.cur.insert(inst, snap);
+            if !g.seen.insert((inst, h.number)) && g.prev.is_some() {
+                // seen whole
+                Self::judge_shared(&mut self.sink, pid, h.table_id, g);
+            }
+            return;
+        }
+        if g.prev.as_ref().is_some_and(|(v, _)| *v == h.version) {
+            // a section of the version before, after the new one (SECT-VERSION-STEP's)
+            return;
+        }
+        Self::judge_shared(&mut self.sink, pid, h.table_id, g);
+        let cur = std::mem::take(&mut g.cur);
+        g.prev = Some((g.version, cur));
+        g.version = h.version;
+        g.cur.insert(inst, snap);
+        g.seen.clear();
+        g.seen.insert((inst, h.number));
+    }
+
+    /// Reports the new version of `g` if no instance changed with it, and forgets the version
+    /// before.
+    fn judge_shared(sink: &mut Sink, pid: u16, tid: u8, g: &mut Shared) {
+        if let Some((old, n)) = g.noop() {
+            let new = g.version;
+            sink.emit(Rule::SectVersionNoop, Some(pid), || {
+                format!(
+                    "table_id 0x{tid:02X} on PID 0x{pid:04X}: version_number {old} -> {new} with identical content in every instance ({n})"
+                )
+            });
+        }
+        g.prev = None;
     }
 
     fn repeat(
@@ -2267,6 +2359,7 @@ impl Checker {
         };
         if let Some(cut) = cut {
             self.tables.retain(|_, s| s.last_pos >= cut);
+            self.shared.retain(|_, g| g.last_pos >= cut);
             self.eit.retain(|_, i| i.last_pos >= cut);
             for ids in self.ett.values_mut() {
                 ids.retain(|_, p| *p >= cut);
@@ -2888,6 +2981,12 @@ impl Checker {
         }
         for (rule, pid, msg) in out {
             self.report_once(rule, pid, msg);
+        }
+        // A shared table's last version, not yet seen whole: judged with what was seen.
+        let mut shared: Vec<_> = std::mem::take(&mut self.shared).into_iter().collect();
+        shared.sort_by_key(|(k, _)| *k);
+        for ((pid, tid, _), mut g) in shared {
+            Self::judge_shared(&mut self.sink, pid, tid, &mut g);
         }
         self.tick(end, true);
         self.check_advisories();
