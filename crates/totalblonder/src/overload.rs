@@ -130,6 +130,10 @@ pub struct Ticks {
     /// Ticks the deadline policy had coded at reduced effort (without the second motion
     /// pass), since the hub's start.
     pub reduced: u64,
+    /// The device's throughput in the last three ticks that coded something, newest first:
+    /// macroblocks a second of the tick's coding, less the time the thread waited for a CPU
+    /// in it ([`Tick::coding`]).
+    pub rates: [u64; 3],
 }
 
 /// One tick as the hub measured it, for [`Ticks::count`]. Times in 27 MHz ticks.
@@ -160,7 +164,8 @@ pub struct Tick {
 }
 
 impl Ticks {
-    /// Count tick `t` (SPEC §12.1, "Work that did not fit"): a tick that took longer than
+    /// Count tick `t` (SPEC §12.1, "Work that did not fit", "A late start", "Nor is a wait
+    /// for a CPU"): a tick that took longer than
     /// its budget from the thread's wake, less the time the thread waited for a CPU in it,
     /// ran over by the difference (a tick that ended late because the thread was woken late
     /// or not run did not run over: no step of a program cures that); and the longest tick
@@ -179,16 +184,24 @@ impl Ticks {
         self.longest = self.longest.max(took);
         self.limit = (t.budget as f64 / t.safety.max(1.0)) as u64;
         // A tick that began late has that much less time: the policy gives up pictures for
-        // it that it would have coded on time. Those are no work that did not fit (a step
-        // of a program does not give the time back). Whether they would have fitted: the
-        // policy's own test, its work (at reduced effort, its macroblocks) against what the
-        // throughput it planned with does in the time it would have had.
-        let fitted_on_time = t.late > 0
-            && t.plan.is_some_and(|p| {
-                let left = p.budget + t.late as f64 / HZ as f64;
-                p.rate > 0.0 && left > 0.0 && p.mbs <= p.rate * left / t.safety.max(1.0)
-            });
-        !fitted_on_time
+        // it that it would have coded on time. And the policy plans with its throughput in
+        // wall time, the thread's waits for a CPU in it: under CPU contention it gives up
+        // pictures the device had time for. Neither is work that did not fit (a step of a
+        // program gives neither back). Whether the pictures would have fitted: the policy's
+        // own test, its work (at reduced effort, its macroblocks) against what the device
+        // does in the time the tick would have had on time, at the better of the throughput
+        // the policy planned with and the device's own in the last three ticks.
+        let device = self.rates.iter().copied().max().unwrap_or(0) as f64;
+        let fitted = t.plan.is_some_and(|p| {
+            let left = p.budget + t.late as f64 / HZ as f64;
+            let rate = p.rate.max(device);
+            rate > 0.0 && left > 0.0 && p.mbs <= rate * left / t.safety.max(1.0)
+        });
+        if t.coded > 0.0 && t.coding > 0 {
+            let r = (t.coded * HZ as f64 / t.coding as f64) as u64;
+            self.rates = [r, self.rates[0], self.rates[1]];
+        }
+        !fitted
     }
 }
 

@@ -3633,10 +3633,17 @@ line `video tick: where its time went` says it (`waited_us`). (Until then the wh
 counted. On bagel, 2026-12-06, the server's start with every CPU busy: ticks of 41.9 ms with
 34.7 ms waited, 47.6 ms with 43.5 ms, a preparation of 17.8 ms with 18.2 ms; what
 `plans_wait_us` had read as waits for the device. Test `time_waited_for_a_cpu_is_not_overrun`:
-4 ms waited in every tick, the work at 80 % of the budget.) What the deadline policy plans
-with is not changed: its throughput is still measured in wall time
-(`tb_m2v_encoder::shed`), so under CPU contention it may give pictures up that the device
-had time for, and those are counted.
+4 ms waited in every tick, the work at 80 % of the budget.) The deadline policy plans with
+its throughput in wall time (`tb_m2v_encoder::shed`), waits and all, and so it should: a
+tick is to end by its deadline whatever the thread waited. Under CPU contention it gives
+pictures up that the device had time for; those are not work that did not fit either
+**[changed 2026-12-06]**: the test of a late start above is made at the better of the
+throughput the policy planned with and the device's own in the last three ticks that coded
+something (`Ticks::rates`: macroblocks coded over the tick's coding less the thread's waits
+for a CPU in it, `Tick::coded`, `Tick::coding`), on time or not. (On bagel with 16 busy
+loops and the two changes above: `steps decided deficit=12575 overrun=0 seconds=6`, the
+1080i program to 480i, all of the deficit pictures given up in ticks that did not run over.
+Test `pictures_given_up_for_a_wait_for_a_cpu_are_not_work_that_did_not_fit`.)
 
 When a step is made: only for a loss that is **steady** (below), and then a step that
 **costs the viewer picture** (the input is larger than the rung below) when the pictures
