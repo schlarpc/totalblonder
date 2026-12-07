@@ -199,8 +199,6 @@ pub const KEYS: &[KeyRule] = &[
         "control.token_file",
         Restart("the control API's token is read, or made, at start"),
     ),
-    // (read by every request from the plan that runs)
-    r("control.hosts", InPlace),
     r(
         "control.ui_dir",
         Restart("the control API serves the UI's directory it was started with"),

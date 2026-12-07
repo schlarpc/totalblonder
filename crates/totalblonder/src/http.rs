@@ -39,17 +39,11 @@
 //!   the connection is closed with no answer;
 //! - a write that the client takes nothing of for [`WRITE_STALL`] ends the connection.
 //!
-//! **Which names it answers to** ([`misdirected`]; SPEC §13.1): every request of every
-//! listener, reads included, names in its `Host` a name the server answers to, or is 421
-//! `misdirected` and reaches no handler. Without it a page of another site whose name is made
-//! to resolve to this address (DNS rebinding) is same-origin to the browser, and could read
-//! the state, a stream, or write. Answered to, the port not looked at (a tunnel's own port
-//! is another): the address the connection came to and the listener's bound address, as
-//! literals; `localhost` and every loopback address when the connection came in on loopback;
-//! and the names the site gives ([`Site::hosts`], `[control] hosts`). An HTTP/1.1 request
-//! with no `Host`, or with two, is 400 (RFC 9112 §3.2); an HTTP/1.0 request with none is
-//! answered (no browser sends one). An absolute-form target's authority stands for the
-//! `Host` (RFC 9112 §3.2.2).
+//! **Any name** (SPEC §13.1): a request is answered whatever name its `Host` gives (the
+//! check of the name against DNS rebinding, 421 `misdirected`, is gone since 2026-12-07: the
+//! API's token is in a header the browser never adds by itself, so a rebound page reaches only
+//! what is open to anyone). An HTTP/1.1 request with no `Host`, or with two, is still 400
+//! (RFC 9112 §3.2; [`host_field_wrong`]); an HTTP/1.0 request with none is answered.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -108,11 +102,6 @@ pub trait Site: Send + Sync + 'static {
     /// headers the site gives every answer.
     fn dress(&self, a: HttpAnswer) -> HttpAnswer {
         a
-    }
-    /// The names it answers to besides its own addresses and loopback's ([`misdirected`]),
-    /// asked at each request: `[control] hosts` of the plan that runs.
-    fn hosts(&self) -> Vec<String> {
-        Vec::new()
     }
 }
 
@@ -204,7 +193,7 @@ async fn accept(
         };
         match slots.clone().try_acquire_owned() {
             Ok(slot) => {
-                tokio::spawn(connection(s, addr, site.clone(), retire.clone(), slot));
+                tokio::spawn(connection(s, site.clone(), retire.clone(), slot));
             }
             Err(_) => {
                 // (never waits: what the socket does not take is lost)
@@ -246,9 +235,6 @@ struct Conn {
     linger: AtomicBool,
     /// The listener's retirement.
     retire: watch::Receiver<bool>,
-    /// The address the connection came to, and the listener's bound address.
-    local: Option<SocketAddr>,
-    bind: SocketAddr,
 }
 
 /// The connection closes with no answer (a body that did not come, a handler that panicked).
@@ -268,7 +254,6 @@ type Answering = Pin<Box<dyn Future<Output = Result<Response<Out>, Closed>> + Se
 /// One connection, until it closes.
 async fn connection(
     s: tokio::net::TcpStream,
-    bind: SocketAddr,
     site: Arc<dyn Site>,
     mut retire: watch::Receiver<bool>,
     _slot: OwnedSemaphorePermit,
@@ -278,8 +263,6 @@ async fn connection(
         sock: s.as_fd().try_clone_to_owned().ok(),
         linger: AtomicBool::new(false),
         retire: retire.clone(),
-        local: s.local_addr().ok(),
-        bind,
     });
     let svc = {
         let conn = conn.clone();
@@ -379,8 +362,12 @@ async fn answer(
         Ok(Err(_)) => return Err(Closed("the client went before its body was whole")),
         Err(_) => return Err(Closed("the body did not come in time")),
     };
-    if let Some((status, code, why)) = misdirected(&head, conn.local, conn.bind, &site.hosts()) {
-        let a = site.dress(crate::control::json_error(status, code, &why));
+    if let Some(why) = host_field_wrong(&head) {
+        let a = site.dress(crate::control::json_error(
+            "400 Bad Request",
+            "bad_request",
+            &why,
+        ));
         return Ok(respond(a, head_only, &conn));
     }
     let req = HttpRequest {
@@ -409,99 +396,16 @@ async fn answer(
     }
 }
 
-/// Why a request is not answered for the name it gives, if it is not ([`self`] has the rule):
-/// the status, the error code and the message. `local` is the address the connection came
-/// to, `bind` the listener's, `hosts` the configured names as [`host_name`] gives them.
-pub fn misdirected(
-    head: &hyper::http::request::Parts,
-    local: Option<SocketAddr>,
-    bind: SocketAddr,
-    hosts: &[String],
-) -> Option<(&'static str, &'static str, String)> {
-    let bad = |why: String| Some(("400 Bad Request", "bad_request", why));
-    let given: Vec<&HeaderValue> = head.headers.get_all(hyper::header::HOST).iter().collect();
-    if given.len() > 1 {
-        return bad("more than one Host field (RFC 9112 §3.2)".to_owned());
+/// Why a request's `Host` field is wrong, if it is (RFC 9112 §3.2): two of them, or none in
+/// an HTTP/1.1 request whose target has no authority (an HTTP/1.0 request with none is
+/// answered: no browser sends one). Which name it gives is not looked at.
+fn host_field_wrong(head: &hyper::http::request::Parts) -> Option<String> {
+    let given = head.headers.get_all(hyper::header::HOST).iter().count();
+    if given > 1 {
+        return Some("more than one Host field (RFC 9112 §3.2)".to_owned());
     }
-    let authority = match head.uri.authority() {
-        Some(a) => a.as_str().to_owned(),
-        None => match given.first() {
-            Some(v) => match v.to_str() {
-                Ok(v) => v.trim().to_owned(),
-                Err(_) => return bad("a Host that is not text".to_owned()),
-            },
-            None if head.version == hyper::Version::HTTP_10 => return None,
-            None => return bad("an HTTP/1.1 request must give its Host (RFC 9112 §3.2)".to_owned()),
-        },
-    };
-    let Some(name) = host_of(&authority) else {
-        return bad(format!("Host {authority:?} is not a host and port"));
-    };
-    let canonical = |a: std::net::IpAddr| a.to_canonical();
-    let ip = name.parse::<std::net::IpAddr>().ok().map(canonical);
-    let local_ip = local.map(|l| canonical(l.ip()));
-    let loopback = local_ip.is_some_and(|l| l.is_loopback());
-    let ok = ip.is_some_and(|a| Some(a) == local_ip || a == canonical(bind.ip()))
-        || loopback && (name == "localhost" || ip.is_some_and(|a| a.is_loopback()))
-        || hosts.iter().any(|h| {
-            *h == name || ip.is_some() && h.parse::<std::net::IpAddr>().ok().map(canonical) == ip
-        });
-    (!ok).then(|| {
-        (
-            "421 Misdirected Request",
-            "misdirected",
-            format!(
-                "Host {authority}: this server answers to the address it was reached at, to \
-                 localhost when reached on loopback, and to the names of [control] hosts; a \
-                 page whose name was made to resolve to this address (DNS rebinding) is refused"
-            ),
-        )
-    })
-}
-
-/// A configured name (`[control] hosts`) as [`misdirected`] compares it: a DNS name or an
-/// address (IPv6 with or without brackets), with no port; lower case, no trailing dot, IPv6
-/// without brackets. `None`: not one.
-pub fn host_name(s: &str) -> Option<String> {
-    let s = s.trim();
-    if let Ok(a) = s.parse::<std::net::Ipv6Addr>() {
-        return Some(a.to_string());
-    }
-    let h = host_of(s)?;
-    let dns = |h: &str| {
-        h.split('.')
-            .all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-'))
-            && !h.contains(':')
-    };
-    // (no port: the port is never compared)
-    let bare = !s.contains(':') || s.starts_with('[') && s.ends_with(']');
-    (bare && h.len() <= 253 && (h.parse::<std::net::IpAddr>().is_ok() || dns(&h))).then_some(h)
-}
-
-/// The host of `authority` (`host[:port]`, an IPv6 address in brackets), lower case, without
-/// a trailing dot, an IPv6 address without its brackets; `None` when it is not one.
-fn host_of(authority: &str) -> Option<String> {
-    let a = authority.trim();
-    let (host, port) = match a.strip_prefix('[') {
-        Some(rest) => {
-            let (h, after) = rest.split_once(']')?;
-            h.parse::<std::net::Ipv6Addr>().ok()?;
-            (
-                h,
-                after.strip_prefix(':').or(after.is_empty().then_some(""))?,
-            )
-        }
-        None => match a.rsplit_once(':') {
-            Some((h, p)) => (h, p),
-            None => (a, ""),
-        },
-    };
-    if !port.bytes().all(|b| b.is_ascii_digit()) || port.len() > 5 {
-        return None;
-    }
-    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
-    let fine = |b: u8| b.is_ascii_alphanumeric() || b"-.:".contains(&b);
-    (!host.is_empty() && host.bytes().all(fine)).then_some(host)
+    (given == 0 && head.uri.authority().is_none() && head.version != hyper::Version::HTTP_10)
+        .then(|| "an HTTP/1.1 request must give its Host (RFC 9112 §3.2)".to_owned())
 }
 
 /// The response of `a`: its status line as given, its type, its length (a HEAD's is the
@@ -709,196 +613,69 @@ mod tests {
         status(addr, &format!("{req} HTTP/1.1\r\nHost: {host}"))
     }
 
-    /// The names a listener answers to (SPEC §13.1, against DNS rebinding), both ways: on a
-    /// listener of 127.0.0.1, the address it was reached at and loopback's names, whatever
-    /// the port; a configured name, as it is read at each request (a reload changes it in
-    /// place); nothing else, for a read as for a write (421 `misdirected`). Without a `Host`,
-    /// HTTP/1.1 is 400 and HTTP/1.0 answered; two `Host`s are 400; an absolute-form target's
-    /// authority is the one looked at.
+    /// SPEC §13.1 (2026-12-07): a request is answered whatever name its `Host` gives, on a
+    /// listener of 127.0.0.1 and on one of every address reached on loopback: its own
+    /// literals, loopback's names, a LAN name, any other name (the name a page made to
+    /// resolve to this address would send); for the open routes (200) as for one that needs
+    /// the token (401 without it, whatever the name: no 421 any more). An absolute-form
+    /// target's authority is not looked at either. With no `Host`, HTTP/1.1 is 400 and
+    /// HTTP/1.0 answered; two `Host`s are 400.
     #[test]
-    fn a_request_is_answered_only_for_a_name_the_server_has() {
-        let names = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let mut r = crate::control::Registry::default();
-        let n = names.clone();
-        r.set_hosts(Arc::new(move || n.lock().unwrap().clone()));
-        let l = serve(([127, 0, 0, 1], 0).into(), Arc::new(r)).unwrap();
-        let (addr, port) = (l.addr(), l.addr().port());
-        let ok = "HTTP/1.1 200 OK";
-        let refused = "HTTP/1.1 421 Misdirected Request";
-        for host in [
-            format!("127.0.0.1:{port}"),
-            "127.0.0.1".to_owned(),
-            format!("localhost:{port}"),
-            "LocalHost.:8090".to_owned(),
-            "[::1]:8090".to_owned(),
-            "127.0.0.2".to_owned(),
-        ] {
-            assert_eq!(with_host(addr, "GET /healthz", &host), ok, "{host}");
-        }
-        for host in [
-            format!("evil.example:{port}"),
-            "evil.example".to_owned(),
-            "localhost.evil.example".to_owned(),
-            "127.0.0.1.evil.example".to_owned(),
-            "headend.lan:8090".to_owned(),
-            format!("10.0.0.1:{port}"),
-        ] {
-            assert_eq!(with_host(addr, "GET /healthz", &host), refused, "{host}");
-            assert_eq!(with_host(addr, "GET /api/state", &host), refused, "{host}");
-            assert_eq!(
-                with_host(addr, "POST /api/reload", &host),
-                refused,
-                "{host}"
-            );
-        }
-        // the answer: the API's JSON error, its code `misdirected`
-        let mut s = std::net::TcpStream::connect(addr).unwrap();
-        write!(
-            s,
-            "GET /healthz HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
-        assert!(out.contains("\"code\":\"misdirected\""), "{out}");
-        assert!(out.contains("DNS rebinding"), "{out}");
-        // a configured name (as `[control] hosts` gives it: lower case), any case and port
-        names.lock().unwrap().push("headend.lan".to_owned());
-        assert_eq!(with_host(addr, "GET /healthz", "Headend.LAN:8090"), ok);
-        assert_eq!(with_host(addr, "GET /healthz", "headend.lan."), ok);
-        assert_eq!(with_host(addr, "GET /healthz", "other.lan"), refused);
-        names.lock().unwrap().clear();
-        assert_eq!(with_host(addr, "GET /healthz", "headend.lan"), refused);
-        // no Host, two, the authority of an absolute-form target
-        assert_eq!(
-            status(addr, "GET /healthz HTTP/1.1"),
-            "HTTP/1.1 400 Bad Request"
-        );
-        assert_eq!(status(addr, "GET /healthz HTTP/1.0"), "HTTP/1.0 200 OK");
-        assert_eq!(
-            status(
-                addr,
-                "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1"
-            ),
-            "HTTP/1.1 400 Bad Request"
-        );
-        assert_eq!(
-            with_host(addr, "GET http://evil.example/healthz", "127.0.0.1"),
-            refused
-        );
-        assert_eq!(
-            with_host(
-                addr,
-                &format!("GET http://127.0.0.1:{port}/healthz"),
-                "evil.example"
-            ),
-            ok
-        );
-        l.retire();
-    }
-
-    /// Through `ssh -L 8090:127.0.0.1:8090` (GUIDE §10: how the operator reaches the API on
-    /// nixark): sshd connects to the server at 127.0.0.1, and the browser, which asked
-    /// `http://127.0.0.1:T/` or `http://localhost:T/` of the tunnel's end, sends that `Host`,
-    /// its port the tunnel's (here not the server's, as in `ssh -L 9000:127.0.0.1:8090`).
-    /// A forwarder stands in for the tunnel: it pipes each connection to the server.
-    #[test]
-    fn it_answers_through_an_ssh_tunnel() {
-        let l = serve(
-            ([127, 0, 0, 1], 0).into(),
-            Arc::new(crate::control::Registry::default()),
-        )
-        .unwrap();
-        let server = l.addr();
-        let tunnel = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let end = tunnel.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for c in tunnel.incoming() {
-                let Ok(c) = c else { return };
-                let s = std::net::TcpStream::connect(server).unwrap();
-                let (mut c2, mut s2) = (c.try_clone().unwrap(), s.try_clone().unwrap());
-                let (mut c, mut s) = (c, s);
-                std::thread::spawn(move || {
-                    let _ = std::io::copy(&mut c, &mut s);
-                    let _ = s.shutdown(std::net::Shutdown::Write);
-                });
-                std::thread::spawn(move || {
-                    let _ = std::io::copy(&mut s2, &mut c2);
-                    let _ = c2.shutdown(std::net::Shutdown::Write);
-                });
-            }
-        });
-        let t = end.port();
-        for host in [format!("127.0.0.1:{t}"), format!("localhost:{t}")] {
-            assert_eq!(
-                with_host(end, "GET /healthz", &host),
-                "HTTP/1.1 200 OK",
-                "{host}"
-            );
-            assert_eq!(
-                with_host(end, "GET /api/channels", &host),
-                "HTTP/1.1 200 OK",
-                "{host}"
-            );
-        }
-        assert_eq!(
-            with_host(end, "GET /healthz", &format!("evil.example:{t}")),
-            "HTTP/1.1 421 Misdirected Request"
-        );
-        l.retire();
-    }
-
-    /// A listener of every address (0.0.0.0, the default bind) reached on loopback answers to
-    /// loopback's names, to its bound literal (`totalblonder --reload` sends `Host:` the bind
-    /// as the file has it) and to a configured name; to no other, for the guide and the
-    /// streams as for the rest.
-    #[test]
-    fn a_listener_of_every_address_answers_only_for_its_names() {
+    fn a_request_is_answered_whatever_name_it_gives() {
         let mut r = crate::control::Registry::default();
         r.add_page(
             "/guide.xml",
             "application/xml",
             Arc::new(|| Some("<tv/>".to_owned())),
         );
-        r.set_hosts(Arc::new(|| vec!["headend.lan".to_owned()]));
-        let l = serve(([0, 0, 0, 0], 0).into(), Arc::new(r)).unwrap();
-        let addr: SocketAddr = ([127, 0, 0, 1], l.addr().port()).into();
-        for path in ["/guide.xml", "/api/channels"] {
-            let get = format!("GET {path}");
-            for host in ["127.0.0.1", "localhost", "headend.lan:8091", "0.0.0.0:8091"] {
+        let r = Arc::new(r);
+        for bind in [[127, 0, 0, 1], [0, 0, 0, 0]] {
+            let l = serve((bind, 0).into(), r.clone()).unwrap();
+            let port = l.addr().port();
+            let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+            for host in [
+                format!("127.0.0.1:{port}"),
+                "localhost".to_owned(),
+                "0.0.0.0:8090".to_owned(),
+                "headend.lan:8090".to_owned(),
+                format!("evil.example:{port}"),
+                "10.0.0.1".to_owned(),
+            ] {
+                for path in ["/healthz", "/guide.xml", "/api/channels"] {
+                    assert_eq!(
+                        with_host(addr, &format!("GET {path}"), &host),
+                        "HTTP/1.1 200 OK",
+                        "{path} {host}"
+                    );
+                }
                 assert_eq!(
-                    with_host(addr, &get, host),
-                    "HTTP/1.1 200 OK",
-                    "{path} {host}"
+                    with_host(addr, "GET /api/state", &host),
+                    "HTTP/1.1 401 Unauthorized",
+                    "{host}"
+                );
+                assert_eq!(
+                    with_host(addr, "POST /api/reload", &host),
+                    "HTTP/1.1 401 Unauthorized",
+                    "{host}"
                 );
             }
             assert_eq!(
-                with_host(addr, &get, "evil.example"),
-                "HTTP/1.1 421 Misdirected Request",
-                "{path}"
+                with_host(addr, "GET http://evil.example/healthz", "127.0.0.1"),
+                "HTTP/1.1 200 OK"
             );
-        }
-        l.retire();
-    }
-
-    /// `[control] hosts` as the loader takes a name: a DNS name or an address, no port; lower
-    /// case, no trailing dot, IPv6 without brackets.
-    #[test]
-    fn a_configured_name() {
-        for (given, want) in [
-            ("Headend.LAN.", Some("headend.lan")),
-            ("192.0.2.7", Some("192.0.2.7")),
-            ("[2001:DB8::7]", Some("2001:db8::7")),
-            ("2001:db8::7", Some("2001:db8::7")),
-            ("headend.lan:8090", None),
-            ("192.0.2.7:80", None),
-            ("", None),
-            ("a b", None),
-            ("-a.lan", None),
-            ("a..lan", None),
-            ("*.lan", None),
-        ] {
-            assert_eq!(host_name(given).as_deref(), want, "{given}");
+            assert_eq!(
+                status(addr, "GET /healthz HTTP/1.1"),
+                "HTTP/1.1 400 Bad Request"
+            );
+            assert_eq!(status(addr, "GET /healthz HTTP/1.0"), "HTTP/1.0 200 OK");
+            assert_eq!(
+                status(
+                    addr,
+                    "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1"
+                ),
+                "HTTP/1.1 400 Bad Request"
+            );
+            l.retire();
         }
     }
 

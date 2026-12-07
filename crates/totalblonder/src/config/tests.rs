@@ -319,21 +319,16 @@ fn a_program_id_is_unique_across_the_plant() {
     assert_eq!(ids, ["s", "q"]);
 }
 
-/// `[control] hosts`: the names every listener answers to besides its addresses (SPEC
-/// §13.1), as the listeners compare them; none by default; a name with a port is refused.
+/// `[control] hosts` is gone (2026-12-07, SPEC §13.1: the server answers whatever name a
+/// request gives): a file that sets it is refused as naming an unknown key.
 #[test]
-fn the_names_the_listeners_answer_to() {
+fn the_names_the_listeners_answer_to_are_gone() {
     let v = "video = { format = \"480i\", max_kbps = 4000 }";
-    assert!(load(&plant("", &[v], "")).unwrap().hosts.is_empty());
-    let named = |h: &str| plant(&format!("[control]\nhosts = {h}\n"), &[v], "");
-    let p = load(&named(
-        "[\"Headend.LAN.\", \"headend.lan\", \"[2001:db8::7]\"]",
-    ))
-    .unwrap();
-    assert_eq!(p.hosts, ["headend.lan", "2001:db8::7"]);
-    let e = load(&named("[\"headend.lan:8090\"]")).unwrap_err();
-    assert_eq!(e.key, "control.hosts");
-    assert!(e.message.contains("no port"), "{e}");
+    let e = load(&plant("[control]\nhosts = [\"headend.lan\"]\n", &[v], "")).unwrap_err();
+    assert!(
+        e.message.contains("unknown field") && e.message.contains("hosts"),
+        "{e}"
+    );
 }
 
 /// One listener (2026-12-07): the control API's, on every address by default; viewing is

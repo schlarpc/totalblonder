@@ -184,9 +184,6 @@ pub struct Registry {
     ui: Option<std::path::PathBuf>,
     /// Viewing (SPEC §13.6): `/api/channels`, the streams, the player.
     viewing: Option<Arc<crate::tuner::Tuner>>,
-    /// The names its listeners answer to besides their addresses and loopback's (`[control]
-    /// hosts` of the plan that runs, `crate::http::misdirected`).
-    hosts: Option<Hosts>,
     /// The API's token and its file ([`Registry::set_auth`]); none set: every route that
     /// needs the token is refused (401).
     auth: Option<Auth>,
@@ -200,9 +197,6 @@ pub struct Auth {
     /// Its file (`[control] token_file`).
     pub file: std::path::PathBuf,
 }
-
-/// The names the listeners answer to, asked at each request ([`Registry::set_hosts`]).
-pub type Hosts = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 /// Series added and retired while the server runs (an audio track a reload adds or takes
 /// off, SPEC §13.4): the thread that owns what they count changes them, and every reader
@@ -849,12 +843,6 @@ impl Registry {
     /// lists nothing, the rest answer 404).
     pub fn set_viewing(&mut self, t: Arc<crate::tuner::Tuner>) {
         self.viewing = Some(t);
-    }
-
-    /// Sets the names its listeners answer to besides their addresses and loopback's
-    /// (`crate::http::misdirected`; none set: those alone).
-    pub fn set_hosts(&mut self, hosts: Hosts) {
-        self.hosts = Some(hosts);
     }
 
     /// Sets the API's token and the file it was read from: the routes that need it take a
@@ -1643,10 +1631,6 @@ impl crate::http::Site for Registry {
 
     fn answer(&self, req: &HttpRequest) -> HttpAnswer {
         handle(self, req)
-    }
-
-    fn hosts(&self) -> Vec<String> {
-        self.hosts.as_ref().map(|h| h()).unwrap_or_default()
     }
 }
 
@@ -2613,15 +2597,16 @@ mod tests {
         }
     }
 
-    /// Finding (SPEC §13.5.7, open since the cross-origin check): DNS rebinding. A page of
-    /// `http://evil.example:PORT`, whose name its owner then makes resolve to 127.0.0.1, is
-    /// same-origin to the browser with the API on 127.0.0.1:PORT: its requests carry `Host:
-    /// evil.example:PORT`, an `Origin` that agrees with it and `Sec-Fetch-Site: same-origin`,
-    /// so the cross-origin check passes them, and the page reads every answer. Its `Host`
-    /// names a server that is not this one (RFC 9110 §7.4: 421 Misdirected Request); a read
-    /// (the state, a stream) and a write must both be refused, and the write change nothing.
+    /// SPEC §13.1 (2026-12-07): DNS rebinding. A page of `http://evil.example:PORT`, whose
+    /// name its owner then makes resolve to this server, is same-origin to the browser with
+    /// the API: its requests carry `Host: evil.example:PORT`, an `Origin` that agrees with it
+    /// and `Sec-Fetch-Site: same-origin`, and the page reads every answer. The name is no
+    /// longer checked (no 421): the page is answered what is open to anyone (`/healthz`), and
+    /// refused (401) every route that needs the token, a read and a write, the write run not,
+    /// since the token is in no field the browser adds by itself and the page's origin keeps
+    /// none.
     #[test]
-    fn a_page_by_a_rebound_name_reaches_nothing() {
+    fn a_page_by_a_rebound_name_reaches_only_what_is_open() {
         let done = Arc::new(AtomicBool::new(false));
         let mut r = authed();
         let d = done.clone();
@@ -2639,21 +2624,20 @@ mod tests {
             write!(
                 s,
                 "{req} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
-                 Sec-Fetch-Site: same-origin\r\nConnection: close\r\n{HEADER}\r\n\r\n"
+                 Sec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
             )
             .unwrap();
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
             out
         };
+        assert!(ask("GET /healthz").starts_with("HTTP/1.1 200"));
         for req in [
-            "GET /healthz",
             "GET /api/state",
             "POST /api/program/news/source?force=slate",
         ] {
             let out = ask(req);
-            assert!(out.starts_with("HTTP/1.1 421"), "{req}: {out}");
-            assert!(out.contains("\"code\":\"misdirected\""), "{req}: {out}");
+            assert!(out.starts_with("HTTP/1.1 401"), "{req}: {out}");
         }
         assert!(!done.load(Ordering::Relaxed), "the write changed nothing");
     }

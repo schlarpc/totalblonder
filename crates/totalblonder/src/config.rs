@@ -1807,10 +1807,6 @@ pub struct Plant {
     /// there. `None`: none given and no directory to put one in, and the server does not
     /// start.
     pub token_file: Option<PathBuf>,
-    /// The names every HTTP listener answers to besides its own addresses and, reached on
-    /// loopback, `localhost` (`[control] hosts`, as `crate::http::host_name` writes them;
-    /// SPEC §13.1): any other `Host` is 421.
-    pub hosts: Vec<String>,
     /// The web UI's files, served under `/ui/` on the control API (`[control] ui_dir`, else
     /// the build's `TB_UI_DIR`; SPEC §13.8); `None`: `/ui/` answers 404.
     pub ui_dir: Option<PathBuf>,

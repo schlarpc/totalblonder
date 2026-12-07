@@ -3098,13 +3098,6 @@ pub fn run_with(
                 })
             };
             reg.add_page("/guide.xml", crate::xmltv::CONTENT_TYPE, guide_page);
-            // The names every listener answers to besides its own addresses (SPEC §13.1,
-            // `http::misdirected`), as the plan that runs has them
-            let hosts: crate::control::Hosts = {
-                let p = running.clone();
-                Arc::new(move || locked(&p).hosts.clone())
-            };
-            reg.set_hosts(hosts);
             reg.set_auth(auth);
             let status = crate::reload::SharedStatus::default();
             reg.set_config({

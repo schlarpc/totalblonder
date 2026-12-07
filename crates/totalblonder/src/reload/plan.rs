@@ -162,9 +162,6 @@ pub struct Plan {
     /// Viewing's settings (`[tuner]`, SPEC §13.6), when they change: read by its requests
     /// from the plan that runs, so they are taken once the reload puts the new plan there.
     pub viewing: Option<crate::config::TunerPlan>,
-    /// The names the HTTP listeners answer to (`[control] hosts`, SPEC §13.1), when they
-    /// change: read by every request from the plan that runs.
-    pub hosts: Option<Vec<String>>,
     /// Where the lineup is kept and what the host allows it (`[lineup]`, `[listen]`, SPEC
     /// §13.5.1), when they change. No thread holds them: this reload has read the lineup from
     /// the new place and checked it against the new fence, and the control API writes the
@@ -222,7 +219,6 @@ impl Plan {
             && self.statmux.is_none()
             && self.overload.is_none()
             && self.viewing.is_none()
-            && self.hosts.is_none()
             && self.lineup.is_none()
             && self.tables.is_none()
             && !self.inputs
@@ -345,17 +341,6 @@ impl Plan {
                  rings)"
                     .into(),
             );
-        }
-        if let Some(h) = &self.hosts {
-            v.push(format!(
-                "the names the HTTP listeners answer to besides their addresses: {} (the next \
-                 request takes them)",
-                if h.is_empty() {
-                    "none".to_owned()
-                } else {
-                    h.join(", ")
-                }
-            ));
         }
         if let Some(l) = &self.lineup {
             let paths = |v: &[std::path::PathBuf]| {
@@ -1078,11 +1063,6 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         m.control = new.control;
         out.beside.control = Some(new.control);
     }
-    // the names the listeners answer to: read by every request from the plan that runs
-    if old.hosts != new.hosts {
-        m.hosts.clone_from(&new.hosts);
-        out.hosts = Some(new.hosts.clone());
-    }
     // viewing (SPEC §13.6): its settings are read by the requests from the plan that runs,
     // in place
     if old.tuner != new.tuner {
@@ -1771,22 +1751,6 @@ mod tests {
             // viewing's requests read it; an empty plan would be "unchanged")
             assert!(!p.is_empty());
             assert_eq!(p.viewing, Some(crate::config::load(y).unwrap().tuner));
-        }
-        // the names the listeners answer to: in place, no listener touched, and not empty (an
-        // empty plan would be "unchanged", and never put where the requests read it)
-        let named = a.replace(
-            "[statmux]",
-            "[control]\nhosts = [\"Headend.LAN.\"]\n[statmux]",
-        );
-        for (x, y, want) in [
-            (&a, &named, vec!["headend.lan".to_owned()]),
-            (&named, &a, vec![]),
-        ] {
-            let p = run(x, y).unwrap();
-            assert!(p.beside.is_empty());
-            assert!(!p.is_empty());
-            assert_eq!(p.hosts, Some(want));
-            assert!(p.describe().iter().any(|l| l.contains("answer to")));
         }
         // the state file: named, moved, no longer named
         let s1 = a.replace("[statmux]", "[state]\nfile = \"/s/1.json\"\n[statmux]");

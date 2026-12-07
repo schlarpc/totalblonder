@@ -475,23 +475,6 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             d
         }
     };
-    // The names the listeners answer to besides their own addresses (SPEC §13.1: a `Host`
-    // that is none of them is refused, against DNS rebinding)
-    let mut hosts = Vec::new();
-    if let Some(h) = &f.control.hosts {
-        let l = lc.key("hosts").at(h.span());
-        for x in h.get_ref() {
-            let n = crate::http::host_name(x).ok_or_else(|| {
-                l.err(format!(
-                    "{x:?}: a host name or an address, with no port (\"headend.lan\", \
-                     \"192.0.2.7\", \"[2001:db8::7]\")"
-                ))
-            })?;
-            if !hosts.contains(&n) {
-                hosts.push(n);
-            }
-        }
-    }
     // The web UI's files (SPEC §13.8): the file's, else the build's.
     let ui_dir = match &f.control.ui_dir {
         Some(d) => Some(PathBuf::from(d.get_ref())),
@@ -1013,7 +996,6 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         input_clock_locked,
         control,
         token_file,
-        hosts,
         ui_dir,
         tuner,
         state,

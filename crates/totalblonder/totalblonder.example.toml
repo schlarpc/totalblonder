@@ -195,11 +195,6 @@ bind = "0.0.0.0:8090"         # the server's one listener: the API (/api/...), t
                               # 0600) when the file is missing; an empty one stops the start.
                               # Default: $XDG_CONFIG_HOME/totalblonder/api-token, else
                               # $HOME/.config/totalblonder/api-token (a restart takes a change)
-hosts = []                    # names every listener answers to besides the address it is reached
-                              # at (and localhost, reached on loopback): a request whose Host is
-                              # another name is refused (421), against DNS rebinding. Add the
-                              # host's LAN name for a DVR or a browser that uses it:
-                              # hosts = ["headend.lan"]
 # ui_dir = "/path/to/ui"      # the web UI's files, served at /ui/ (default: the build's;
                               # none: /ui/ answers 404)
 

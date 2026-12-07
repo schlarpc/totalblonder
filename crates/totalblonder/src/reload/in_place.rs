@@ -55,7 +55,6 @@ impl Files {
              [tuning.decode]\nready_workers = 4\n\
              [tuning.statmux]\nalpha = 0.85\nmax_step_share = 0.15\nmin_change_share = 0.03\n\
              [tuning.overload]\nwindow_s = 10.0\nthreshold_share = 0.05\nheadroom_share = 0.1\n\
-             [control]\nhosts = [\"headend.lan\"]\n\
              [tuner]\nmax_viewers = 8\nring_packets = 8192\nplayer_dir = \"{p}/player\"\n\
              [modulator]\nenabled = true\nurl = \"http://127.0.0.1:1\"\n\
              credentials_file = \"{p}/eqam\"\n\
@@ -347,10 +346,6 @@ fn program_table(s: &Server, _: &Report, _: &[HubReload]) {
     assert_eq!(t, crate::device::TableSettings::of(&d));
 }
 
-fn hosts(s: &Server, _: &Report, _: &[HubReload]) {
-    assert_eq!(s.running().hosts, vec!["other.lan".to_owned()]);
-}
-
 /// Viewing's settings, which each request reads from the plan that runs (SPEC §13.6).
 fn tuner(s: &Server, _: &Report, _: &[HubReload]) {
     let t = s.running().tuner;
@@ -481,12 +476,6 @@ fn cases() -> Vec<Case> {
         });
     }
     v.extend([
-        Case {
-            level: 2,
-            key: "control.hosts",
-            change: |f| edit(&mut f.host, "\"headend.lan\"", "\"other.lan\""),
-            taken: hosts,
-        },
         Case {
             level: 2,
             key: "tuner.max_viewers",
