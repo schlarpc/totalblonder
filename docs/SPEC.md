@@ -1299,9 +1299,33 @@ section boundary. A PMT change tied to an access unit is sent at once, outside t
   SubRip or WebVTT) is translated by `tb-captions` into pop-on captions on CEA-608 CC1 and
   CEA-708 service 1, laid out on CEA-608's 15 rows of 32 columns (at most four rows on the
   screen, CTA-608-E B.3) and scheduled into each picture's `cc_data()` at the fixed counts
-  per frame rate (CTA-708-E §4.3.6); a source's own captions are passed through and win per
-  service (`ccdata::Merger`); `caption_service_descriptor` in the PMT and EIT
-  (standards-digest §6).
+  per frame rate (CTA-708-E §4.3.6); a source's own captions are passed through;
+  `caption_service_descriptor` in the PMT and EIT (standards-digest §6), listing the services
+  sent.
+  - **The source decided, and changed in the running stream** (2026-12-07,
+    `totalblonder::captions`, `tb_captions::switch`). `captions.from = "auto"` (the default)
+    takes the live input's own CEA-608/708 while its pictures carry captions, else its text
+    subtitle track (in `captions.language`, else its first), else none; `off`, `input`,
+    `input_subtitles` and `file` name one. "Carries captions": caption data (a parity-valid
+    pair that is not the null pair and not XDS, CTA-608-E §9; a DTVCC block of a service 1 to
+    6 with a byte other than NUL) in 2 frames within 1 s; it stops after 30 s with no
+    construct with `cc_valid` 1, or 5 min of padding only (`tb_captions::switch::Presence`
+    has the reasons). A change of source, by `auto` or by a reload of `captions.*` (in place,
+    no encoder switch), is three steps: the outgoing source finishes its DTVCC packet and its
+    screen is erased (EDM and ENM on each CEA-608 data channel it used, DeleteWindows on each
+    DTVCC service); the PMT's caption_service_descriptor and the EITs' change to the incoming
+    source's services (`on_air::CarrierTables::switch_captions`: a new version tied to the next
+    video access unit; a service is withdrawn only after every access unit with its bytes has
+    gone to the carrier, so the mux sends the PMT after them); then the incoming source
+    starts. The input's captions pass with only the services announced
+    (`tb_captions::switch::Relay`): a service it begins later is announced first. An EIT
+    event keeps a service that stopped after it began (A/65 §6.9.2). Every DTVCC packet of a
+    program takes the next `sequence_number` whichever source made it (§5.1). The lineup's
+    caption entry is the most a program may announce, which its PMT is sized for: eight
+    services (CC1, CC3, services 1 to 6) with `auto` and `input`. Not done: an input's
+    extended DTVCC services (7 to 63) are not passed; CEA-608 Text mode is not erased by
+    EDM; while a program's video passes its input through, the PMT keeps what the feed last
+    announced.
   - **Styling translated** (2026-12-06). Read from the file: italics (`<i>`), underline
     (`<u>`), the text color of SubRip `<font color>` and of the ASS overrides such files
     carry (`{\c&HBBGGRR&}`, `{\i}`, `{\u}`, `{\r}`), WebVTT's default color and
@@ -1345,7 +1369,7 @@ section boundary. A PMT change tied to an access unit is sent at once, outside t
     program's captioner takes them from there as it takes a subtitle file's. Bitmap tracks
     (PGS, VobSub, DVB subtitles) are left out and logged; a program whose input has none it
     can read logs that it has no captions. Changing the track (`language`, `input_track`)
-    switches the program's stream, as a change of the caption language does. Not done:
+    is made in the running stream, as every change of caption source is. Not done:
     WebVTT cue settings in Matroska `BlockAdditions` and MP4 `sttg` (cues are placed by
     their text alone); text subtitles inside MPEG-TS (none is standard there); HLS WebVTT
     subtitle renditions (§9.2).
@@ -4379,8 +4403,8 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   extent (`reload::Limits`: `extent_mib` too small). For a program that passes its input through (its gates are
   made for its format): in three steps, below ("Passthrough").
 - **The PMT's video entry [built 2026-12-01]**: the codec (MPEG-2 to H.264 and back), an
-  H.264 level, the captions (on, off, from the input, their language: the caption service
-  descriptor). A switch as above, whose PMT changes at the new stream's first access unit
+  H.264 level. (The caption services are not: since 2026-12-07 they change in the running
+  stream, "Captions" above.) A switch as above, whose PMT changes at the new stream's first access unit
   (§7.8). The reload first holds the entry on air in the carrier's tables
   (`on_air::CarrierTables::hold_video`), so no table build makes the new entry public early;
   the hub's switch stamps the new PMT and ties it to the new stream's first access unit
@@ -5905,9 +5929,9 @@ inherited keys are named under `defaults`.
 | `defaults.audio[].passthrough` | gates |  |
 | `defaults.audio[].trusted_dialnorm` | gates |  |
 | `defaults.standby_input` | input |  |
-| `defaults.captions.from` | switch |  |
+| `defaults.captions.from` | in place |  |
 | `defaults.captions.file` | in place |  |
-| `defaults.captions.language` | switch |  |
+| `defaults.captions.language` | in place |  |
 | `defaults.passthrough` | gates |  |
 | `defaults.importance` | in place |  |
 | `carrier` | carrier |  |

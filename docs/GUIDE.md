@@ -390,15 +390,41 @@ while the frame on air is 16:9 and 0 while it is 4:3.
 **Captions.** `captions` says where a program's captions come from:
 
 ```toml
+captions = { from = "auto", language = "spa" }                     # the default, in Spanish
 captions = { from = "input" }                                      # the input's own captions
 captions = { from = "input_subtitles", language = "spa" }          # the input's Spanish subtitles
 captions = { from = "input_subtitles", input_track = 2 }           # its second subtitle track
 captions = { from = "file", file = "/srv/subs/show.srt", language = "eng" }
+captions = { from = "off" }                                        # none
 ```
 
-- `from = "off"` (the default): no captions.
+- `from = "auto"` (the default): the server decides, all the time, while the program runs:
+  - if the live input's pictures carry captions (CEA-608 or CEA-708), they are passed;
+  - otherwise, if the live input has a text subtitle track, it is sent as captions (as with
+    `input_subtitles`: the track in `language`, else the first; `input_track = N` names one);
+  - otherwise, no captions.
+
+  The input "carries captions" once its pictures have had caption text in two frames within
+  a second (the empty caption data that encoders send in every frame does not count). It
+  stops carrying them after 30 seconds without caption data of any kind, or after 5 minutes
+  of only the empty data. So a pause in the dialogue, or a caption encoder that sends only
+  with its captions, does not switch the source back and forth.
+- `from = "off"`: no captions.
 - `from = "input"`: the captions that the live input itself carries (CEA-608 and CEA-708 in
-  its video).
+  its video), while it carries them (as `auto` says it).
+
+Whatever the source, captions are only sent from the live input. Over the standby input or
+the slate there are none.
+
+**A change of caption source happens in the running stream**, with no freeze or black: when
+`auto` decides, when the input's captions start or stop, and when a reload changes
+`captions`. First, what the old source put on the screen is cleared (CEA-608 erase commands;
+CEA-708 windows deleted). Then the program's tables say the new caption services (the PMT
+and the guide). Then the new source starts. A TV that shows captions shows the new ones with
+no action by the viewer, as it does when a channel's captions begin; a few TVs pick up a new
+caption service only when the viewer selects captions again. The Status page and the Watch
+page say the caption source a program sends now; "none" means captions are set and the
+input has none to give now (not an alarm).
 - `from = "input_subtitles"`: a text subtitle track of the live input, sent as CEA-608 (CC1)
   and CEA-708 (service 1) captions. The track is the input's first text subtitle track in
   `language`; `input_track = N` takes its *N*-th text subtitle track instead, whatever its
@@ -1693,7 +1719,7 @@ a DVD with few of them (some have one every minute or two) waits for one, with
 | What | Rule | Why |
 |---|---|---|
 | `video_format` 2 (NTSC) in the sequence display extension, as many DVD encoders write | `BC-VIDEO-FORMAT` | SCTE 43 Table 5 allows only 0 |
-| DVD captions (`CC` user data) and no ATSC captions | `PT-CAPTIONS-FORM` | TVs ignore DVD captions, so they would be lost; the encoder sends them as ATSC captions when the program has `captions = { from = "input" }` |
+| DVD captions (`CC` user data) and no ATSC captions | `PT-CAPTIONS-FORM` | TVs ignore DVD captions, so they would be lost; the encoder sends them as ATSC captions when the program has `captions = { from = "auto" }` (the default) or `{ from = "input" }` |
 | A new sequence of another size, aspect ratio or bit rate (a menu, another title) | `PT-SEQUENCE-CHANGE` | A new stream: it passes again after `settle_ms` |
 | Field pictures | `PT-M2V-FIELD-PICTURES` | Not supported |
 
@@ -2237,10 +2263,9 @@ server makes it in steps and does the waiting:
 | A program's `virtual_channel`, `source_id` or `service_type` (the program stays on its carrier at its `number`) | Picture and sound go on: only the tables change (the channel's entry in the table of channels, and with a new `source_id` its guide). The TV shows the new number once it reads the table: some at once, most when the viewer tunes again or after a scan. A program on its slate shows the new number on it. A new `source_id` starts the channel's guide anew in the TV, and the old `source_id` is never given to another service. If the tracks change in the same reload and the service type with them, the server makes two steps: the tracks, then the type (or the other way where the rules need it) |
 | `video.min_kbps`, `video.weight`, `[tuning.statmux]` | Nothing. The statmux takes them at its next allocation; a higher floor is given only once the other programs have been lowered |
 | `importance`, `[overload]`, `[tuning.overload]` | Nothing. They count from the next decision of the overload governor and the decoders' placement |
-| `captions.file` (a new subtitle file, captions already from a file) | Captions from the new file |
+| `captions.file`, `captions.from`, `captions.language`, `captions.input_track` | No freeze: the picture and sound go on. The old captions are cleared from the screen, the program's tables say the new caption services, then the new captions start (or none). A TV showing captions shows the new ones; some TVs need the viewer to select captions again for a new caption service |
 | `video.format`, `max_kbps`, `film`, `raster`, `aspect`, `ladder`, `preset`, `threads` | That program freezes or goes black for about a second (the TV re-syncs to the new stream), as when the overload governor steps it down. Other programs are not touched. Programs change one at a time |
 | `video.codec` (MPEG-2 to H.264 or back), a format change that changes an H.264 program's level | As above, and the program's PMT names the new codec from the new stream's first picture. The TV restarts its video decoder there: expect it to re-acquire the picture (a second or two of black or a frozen picture on some sets). No rescan: the channel, its PIDs and its number stay. A TV that cannot decode H.264 loses the picture of that channel (MPEG-2-only sets) |
-| `captions.from` (on, off, from the input), `captions.language` | As for a format change: a new stream whose first picture carries the new captions, and the PMT's caption service descriptor changes with it. TVs show the new caption service once they read the new PMT (some only when the viewer selects captions again) |
 | A program's `live_input` or `standby_input`; an input's settings (`[[input.*]]`: its address, port, key, URL, path); an input added or removed | The programs whose input changes: a freeze of about a second, then their standby input (or the slate, with silence) at the next GOP, then the new input once it has run cleanly for 3 seconds (a cut at a GOP, picture and sound together). A standby input that changes while the program is on its live input shows nothing. Programs whose input does not change are not touched, also when another program is attached to or detached from the input they share. A listener that moves frees its old port first; a port that cannot be bound refuses the reload (as `--check --env` would). No rescan |
 | `passthrough` turned on or off (a program's video, a track, or the whole program); `[tuning.passthrough]`, `video.vbv_delay`, a track's `trusted_dialnorm` | That program (for `[tuning.passthrough]`, each program that passes its input before or after): a passing stream goes back to the encoder at once (a normal passthrough switch), then the program goes down its chain and back up as for a new input (a freeze of about a second, a few seconds of standby or slate, its input transcoded, 0.75 s later or earlier when it opts its first stream in or its last one out). An MPEG-2 program whose video opts in or out also changes its encoder (a short freeze, inside the fallback), and its PMT may name a new STD_descriptor from the new stream's first picture. It passes once the new gates have seen `settle_ms` of compliant input, a track with measured dialnorm after 3 minutes of its sound. A track that opts in waits for the statmux to give it its full rate first. Other programs are not touched |
 | A change of a program that passes its input: its `video` settings (format, `max_kbps`, codec, …) or its `audio` tracks, in one file | Three steps, each as its own row above. 1: its passthrough is turned off (a freeze of about a second, standby or slate, then its input transcoded). 2: the video changes (a short freeze) and each track changes at its frame. 3: its passthrough is turned on again (down the chain and back once more; it passes after `settle_ms`). A program that opts out or in with the change has two steps. Other programs are not touched |
@@ -2304,7 +2329,8 @@ seconds.
 | Give a channel another number | `virtual_channel`, reload (nothing on air changes but the tables; TVs show the new number after a tune or a scan) |
 | Give a program more bit rate | `min_kbps` or `weight` (statmux), reload; `max_kbps` reloads too, with a short freeze |
 | Change a program's format | `video.format` within its ladder, reload (a short freeze); otherwise restart |
-| Change a program's codec, or its captions | `video.codec`, `captions`, reload (the TV re-acquires the picture; no rescan) |
+| Change a program's codec | `video.codec`, reload (the TV re-acquires the picture; no rescan) |
+| Change a program's captions | `captions`, reload (no freeze; the old captions are cleared, the new ones start) |
 | Add, remove or change an audio track | `audio`, reload (that track's sound restarts at the change; keep a track's place to keep its PID: add at the end, remove from the end) |
 | Change the format, rate, codec or tracks of a program that passes its input | reload once (the server turns its passthrough off, makes the change and turns it on again: two trips down its fallback chain) |
 | Turn passthrough on or off | `passthrough`, reload (the program falls back for a few seconds and comes back transcoded; it passes after `settle_ms`) |
