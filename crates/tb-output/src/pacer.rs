@@ -951,6 +951,80 @@ mod tests {
         assert!(m.stats().skipped > 0);
     }
 
+    /// A sink with no time of its own, as a file is ([`Sink::untimed`]): the pacer drops no
+    /// datagram for being late, so what it is given is the whole stream.
+    struct Untimed(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl Sink for Untimed {
+        fn send(&mut self, d: &[u8]) -> std::io::Result<()> {
+            if let Ok(mut v) = self.0.lock() {
+                v.push(d.to_vec());
+            }
+            Ok(())
+        }
+        fn untimed(&self) -> bool {
+            true
+        }
+    }
+
+    /// Every packet the mux makes goes out (H.222.0 §2.4.3.3: a continuity_counter steps by
+    /// one per packet of a PID, and the mux steps it as it makes each packet; SPEC §6.2,
+    /// "Continuity counters ... never jump"; SPEC §4.3 and the module documentation: a late
+    /// mux costs nulls and delay, never content). Here the mux thread loses the CPU in the
+    /// middle of filling the queue (the tap is where the self-check runs; a CPU taken by
+    /// other work stops the thread anywhere): it had read the pacer's position, and the
+    /// blocks it then makes are for slots the pacer reaches before they are queued.
+    ///
+    /// Before the fix the pacer sent nulls in their place and threw the blocks away when
+    /// they came (`stale`), and the mux's packets were lost: on bagel under load a carrier
+    /// file lost 14 packets of a video PID (a continuity error) and the PCR-only packets of
+    /// two programs (62 ms between PCRs), in 4 stale blocks.
+    #[test]
+    #[ignore = "finding: blocks the mux made after the pacer passed their slots are thrown \
+                away (H.222.0 §2.4.3.3; SPEC §6.2, §4.3)"]
+    fn a_mux_stalled_while_it_fills_loses_nothing_it_made() {
+        let ms = Duration::from_millis;
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let mut m = mux();
+        let (mut feed, tx) = carrier_output(
+            *m.clock(),
+            Framing::Udp,
+            PerDatagram::SEVEN,
+            ms(5),
+            Box::new(Untimed(got.clone())),
+            0,
+        );
+        let stats = tx.stats.clone();
+        let stop = AtomicBool::new(false);
+        let (g, joiner) = group(vec![tx], PacerTiming::default());
+        drop(joiner);
+        let epoch = Instant::now() + ms(5);
+        std::thread::scope(|s| {
+            s.spawn(|| g.run(epoch, &stop));
+            for i in 0..150 {
+                let mut first = true;
+                feed.pump_tap(&mut m, &mut |_| {
+                    // the 50th fill stops for 30 ms at its first packet
+                    if i == 50 && std::mem::take(&mut first) {
+                        std::thread::sleep(ms(30));
+                    }
+                });
+                std::thread::sleep(ms(1));
+            }
+            // the pacer sends what is queued, then takes the carrier out and ends
+            feed.finish();
+        });
+        let sent = stats.sent.load(Ordering::Relaxed);
+        assert_eq!(stats.skipped.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.stale.load(Ordering::Relaxed), 0, "blocks thrown away");
+        // the ledger of slots: each one the mux made went out with its content
+        assert_eq!(
+            m.stats().slots,
+            7 * sent,
+            "{} datagrams",
+            got.lock().unwrap().len()
+        );
+    }
+
     fn rtp_seq(d: &[u8]) -> u16 {
         u16::from_be_bytes([d[2], d[3]])
     }
