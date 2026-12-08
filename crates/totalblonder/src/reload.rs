@@ -779,6 +779,10 @@ struct Flight {
     /// That supervisor, made and not yet started. A flight that ends before its last step
     /// (failed, or replaced by another reload) drops it unstarted.
     supervisor_made: Option<Made_>,
+    /// The plan that ran when the reload was asked for: the ports it holds are the server's
+    /// own at every step, though a step in between lets them go (their sockets close as
+    /// the inputs end, which may be after the next step is studied).
+    began: Plant,
 }
 
 /// A part beside the signal path that is made and not yet in use.
@@ -1254,6 +1258,7 @@ impl Reloader {
         (running_text, running): (&str, &Plant),
         text: &str,
         ids: &mut crate::ids::IdAlloc,
+        held: &[&Plant],
     ) -> Result<Studied, Fail> {
         let host = self.host_now();
         let mut new = crate::config::load_with(text, &host).map_err(|e| Fail {
@@ -1267,7 +1272,11 @@ impl Reloader {
                 .inputs
                 .as_ref()
                 .is_some_and(|i| i.lock().unwrap_or_else(|e| e.into_inner()).is_synthetic());
-            let failed: Vec<String> = crate::check::environment_while_running(&new, running)
+            // (a port the plan that runs holds is the server's own, and so is one that `held`
+            // holds: the plan a reload in steps began from, SPEC §13.4)
+            let mut plans = vec![running];
+            plans.extend_from_slice(held);
+            let failed: Vec<String> = crate::check::environment_while_running(&new, &plans)
                 .into_iter()
                 .filter(|f| !f.ok && !(synthetic && f.what.starts_with("decoder worker")))
                 .map(|f| f.what)
@@ -1465,7 +1474,7 @@ impl Reloader {
         self.target_text.clone_from(&text);
         // 2. what changed, and what applying it takes: in one step, or in several
         let mut ids = self.ids.clone();
-        let direct = match self.study((&self.text, &self.plant), &text, &mut ids) {
+        let direct = match self.study((&self.text, &self.plant), &text, &mut ids, &[]) {
             Ok(s) => s,
             Err(e) => {
                 r.error = Some(format!("{label}: {e}"));
@@ -1518,7 +1527,7 @@ impl Reloader {
             };
             for (k, st) in between.into_iter().chain([last]).enumerate() {
                 let at = format!("step {} of {total}", k + 1);
-                match self.study((&run.0, &run.1), &st.text, &mut ids) {
+                match self.study((&run.0, &run.1), &st.text, &mut ids, &[&self.plant]) {
                     Err(e) => r.refused.push(format!("{at} ({}): {e}", st.why)),
                     Ok(s) => {
                         r.refused
@@ -1538,9 +1547,13 @@ impl Reloader {
                     break;
                 }
             }
-            // (refused in steps: what the file itself is refused for says it best)
-            if !r.refused.is_empty() && !direct.refused.is_empty() {
-                r.refused = direct.refused;
+            // (refused in steps: each step's reason, then why it takes steps. Until
+            // 2026-12-08 the file's own refusal replaced the steps', so a carrier made anew
+            // whose step was refused read "carriers are changed only at start", the reason
+            // the steps exist, and never the step's)
+            if !r.refused.is_empty() {
+                r.refused
+                    .extend(direct.refused.iter().map(|x| format!("in one step: {x}")));
             }
         }
         // (what this server can never do: no factory, no thread that takes reloads)
@@ -1609,6 +1622,7 @@ impl Reloader {
             notes: ready_note.clone().into_iter().collect(),
             supervisor: replace.then_some(final_device),
             supervisor_made: None,
+            began: self.plant.clone(),
         };
         if dry {
             r.notes.extend(ready_note);
@@ -1694,10 +1708,11 @@ impl Reloader {
                 Some(r)
             };
             let mut ids = self.ids.clone();
-            let studied = match self.study((&self.text, &self.plant), &step.text, &mut ids) {
-                Ok(s) => s,
-                Err(e) => return fail(self, &f, format!("its configuration is invalid: {e}")),
-            };
+            let studied =
+                match self.study((&self.text, &self.plant), &step.text, &mut ids, &[&f.began]) {
+                    Ok(s) => s,
+                    Err(e) => return fail(self, &f, format!("its configuration is invalid: {e}")),
+                };
             let Some(p) = studied.plan else {
                 return fail(self, &f, format!("refused: {}", studied.refused.join("; ")));
             };

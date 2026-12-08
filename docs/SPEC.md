@@ -5709,6 +5709,18 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   the stream. It is not built: the carrier's place on its interface's pacer and its timed
   socket are made with the carrier (`tb_output::pacer`), and the modulator takes a new
   input for the new address in any case.
+  **The ports its inputs hold** (fixed 2026-12-08). Each step is checked against the host
+  as a reload is (`check::environment_while_running`), and a step's own plan may hold fewer
+  ports than the server does: step 1 takes the carrier off, and with it the programs of an
+  input it alone uses, so that input's port is free in step 1's plan while the server's
+  socket still has it (it closes as the input ends, after step 2 may be studied). Step 2 is
+  checked with the ports of the plan that ran when the reload was asked for (`Flight::began`)
+  and of the plan that runs now as the server's own. Until then a carrier with a network input
+  was never made anew: step 2 found its port "in use", and the report gave the file's own
+  refusal ("carriers are changed only at start") in place of the step's; a refusal in steps
+  now gives each step's reason, then the file's as "in one step: …"
+  (`check::tests::a_step_keeps_the_ports_the_server_holds_now`; on bagel, a `tsid` change of a
+  carrier whose program's live input is UDP: planned and applied in two steps).
 - **Beside the signal path [built 2026-12-03]** (class *beside*, `reload::beside`,
   `crate::beside`). Some parts of the server carry none of a carrier's bits. A reload
   replaces such a part whole, and no carrier may notice. The rule for each: the new part
@@ -7486,9 +7498,9 @@ file changed by those lines); a UDP port not in `[listen]` refused by Check with
 list, Apply off; carrier 3 added with a format and a ceiling, a program moved onto it and
 carrier 2 removed, as reload 2; Remove off while an input is named or a carrier holds a
 program, on once the pending changes move them; no horizontal scroll at 390 px. Two things
-of the server seen there, not the UI's: a change of an existing carrier's `tsid` alone is
+of the server seen there, not the UI's: a change of an existing carrier's `tsid` was
 refused live ("carriers are changed only at start"), where §13.4 says a running carrier is
-made anew in two steps; and the new carrier's `video` table is written as `[carrier.video]`
+made anew in two steps (fixed 2026-12-08: §13.4, "A running carrier made anew"); and the new carrier's `video` table is written as `[carrier.video]`
 after its `[[carrier.program]]` (valid TOML, the same lineup, but out of the file's order).
 
 *The viewer, tested* (2026-12-06, Chrome on bagel, the server on the RX 7900 XTX with three

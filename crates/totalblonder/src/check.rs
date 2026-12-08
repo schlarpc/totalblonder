@@ -167,29 +167,34 @@ pub fn environment(plant: &Plant) -> Vec<Finding> {
     environment_with(plant, &[])
 }
 
-/// What [`environment`] checks, for a reload of a server that runs `running` (SPEC §13.4):
-/// the ports `running` listens on are this server's own, not taken by another.
-pub fn environment_while_running(plant: &Plant, running: &Plant) -> Vec<Finding> {
-    // (the inputs a program uses: only those run, and hold their ports)
-    let used = |id: &str| {
-        running
-            .carriers
-            .iter()
-            .flat_map(|c| &c.programs)
-            .any(|p| p.live.as_deref() == Some(id) || p.standby.as_deref() == Some(id))
-    };
-    let mut held: Vec<SocketAddr> = running
-        .inputs
-        .iter()
-        .filter(|i| used(i.id()))
-        .filter_map(|i| match i {
-            InputPlan::Rtmp { bind, .. }
-            | InputPlan::TsUdp { bind, .. }
-            | InputPlan::Srt { bind, .. } => Some(*bind),
-            InputPlan::Hls { .. } | InputPlan::File { .. } => None,
-        })
-        .collect();
-    held.extend(running.control);
+/// What [`environment`] checks, for a reload of a server (SPEC §13.4): the ports that any
+/// plan of `running` listens on are this server's own, not taken by another. `running` holds
+/// the plan that runs now and, for a step of a reload in steps, the plan the step before
+/// leaves: a port the server holds now is its own at every step, though a step in between
+/// lets it go (an input that no program uses there).
+pub fn environment_while_running(plant: &Plant, running: &[&Plant]) -> Vec<Finding> {
+    let mut held: Vec<SocketAddr> = Vec::new();
+    for r in running {
+        // (the inputs a program uses: only those run, and hold their ports)
+        let used = |id: &str| {
+            r.carriers
+                .iter()
+                .flat_map(|c| &c.programs)
+                .any(|p| p.live.as_deref() == Some(id) || p.standby.as_deref() == Some(id))
+        };
+        held.extend(
+            r.inputs
+                .iter()
+                .filter(|i| used(i.id()))
+                .filter_map(|i| match i {
+                    InputPlan::Rtmp { bind, .. }
+                    | InputPlan::TsUdp { bind, .. }
+                    | InputPlan::Srt { bind, .. } => Some(*bind),
+                    InputPlan::Hls { .. } | InputPlan::File { .. } => None,
+                }),
+        );
+        held.extend(r.control);
+    }
     environment_with(plant, &held)
 }
 
@@ -349,6 +354,43 @@ fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reload in steps (SPEC §13.4: a running carrier made anew) checks each step against
+    /// the ports the server holds now. Step 1 takes the carrier off, and with it the one
+    /// program on the UDP input `in`, so step 1's plan holds no port; step 2 brings it back,
+    /// while the server's own socket still has the port. Until 2026-12-08 the reload checked
+    /// step 2 against step 1's plan alone, found the port in use, and was refused with the
+    /// plan's words ("carriers are changed only at start"), which hid why.
+    #[test]
+    fn a_step_keeps_the_ports_the_server_holds_now() {
+        use crate::config::tests::plant as text;
+        const PROGRAM: &str = "live_input = \"in\"\nvideo = { format = \"480i\", max_kbps = 4000 }";
+        // (the server's input has its port)
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let inputs = format!("[[input.udp]]\nid = \"in\"\nbind = \"127.0.0.1:{port}\"\n");
+        let now = crate::config::load(&text("", &[PROGRAM], &inputs)).unwrap();
+        let step1 = crate::config::load(&format!(
+            "[[carrier]]\nid = 2\ndestination = \"udp://239.1.1.2:5000\"\n{inputs}"
+        ))
+        .unwrap();
+        let step2 = crate::config::load(
+            &text("", &[PROGRAM], &inputs)
+                .replace("id = 1\ndestination", "id = 1\ntsid = 0x0999\ndestination"),
+        )
+        .unwrap();
+        let port_of = |f: &[Finding]| {
+            f.iter()
+                .find(|x| x.what.starts_with("input \"in\""))
+                .cloned()
+                .unwrap()
+        };
+        let alone = port_of(&environment_while_running(&step2, &[&step1]));
+        assert!(!alone.ok, "the port is in use: {}", alone.what);
+        let f = port_of(&environment_while_running(&step2, &[&step1, &now]));
+        assert!(f.ok, "{}", f.what);
+        drop(sock);
+    }
 
     /// SPEC §13.5.4: the count the NixOS module made at evaluation, now the server's; a plan
     /// over the limit fails, under it or with no limit passes.
