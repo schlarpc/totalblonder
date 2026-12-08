@@ -37,10 +37,14 @@ pub const GPU_WINDOW: Duration = Duration::from_secs(10);
 pub const PRESENT_WITHIN: Duration = Duration::from_secs(2);
 /// An input that has delivered nothing this long after the watcher started is away.
 pub const FIRST_DATA_GRACE: Duration = Duration::from_secs(10);
-/// A program raises no source alarm, and the GPU none, this long after the watcher's start
-/// or the program's first look: a program shows its slate until its input has delivered for
-/// `promote_after` (3 s), and the ticks give pictures up while everything opens.
-pub const SETTLE: Duration = Duration::from_secs(10);
+/// A program raises no source alarm, the encoder none, a carrier no self-check or output
+/// alarm, this long after the watcher's start, a new plan (a reload: its programs and
+/// carriers open), or the program's or carrier's first look: a program shows its slate until
+/// its input has delivered for `promote_after` (3 s), the ticks give pictures up while
+/// everything opens, and a carrier's first tables and PCRs are not yet in step. (10 s until
+/// 2026-12-08, from the start only: the second walkthrough saw a major alarm at every start
+/// and every new carrier.)
+pub const SETTLE: Duration = Duration::from_secs(30);
 /// The GPU's alarm stands this long after the last window that called for it, so a load that
 /// gives a picture up now and then is one alarm, not one per picture.
 pub const GPU_HOLD: Duration = Duration::from_secs(60);
@@ -199,6 +203,10 @@ pub struct Watch {
     reloads: BTreeMap<u64, &'static str>,
     /// Per carrier: its self-check findings by severity, and when they last rose.
     findings: HashMap<(String, String), (u64, Option<Instant>)>,
+    /// The plan's generation at the last look, and since when it is so.
+    generation: (Option<u64>, Instant),
+    /// Per carrier: when the watcher first saw it.
+    carrier_seen: HashMap<String, Instant>,
 }
 
 impl Watch {
@@ -216,6 +224,8 @@ impl Watch {
             files_off: 0,
             reloads: BTreeMap::new(),
             findings: HashMap::new(),
+            generation: (None, now),
+            carrier_seen: HashMap::new(),
         }
     }
 
@@ -281,10 +291,19 @@ impl Watch {
         let mut standing = Vec::new();
         let inputs = self.inputs_now(&plant, op, now);
         let carriers = self.carriers(&plant, &inputs, op, now, &mut standing);
-        let settled = now.saturating_duration_since(self.started) >= self.settle;
+        // (settled: since the start and since the plan last changed)
+        let generation = src
+            .status
+            .as_ref()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).generation);
+        if generation != self.generation.0 {
+            self.generation = (generation, now);
+        }
+        let settled = now.saturating_duration_since(self.started) >= self.settle
+            && now.saturating_duration_since(self.generation.1) >= self.settle;
         let gpu = self.gpu(&plant, (settled, now), &mut standing);
         self.reload_events(src, op, &mut standing);
-        self.selfcheck(&plant, now, &mut standing);
+        self.selfcheck(&plant, (settled, now), &mut standing);
         self.output(&plant, (settled, now), &mut standing);
         if let Some(r) = &src.ready
             && let Some(why) = r.health()
@@ -865,12 +884,21 @@ impl Watch {
         }
     }
 
-    fn selfcheck(&mut self, plant: &Plant, now: Instant, standing: &mut Vec<Condition>) {
+    fn selfcheck(
+        &mut self,
+        plant: &Plant,
+        (settled, now): (bool, Instant),
+        standing: &mut Vec<Condition>,
+    ) {
         if !plant.output.self_check {
             return;
         }
         for c in &plant.carriers {
             let cid = c.id.get().to_string();
+            // (a carrier's first tables and PCRs: not yet in step; findings then are counted
+            // in the baseline, not raised)
+            let seen = *self.carrier_seen.entry(cid.clone()).or_insert(now);
+            let settled = settled && now.saturating_duration_since(seen) >= self.settle;
             let mut rose: Vec<(&str, u64)> = Vec::new();
             for sev in ["S1", "S2", "S3", "S4"] {
                 let Some(n) = self.now(
@@ -883,7 +911,7 @@ impl Watch {
                     .findings
                     .entry((cid.clone(), sev.to_owned()))
                     .or_insert((n, None));
-                if n > e.0 {
+                if n > e.0 && settled {
                     e.1 = Some(now);
                 }
                 e.0 = n;
@@ -948,6 +976,7 @@ mod tests {
         shed: Counter,
         busy: Counter,
         skipped: Gauge,
+        s1: Gauge,
     }
 
     const PLAN: &str = r#"
@@ -988,6 +1017,10 @@ video = { format = "720p", max_kbps = 12000 }
         let shed = Counter::default();
         reg.add("encoder_shed_total", svc(), Value::Counter(shed.clone()));
         let skipped = reg.gauge("skipped_datagrams_total", vec![("carrier", "1".into())]);
+        let s1 = reg.gauge(
+            "selfcheck_findings_total",
+            vec![("carrier", "1".into()), ("severity", "S1".into())],
+        );
         Bench {
             src: Sources {
                 registry: Arc::new(reg),
@@ -1007,6 +1040,7 @@ video = { format = "720p", max_kbps = 12000 }
             shed,
             busy,
             skipped,
+            s1,
         }
     }
 
@@ -1287,5 +1321,32 @@ video = { format = "720p", max_kbps = 12000 }
             doc = look(&mut w, 40);
         }
         assert_eq!(alarm(&doc, "output:1").unwrap()["state"], "cleared");
+    }
+
+    /// A carrier's self-check findings while it settles (its first tables and PCRs, after
+    /// the start or when a reload adds it) are not raised; one after is, major for S1.
+    #[test]
+    fn a_carrier_s_first_findings_are_not_alarms() {
+        let b = bench();
+        let op = Operator::default();
+        let t0 = Instant::now();
+        let mut w = Watch::new(t0);
+        let mut t = t0;
+        let mut look = |w: &mut Watch, s1: u64| {
+            b.s1.set(s1);
+            t += PERIOD;
+            w.step(&b.src, &op, t, vec![])
+        };
+        let mut doc = look(&mut w, 0);
+        for _ in 0..4 {
+            doc = look(&mut w, 8);
+        }
+        assert!(alarm(&doc, "selfcheck:1").is_none(), "settling: {doc}");
+        for _ in 0..(SETTLE.as_millis() / PERIOD.as_millis()) {
+            doc = look(&mut w, 8);
+        }
+        assert!(alarm(&doc, "selfcheck:1").is_none(), "no finding since");
+        doc = look(&mut w, 9);
+        assert_eq!(alarm(&doc, "selfcheck:1").unwrap()["severity"], "major");
     }
 }

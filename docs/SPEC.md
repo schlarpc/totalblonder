@@ -7361,11 +7361,17 @@ The server raises them from conditions it already knows (`watch.rs`), evaluated 
 | `output:{carrier}` | major | the carrier's sender lost datagrams within the last 60 s (`skipped_datagrams_total`: sent too late and skipped; `send_errors_total`), not counted while the plant settles: the stream on the cable has gaps the self-check does not see (it reads the mux's output before it is sent). Added 2026-12-08: the end-to-end walkthrough saw about 3,000 skipped per carrier and captures failing `tb-ts-verify`, with no alarm (`watch::tests::a_carrier_whose_stream_has_gaps`) |
 | `modulator:…` | §13.7.1 | the modulator's supervisor's conditions |
 
-*Settling.* For the first 10 s after the start, and after a program is first seen (a
-reload that adds it), its source raises no alarm, and for the first 10 s after the start the
-GPU none (`watch::SETTLE`): a program shows its slate until its input has delivered for
-`promote_after` (3 s), and the ticks give pictures up while everything opens. Without it every
-start raised one major alarm per program, each to be acknowledged after it had cleared.
+*Settling.* For the first 30 s after the start, after a program is first seen (a reload
+that adds it), its source raises no alarm; for 30 s after the start and after each new plan
+(a reload), the encoder and the carriers' output none; and for 30 s after the start, a new
+plan and a carrier's first look, its self-check none (`watch::SETTLE`): a program shows its
+slate until its input has delivered for `promote_after` (3 s), the ticks give pictures up
+while everything opens, and a carrier's first tables and PCRs are not yet in step. What is
+counted while settling is the baseline, not a rise. Without it every start raised one major
+alarm per program, each to be acknowledged after it had cleared; until 2026-12-08 it was 10 s
+after the start only, and the second walkthrough saw a major self-check alarm (PCR-MISSING)
+and the encoder's at every start, and S3 table findings at every new carrier
+(`watch::tests::a_carrier_s_first_findings_are_not_alarms`).
 
 *Kept in memory only.* A restart evaluates every condition again, so one that still stands is
 raised `new` and must be acknowledged again; what a restart loses is acknowledgements and
