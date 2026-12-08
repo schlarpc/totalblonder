@@ -70,6 +70,7 @@ function drawAdd() {
   const html = free.map((i) => L.opt(i, cur)).join('');
   if (sel.innerHTML !== html) sel.innerHTML = html;
   $('ac-add').disabled = free.length === 0;
+  suggestDestination();
 }
 
 /** One carrier's settings: its slot and TSID, where it goes, what its programs inherit. */
@@ -108,7 +109,7 @@ export function drawForm(k) {
       </div>
       <aside class="help" aria-label="Help">
         <h4>Carrier</h4><p>The modulator's input slot, 1 to 16. It does not change.</p>
-        <h4>Destination</h4><p>Where its multiplex goes: <code>udp://ADDRESS:PORT</code>, <code>rtp://ADDRESS:PORT</code>, or <code>file:/PATH</code>.</p>
+        <h4>Destination</h4><p>Where its multiplex goes: <code>udp://ADDRESS:PORT</code>, <code>rtp://ADDRESS:PORT</code>, or <code>file:/PATH</code>. For the modulator, a multicast group of its own, as <code>udp://239.10.0.1:5000</code>: the supervisor writes it into the slot.</p>
         <h4>Interface</h4><p>Which of the host's output addresses it leaves from. The host's configuration lists them.</p>
         <h4>Programs</h4><p>Format, max rate and standby input are what its programs take when they do not set their own.</p>
         <h4>Remove</h4><p>Only once no program is on it: move them on the <a href="#lineup">Line-up</a> page first.</p>
@@ -117,7 +118,18 @@ export function drawForm(k) {
   });
 }
 
+/** A new carrier's destination, suggested: a multicast group of its own for its slot (GUIDE
+ * §9.1), kept until a person types another. */
+export function suggestDestination() {
+  const id = $('ac-id').value;
+  const d = $('ac-dst');
+  if (d.value && d.value !== d.dataset.suggested) return;
+  d.value = id ? `udp://239.10.0.${id}:5000` : '';
+  d.dataset.suggested = d.value;
+}
+
 export function bind() {
+  $('ac-id').addEventListener('change', suggestDestination);
   $('ac-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const id = $('ac-id').value;
@@ -126,6 +138,7 @@ export function bind() {
     $('ac-err').textContent = err ?? '';
     if (err) return;
     $('ac-dst').value = '';
+    $('ac-dst').dataset.suggested = '';
     location.hash = `carriers/${id}`;
   });
 }

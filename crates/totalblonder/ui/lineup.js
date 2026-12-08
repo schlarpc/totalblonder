@@ -812,7 +812,7 @@ const FIELD_NAME = {
   min_kbps: 'Floor rate', long_name: 'Long name', source_id: 'Source id', number: 'Program number',
   bind: 'Address', sender: 'Sender', app: 'Application', srt_buffer_ms: 'SRT latency', url: 'URL',
   max_variant_kbps: 'Max variant', path: 'Path', destination: 'Destination', interface_address: 'Interface',
-  tsid: 'TSID', plan: 'Plan', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
+  tsid: 'TSID', plan: 'Plan', level_dbmv: 'Output level', rf_module: 'RF module', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
 };
 const FIELD_KEY = {
   virtual_channel: 'virtual_channel', short_name: 'short_name', carrier: '(moved)', format: 'video.format',
@@ -907,6 +907,7 @@ function changeLabel(c) {
   if (!c.program && at[0] === 'input' && at.length >= 3) return `Input ${at[2]}: ${at.length > 3 ? field : c.change}`;
   if (!c.program && at[0] === 'carrier' && at.length >= 2) return `Carrier ${at[1]}: ${at.length > 2 ? field : c.change}`;
   if (c.program) return `${programLabel(c.program)}: ${c.key.endsWith('program[]') ? `${c.change} (${c.url.split('/').slice(0, 2).join(' ')})` : field}`;
+  if (c.key.startsWith('modulator_plan')) return `Modulator plan, ${field}: ${c.change}`;
   return `${field}: ${c.change}`;
 }
 
@@ -954,7 +955,15 @@ export function report(a, what) {
   if (r.error && !r.errors.length) html += `<p class="err">${esc(r.error)}</p>`;
   html += list('Errors', r.errors.map((e) => `<span title="${esc(e.url)}">${esc(inPageWords(e.message))}</span>${whereOf(e.url) ? `<span class="sub">${esc(whereOf(e.url))}</span>` : ''}`));
   html += list('Refused', r.refusals.map((x) => `${esc(x.subject)}: ${esc(x.message)}`));
-  html += list('On the air', r.changes.map((c) => `<span title="${esc(c.url)} (${esc(c.class)})">${esc(changeLabel(c))}</span><span class="sub">${esc(c.impact)}</span>`));
+  // (one line for changes that read alike: a plan's four RF modules added are one line, ×4)
+  const said = [];
+  for (const c of r.changes) {
+    const label = changeLabel(c);
+    const same = said.find((x) => x.label === label && x.impact === c.impact);
+    if (same) same.n += 1;
+    else said.push({ label, impact: c.impact, c, n: 1 });
+  }
+  html += list('On the air', said.map(({ label, impact, c, n }) => `<span title="${esc(c.url)} (${esc(c.class)})">${esc(label)}${n > 1 ? ` (×${n})` : ''}</span><span class="sub">${esc(impact)}</span>`));
   html += list(r.result === 'planned' ? 'Would do' : 'Done', r.actions.map(esc));
   html += list('Still to do', r.pending.map(esc));
   html += list('Waits for', r.waiting.map(esc));

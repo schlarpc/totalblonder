@@ -755,7 +755,11 @@ track for each audio stream the input carries (up to three), each in the stream'
 drops a stream (a viewer's TV sees the new track list within a second or two). Without the
 statmux (§8) a track beyond the first takes what its carrier's rate has left; a carrier
 without room carries the first streams that fit and raises an alarm naming the rest. A program on
-its standby input or the slate keeps the tracks its live input gave it. `audio = []` makes a
+its standby input or the slate keeps the tracks its live input gave it: their number and
+languages. Each track's channel layout is the source's on air (layout `auto`): a 5.1 standby
+input is sent in 5.1, the slate in stereo, and the track's AC-3 descriptor in the PMT changes
+with it at that frame, as broadcast does between programs and ads. Set a track's `layout` to
+hold it. `audio = []` makes a
 program without sound. Set `audio` to fix the tracks: languages to announce whatever the
 input carries, a fixed layout, E-AC-3.
 
@@ -1112,6 +1116,12 @@ address, port and the list of interfaces need a restart.
 Multicast with TTL 1 on a network where the box is the only receiver reaches it whether or not
 the switch handles IGMP.
 
+**A carrier's destination.** Carrier *N* is the box's slot *N*: give it a multicast group of
+its own and a port, for example `udp://239.10.0.N:5000` (on the Carriers page, or
+`destination` in the lineup). The supervisor writes that group and port into the slot's
+stream table (§9.3), and the carrier leaves on the interface of the slot's port (above). Any
+group in 239.0.0.0/8 that nothing else on those networks uses will do; `rtp://` works too.
+
 ### 9.2 Settings the box needs
 
 Make these changes once, by hand, in the box's web interface:
@@ -1212,8 +1222,8 @@ out of the box. SPEC §10.1 lists every setting the box exposes and which kind i
   Manual mode.
 
 **Halted writes.** `/healthz` says `degraded: the modulator's writes are halted: …`, and the
-web UI raises the major alarm "Modulator writes halted". The UI's Modulator panel (under
-Line-up & modulator) shows why, each value the write meant beside what the box read back, and
+web UI raises the major alarm "Modulator writes halted". The Modulator page (under
+Plant in the web UI's menu) shows why, each value the write meant beside what the box read back, and
 a **Resume writes** button. From a shell, see why:
 
 ```sh

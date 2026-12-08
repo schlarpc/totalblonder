@@ -4,6 +4,9 @@
 import { captionsWord, esc, mbps, pct } from './fmt.js';
 import * as viewer from './viewer.js';
 
+/** An input's kind as the Inputs page names it (the live document's names are the server's). */
+const KIND = { rtmp: 'RTMP', srt: 'SRT', ts_udp: 'UDP/RTP', hls: 'HLS', file: 'File' };
+
 /** A TSID as every page says it: decimal, as it is entered, with its hex (the PAT's). */
 const tsidName = (n) => `${n} (0x${Number(n).toString(16).padStart(4, '0')})`;
 
@@ -154,7 +157,7 @@ export function draw(live) {
   const ins = live.inputs.map((i) => {
     const st = i.present === false ? '<td class="is-warn"><span class="sq a" aria-hidden="true"></span>away</td>'
       : i.present == null ? '<td class="dim">not used</td>' : '<td>delivering</td>';
-    return `<tr><td>${esc(i.id)}</td><td>${esc(i.kind)}</td>${st}</tr>`;
+    return `<tr><td>${esc(i.id)}</td><td>${esc(KIND[i.kind] ?? i.kind)}</td>${st}</tr>`;
   }).join('');
   if ($('inputs').innerHTML !== ins) $('inputs').innerHTML = ins;
 }
