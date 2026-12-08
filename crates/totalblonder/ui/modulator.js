@@ -40,7 +40,12 @@ function drawPlan() {
   box.hidden = !S.lineup || (supervised === false && !waiting);
   if (box.hidden) return;
   const p = stagedPlan() ?? (lp?.level_dbmv != null
-    ? { level_dbmv: lp.level_dbmv, rf: (lp.rf_module ?? []).map((m) => m.first_rf_channel), mode: lp.mode }
+    ? {
+      level_dbmv: lp.level_dbmv,
+      rf: (lp.rf_module ?? []).map((m) => m.first_rf_channel),
+      mods: (lp.rf_module ?? []).map((m) => ({ modulation: m.modulation ?? '256b', channel_plan: m.channel_plan ?? 'std' })),
+      mode: lp.mode,
+    }
     : null);
   // (the fields are set when the plan behind them changes, not at every poll: a plan being
   // typed is not one yet, and would be emptied)
@@ -52,7 +57,11 @@ function drawPlan() {
       if (document.activeElement !== el) el.value = v == null ? '' : String(v);
     };
     set('plan-level', p?.level_dbmv);
-    for (let i = 1; i <= 4; i++) set(`plan-rf-${i}`, p?.rf?.[i - 1]);
+    for (let i = 1; i <= 4; i++) {
+      set(`plan-rf-${i}`, p?.rf?.[i - 1]);
+      set(`plan-qam-${i}`, p?.mods?.[i - 1]?.modulation ?? '256b');
+      set(`plan-map-${i}`, p?.mods?.[i - 1]?.channel_plan ?? 'std');
+    }
     if (lp?.level_dbmv == null) set('plan-mode', p?.mode ?? 'apply');
   }
   $('plan-mode-row').hidden = lp?.level_dbmv != null;
@@ -68,7 +77,8 @@ function readPlan(redrawPending) {
   const level = n('plan-level');
   const rf = [1, 2, 3, 4].map((i) => n(`plan-rf-${i}`));
   if (level == null || rf.some((c) => c == null)) return;
-  stagePlan({ level_dbmv: level, rf, mode: $('plan-mode').value });
+  const mods = [1, 2, 3, 4].map((i) => ({ modulation: $(`plan-qam-${i}`).value, channel_plan: $(`plan-map-${i}`).value }));
+  stagePlan({ level_dbmv: level, rf, mods, mode: $('plan-mode').value });
   redrawPending();
   drawPlan();
 }
@@ -181,7 +191,9 @@ function drawHalt(h, asked) {
 }
 
 export function bind(redrawPending) {
-  for (const id of ['plan-level', 'plan-rf-1', 'plan-rf-2', 'plan-rf-3', 'plan-rf-4', 'plan-mode']) {
+  const ids = ['plan-level', 'plan-mode'];
+  for (let i = 1; i <= 4; i++) ids.push(`plan-rf-${i}`, `plan-qam-${i}`, `plan-map-${i}`);
+  for (const id of ids) {
     $(id).addEventListener('change', () => readPlan(redrawPending));
   }
   $('btn-resume-writes').addEventListener('click', async () => {

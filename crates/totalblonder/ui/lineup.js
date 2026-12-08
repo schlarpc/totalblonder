@@ -16,12 +16,22 @@ import * as audio from './audio.js';
 export const $ = (id) => document.getElementById(id);
 
 /** The fields a program's row and form edit (`number` and `source_id` while it is new). */
-const FIELDS = ['virtual_channel', 'short_name', 'long_name', 'carrier', 'format', 'max_kbps', 'live_input', 'standby_input', 'audio', 'number', 'source_id'];
+const FIELDS = ['virtual_channel', 'short_name', 'long_name', 'carrier', 'format', 'codec', 'max_kbps', 'min_kbps', 'weight', 'live_input', 'standby_input', 'audio', 'captions_from', 'captions_file', 'captions_language', 'number', 'source_id'];
 /** The plant's defaults the Line-up page edits (`[defaults]`). */
 export const DEFAULT_FIELDS = ['format', 'max_kbps', 'standby_input', 'audio'];
 export const dk = (f) => `d:|${f}`;
 /** The fields kept in a `video` table (a program's or a carrier's). */
-export const VIDEO = { format: 'format', max_kbps: 'max_kbps' };
+export const VIDEO = { format: 'format', codec: 'codec', max_kbps: 'max_kbps', min_kbps: 'min_kbps', weight: 'weight' };
+/** The video codecs, as the loader names them and as the pages say them. */
+export const CODEC_NAME = { mpeg2: 'MPEG-2', h264: 'H.264' };
+/** Whether the statmux runs once the pending changes are made (`[statmux] enabled`; off by
+ * default): without it the floor rate and weight do nothing. */
+export const statmuxOn = () => (S.drafts.has('@statmux') ? S.drafts.get('@statmux') === 'true' : S.lineup?.statmux?.enabled === true);
+
+/** The fields kept in a `captions` table (inherited key by key, as `video`). */
+export const CAPTIONS = { captions_from: 'from', captions_file: 'file', captions_language: 'language' };
+/** The captions' sources, as the loader names them, and as the pages say them. */
+const CAPTIONS_FROM = [['auto', 'Automatic: the input\'s captions, else its subtitles'], ['input', 'The input\'s captions only'], ['input_subtitles', 'The input\'s subtitles'], ['file', 'A file'], ['off', 'None']];
 export const FORMATS = ['1080i', '1080p', '720p', '480i'];
 /** The input kinds, as the lineup names them (`input.KIND[]`), and each one's keys. */
 export const KINDS = ['udp', 'srt', 'rtmp', 'hls', 'file'];
@@ -34,11 +44,11 @@ export const MAIN_FIELD = { udp: 'bind', hls: 'url', file: 'path' };
 export const INPUT_DEFAULT = { sender: 'any', app: 'live', decode: 'gpu', clock: 'follow', srt_buffer_ms: '200' };
 /** The fields a carrier's row and form edit. */
 export const CARRIER_FIELDS = ['destination', 'interface_address', 'tsid', 'format', 'max_kbps', 'standby_input'];
-const NUMBER = new Set(['max_kbps', 'max_variant_kbps', 'tsid', 'srt_buffer_ms', 'number', 'source_id']);
+const NUMBER = new Set(['max_kbps', 'min_kbps', 'weight', 'max_variant_kbps', 'tsid', 'srt_buffer_ms', 'number', 'source_id']);
 /** Fields whose draft is JSON (a whole list). */
 const JSON_FIELDS = new Set(['audio']);
 /** Rates the line-up keeps in kbit/s and the page shows in Mb/s. */
-const KBPS = new Set(['max_kbps', 'max_variant_kbps']);
+const KBPS = new Set(['max_kbps', 'min_kbps', 'max_variant_kbps']);
 
 export const S = {
   lineup: null,   // GET /api/lineup's body
@@ -84,6 +94,7 @@ export const programs = () => {
 function own(c, p, f) {
   if (f === 'carrier') return String(c.id);
   if (VIDEO[f]) return p.video?.[VIDEO[f]] != null ? String(p.video[VIDEO[f]]) : '';
+  if (CAPTIONS[f]) return p.captions?.[CAPTIONS[f]] != null ? String(p.captions[CAPTIONS[f]]) : '';
   if (JSON_FIELDS.has(f)) return p[f] != null ? JSON.stringify(p[f]) : '';
   return p[f] != null ? String(p[f]) : '';
 }
@@ -91,6 +102,7 @@ function own(c, p, f) {
 export function defOwn(f) {
   const d = S.lineup?.defaults;
   if (VIDEO[f]) return d?.video?.[VIDEO[f]] != null ? String(d.video[VIDEO[f]]) : '';
+  if (CAPTIONS[f]) return d?.captions?.[CAPTIONS[f]] != null ? String(d.captions[CAPTIONS[f]]) : '';
   if (JSON_FIELDS.has(f)) return d?.[f] != null ? JSON.stringify(d[f]) : '';
   return d?.[f] != null ? String(d[f]) : '';
 }
@@ -141,6 +153,11 @@ function numberShown(e) {
  * ceiling by the format's height (kbit/s). */
 export function loaderDefault(f, format) {
   if (f === 'format') return '480i';
+  if (f === 'codec') return 'mpeg2';
+  if (f === 'weight') return '1';
+  if (f === 'captions_from') return 'auto';
+  if (f === 'captions_language') return 'eng';
+  if (f === 'min_kbps' || f === 'captions_file') return '';
   if (f === 'max_kbps') return String(format.startsWith('1080') ? 15000 : format.startsWith('720') ? 10000 : 4000);
   return '';
 }
@@ -164,8 +181,10 @@ function inherited(id, f) {
   }
   if (f === 'format') return lp.formats[0];
   if (f === 'max_kbps') return String(Math.round(lp.max_bps / 1000));
+  if (f === 'codec') return lp.codec ?? 'mpeg2';
+  if (f === 'min_kbps') return lp.min_bps ? String(Math.round(lp.min_bps / 1000)) : '';
   if (f === 'standby_input') return lp.standby_input ?? 'none';
-  return '';
+  return loaderDefault(f, lp.formats?.[0] ?? '480i');
 }
 /** What program `id` runs with now for a field it does not set (the server's plan), before
  * any pending change: the From side of a change. */
@@ -174,6 +193,8 @@ function inheritedNow(id, f) {
   if (!lp) return inherited(id, f);
   if (f === 'format') return lp.formats[0];
   if (f === 'max_kbps') return String(Math.round(lp.max_bps / 1000));
+  if (f === 'codec') return lp.codec ?? 'mpeg2';
+  if (f === 'min_kbps') return lp.min_bps ? String(Math.round(lp.min_bps / 1000)) : '';
   if (f === 'standby_input') return lp.standby_input ?? 'none';
   return inherited(id, f);
 }
@@ -198,7 +219,7 @@ export function carriers() {
   return out.sort((a, b) => Number(a.id) - Number(b.id));
 }
 export const caOwn = (k, f) => {
-  const v = VIDEO[f] ? k.c?.video?.[VIDEO[f]] : k.c?.[f];
+  const v = VIDEO[f] ? k.c?.video?.[VIDEO[f]] : CAPTIONS[f] ? k.c?.captions?.[CAPTIONS[f]] : k.c?.[f];
   return v != null ? String(v) : '';
 };
 export const caValue = (k, f) => (S.drafts.has(ck(k.id, f)) ? S.drafts.get(ck(k.id, f)) : caOwn(k, f));
@@ -274,6 +295,7 @@ export function pending() {
     ['@clock', 'inputs', 'clock', S.lineup?.input?.clock],
     ['@srt_buffer_ms', 'inputs', 'srt_buffer_ms', S.lineup?.input?.srt_buffer_ms != null ? String(S.lineup.input.srt_buffer_ms) : undefined],
     ['@mode', 'modulator', 'mode', S.lineup?.modulator_plan?.mode],
+    ['@statmux', 'statmux', 'statmux', String(S.lineup?.statmux?.enabled === true)],
   ];
   if (S.drafts.has('@plan')) {
     push({ what: 'modulator', id: null, field: 'plan', from: planSummary(S.lineup?.modulator_plan), to: planSummary(JSON.parse(S.drafts.get('@plan'))) });
@@ -307,6 +329,17 @@ export function patch() {
     }
     for (const x of xs) set(`${base}/video/${VIDEO[x.field]}`, x);
   };
+  /** Another inherited table's fields (`captions`), as `video`. */
+  const table = (base, name, map, has, xs) => {
+    if (!xs.length) return;
+    if (!has) {
+      const v = {};
+      for (const x of xs) if (x.to !== '') v[map[x.field]] = typedValue(x.field, x.to);
+      if (Object.keys(v).length) ops.push({ op: 'add', path: `${base}/${name}`, value: v });
+      return;
+    }
+    for (const x of xs) set(`${base}/${name}/${map[x.field]}`, x);
+  };
   const of = (what, field) => pend.filter((x) => x.what === what && (field === undefined || x.field === field));
   const edits = (what) => pend.filter((x) => x.what === what && !x.field.startsWith('@'));
 
@@ -314,6 +347,12 @@ export function patch() {
   let hasInput = L.input != null;
   const ensureInput = () => { if (!hasInput) { ops.push({ op: 'add', path: '/input', value: {} }); hasInput = true; } };
   for (const x of of('inputs')) { ensureInput(); set(`/input/${x.field}`, x); }
+  // the statmux on or off ([statmux] enabled)
+  for (const x of of('statmux')) {
+    const on = x.to === 'true';
+    if (L.statmux == null) ops.push({ op: 'add', path: '/statmux', value: { enabled: on } });
+    else ops.push({ op: L.statmux.enabled == null ? 'add' : 'replace', path: '/statmux/enabled', value: on });
+  }
   const lists = new Set(KINDS.filter((k) => L.input?.[k] != null));
   for (const x of of('input', '@added')) {
     ensureInput();
@@ -380,8 +419,9 @@ export function patch() {
   for (const [id, xs] of byProgram) {
     const { c, p } = programs().find((e) => e.p.id === id);
     const base = `/carrier/${seg(c.id)}/program/${seg(id)}`;
-    for (const x of xs.filter((x) => !VIDEO[x.field] && x.field !== 'carrier')) set(`${base}/${x.field}`, x);
+    for (const x of xs.filter((x) => !VIDEO[x.field] && !CAPTIONS[x.field] && x.field !== 'carrier')) set(`${base}/${x.field}`, x);
     video(base, !!p.video, xs.filter((x) => VIDEO[x.field]));
+    table(base, 'captions', CAPTIONS, !!p.captions, xs.filter((x) => CAPTIONS[x.field]));
     const move = xs.find((x) => x.field === 'carrier');
     if (move) {
       const to = `/carrier/${seg(move.to)}/program/${seg(id)}`;
@@ -424,12 +464,20 @@ export function patch() {
   if (S.drafts.has('@plan')) {
     const P = JSON.parse(S.drafts.get('@plan'));
     if (L.modulator_plan?.level_dbmv == null) {
-      const value = { mode: S.drafts.get('@mode') ?? P.mode ?? 'apply', level_dbmv: P.level_dbmv, rf_module: P.rf.map((c) => ({ first_rf_channel: c })) };
+      const value = { mode: S.drafts.get('@mode') ?? P.mode ?? 'apply', level_dbmv: P.level_dbmv, rf_module: P.rf.map((c, i) => ({ first_rf_channel: c, ...modKeys(P.mods?.[i]) })) };
       ops.push({ op: 'add', path: '/modulator_plan', value });
       planMade = true;
     } else {
       ops.push({ op: 'replace', path: '/modulator_plan/level_dbmv', value: P.level_dbmv });
-      P.rf.forEach((c, i) => ops.push({ op: 'replace', path: `/modulator_plan/rf_module/${i}/first_rf_channel`, value: c }));
+      P.rf.forEach((c, i) => {
+        ops.push({ op: 'replace', path: `/modulator_plan/rf_module/${i}/first_rf_channel`, value: c });
+        const was = L.modulator_plan.rf_module?.[i] ?? {};
+        for (const k of ['modulation', 'channel_plan']) {
+          const want = modKeys(P.mods?.[i])[k];
+          if (want != null) ops.push({ op: was[k] != null ? 'replace' : 'add', path: `/modulator_plan/rf_module/${i}/${k}`, value: want });
+          else if (was[k] != null) ops.push({ op: 'remove', path: `/modulator_plan/rf_module/${i}/${k}` });
+        }
+      });
     }
   }
   for (const x of of('modulator')) {
@@ -450,6 +498,11 @@ function stage(what, id, f, raw) {
   else if (what === 'carrier') S.drafts.set(ck(id, f), v);
   else if (what === 'inputs') S.drafts.set(`@${f}`, v);
   else if (what === 'defaults') S.drafts.set(dk(f), v);
+  else if (what === 'statmux') {
+    // (the lineup's own value again takes the draft back)
+    if (v === String(S.lineup?.statmux?.enabled === true)) S.drafts.delete('@statmux');
+    else S.drafts.set('@statmux', v);
+  }
   S.checked = null;
 }
 
@@ -723,7 +776,10 @@ function drawDefaults() {
     host.innerHTML = row('format', 'Format', `<select id="df-format" data-f="format">${opt('', v('format'), 'Default (480i)')}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)
       + row('max_kbps', 'Max rate', `<input id="df-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(shown('max_kbps', loaderDefault('max_kbps', defValue('format') || '480i')))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')
       + row('standby_input', 'Standby input', `<select id="df-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), 'None: the slate')}</select>`)
-      + `<div class="row${ch('audio') ? ' is-changed' : ''}"><span class="lbl">Audio</span>${audio.editor(defValue('audio'), null)}</div>`;
+      + `<div class="row${ch('audio') ? ' is-changed' : ''}"><span class="lbl">Audio</span>${audio.editor(defValue('audio'), null)}</div>`
+      // (the statmux on or off is applied by a restart alone, so it is said, not edited:
+      // a control here could only stage a change every Check refuses)
+      + `<div class="row"><span class="lbl">Statmux</span><span>${statmuxOn() ? 'On: a carrier\'s programs share its rate (floor rate and weight apply)' : 'Off: each program at its max rate'} <span class="dim">(<code>[statmux] enabled</code> in the lineup file; a restart applies it, GUIDE §8)</span></span></div>`;
   });
 }
 
@@ -770,11 +826,19 @@ function drawForm(c, p) {
         </div></div>
         <div class="sec"><h3>Video</h3><div class="rows">
           ${row('format', 'Format', `<select id="pf-format" data-f="format">${opt('', v('format'), `Default (${inh('format')})`)}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
+          ${row('codec', 'Codec', `<select id="pf-codec" data-f="codec">${opt('', v('codec'), `Default (${CODEC_NAME[inh('codec')] ?? inh('codec')})`)}${Object.entries(CODEC_NAME).map(([k, n]) => opt(k, v('codec'), n)).join('')}</select>`)}
           ${row('max_kbps', 'Max rate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')}
+          ${row('min_kbps', 'Floor rate', `<input id="pf-min_kbps" data-f="min_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('min_kbps') || (statmuxOn() ? 'the statmux\'s' : 'statmux off'))}" value="${esc(v('min_kbps'))}">`, 'Mb/s')}
+          ${row('weight', 'Weight', `<input id="pf-weight" data-f="weight" type="number" step="0.1" max="10" placeholder="${esc(inh('weight'))}" value="${esc(v('weight'))}">`, statmuxOn() ? '' : 'statmux off')}
         </div></div>
         <div class="sec"><h3>Sources</h3><div class="rows">
           ${row('live_input', 'Live input', `<select id="pf-live_input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
           ${row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), `Default (${standbyName(inh('standby_input'))})`)}</select>`)}
+        </div></div>
+        <div class="sec"><h3>Captions</h3><div class="rows">
+          ${row('captions_from', 'From', `<select id="pf-captions_from" data-f="captions_from">${opt('', v('captions_from'), `Default (${(CAPTIONS_FROM.find(([k]) => k === inh('captions_from')) ?? [0, inh('captions_from')])[1]})`)}${CAPTIONS_FROM.map(([k, n]) => opt(k, v('captions_from'), n)).join('')}</select>`)}
+          ${(v('captions_from') || inh('captions_from')) === 'file' ? row('captions_file', 'File', `<input id="pf-captions_file" data-f="captions_file" spellcheck="false" placeholder="${esc(inh('captions_file') || '/path/file.srt')}" value="${esc(v('captions_file'))}">`) : ''}
+          ${row('captions_language', 'Language', `<input id="pf-captions_language" data-f="captions_language" class="f-lang" maxlength="3" spellcheck="false" placeholder="${esc(inh('captions_language'))}" value="${esc(v('captions_language'))}">`)}
         </div></div>
         <div class="sec"><h3>Audio</h3><div class="rows${ch('audio') ? ' is-changed' : ''}">
           ${audio.editor(value(c, p, 'audio'), au.from === 'program' ? null : au)}
@@ -783,6 +847,9 @@ function drawForm(c, p) {
       <aside class="help" aria-label="Help">
         <h4>Defaults</h4><p>An empty field takes the plant's default, shown in gray.</p>
         <h4>Short name</h4><p>Up to 7 characters. Receivers show it in the guide.</p>
+        <h4>Codec</h4><p>MPEG-2 by default, which every cable TV decodes. H.264 takes about half the rate for the same picture; some older TVs cannot show it.</p>
+        <h4>Floor rate, weight</h4><p>The statmux's (on the Line-up page, under Defaults): the least rate the program is granted, and its share of what is left beside the others. Without the statmux every program has its max rate.</p>
+        <h4>Captions</h4><p>Automatic: the input's own captions, else its subtitles in the language set here. A file: an SRT, WebVTT, SCC or MCC file in a directory the host allows.</p>
         <h4>Max rate</h4><p>The most the statmux grants this program. Under load the encoder may lower the format first.</p>
         <h4>Carrier</h4><p>A move takes the program off one carrier and onto another. Check says what viewers see.</p>
         <h4>Inputs</h4><p>An input that is not listed is added on the <a href="#inputs">Inputs</a> page, in the same changes.</p>
@@ -812,17 +879,23 @@ const FIELD_NAME = {
   min_kbps: 'Floor rate', long_name: 'Long name', source_id: 'Source id', number: 'Program number',
   bind: 'Address', sender: 'Sender', app: 'Application', srt_buffer_ms: 'SRT latency', url: 'URL',
   max_variant_kbps: 'Max variant', path: 'Path', destination: 'Destination', interface_address: 'Interface',
-  tsid: 'TSID', plan: 'Plan', level_dbmv: 'Output level', rf_module: 'RF module', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
+  tsid: 'TSID', plan: 'Plan', codec: 'Codec', weight: 'Weight', captions_from: 'Captions from', captions_file: 'Captions file', captions_language: 'Captions language', statmux: 'Statmux', level_dbmv: 'Output level', rf_module: 'RF module', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
 };
 const FIELD_KEY = {
   virtual_channel: 'virtual_channel', short_name: 'short_name', carrier: '(moved)', format: 'video.format',
   max_kbps: 'video.max_kbps', live_input: 'live_input', standby_input: 'standby_input',
   long_name: 'long_name', audio: 'audio', number: 'number', source_id: 'source_id', '@added': '', '@removed': '',
+  codec: 'video.codec', min_kbps: 'video.min_kbps', weight: 'video.weight',
+  captions_from: 'captions.from', captions_file: 'captions.file', captions_language: 'captions.language',
 };
 const UNIT = { srt_buffer_ms: ' ms' };
 
 /** A pending change's value as the operator reads it. */
+/** A value as the pages say it: a codec's or a captions source's name, else itself. */
+const named = (f, v) => (f === 'codec' ? CODEC_NAME[v] ?? v : f === 'captions_from' ? (CAPTIONS_FROM.find(([k]) => k === v)?.[1] ?? v) : v);
+
 export function showValue(x, v, side = 'to') {
+  if (x.what === 'statmux') return v === 'true' ? 'On' : 'Off';
   if (x.field === '@added' || x.field === '@removed') return v === '' ? '—' : v;
   if (x.field === 'audio') {
     if (v !== '') return audio.summary(JSON.parse(v));
@@ -840,12 +913,12 @@ export function showValue(x, v, side = 'to') {
   if (v === '') {
     if (x.what === 'program') {
       // (what a program inherits: its video's format and ceiling, its standby input)
-      if (!['format', 'max_kbps', 'standby_input'].includes(x.field)) return 'None';
+      if (!['format', 'max_kbps', 'standby_input', 'codec', 'min_kbps', 'weight', 'captions_from', 'captions_language'].includes(x.field)) return 'None';
       // (the From side: what the program runs with now, before a pending move)
       const inh = side === 'from' ? inheritedNow(x.id, x.field) : inherited(x.id, x.field);
       if (x.field === 'standby_input') return `Default (${standbyName(inh)})`;
       if (x.field === 'max_kbps' && inh) return `Default (${(Number(inh) / 1000).toFixed(1)} Mb/s)`;
-      return `Default (${shown(x.field, inh)})`;
+      return `Default (${named(x.field, shown(x.field, inh))})`;
     }
     const d = x.what === 'carrier' ? carrierDefault(x.id, x.field) : INPUT_DEFAULT[x.field] ?? '';
     if (x.field === 'standby_input') return `Default (${standbyName(d)})`;
@@ -854,7 +927,7 @@ export function showValue(x, v, side = 'to') {
   }
   if (KBPS.has(x.field)) return `${(Number(v) / 1000).toFixed(1)} Mb/s`;
   if (x.field === 'tsid') return tsidName(v);
-  return `${v}${UNIT[x.field] ?? ''}`;
+  return `${named(x.field, v)}${UNIT[x.field] ?? ''}`;
 }
 
 /** A pending change's subject, and its key path (the row's tooltip). */
@@ -864,6 +937,7 @@ function subject(x) {
     case 'input': return [`Input ${x.id}`, `input.${x.kind}.${x.id}${x.field.startsWith('@') ? '' : `.${x.field}`}`];
     case 'carrier': return [`Carrier ${x.id}`, `carrier.${x.id}${x.field.startsWith('@') ? '' : `.${VIDEO[x.field] ? 'video.' : ''}${x.field}`}`];
     case 'inputs': return ['Inputs', `input.${x.field}`];
+    case 'statmux': return ['Statmux', 'statmux.enabled'];
     case 'defaults': return ['Defaults', `defaults.${VIDEO[x.field] ? 'video.' : ''}${x.field}`];
     default: return ['Modulator', x.field === 'plan' ? 'modulator_plan' : 'modulator_plan.mode'];
   }
@@ -901,8 +975,11 @@ export function programLabel(id) {
 
 /** A reload's change in the operator's terms: the program, input or carrier, and the field. */
 function changeLabel(c) {
-  const last = c.key.split('.').pop().replace(/\[\]$/, '');
-  const field = FIELD_NAME[last] ?? last.replace(/_/g, ' ');
+  const parts = c.key.split('.');
+  const last = parts.pop().replace(/\[\]$/, '');
+  // (a key of a table the pages name by its table: captions.from is "Captions from")
+  const within = parts.pop();
+  const field = (within === 'captions' && FIELD_NAME[`captions_${last}`]) || FIELD_NAME[last] || last.replace(/_/g, ' ');
   const at = c.path ?? [];
   if (!c.program && at[0] === 'input' && at.length >= 3) return `Input ${at[2]}: ${at.length > 3 ? field : c.change}`;
   if (!c.program && at[0] === 'carrier' && at.length >= 2) return `Carrier ${at[1]}: ${at.length > 2 ? field : c.change}`;
@@ -1038,18 +1115,30 @@ export function stageMode(mode) {
   S.checked = null;
   drawPending();
 }
+/** A module's keys a plan writes: modulation and channel plan, left out at the loader's
+ * defaults (QAM-256 Annex B, STD). */
+function modKeys(m) {
+  const out = {};
+  if (m?.modulation && m.modulation !== '256b') out.modulation = m.modulation;
+  if (m?.channel_plan && m.channel_plan !== 'std') out.channel_plan = m.channel_plan;
+  return out;
+}
+
 /** The modulator's plan in a few words: "40 dBmV, RF 2, 10, 6, 140". */
 export function planSummary(p) {
   if (!p || p.level_dbmv == null) return 'none';
   const rf = p.rf ?? (p.rf_module ?? []).map((m) => m.first_rf_channel);
-  return `${p.level_dbmv} dBmV, RF ${rf.join(', ')}`;
+  const mods = p.mods ?? (p.rf_module ?? []).map((m) => ({ modulation: m.modulation ?? '256b', channel_plan: m.channel_plan ?? 'std' }));
+  // (a module's modulation and channel plan said where they are not QAM-256 and STD)
+  const odd = mods.map((m, i) => (m.modulation !== '256b' || m.channel_plan !== 'std' ? `module ${i + 1} ${m.modulation.toUpperCase()} ${m.channel_plan.toUpperCase()}` : null)).filter(Boolean);
+  return `${p.level_dbmv} dBmV, RF ${rf.join(', ')}${odd.length ? `; ${odd.join(', ')}` : ''}`;
 }
 
 /** Stages the modulator's plan (`{level_dbmv, rf: [4 first channels], mode}`); the lineup's
  * own plan again takes the draft back. */
 export function stagePlan(p) {
   const L = S.lineup?.modulator_plan;
-  const same = L && L.level_dbmv === p.level_dbmv && (L.rf_module ?? []).map((m) => m.first_rf_channel).join() === p.rf.join();
+  const same = L && planSummary(L) === planSummary(p);
   if (same) S.drafts.delete('@plan');
   else S.drafts.set('@plan', JSON.stringify(p));
   S.checked = null;

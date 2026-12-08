@@ -2501,7 +2501,7 @@ ETAG=$(curl -H "$AUTH" -sI $API/api/lineup | sed -n 's/^ETag: //Ip' | tr -d '\r'
 curl -H "$AUTH" -X DELETE -H "If-Match: $ETAG" $API/api/lineup/carrier/1/program/sports
 
 # one value
-curl -H "$AUTH" -X PUT -d true $API/api/lineup/statmux/enabled
+curl -H "$AUTH" -X PUT -d '"NEWS"' $API/api/lineup/carrier/1/program/news/short_name
 ```
 
 The answer is the reload's report with two more members: `etag`, the lineup's new ETag, and
