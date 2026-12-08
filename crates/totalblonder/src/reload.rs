@@ -724,6 +724,7 @@ type FollowSeen = (Vec<Option<[u8; 3]>>, i64);
 /// the same live input with the same service type: a reload of the files does not take them
 /// back to the file's one track. Its carrier's lineup is made again with them.
 fn carry_follow(running: &Plant, new: &mut Plant) {
+    let mut followed = Vec::new();
     for c in &mut new.carriers {
         let mut changed = false;
         for p in &mut c.programs {
@@ -756,7 +757,11 @@ fn carry_follow(running: &Plant, new: &mut Plant) {
             )
         {
             c.lineup = l;
+            followed.push(c.id);
         }
+    }
+    for cid in followed {
+        crate::config::follow_device_programs(new, cid);
     }
 }
 
@@ -1516,6 +1521,9 @@ impl Reloader {
             }
             k.lineup = lineup.clone();
         }
+        // (and what the modulator's supervisor expects of the slot on Stream Info)
+        crate::config::follow_device_programs(&mut self.plant, cid);
+        self.give_device(self.plant.device.as_ref().map(|d| d.desired.clone()));
         {
             let mut r = self
                 .targets
@@ -1528,6 +1536,7 @@ impl Reloader {
                 }
                 k.lineup = lineup.clone();
             }
+            crate::config::follow_device_programs(&mut r, cid);
         }
         let p = &self.plant;
         *self

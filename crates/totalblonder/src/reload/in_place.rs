@@ -981,6 +981,17 @@ fn a_following_program_carries_what_fits_and_says_what_it_leaves_out() {
             .collect()
     };
     assert_eq!(langs(&s), ["eng", "spa"]);
+    // what the modulator's supervisor expects of the slot on Stream Info follows: the video
+    // and both tracks (until 2026-12-08 the plan as loaded, one track: "programs differ" for
+    // good, the nixark walkthrough)
+    let slot = tb_eqam::types::Slot::new(1).unwrap();
+    let streams = |p: &crate::config::Plant| {
+        p.device.as_ref().unwrap().desired.programs[&slot][0]
+            .streams
+            .len()
+    };
+    assert_eq!(streams(&s.r.plant), 3);
+    assert_eq!(streams(&s.running()), 3);
     let note = s.status.lock().unwrap().audio_left_out.get("s").cloned();
     let note = note.expect("what it leaves out is said");
     assert!(

@@ -2157,7 +2157,9 @@ pub struct DevicePlan {
 /// access unit of two syncframes, the second a dependent substream (its FPGA parses AC-3 frame
 /// sync in audio PES, SPEC §8.3), and whether Stream Info then lists the stream as expected.
 /// A difference shows as `ProgramsMismatch` with what the box printed.
-fn stream_info_programs(lineup: &Carrier) -> Vec<tb_eqam::pages::streaminfo::DetectedProgram> {
+pub(crate) fn stream_info_programs(
+    lineup: &Carrier,
+) -> Vec<tb_eqam::pages::streaminfo::DetectedProgram> {
     use tb_eqam::pages::streaminfo::{DetectedEs, DetectedProgram};
     lineup
         .programs()
@@ -2188,6 +2190,26 @@ fn stream_info_programs(lineup: &Carrier) -> Vec<tb_eqam::pages::streaminfo::Det
             }
         })
         .collect()
+}
+
+/// Makes what the modulator's supervisor expects of carrier `cid`'s slot on Stream Info
+/// follow the carrier's lineup as it is now (a program whose audio follows its input changes
+/// its tracks without a reload: `Reloader::follow_audio`, `reload::carry_follow`). Until
+/// 2026-12-08 the expectation stayed as the plan was loaded, and a following program that
+/// took a second track raised "programs differ" on its slot for good (the nixark walkthrough).
+pub(crate) fn follow_device_programs(plant: &mut Plant, cid: crate::ids::CarrierId) {
+    let Some(c) = plant.carriers.iter().find(|c| c.id == cid) else {
+        return;
+    };
+    let Ok(slot) = tb_eqam::types::Slot::new(cid.get()) else {
+        return;
+    };
+    let now = stream_info_programs(&c.lineup);
+    if let Some(d) = plant.device.as_mut()
+        && let Some(p) = d.desired.programs.get_mut(&slot)
+    {
+        *p = now;
+    }
 }
 
 /// A/52 Table 5.18 rates, kbit/s, by `frmsizecod / 2`.
