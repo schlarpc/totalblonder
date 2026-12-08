@@ -2211,7 +2211,11 @@ impl Decoder {
                         self.ctrl(&ToWorker::PoolGrant(g), None);
                     }
                     Err(deny) => {
-                        tracing::warn!(decoder = %self.name, stream = stream.0, %deny, "device pool denied");
+                        if matches!(deny, tb_decoder_proto::pool::Deny::NoDevice) {
+                            tracing::info!(decoder = %self.name, stream = stream.0, %deny, "device pool denied: host memory until a region is had");
+                        } else {
+                            tracing::warn!(decoder = %self.name, stream = stream.0, %deny, "device pool denied");
+                        }
                         self.stats.pools_denied += 1;
                         self.ctrl(&ToWorker::PoolDenied { stream }, None);
                     }
@@ -2351,6 +2355,12 @@ impl Decoder {
                 run.wd.ended(now)?;
                 self.events.push_worker(Event::Drained)?;
             }
+            // (code 4, a device pool denied, is the worker going through host memory until the
+            // caller has a region for it, which a decoder started by a reload has a moment
+            // later: no warning, 12 of them at a new install's first Apply on nixark)
+            FromWorker::Error { code: 4, text } => {
+                tracing::info!(decoder = %self.name, text = %sanitize(&text), "worker");
+            }
             FromWorker::Error { code, text } => match run.log.line(now) {
                 Some(suppressed) => {
                     tracing::warn!(decoder = %self.name, code, text = %sanitize(&text), suppressed, "worker");
@@ -2396,11 +2406,21 @@ impl Decoder {
             }
         }
         let mut suppressed_now = 0u64;
-        let mut line = |text: &[u8], log: &mut LogLimiter| match log.line(now) {
-            Some(suppressed) => {
-                tracing::warn!(decoder = %self.name, generation = run.generation, suppressed, "worker stderr: {}", sanitize(text));
+        let mut line = |text: &[u8], log: &mut LogLimiter| {
+            // (its line ending is not part of it: sanitized, it read as a '?')
+            let text = text.strip_suffix(b"\n").unwrap_or(text);
+            let text = text.strip_suffix(b"\r").unwrap_or(text);
+            // (the worker saying it has its hardware decoder is no warning)
+            if text.starts_with(b"tb-avworker: hardware decoder ") {
+                tracing::debug!(decoder = %self.name, generation = run.generation, "worker: {}", sanitize(text));
+                return;
             }
-            None => suppressed_now += 1,
+            match log.line(now) {
+                Some(suppressed) => {
+                    tracing::warn!(decoder = %self.name, generation = run.generation, suppressed, "worker stderr: {}", sanitize(text));
+                }
+                None => suppressed_now += 1,
+            }
         };
         while let Some(i) = run.stderr_buf.iter().position(|c| *c == b'\n') {
             let text: Vec<u8> = run.stderr_buf.drain(..=i).collect();

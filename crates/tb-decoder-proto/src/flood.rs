@@ -122,7 +122,10 @@ impl Default for FloodLimits {
             stderr_bytes_per_sec: 16 << 10,
             stderr_burst_bytes: 256 << 10,
             log_lines_per_sec: 1,
-            log_burst: 32,
+            // (8: a decoder joining a stream mid-GOP complains of every picture before its
+            // first key frame, 32 lines on nixark when the burst was 32; the rest are counted
+            // and said with the next line logged)
+            log_burst: 8,
         }
     }
 }
@@ -354,14 +357,14 @@ mod tests {
         let limits = FloodLimits::default();
         let mut l = LogLimiter::new(&limits, 0);
         let logged = (0..10_000).filter(|_| l.line(0).is_some()).count();
-        assert_eq!(logged, 32);
-        assert_eq!(l.total_suppressed(), 10_000 - 32);
+        assert_eq!(logged, limits.log_burst as usize);
+        assert_eq!(l.total_suppressed(), 10_000 - limits.log_burst as u64);
         // a second later one line passes, and says how many did not
-        assert_eq!(l.line(1_000), Some(10_000 - 32));
+        assert_eq!(l.line(1_000), Some(10_000 - limits.log_burst as u64));
         assert_eq!(l.line(1_000), None);
         assert_eq!(l.take_suppressed(), 1);
         assert_eq!(l.take_suppressed(), 0);
-        assert_eq!(l.total_suppressed(), 10_000 - 32 + 1);
+        assert_eq!(l.total_suppressed(), 10_000 - limits.log_burst as u64 + 1);
     }
 
     #[test]
