@@ -1343,6 +1343,15 @@ one PID are sent whole and in order. A table update replaces the section set ato
 section boundary. A PMT change tied to an access unit is sent at once, outside the period
 (§7.8).
 
+The PAT goes first, then the PMTs and the base PID's tables, then the guide, which spends only
+what the base tables leave of the budget (§6.5). In the guide, EIT-0 goes first while it keeps
+its period (an instance that has waited less than 450 ms): it is the guide's one table with an
+interval, 500 ms recommended (A/65 §7.1; SCTE 54 §7.8.1.2), and behind the later EITs that
+fall due with it, at about 5 ms a packet from the budget, it came 530 ms apart (until
+2026-12-08; `tests/sim.rs` `eit0_keeps_its_interval_when_the_later_eits_fall_due`). An EIT-0
+larger than the guide's share cannot keep its period whatever goes first; it then waits its
+turn with the rest of the guide, which it would otherwise hold back for good.
+
 ### 7.7 Later increments
 
 - Ratings **[built]**: `content_advisory_descriptor` in the PMT (current event) and EIT, with

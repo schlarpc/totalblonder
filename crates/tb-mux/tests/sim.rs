@@ -203,7 +203,6 @@ fn an_ordinary_guide_is_not_deferred() {
 /// once in 30 s: its 450 ms phase meets the 3 s phase of EIT-1 to EIT-3 now and then, and the
 /// guide's packets went most overdue first, about 5 ms each from the budget.)
 #[test]
-#[ignore = "EIT-0 waits behind the later EITs for the budget (A/65 §7.1: 500 ms recommended)"]
 fn eit0_keeps_its_interval_when_the_later_eits_fall_due() {
     let programs = 6;
     let mut m = mux(programs, 5_400_000);

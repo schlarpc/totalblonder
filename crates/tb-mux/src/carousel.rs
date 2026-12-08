@@ -99,6 +99,13 @@ enum Class {
     Pat,
     /// PMTs and the PSIP base PID: MGT, CVCT, STT, RRT.
     Base,
+    /// EIT-0 while it keeps its period: an instance that has waited less than one period
+    /// (450 ms, against A/65 §7.1's recommended 500 ms; SCTE 54 §7.8.1.2), within the guide's
+    /// share. Until 2026-12-08 it was of the guide's class and waited behind every later EIT
+    /// that fell due with it, up to 530 ms when EIT-4 and later came round. An EIT-0 that
+    /// cannot keep its period (a guide larger than the share) is of the guide's class again,
+    /// so it does not hold the rest of the guide.
+    GuideNow,
     /// EIT and ETT PIDs.
     Guide,
 }
@@ -930,7 +937,18 @@ impl Carousel {
             let Some(head) = q.pending.front() else {
                 continue;
             };
-            let class = if head.switch { Class::Switch } else { q.class };
+            let class = if head.switch {
+                Class::Switch
+            } else if q.class == Class::Guide
+                && self.entries.get(head.entry).is_some_and(|e| {
+                    e.kind == EntryKind::Table(TableKind::Eit(0))
+                        && now.saturating_sub(head.due) < e.period
+                })
+            {
+                Class::GuideNow
+            } else {
+                q.class
+            };
             let key = (class, head.due);
             if best.is_some_and(|(k, _)| k <= key) {
                 continue;
@@ -950,7 +968,7 @@ impl Carousel {
             // goes whatever the budget holds (one section, once per change of a stream).
             let allowed = match class {
                 Class::Switch => true,
-                Class::Guide => full,
+                Class::GuideNow | Class::Guide => full,
                 _ => any,
             };
             if !allowed {
