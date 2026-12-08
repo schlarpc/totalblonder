@@ -688,6 +688,26 @@ pub trait ProgramFactory: Send {
 /// presented, so no decoder joins the old stream's last frames to the new one's first.
 pub const PID_GUARD_S: i64 = 5;
 
+/// Gives each program of `new` that `running` has (by its id: the same program, kept,
+/// [`crate::ids::carry`]) the rung cell it has there. The video hub keeps the cell of the plan
+/// a program's session was opened with and steps the program on it; the live document, the
+/// alarms and the program's decoder threads read the plan that runs. A plan loaded from the
+/// files has a new cell at the top rung, and until 2026-12-08 the plan that ran after a reload
+/// had it: a program stepped down showed its configured format while the wire stayed down,
+/// and a step after the reload was seen by none of them.
+fn carry_rungs(running: &Plant, new: &mut Plant) {
+    for p in new.carriers.iter_mut().flat_map(|c| &mut c.programs) {
+        if let Some(r) = running
+            .carriers
+            .iter()
+            .flat_map(|c| &c.programs)
+            .find(|r| r.id == p.id)
+        {
+            p.rung = r.rung.clone();
+        }
+    }
+}
+
 /// Seconds an input's audio streams are the same before a program whose audio follows it
 /// takes them ([`Reloader::follow_audio`]): a session's first announcements settle first.
 pub const FOLLOW_SETTLE_S: i64 = 2;
@@ -1589,6 +1609,8 @@ impl Reloader {
         }
         // (a program that stays where it is keeps its id; any other is a new program)
         crate::ids::carry(running, &mut new, ids);
+        // (and its rung: the cell the video hub steps it on, SPEC §12.1)
+        carry_rungs(running, &mut new);
         // (a program whose audio follows its input keeps the tracks its input gave it)
         carry_follow(running, &mut new);
         // what changed, and what applying it takes

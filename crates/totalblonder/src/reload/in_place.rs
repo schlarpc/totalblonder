@@ -922,7 +922,6 @@ fn a_reload_keeps_the_tracks_a_program_s_input_gave_it() {
 /// the wire stayed at 480i, a step down after it raised no alarm, and a reload said it
 /// "stepped back up" (the third walkthrough).
 #[test]
-#[ignore = "a reload gives the plan that runs a new rung cell at the top (SPEC §12.1)"]
 fn a_reload_keeps_each_program_s_rung() {
     let mut s = Server::new(2);
     let cell = s.running().carriers[0].programs[0].rung.clone();

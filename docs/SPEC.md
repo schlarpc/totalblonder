@@ -3740,6 +3740,13 @@ A program has a ladder of formats, best first: its own, then those it may step d
 saves no device time (the work per picture is set by its macroblocks), so only a smaller
 format helps.
 
+The rung a program is on is one cell, shared by every copy of its plan: the video hub steps
+the program on it, and its decoder threads, the live document and the alarms read it. A
+reload keeps it for each program it keeps (`reload::carry_rungs`): until 2026-12-08 the plan
+that ran after a reload had a new cell at the top rung, so a stepped-down program showed its
+own format while the wire stayed down, and no later step was seen
+(`reload::in_place::a_reload_keeps_each_program_s_rung`).
+
 **The default ladder [changed 2026-12-02]** is made from the formats' work
 (`config::default_ladder`), where it was "then 480i" before. A format's *work* is its
 macroblocks per second (`Format::work`). From the program's own format down, the next rung
