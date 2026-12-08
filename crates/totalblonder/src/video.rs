@@ -648,14 +648,31 @@ impl Subtitles {
                 Some(m) => {
                     let off = self.base + self.capt.position().0 - m.ms;
                     if self.run != Some(m.run) || off.abs() > Self::SLACK_MS {
-                        tracing::info!(
-                            program = self.service,
-                            run = m.run,
-                            at_ms = m.ms,
-                            off_ms = off,
-                            new_run = self.run != Some(m.run),
-                            "subtitles: set to the input's time"
-                        );
+                        // (said when it starts a run, or when there is text to place; a
+                        // program whose input has sent no cue resyncs unheard: the second
+                        // walkthrough saw 12 lines a second of it, its offset swinging
+                        // between -801 and 267 ms on an RTMP input with no subtitles)
+                        let new_run = self.run != Some(m.run);
+                        let text = !self.cues.is_empty()
+                            || self.track.as_ref().is_some_and(|t| !t.pending.is_empty());
+                        if new_run || text {
+                            tracing::info!(
+                                program = self.service,
+                                run = m.run,
+                                at_ms = m.ms,
+                                off_ms = off,
+                                new_run,
+                                "subtitles: set to the input's time"
+                            );
+                        } else {
+                            tracing::debug!(
+                                program = self.service,
+                                run = m.run,
+                                at_ms = m.ms,
+                                off_ms = off,
+                                "subtitles: set to the input's time"
+                            );
+                        }
                         self.restart(Some(m.ms));
                         self.run = Some(m.run);
                     }
