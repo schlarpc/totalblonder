@@ -6930,15 +6930,15 @@ has one; this project has no H.264 decoder of its own):
   with the first field repeated, 7 and 8 frame doubling and tripling), else progressive with
   `frame_mbs_only_flag`, else interlaced in the order of the fields' order counts. The
   server's interlaced H.264 is MBAFF with `pic_struct` (`tb-encworker`), which the decoder
-  gives as a woven frame: the page's bob shows it a field at a time, as an MPEG-2 frame.
+  gives as a woven frame: the page shows it a field at a time, as an MPEG-2 frame.
 - Each decoded `VideoFrame` goes to the page as it is (transferred), which uploads it into a
   texture (`texImage2D` takes a `VideoFrame` in Chrome and Firefox, whatever its format:
   I420 or NV12 from Chrome, BGRX from Firefox) and closes it at once; the browser converts it
-  to R'G'B' by its colour space, and the bob picks its field lines from that texture as from
-  MPEG-2's planes. The same clock and timing as MPEG-2. A frame holds one of the decoder's
-  output buffers until it is closed, so the access units wait in the worker, coded (at most
-  600, 10 s at 60 Hz; the socket is not read past 150), and go into the decoder only while
-  the page holds or has on the way fewer than 12 frames (200 ms at 60 Hz) and fewer than 16
+  to R'G'B' by its colour space, and the deinterlacer picks its field lines from that texture
+  as from MPEG-2's planes. The same clock and timing as MPEG-2. A frame holds one of the
+  decoder's output buffers until it is closed, so the access units wait in the worker, coded
+  (at most 600, 10 s at 60 Hz; the socket is not read past 150), and go into the decoder only
+  while the page holds or has on the way fewer than 12 frames (200 ms at 60 Hz) and fewer than 16
   are inside it: decoded just in time, a bounded number held. (Copying each frame out of the
   `VideoFrame` instead, as the first version did, failed in Firefox, which decodes to BGRX,
   and cost 1.8 ms a frame in software and 5.4 ms a frame from the card in Chrome.)
@@ -6993,7 +6993,12 @@ has one; this project has no H.264 decoder of its own):
   `matrix_coefficients` (BT.709, or BT.601 for 5 and 6; without a colour description BT.601
   up to 576 lines, BT.709 above), limited range. An interlaced frame is shown a field at a
   time at field rate, in the order `top_field_first` gives (the first field a third time with
-  `repeat_first_field`), each field's lines interpolated (bob).
+  `repeat_first_field`), motion-adaptive: a line the field lacks is the other field's line
+  where the picture is still (the luma of the 3x3 samples about it differs from the frame
+  before by less than 5 of the 255 code values; from 15, all motion), else interpolated from
+  the field's own lines (bob). A bob alone moves every horizontal edge of a still picture by a
+  line each field. A frame with `progressive_frame` (a still of the server's: the slate) is
+  shown whole.
 - **Display aspect.** The canvas is sized by the picture's display aspect: MPEG-2's
   `aspect_ratio_information` (4:3, 16:9, 2.21:1), H.264's sample aspect ratio as the
   browser's decoder applies it.

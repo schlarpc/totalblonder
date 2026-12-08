@@ -3,8 +3,8 @@
 // ScriptProcessorNode where the page is not a secure context, plain HTTP to a LAN address)
 // plays the PCM and counts the samples it has played, which with the PTS of the audio gives
 // the time being heard; each video frame is shown while that time is within its display
-// period (fields at field rate for interlaced frames: a bob deinterlacer driven by
-// top_field_first and repeat_first_field). With no audio the clock is the page's own,
+// period (fields at field rate for interlaced frames: a motion-adaptive deinterlacer driven
+// by top_field_first and repeat_first_field). With no audio the clock is the page's own,
 // started at the first frame. A jump of the timestamps (a discontinuity) re-anchors both.
 // Audio that the browser does not let play yet (no click on the page: its autoplay rule)
 // is dropped, not queued, and the page's clock runs until it plays.
@@ -390,8 +390,8 @@ class Player {
     this.captions.at(f.pts);
     let field = 0;
     if (!f.progressiveFrame) {
-      // bob: the fields in their order, each for a field period; a repeated first field
-      // comes back third
+      // the fields in their order, each for a field period; a repeated first field comes
+      // back third
       const fieldTicks = TICKS / f.rate / 2;
       const k = Math.max(0, Math.floor((t - f.pts) / fieldTicks));
       const order = f.tff ? [1, 2, 1] : [2, 1, 2];
