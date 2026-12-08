@@ -2114,6 +2114,12 @@ impl Mux {
         })
     }
 
+    /// The daylight-saving rule of the STTs sent from now on (A/65 §6.1, `daylight_saving`;
+    /// a reload's `[guide] daylight_saving`). The next STT has it.
+    pub fn set_dst(&mut self, dst: tb_psip::gps::DstRule) {
+        self.carousel.set_dst(dst);
+    }
+
     /// Turns the guarantee that program `i`'s video PID never runs dry on or off (on by
     /// default). Off, a stream that leaves a hole is sent as it is, and end codes stay where
     /// they are: for comparison on the plant (an experiment, GUIDE §13), never in

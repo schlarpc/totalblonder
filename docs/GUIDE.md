@@ -864,7 +864,8 @@ daylight_saving = "us"   # the US daylight saving time rule (the default), or "o
 ```
 
 The server reads the file again every 10 seconds. If the file has an error, the server keeps
-the last good version and logs why.
+the last good version and logs why. A reload changes `length_h` and `daylight_saving` (the
+next STT, within a second, has the new rule).
 
 `[tuning.guide]` has the details of the guide's tables that receivers differ on:
 `gps_leap_seconds` (18: GPS time less UTC, A/65 §6.1), `ett_unique_extension`,

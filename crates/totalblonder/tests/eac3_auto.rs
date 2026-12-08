@@ -429,6 +429,7 @@ fn run_on(
                 &plant.guide,
                 &plant.ratings,
                 plant.leap,
+                plant.dst,
                 UNIX0 + (t / HZ) as i64,
                 None,
                 None,

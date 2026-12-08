@@ -607,3 +607,42 @@ fn uneven_programs_filling_the_pool_lose_nothing() {
         assert_eq!((s.video_dropped, s.audio_dropped), (0, 0), "{i}: {s:?}");
     }
 }
+
+/// A/65 §6.1: the STT's daylight_saving field follows the rule the mux has now. A rule
+/// changed while the mux runs (a reload's `[guide] daylight_saving`) is in the next STT,
+/// and every STT after it; the STTs before it keep the rule they were made with. On a day
+/// of daylight saving time in the US: DS_status 1 by the US rule, 0 with none.
+#[test]
+fn the_stt_takes_a_new_daylight_saving_rule() {
+    // 2026-07-02, daylight saving time in the US
+    const SUMMER: i64 = 1_783_000_000;
+    let mut m = mux(1, 2_000_000);
+    m.set_wall_clock(tb_mux::WallClock {
+        stc: m.clock().stc(m.slot()).0,
+        unix_nanos: i128::from(SUMMER) * 1_000_000_000,
+    });
+    // DS_status of each STT in `seconds` of output
+    let stts = |m: &mut tb_mux::Mux, seconds: u64| {
+        let mut ds = Vec::new();
+        for _ in 0..seconds * 38_800_000 / 1504 {
+            let (_, p) = m.next_slot();
+            let b = &p.0;
+            let pid = (u16::from(b[1] & 0x1F) << 8) | u16::from(b[2]);
+            if pid != 0x1FFB || b[1] & 0x40 == 0 {
+                continue;
+            }
+            let at = if b[3] & 0x20 != 0 { 5 + usize::from(b[4]) } else { 4 };
+            let s = &b[at + 1 + usize::from(b[at])..];
+            if s[0] == 0xCD {
+                ds.push(s[14] >> 7);
+            }
+        }
+        ds
+    };
+    let before = stts(&mut m, 3);
+    m.set_dst(tb_psip::gps::DstRule::None);
+    let after = stts(&mut m, 3);
+    assert!(before.len() >= 2 && after.len() >= 2, "{before:?} {after:?}");
+    assert!(before.iter().all(|&d| d == 1), "the US rule: {before:?}");
+    assert!(after.iter().all(|&d| d == 0), "no rule: {after:?}");
+}

@@ -65,6 +65,8 @@ pub struct TablesChange {
     pub ratings: Vec<tb_psip::rating::RatingSystem>,
     /// The schedule file.
     pub schedule: Option<std::path::PathBuf>,
+    /// The STT's daylight-saving rule.
+    pub dst: tb_psip::gps::DstRule,
 }
 
 /// One program's part of a reload, for the video hub (which finds the program by its service
@@ -995,8 +997,11 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         || old.guide != new.guide
         || old.ratings != new.ratings
         || old.schedule != new.schedule
+        || old.dst != new.dst
     {
         m.guide = new.guide;
+        // (the STT's daylight-saving rule goes to every mux with its next table set)
+        m.dst = new.dst;
         m.ratings = new.ratings.clone();
         m.schedule = new.schedule.clone();
         // (a carrier taken off: no program from now on; its programs stay on air until
@@ -1026,6 +1031,7 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
             guide: new.guide,
             ratings: new.ratings.clone(),
             schedule: new.schedule.clone(),
+            dst: new.dst,
         });
     }
     // the modulator's desired state: what Stream Info should list (programs added, taken off,
@@ -1206,11 +1212,6 @@ pub fn differences(a: &Plant, b: &Plant) -> Vec<Refusal> {
     field!(
         leap,
         "GPS − UTC",
-        "the STT's fields are in each mux's configuration"
-    );
-    field!(
-        dst,
-        "daylight saving",
         "the STT's fields are in each mux's configuration"
     );
     field!(guide, "[guide]", "the guide's settings");
@@ -1465,6 +1466,16 @@ mod tests {
         )
         .unwrap();
         assert!(p.tables.is_some() && p.programs.is_empty());
+        // the STT's daylight-saving rule: with the tables, to every mux (restart-only until
+        // 2026-12-08)
+        let p = run(
+            &a,
+            &a.replace("[statmux]", "[guide]\ndaylight_saving = \"off\"\n[statmux]"),
+        )
+        .unwrap();
+        let t = p.tables.expect("the rule goes with the tables");
+        assert_eq!(t.dst, tb_psip::gps::DstRule::None);
+        assert!(p.programs.is_empty());
         let p = run(&a, &format!("{a}\n[tuning.statmux]\nalpha = 0.5\n")).unwrap();
         assert!(p.statmux.is_some());
         let p = run(

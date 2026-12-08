@@ -2813,6 +2813,7 @@ pub fn run_with(
                 ratings: plant.ratings.clone(),
                 schedule: plant.schedule.clone(),
                 leap: plant.leap,
+                dst: plant.dst,
                 period: 10 * HZ,
                 file: tables::StateSlot::new(plant.state.clone()),
                 make_schedule: make_schedule(
@@ -3258,6 +3259,7 @@ pub fn run_with(
                 ratings: plant.ratings.clone(),
                 schedule: plant.schedule.clone(),
                 leap: plant.leap,
+                dst: plant.dst,
                 period: 10 * HZ,
                 file: state.clone(),
                 make_schedule: make_schedule(
@@ -3966,6 +3968,7 @@ mod tests {
             &plant.guide,
             &plant.ratings,
             plant.leap,
+            plant.dst,
             1_800_000_000,
             None,
             None,
@@ -4175,6 +4178,7 @@ mod tests {
             &plant.guide,
             &plant.ratings,
             plant.leap,
+            plant.dst,
             1_800_000_000,
             None,
             None,

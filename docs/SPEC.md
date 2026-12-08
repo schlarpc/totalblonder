@@ -5980,7 +5980,7 @@ inherited keys are named under `defaults`.
 | `output.interface[].multicast_ttl` | restart | the output's sockets and pacers are made at start |
 | `guide.schedule_file` | tables |  |
 | `guide.length_h` | tables |  |
-| `guide.daylight_saving` | restart | the STT's fields are in each mux's configuration, made at start |
+| `guide.daylight_saving` | tables | the table thread sends the rule with each carrier's table set; each mux's next STT has it (restart-only until 2026-12-08) |
 | `gpu.index` | restart | the GPU and its arenas are set up at start |
 | `control.enabled` | beside |  |
 | `control.bind` | beside |  |

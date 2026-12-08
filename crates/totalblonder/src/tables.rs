@@ -436,6 +436,9 @@ pub struct TablesSetup {
     pub schedule: Option<std::path::PathBuf>,
     /// GPS − UTC.
     pub leap: LeapSeconds,
+    /// The STT's daylight-saving rule (`[guide] daylight_saving`), sent to each carrier with
+    /// its tables (a reload changes it).
+    pub dst: tb_psip::gps::DstRule,
     /// How often the tables are rebuilt, process ticks (at least a second).
     pub period: u64,
     /// Where the versions are kept (a reload moves it).
@@ -462,6 +465,7 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
         mut ratings,
         schedule: mut schedule_path,
         leap,
+        mut dst,
         period,
         file,
         make_schedule,
@@ -498,6 +502,7 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
                 }
             }
             guide = c.guide;
+            dst = c.dst;
             if c.schedule != schedule_path || c.ratings != ratings {
                 schedule = make_schedule(c.schedule.clone(), &c.ratings);
             }
@@ -525,6 +530,7 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
                     &guide,
                     &ratings,
                     leap,
+                    dst,
                     unix,
                     f,
                     schedule.as_mut(),
@@ -543,12 +549,15 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
 }
 
 /// One rebuild of every carrier's tables at Unix time `unix` (seconds), each set sent to its
-/// carrier, and the versions saved to `file` when one changed.
+/// carrier with the STT's daylight-saving rule `dst`, and the versions saved to `file` when
+/// one changed.
+#[allow(clippy::too_many_arguments, reason = "the table thread's state, passed as it is")]
 pub fn rebuild(
     targets: &mut Vec<TableTarget>,
     guide: &GuideConfig,
     ratings: &[tb_psip::rating::RatingSystem],
     leap: LeapSeconds,
+    dst: tb_psip::gps::DstRule,
     unix: i64,
     file: Option<&StateFile>,
     mut schedule: Option<&mut crate::schedule::ScheduleFile>,
@@ -661,7 +670,7 @@ pub fn rebuild(
             match built {
                 Ok(set) => {
                     report_skipped(&cycle, c.lineup.tsid(), set.skipped);
-                    match c.tx.try_send(CarrierMsg::Tables(set)) {
+                    match c.tx.try_send(CarrierMsg::Tables(set, dst)) {
                         Ok(()) => {
                             cycle.add("delivered", 1u64);
                         }
@@ -741,13 +750,14 @@ mod tests {
             &plant.guide,
             &plant.ratings,
             plant.leap,
+            plant.dst,
             1_800_000_000,
             None,
             None,
         );
         assert_eq!(targets.len(), 1, "the carrier that ended is dropped, alone");
         assert!(std::sync::Arc::ptr_eq(&targets[0].tables, &kept));
-        assert!(matches!(new_rx.try_recv(), Ok(CarrierMsg::Tables(_))));
+        assert!(matches!(new_rx.try_recv(), Ok(CarrierMsg::Tables(..))));
     }
 
     /// One rebuild makes one guide: the carrier's EIT and the XMLTV document are made from
@@ -786,12 +796,13 @@ mod tests {
             &plant.guide,
             &plant.ratings,
             plant.leap,
+            plant.dst,
             unix,
             None,
             Some(&mut schedule),
         )
         .unwrap();
-        assert!(matches!(rx.try_recv(), Ok(CarrierMsg::Tables(_))));
+        assert!(matches!(rx.try_recv(), Ok(CarrierMsg::Tables(..))));
         let tsid = c.lineup.tsid();
         let (s, _) = g.eit_schedules(tsid);
         assert_eq!(s[0].events()[0].title.as_str(), "Fed & shown");

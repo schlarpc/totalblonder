@@ -22,8 +22,8 @@ pub enum CarrierMsg {
     Video(ProgramId, VideoAu),
     /// An audio frame of track `.0`.
     Audio(TrackId, AudioAu),
-    /// A new table set.
-    Tables(TableSet),
+    /// A new table set, and the STT's daylight-saving rule (a reload may change it).
+    Tables(TableSet, tb_psip::gps::DstRule),
     /// Program `.0`'s video delivery rate (transport bit/s), from the statmux.
     VideoRate(ProgramId, u64),
     /// Program `.0`'s video stream ends with what was sent before (the end of the run): no
@@ -259,8 +259,9 @@ impl CarrierState {
                 }
                 CarrierMsg::Video(p, au) => self.mux.push_video(p.mux(), au),
                 CarrierMsg::Audio(t, au) => self.mux.push_audio(t.program.mux(), t.pid, au),
-                CarrierMsg::Tables(t) => {
+                CarrierMsg::Tables(t, dst) => {
                     self.mux.set_tables(&t);
+                    self.mux.set_dst(dst);
                     Ok(())
                 }
                 CarrierMsg::VideoRate(p, bps) => {

@@ -569,6 +569,14 @@ fn is_psip(pid: Pid) -> bool {
 }
 
 impl Carousel {
+    /// The daylight-saving rule of the STTs made from now on (a reload's `[guide]
+    /// daylight_saving`; none made without an STT).
+    pub fn set_dst(&mut self, dst: DstRule) {
+        if let Some(s) = &mut self.stt {
+            s.dst = dst;
+        }
+    }
+
     /// An empty carousel for `programs` programs.
     pub fn new(periods: Periods, programs: usize, stt: Option<SttConfig>) -> Self {
         Carousel {

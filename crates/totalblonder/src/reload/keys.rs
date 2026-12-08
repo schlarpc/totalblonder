@@ -190,7 +190,7 @@ pub const KEYS: &[KeyRule] = &[
     // [guide]
     r("guide.schedule_file", Tables),
     r("guide.length_h", Tables),
-    r("guide.daylight_saving", STT),
+    r("guide.daylight_saving", Tables),
     // [gpu], [control], [state]
     r("gpu.index", HARDWARE),
     r("control.enabled", Beside),
