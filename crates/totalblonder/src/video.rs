@@ -3087,7 +3087,7 @@ pub fn run<D: SurfaceDevice>(
     }
     if let Some(m) = mem.as_mut() {
         m.at_start(&mut eng)
-            .map_err(|e| format!("GPU memory ([tuning.gpu] extents_at_start): {e}"))?;
+            .map_err(|e| format!("GPU memory, the extents taken at start: {e}"))?;
     }
     // Pictures on the card: the conversion path's memory, and the hub's answer to the decoder
     // threads, which wait for it before they start their workers. The batches are set up on

@@ -674,8 +674,8 @@ clock = "follow"    # or "lock"
 `[tuning.decode]` has the finer settings. Their defaults are what the server was measured
 with:
 
-- `keep_decoded_on_gpu` (true): pictures decoded on the card stay on the card and are
-  scaled there. `false` brings them through host memory.
+Pictures decoded on the card stay on the card and are scaled there.
+
 - `decode_pool_mib` (256): the most card memory each input gets for its pictures. The server
   gives each what the inputs' pictures needed in the last run (64 MiB the first time), and
   puts as many inputs' decoders on the card as its free memory holds, by what decoders were
@@ -868,8 +868,8 @@ the last good version and logs why. A reload changes `length_h` and `daylight_sa
 next STT, within a second, has the new rule).
 
 `[tuning.guide]` has the details of the guide's tables that receivers differ on:
-`gps_leap_seconds` (18: GPS time less UTC, A/65 §6.1), `ett_unique_extension`,
-`service_location` and `placeholders`. The example configuration says what each does.
+`ett_unique_extension`, `service_location` and `placeholders`. The example configuration says
+what each does. GPS time less UTC (A/65 §6.1) is 18 seconds, as it has been since 2017.
 
 ```json
 {
@@ -2100,7 +2100,7 @@ again every 10 seconds, with no reload.
 
 **What a restart costs.** Every carrier goes off the wire from the old server's last packet
 to the new one's first (about 1 s on the plant with the GPU's choices kept). Then each carrier
-sends its tables and clock alone for `[tuning.output] start_preamble_ms` (0.2 s), then its
+sends its tables and clock alone for 0.2 s, then its
 pictures, each program at a key frame, and its sound once every program's pictures have
 begun, the sound starting with the first picture. The modulator re-buffers about 0.15 s after
 it first sees sound (its output stops for 0.4 s): with the pictures first that is the only
@@ -2117,11 +2117,10 @@ motion kernels add up their sums (`[tuning.gpu] motion_sums = "auto"`; `"plain"`
 is chosen. They are timed on the card once and kept in the state file, for that card, driver and server
 build (whatever the line-up). The server never times them by itself while it is on air: on the
 plant that made the muxes skip slots on every carrier. After a new driver, card or server
-build, a start finds no choice and times them first, before its carriers begin
-(`[tuning.gpu] time_at_start`, on by default): that one start is 2 to 5 s longer (1.5 s for
+build, a start finds no choice and times them first, before its carriers begin: that one start is 2 to 5 s longer (1.5 s for
 two 480i programs and a 720p one on an RTX 2000 Ada), it logs `GPU kernels: none timed …
-timing them now`, and every later start reads the choice from the state file. With
-`time_at_start = false`, or without a state file to keep the choice in, such a start runs the
+timing them now`, and every later start reads the choice from the state file. Without a
+state file to keep the choice in, such a start runs the
 card's usual kernels, logs `GPU kernels: none timed …` at `warn`, and
 `gpu_transform_blocks_timed` is 0. To time them by hand, with the server
 stopped:
@@ -2139,9 +2138,9 @@ in its answer. Use it only when a restart is worse.
 
 **The motion search's neighbors.** After its own motion search, every macroblock of an MPEG-2
 program also tries the motion its neighbors found, and takes the cheapest in prediction error
-and in the bits its vectors cost. `[tuning.gpu] motion_neighbors` says how many neighbors: 1
-(the default) the left one, 2 also the one above, 3 also the right one, 4 also the one below;
-0 none. One is the default because on the RTX 2000 Ada it costs no more than the search took
+and in the bits its vectors cost. It tries one: the left one (2 would add the one above, 3
+the right one, 4 the one below; 0 none: the encoder's `SessionConfig::smooth`, no longer a
+setting since 2026-12-08). One because on the RTX 2000 Ada it costs no more than the search took
 before it had this pass (0.3 to 1.6 % of a tick over six line-ups) where two cost 4 to 10 %,
 and with the f_codes and the rounding it has 5.9 % of the bit rate where two have 6.4 %
 (STATUS §1.6p). Each one more gives the same picture in fewer bits and costs GPU time. Measured on
@@ -2149,7 +2148,7 @@ an RX 7900 XTX on 13 clips (crowd_run, park_joy, pedestrian_area and FourPeople 
 and 480i, football as 480i; four rates each; 2026-12-02), against the search before it tried
 any neighbor but the left one:
 
-| `motion_neighbors` | Bit rate at equal luma PSNR, mean (range) | Tick, one 1080i program | Tick, 16 × 1080i + 32 × 720p + 16 × 480i |
+| Neighbors | Bit rate at equal luma PSNR, mean (range) | Tick, one 1080i program | Tick, 16 × 1080i + 32 × 720p + 16 × 480i |
 |---|---|---|---|
 | 1 | −2.9 % (−1.2 to −5.7) | +0.4 % | not timed |
 | 2 | −3.6 % (−1.6 to −7.0) | +3.1 % | +2.8 to +3.8 % |
@@ -2162,8 +2161,7 @@ the meantime: 0.550 ms for one program, 4.14 to 4.18 ms for the line-up. The rou
 build spread by 1 to 3 %. With 0 the tick of one program is 2.9 % shorter. With the
 quantizer's rounding and the f_codes of each picture, which the server also has since then,
 2 saves 6.4 to 6.6 % of the bit rate in all: SPEC section 14.) The times are the AMD card's:
-on an NVIDIA card they are not measured yet. The key is read at start; a reload refuses a
-change of it.
+on an NVIDIA card they are not measured yet.
 
 On an NVIDIA card the first start after a new server build or driver also takes about 2 s
 longer: the driver compiles the kernels for the card and keeps the result (the NixOS module
@@ -2302,7 +2300,7 @@ server makes it in steps and does the waiting:
 | A program replaced by another service at its `number` (one file) | Two steps. The old program is taken off as above. Its PIDs rest 5 seconds, with nothing on them. Then the new program is added as above. The other programs are not touched |
 | A program moved: to another carrier, or to another `number` on its carrier (its `virtual_channel` and `source_id` the same) | It is taken off where it was and added where it goes, as above, its guide following it. A TV on it loses it; one that re-tunes by channel number finds it on the new carrier if it updates its list from the tables there (many do; others need a scan) |
 | A carrier added (`[[carrier]]` with its programs) | The other carriers are not touched. The new carrier's stream starts at once (null packets, then its tables, alone for
-`start_preamble_ms`, as at a start); each of its programs joins it as a program added (above): its tables go with its first picture, and TVs list it after a scan. With the statmux it has a pool of its own. Its modulator slot: see `--dry-run` (report mode writes nothing; the box shows the input once the slot is set) |
+0.2 s, as at a start); each of its programs joins it as a program added (above): its tables go with its first picture, and TVs list it after a scan. With the statmux it has a pool of its own. Its modulator slot: see `--dry-run` (report mode writes nothing; the box shows the input once the slot is set) |
 | A carrier taken off | Each of its programs is taken off as above (the last picture, then its channel leaves the tables); then its PAT, with no program, goes out for half a second, and then its stream stops: the box sees its input go away, as at a stop of the server. Its slot is emptied: in apply mode the supervisor clears it on the box (its URL and name), and turns its RF carrier off unless `carriers_on` says otherwise; report mode reports it. The other carriers are not touched. A carrier with the same id, transport stream id or destination is added again once its stream has ended: the server waits (a few seconds) |
 | A running carrier's `destination`, `tsid` or `interface_address` | Two steps. The carrier is taken off as above: each of its channels ends with its last picture, then the stream stops. About 5 seconds after the reload (its programs' PIDs rest that long) the carrier is added as above, and each channel comes back with its first picture. A TV on one of its channels must tune again; after a new `tsid`, or on a new RF place, it needs a scan. The other carriers are not touched. The modulator's slot gets the new address only at the end (see `--dry-run`) |
 | `[tuning.output]` `carrier_rate_bps`, `pcr_interval_ms`, `null_floor_share` | These are every carrier's: every carrier is taken off, and all come back 5 seconds after the reload, as above. All channels are off for that time (about 4 seconds without a picture's packets, measured offline). The inputs, the decoders and the GPU keep running (a restart stops them too) |
@@ -2328,8 +2326,7 @@ error on air, and names it:
   room;
 - a carrier
   added on an interface whose sender hands datagrams to the kernel ahead of time when the new
-  carrier's socket cannot be (the result is `failed`, nothing applied; restart, or `[output]
-  pacing = "thread"`);
+  carrier's socket cannot be (the result is `failed`, nothing applied; restart);
 - `[input] decode`; the first HLS input of a plant with no schedule file (its
   guide reader is made at start);
 - the output (`[output]`, and `[tuning.output]` but the carrier rate, the PCR interval and

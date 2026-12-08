@@ -9,7 +9,7 @@
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::path::Path;
 
-use crate::config::{CodecPlan, Destination, InputPlan, Pacing, Plant, VideoDevice};
+use crate::config::{CodecPlan, Destination, InputPlan, Plant, VideoDevice};
 
 /// One thing looked at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,9 +294,6 @@ fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
         match &c.destination {
             Destination::File(p) => v.push(writable_dir(&format!("carrier {}", c.id), p)),
             Destination::Udp(a) | Destination::Rtp(a) => {
-                if plant.output.pacing == Pacing::Thread {
-                    continue;
-                }
                 let iface = c.interface.and_then(|i| plant.output.interfaces.get(i));
                 let sink = tb_output::sink::UdpSink::new(
                     *a,
@@ -306,9 +303,6 @@ fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
                 let what = format!("carrier {} pacing", c.id);
                 v.push(match sink.map(|mut s| s.timed_by_the_kernel()) {
                     Ok(Ok(())) => Finding::ok(format!("{what}: the kernel (fq)")),
-                    Ok(Err(e)) if plant.output.pacing == Pacing::Kernel => Finding::fail(format!(
-                        "{what}: pacing = \"kernel\", and the kernel cannot: {e}"
-                    )),
                     Ok(Err(e)) => Finding::ok(format!("{what}: the pacer thread ({e})")),
                     Err(e) => Finding::fail(format!("{what}: socket: {e}")),
                 });
@@ -388,7 +382,7 @@ mod tests {
         let held = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = held.local_addr().unwrap().port();
         let text = format!(
-            "[tuning.gpu]\nkind = \"ref\"\n[tuning.output]\npacing = \"thread\"\n\
+            "[tuning.gpu]\nkind = \"ref\"\n\
              [[output.interface]]\naddress = \"192.0.2.77\"\n\
              [control]\nbind = \"127.0.0.1:{port}\"\n\
              [guide]\nschedule_file = \"{}/nope.json\"\n\

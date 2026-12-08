@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 
 use super::{
-    CodecPlan, DecodePlan, Destination, InputPlan, Pacing, Plant, ProgramPlan, VideoDevice,
+    CodecPlan, DecodePlan, Destination, InputPlan, Plant, ProgramPlan, VideoDevice,
 };
 
 fn ms(ticks: u64) -> u64 {
@@ -163,11 +163,9 @@ pub fn json(plant: &Plant) -> Value {
         .carriers
         .iter()
         .map(|c| {
-            let pacing = match (&c.destination, o.pacing) {
-                (Destination::File(_), _) => "a file: no pacing",
-                (_, Pacing::Thread) => "the pacer thread",
-                (_, Pacing::Kernel) => "the kernel (SO_TXTIME, fq), or no start",
-                (_, Pacing::Auto) => "the kernel where the interface has fq, else the pacer thread",
+            let pacing = match &c.destination {
+                Destination::File(_) => "a file: no pacing",
+                _ => "the kernel where the interface has fq, else the pacer thread",
             };
             json!({
                 "id": c.id,
@@ -196,7 +194,6 @@ pub fn json(plant: &Plant) -> Value {
             "start_preamble_ms": o.preamble_ms,
             "null_floor_share": o.null_floor,
             "self_check": o.self_check,
-            "pacing": snake(&format!("{:?}", o.pacing)),
             "interfaces": o.interfaces.iter().map(|i| json!({"address": i.address.to_string(), "multicast_ttl": i.ttl})).collect::<Vec<_>>(),
         },
         "carriers": carriers,

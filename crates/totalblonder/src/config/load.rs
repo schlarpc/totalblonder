@@ -183,14 +183,14 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         1..=100,
         " ms (H.222.0 §2.7.2: at most 100)",
     )?;
-    let (lead_ms, l) = cx.or(&to.key("mux_lead_ms"), &t.mux_lead_ms, 20);
-    within(&l, lead_ms, 1..=500, " ms")?;
+    // (how far the mux runs ahead of the pacer)
+    let lead_ms = 20;
     let (null_floor, l) = cx.or(&to.key("null_floor_share"), &t.null_floor_share, 0.02);
     if !(0.0..0.5).contains(&null_floor) {
         return Err(l.err(format!("{null_floor} must be in [0, 0.5)")));
     }
-    let (per, l) = cx.or(&to.key("packets_per_datagram"), &t.packets_per_datagram, 7);
-    let per = PerDatagram::new(per).ok_or_else(|| l.err(format!("{per} is outside 1..=7")))?;
+    // (seven packets to a datagram: the most a 1500-byte MTU holds)
+    let per = PerDatagram::SEVEN;
     if let Some(r) = &t.carrier_rate_bps {
         // each carrier checks it against its own module's payload; none may be faster than
         // 256-QAM Annex B's
@@ -209,35 +209,14 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     // off the pictures by the audio's lead below, not by this (a longer preamble was measured
     // on the plant to change nothing but the time to the first picture). At most 3 s, so the
     // streams begin within TR 101 290's 5 s (item 1.6) with the buffer delay and the audio.
-    let (preamble_ms, l) = cx.or(&to.key("start_preamble_ms"), &t.start_preamble_ms, 200);
-    within(
-        &l,
-        preamble_ms,
-        0..=3000,
-        " ms (tables and PCR alone at a start, SPEC §5.6)",
-    )?;
-    let (pacing, l) = cx.or(&to.key("pacing"), &t.pacing, "auto".to_owned());
-    let pacing = match one_of(&l, &pacing, &["auto", "kernel", "thread"])? {
-        "kernel" => Pacing::Kernel,
-        "thread" => Pacing::Thread,
-        _ => Pacing::Auto,
-    };
+    let preamble_ms = 200;
 
     // ---------------------------------------------------------------- [guide], [tuning.guide]
     let lg = root.key("guide");
     let tg = root.key("tuning").key("guide");
-    let (leap, l) = cx.or(
-        &tg.key("gps_leap_seconds"),
-        &f.tuning.guide.gps_leap_seconds,
-        18,
-    );
-    within(
-        &l,
-        leap,
-        0..=60,
-        " (GPS − UTC, the leap seconds since 1980: 18 since 2017)",
-    )?;
-    let leap = LeapSeconds(leap);
+    // GPS − UTC (A/65 §6.1): the leap seconds since 1980, 18 since 2017-01-01. None has been
+    // announced since (IERS Bulletin C), and leap seconds end by 2035 (CGPM 2022, Resolution 4).
+    let leap = LeapSeconds(18);
     let (dst, l) = cx.or(
         &lg.key("daylight_saving"),
         &f.guide.daylight_saving,
@@ -345,22 +324,12 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             }
         },
     };
-    let (motion_neighbors, l) = cx.or(
-        &tgpu.key("motion_neighbors"),
-        &f.tuning.gpu.motion_neighbors,
-        tb_m2v_encoder::SessionConfig::default().smooth,
-    );
-    if motion_neighbors > tb_m2v_encoder::MAX_SMOOTH {
-        return Err(l.err(format!(
-            "{motion_neighbors}: 0 to {} (a macroblock's neighbors: left, above, right, below)",
-            tb_m2v_encoder::MAX_SMOOTH
-        )));
-    }
-    let (time_kernels_at_start, _) = cx.or(
-        &tgpu.key("time_at_start"),
-        &f.tuning.gpu.time_at_start,
-        true,
-    );
+    // (after its own motion search a macroblock also tries what its left neighbor found: on
+    // an RTX 2000 Ada one neighbor costs nothing, a second saves 0.5 % more bit rate for 4 to
+    // 10 % of a tick, GUIDE §14)
+    let motion_neighbors = tb_m2v_encoder::SessionConfig::default().smooth;
+    // (a start that finds no timing kept for its card, driver and kernels times them first)
+    let time_kernels_at_start = true;
     let (extent_mib, l) = cx.or(
         &tgpu.key("extent_mib"),
         &f.tuning.gpu.extent_mib,
@@ -371,32 +340,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             "{extent_mib}: 64 to 1024 (one session of 1080 lines takes about 62)"
         )));
     }
-    let (spare_extents, l) = cx.or(
-        &tgpu.key("spare_extents"),
-        &f.tuning.gpu.spare_extents,
-        DEFAULT_SPARE_EXTENTS,
-    );
-    if spare_extents > 16 {
-        return Err(l.err(format!("{spare_extents}: at most 16")));
-    }
-    let (extents_at_start, l) = cx.or(
-        &tgpu.key("extents_at_start"),
-        &f.tuning.gpu.extents_at_start,
-        0,
-    );
-    if extents_at_start > 256 {
-        return Err(l.err(format!("{extents_at_start}: at most 256")));
-    }
-    let (move_mib, l) = cx.or(
-        &tgpu.key("move_mib"),
-        &f.tuning.gpu.move_mib,
-        DEFAULT_MOVE_MIB,
-    );
-    if move_mib > 4096 {
-        return Err(l.err(format!(
-            "{move_mib}: at most 4096 (0: sessions are never moved)"
-        )));
-    }
+    let (spare_extents, extents_at_start, move_mib) = (DEFAULT_SPARE_EXTENTS, 0, DEFAULT_MOVE_MIB);
     let li = root.key("input");
     let (decode_on, l) = cx.or(&li.key("decode"), &f.input.decode, "gpu".to_owned());
     let decode = match (one_of(&l, &decode_on, &["gpu", "cpu"])?, video) {
@@ -410,10 +354,9 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     };
     let td = root.key("tuning").key("decode");
     let t = &f.tuning.decode;
-    let (keep, _) = cx.or(&td.key("keep_decoded_on_gpu"), &t.keep_decoded_on_gpu, true);
     let (pool_mib, l) = cx.or(&td.key("decode_pool_mib"), &t.decode_pool_mib, 256);
     within(&l, pool_mib, 16..=4096, " MiB")?;
-    let card = (keep && matches!(decode, DecodePlan::Device { .. })).then_some(CardPlan {
+    let card = matches!(decode, DecodePlan::Device { .. }).then_some(CardPlan {
         region_bytes: pool_mib << 20,
     });
     let (inputs_per_worker, l) = cx.or(&td.key("inputs_per_worker"), &t.inputs_per_worker, 1);
@@ -932,7 +875,6 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         interfaces,
         null_floor,
         self_check,
-        pacing,
         preamble_ms,
     };
     // The muxes refuse a configuration the rules above let through (a PID, an overbooked
@@ -1148,7 +1090,7 @@ fn lineup_plan(root: &Loc, f: &File, inputs: &[InputPlan]) -> Result<LineupPlan,
 struct Cfg<'a> {
     delay_ms: u64,
     pcr_ms: u64,
-    /// `[tuning.gpu] motion_neighbors`, which every program's sessions are opened with.
+    /// The motion neighbors every program's sessions are opened with.
     motion_neighbors: u8,
     null_floor: f64,
     statmux: bool,

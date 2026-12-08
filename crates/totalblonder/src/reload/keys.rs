@@ -170,7 +170,6 @@ use Effect::{
 const TIME_BASE: Effect = Restart("it moves the output time base (every program's Δ)");
 const SOCKETS: Effect = Restart("the output's sockets and pacers are made at start");
 const HARDWARE: Effect = Restart("the GPU and its arenas are set up at start");
-const STT: Effect = Restart("the STT's fields are in each mux's configuration, made at start");
 const STATMUX: Effect = Restart("turning the statmux on or off changes every carrier's rate model");
 const DECODE: Effect = Restart("the decoder pool and its placement are set up at start");
 
@@ -286,19 +285,15 @@ pub const KEYS: &[KeyRule] = &[
     r("rating_system[]", Tables),
     r("rating_system[].*", Tables),
     // [tuning]
-    r("tuning.output.*", SOCKETS),
     r("tuning.output.carrier_rate_bps", Carrier),
     r("tuning.output.null_floor_share", Carrier),
     r("tuning.output.pcr_interval_ms", Carrier),
-    r("tuning.output.mux_lead_ms", TIME_BASE),
-    r("tuning.output.start_preamble_ms", TIME_BASE),
     r("tuning.gpu.*", HARDWARE),
     r("tuning.decode.ready_workers", InPlace),
     r("tuning.decode.*", DECODE),
     r("tuning.statmux.*", InPlace),
     r("tuning.overload.*", InPlace),
     r("tuning.passthrough.*", Gates),
-    r("tuning.guide.gps_leap_seconds", STT),
     r("tuning.guide.ett_unique_extension", Tables),
     r("tuning.guide.service_location", Tables),
     r("tuning.guide.placeholders", Tables),
@@ -676,7 +671,8 @@ mod tests {
             "carrier[].program[].short_name"
         );
         assert_eq!(effect_of("tuning.statmux.alpha"), InPlace);
-        assert_eq!(effect_of("tuning.output.mux_lead_ms"), TIME_BASE);
+        assert_eq!(effect_of("tuning.output.pcr_interval_ms"), Carrier);
+        assert_eq!(effect_of("output.delay_ms"), TIME_BASE);
         assert_eq!(effect_of("telemetry.resource.x"), Beside);
         assert_eq!(
             effect_of("rating_system[].dimension[].values[].abbrev"),

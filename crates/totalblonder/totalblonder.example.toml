@@ -292,49 +292,26 @@ name = "Japan (Eirin)"
 # carrier_rate_bps = 38600000   # (default: the RF module's payload less 0.54 %, to 100 kbit/s: 38600000
                               # at 256-QAM B, 26800000 at 64-QAM B; at most 0.3 % under the payload)
 null_floor_share = 0.02       # share of the rate kept free of programs
-packets_per_datagram = 7      # 1..=7
 pcr_interval_ms = 30          # at most 100
-mux_lead_ms = 20              # how far the mux runs ahead of the pacer
-start_preamble_ms = 200       # at a start (and for a carrier a reload adds) each carrier sends its tables
-                              # and PCR alone this long (0 to 3000); then its video, and its audio once
-                              # every program's video has begun (SPEC §5.6)
-pacing = "auto"               # who sends each datagram at its time: "auto" (the kernel where the interface
-                              # has the fq queueing discipline, SO_TXTIME; the pacer thread elsewhere),
-                              # "kernel" (refuse to start where it cannot) or "thread"
 
 [tuning.gpu]
 kind = "auto"                 # "auto" (the card the host has), "cuda", "hip" or "ref" (the reference
                               # kernels on the CPU: tests and offline runs)
 transform_blocks = "auto"     # the transform kernel's thread blocks: "auto" (timed on the card once, kept
                               # in the state file per card, driver and kernels; a start without
-                              # one times them first, see time_at_start; never timed by the running
+                              # one times them first, 2 to 5 s; never timed by the running
                               # server on its own, only on request: POST /api/gpu/calibrate, which
                               # disturbs the output), "usual" (what the measured card
                               # of the kind ran with), "8", "16", "32", "64"
 motion_sums = "auto"          # how the motion kernels add up pixel differences: "auto" (timed and kept with
                               # the thread blocks), "usual", "plain" or "accumulated" (the running sum fed
                               # through NVIDIA's difference instruction; the same code as "plain" on AMD)
-motion_neighbors = 1          # 0 to 4: after its own motion search a macroblock also tries what its
-                              # neighbors found (left, above, right, below, in that order) and takes
-                              # the cheapest in prediction error and vector bits. Each one more saves
-                              # bit rate at equal quality and costs GPU time (GUIDE §14): on an RTX 2000
-                              # Ada 1 costs nothing, 2 saves 0.5 % more bit rate for 4 to 10 % of a tick
-time_at_start = true          # a start that finds no timing kept for its card, driver and kernels
-                              # (a new build, driver or card) times them before the carriers
-                              # begin and keeps the choice: that start is 2 to 5 s longer. Needs [state]
 extent_mib = 256              # the encoder's memory on the card is taken from the driver in extents of this
                               # size, as sessions need them, and given back (SPEC §13.4): four sessions of
                               # 1080 lines, nine of 720p or twenty-five of 480 lines to an extent (64 to 1024).
                               # There is no number of extents to set: the card's memory bounds them
-spare_extents = 1             # extents that hold nothing kept ready, so that a switch does not wait for the
-                              # driver; a step up a ladder leaves this many (0 to 16)
-extents_at_start = 0          # extents taken before the first picture and never given back: for a card
-                              # whose driver disturbs the encoder when memory is taken on air (0 to 256)
-move_mib = 64                 # what one tick may copy on the card to move sessions together, so that an
-                              # extent comes free (at least one session; 0: never moved; 0 to 4096)
 
 [tuning.decode]
-keep_decoded_on_gpu = true    # pictures decoded on the card stay on it (false: through host memory)
 decode_pool_mib = 256         # the most device memory an input gets for its pictures on the card
 inputs_per_worker = 1         # inputs a sandboxed decoder process serves (more: less memory, a crash
                               # interrupts the whole group)
@@ -375,7 +352,6 @@ max_sound_lag_ms = 45         # how far it may be behind them (ATSC IS-191)
 decode_while_passing = false  # decode a passing input's video anyway
 
 [tuning.guide]                # PSIP details receivers differ on
-gps_leap_seconds = 18         # GPS − UTC (A/65 §6.1): 18 since 2017-01-01
 ett_unique_extension = true   # each ETT on a PID its own extension (A/65 §6.6); false: 0, which some need
 service_location = true       # service location descriptors in the CVCT
 placeholders = true           # guide windows without events get one titled with the channel's name

@@ -10,8 +10,7 @@
 //! skip about 190 slots on each carrier. So the choice is kept in the state file under what
 //! it depends on ([`XfKey`]), and a start reads it there. A start that finds none (a new
 //! card, driver or build of the kernels) times the kernels itself before its carriers begin
-//! (`[tuning.gpu] time_at_start`, `runtime::time_kernels_at_start`); with that off, or
-//! without a state file, it runs with the card's usual kernels, says so once and exports
+//! (`runtime::time_kernels_at_start`); without a state file, it runs with the card's usual kernels, says so once and exports
 //! `gpu_transform_blocks_timed 0`. Otherwise the choices are timed by `totalblonder
 //! --calibrate` with the server stopped ([`offline`]), or on request by `POST
 //! /api/gpu/calibrate`, which disturbs the output while it runs.

@@ -703,7 +703,7 @@ impl Memory {
         Ok(())
     }
 
-    /// Before the first tick: the extents `[tuning.gpu] extents_at_start` asks for.
+    /// Before the first tick: the extents the plan takes at start (`ExtentPlan::at_start`).
     pub fn at_start<D: SurfaceDevice>(&mut self, eng: &mut Engine<D>) -> Result<(), String> {
         let want = (self.setup.plan.at_start as usize).min(self.setup.cap);
         while eng.enc().extent_stats().is_some_and(|s| s.mapped < want) {

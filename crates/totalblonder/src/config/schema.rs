@@ -385,11 +385,7 @@ pub(super) struct TuningKeys {
 pub(super) struct TuneOutput {
     pub carrier_rate_bps: O<u64>,
     pub null_floor_share: O<f64>,
-    pub packets_per_datagram: O<u8>,
     pub pcr_interval_ms: O<u64>,
-    pub mux_lead_ms: O<u64>,
-    pub pacing: O<String>,
-    pub start_preamble_ms: O<u64>,
 }
 
 /// `[tuning.gpu]`.
@@ -399,19 +395,13 @@ pub(super) struct TuneGpu {
     pub kind: O<String>,
     pub transform_blocks: O<String>,
     pub motion_sums: O<String>,
-    pub motion_neighbors: O<u8>,
-    pub time_at_start: O<bool>,
     pub extent_mib: O<u64>,
-    pub spare_extents: O<u32>,
-    pub extents_at_start: O<u32>,
-    pub move_mib: O<u64>,
 }
 
 /// `[tuning.decode]`.
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct TuneDecode {
-    pub keep_decoded_on_gpu: O<bool>,
     pub decode_pool_mib: O<u64>,
     pub inputs_per_worker: O<u8>,
     pub ready_workers: O<u8>,
@@ -460,7 +450,6 @@ pub(super) struct TunePassthrough {
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct TuneGuide {
-    pub gps_leap_seconds: O<u8>,
     pub ett_unique_extension: O<bool>,
     pub service_location: O<bool>,
     pub placeholders: O<bool>,

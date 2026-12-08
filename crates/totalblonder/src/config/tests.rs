@@ -1492,40 +1492,6 @@ fn budget_errors_show_the_arithmetic() {
     );
 }
 
-/// `[tuning.gpu] motion_neighbors` is what every program's MPEG-2 session is opened with
-/// (`tb_m2v_encoder::SessionConfig::smooth`); not given, the encoder's own default; more than
-/// a macroblock has neighbors is refused.
-#[test]
-fn motion_neighbors_reach_the_sessions() {
-    let programs = [live("", "{}"), live("", "{}")];
-    let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
-    let smooth = |head: &str| -> Vec<u8> {
-        let plant = load(&plant(head, &programs, INPUTS)).unwrap();
-        plant.carriers[0]
-            .programs
-            .iter()
-            .map(|p| crate::video::session_config(p, 0, 1).smooth)
-            .collect()
-    };
-    let default = tb_m2v_encoder::SessionConfig::default().smooth;
-    assert_eq!(smooth(""), [default, default]);
-    for n in 0..=tb_m2v_encoder::MAX_SMOOTH {
-        assert_eq!(
-            smooth(&format!("[tuning.gpu]\nmotion_neighbors = {n}\n")),
-            [n, n]
-        );
-    }
-    let e = err(&plant(
-        "[tuning.gpu]\nmotion_neighbors = 5\n",
-        &programs,
-        INPUTS,
-    ));
-    assert!(
-        e.contains("motion_neighbors") && e.contains("0 to 4"),
-        "{e}"
-    );
-}
-
 #[test]
 fn refusals() {
     for (t, want) in [
@@ -1538,13 +1504,22 @@ fn refusals() {
             "[[carrier]]\nid = 17\ndestination = \"udp://239.1.1.1:5000\"\n".to_owned(),
             "1..=16",
         ),
+        // (internal constants since 2026-12-08: the keys are gone)
         (
-            "[tuning.output]\nmux_lead_ms = 0\n".to_owned(),
-            "mux_lead_ms",
+            "[tuning.output]\nmux_lead_ms = 20\n".to_owned(),
+            "unknown field",
         ),
         (
-            "[tuning.guide]\ngps_leap_seconds = 61\n".to_owned(),
-            "gps_leap_seconds",
+            "[tuning.guide]\ngps_leap_seconds = 18\n".to_owned(),
+            "unknown field",
+        ),
+        (
+            "[tuning.gpu]\nmotion_neighbors = 1\n".to_owned(),
+            "unknown field",
+        ),
+        (
+            "[tuning.decode]\nkeep_decoded_on_gpu = true\n".to_owned(),
+            "unknown field",
         ),
         ("[tuning.statmux]\nalpha = 1.5\n".to_owned(), "alpha"),
         (

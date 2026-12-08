@@ -273,12 +273,12 @@ pub const DEFAULT_TS_RATE: u64 = 38_600_000;
 /// twenty-five of 480 lines to an extent (SPEC §13.4).
 pub const DEFAULT_EXTENT_MIB: u64 = 256;
 
-/// `[tuning.gpu] spare_extents` when not given: one extent that holds nothing is kept
-/// mapped, so that a switch finds room without waiting for the driver.
+/// Extents that hold nothing kept mapped: one, so that a switch finds room without waiting
+/// for the driver; a step up a ladder leaves this many.
 pub const DEFAULT_SPARE_EXTENTS: u32 = 1;
 
-/// `[tuning.gpu] move_mib` when not given: what a tick may copy on the card to move sessions
-/// together (two sessions of 1080 lines).
+/// What a tick may copy on the card to move sessions together, so that an extent comes free
+/// (two sessions of 1080 lines).
 pub const DEFAULT_MOVE_MIB: u64 = 64;
 
 /// The extents of the encoder's memory (`[tuning.gpu]`, SPEC §13.4).
@@ -286,11 +286,12 @@ pub const DEFAULT_MOVE_MIB: u64 = 64;
 pub struct ExtentPlan {
     /// Bytes of one extent (`extent_mib`).
     pub bytes: u64,
-    /// Extents that hold nothing kept mapped (`spare_extents`).
+    /// Extents that hold nothing kept mapped ([`DEFAULT_SPARE_EXTENTS`]).
     pub spare: u32,
-    /// Extents mapped before the first tick and never given back (`extents_at_start`).
+    /// Extents mapped before the first tick and never given back (none: for a card whose
+    /// driver disturbs the encoder when memory is taken on air; tests).
     pub at_start: u32,
-    /// Bytes a tick may copy to move sessions (`move_mib`).
+    /// Bytes a tick may copy to move sessions ([`DEFAULT_MOVE_MIB`]).
     pub move_bytes: u64,
 }
 
@@ -1074,8 +1075,8 @@ pub struct ProgramPlan {
     /// Which of `ladder` it is on now, shared by every copy of the plan (the video hub sets
     /// it, the program's decoder threads follow it).
     pub rung: Rung,
-    /// Neighbors whose motion decisions its MPEG-2 encoder tries for a macroblock (`[tuning.gpu]
-    /// motion_neighbors`, the same for every program; `tb_m2v_encoder::SessionConfig::smooth`).
+    /// Neighbors whose motion decisions its MPEG-2 encoder tries for a macroblock (the
+    /// encoder's default for every program; `tb_m2v_encoder::SessionConfig::smooth`).
     pub motion_neighbors: u8,
 }
 
@@ -1605,23 +1606,9 @@ pub struct OutputPlan {
     pub null_floor: f64,
     /// Run the independent checker on every carrier's output (SPEC §11.2).
     pub self_check: bool,
-    /// Who sends each datagram at its time.
-    pub pacing: Pacing,
     /// A start's preamble, ms: each carrier's first packets are its tables and PCR alone for
     /// this long, then its audio starts (SPEC §5.6; a carrier a reload adds too).
     pub preamble_ms: u64,
-}
-
-/// Who sends each datagram at its time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pacing {
-    /// The kernel where it can (`SO_TXTIME` on an interface whose queueing discipline is
-    /// `fq`), the pacer thread elsewhere.
-    Auto,
-    /// The kernel: the server does not start where it cannot.
-    Kernel,
-    /// The pacer thread.
-    Thread,
 }
 
 /// A value that must not be printed: a passphrase, an HTTP header that may carry a token. Its
@@ -1778,7 +1765,7 @@ pub struct Plant {
     /// The form of the motion kernels.
     pub motion_sums: MotionSums,
     /// A start that finds no timing of the kernels kept for its card, driver, kernels and
-    /// formats times them before the carriers begin (`[tuning.gpu] time_at_start`).
+    /// formats times them before the carriers begin (always, in a plan the loader makes).
     pub time_kernels_at_start: bool,
     /// The extents of the encoder's memory.
     pub extents: ExtentPlan,

@@ -516,8 +516,9 @@ continues the old one: each carrier's STC offset comes from the Unix time at the
 first ~19 ms of its input (the first I and P pictures; the screen then waits for the next key
 frame, 0.5 s later), and 0.6 to 1.4 s in it re-buffers (a 378 ms stall of its output, then an
 unflagged +408 ms jump of its own PCR), losing no content (measured on the plant, 10
-restarts; what the re-buffer follows was found later, below). So for `[tuning.output]
-start_preamble_ms` (1500 until the change below, now 200; at most 3000) each
+restarts; what the re-buffer follows was found later, below). So for the start preamble
+(`OutputPlan::preamble_ms`: 1500 until the change below, now 200; a setting,
+`start_preamble_ms`, until 2026-12-08) each
 carrier sends only its tables (PAT, PMT, PSIP) and its programs' PCR, and every program's
 elementary streams begin after it (`tb_mux::Mux::hold_streams`): by construction no access
 unit, repeat or audio frame goes earlier, and a program's PCR goes only after its PMT's first
@@ -527,7 +528,7 @@ packet (before, a video PID could carry PCR before any PMT named it). The time l
 | | Process time |
 |---|---|
 | The carriers' first slot: tables, then PCR | 0 |
-| The end of the preamble | `start_preamble_ms` |
+| The end of the preamble | the preamble, 200 ms |
 | Frame 0 of every program presented | the preamble, the plant's longest buffer delay D and 100 ms (at least Δ and 100 ms, as before) |
 | The first access unit of each program enters the mux | its DTS − D: after the preamble, at a key frame (the first of its stream) |
 | The first audio frame | at frame 0's time less the audio lead (40 ms) |
@@ -591,7 +592,7 @@ before any picture. Measured on the plant over 11 starts with that build:
   run; the single stall then shows as about 400 ms of frozen picture.
 - The time with no picture at a takeover was 1.40 to 2.13 s with the audio first, 0.96 to
   1.28 s with the video first.
-- The preamble of tables and PCR alone (`start_preamble_ms`) has no measured benefit at any
+- The preamble of tables and PCR alone (`OutputPlan::preamble_ms`) has no measured benefit at any
   length; it stays at 200 ms for the rule that a PMT goes before its streams.
 - **Unexplained:** in 2 of 11 starts an MPEG-2 480i carrier beside a live H.264 program
   stopped for 1.33 to 1.36 s, always at a fixed time after that carrier's first video packet
@@ -605,7 +606,7 @@ of its programs has sent its first packet**, and the audio follows as soon as th
 | | Process time |
 |---|---|
 | The carriers' first slot: tables, then each program's PCR after its PMT | 0 |
-| The video begins, each program at its first key frame, at its DTS − D | `start_preamble_ms` (default 200: every PMT has gone twice) |
+| The video begins, each program at its first key frame, at its DTS − D | the preamble, 200 ms (every PMT has gone twice) |
 | The audio begins: once every program's video on the carrier has sent its first packet | about 450 ms later (measured offline; frame 0's DTS − D to its PTS less the audio's 40 ms lead) |
 | Frame 0 of every program's video and audio presented | the preamble's end, the plant's longest D and 100 ms (at least Δ and 100 ms) |
 
@@ -656,7 +657,8 @@ line-up (`notes/gpu-load-and-power.md` §6.4), and with them in the key every ch
 line-up, a third program of a format already coded included, made a start without a timing. A start that finds it there takes
 it. One that does not (a new card, driver or build of the kernels) times
 the kernels then, before the GPU is set up for the hub and the time base is set, and keeps
-the choice (`[tuning.gpu] time_at_start`, on by default; `runtime::time_kernels_at_start`)
+the choice (`runtime::time_kernels_at_start`; `[tuning.gpu] time_at_start` could turn it off
+until 2026-12-08)
 **[changed 2026-12-02]**: the carriers have not begun, so nothing on air is disturbed, and the
 timing is paid once per card, driver and build. Measured on the plant (RTX
 2000 Ada, production's 720p and two 480i programs, the service's own state file): the first
@@ -2870,8 +2872,8 @@ when the mapping is released, although `hipFree` of the mapped buffer and
 `hipDestroyExternalMemory` both succeed and the hub's table of mappings stays at 0 to 5. About
 0.55 MB stays per 720×480 surface, about 9 MB per input a reload starts or stops with
 pictures kept on the card (a storm of 300 input reloads: +912 MB). The same happens to every
-worker restart and re-announcement on HIP, reload or not. With `keep_decoded_on_gpu = false`
-nothing grows (STATUS). CUDA (production) does not map surfaces: its decoders write into the
+worker restart and re-announcement on HIP, reload or not. With the pictures through host
+memory (`keep_decoded_on_gpu = false`, a setting until 2026-12-08) nothing grew (STATUS). CUDA (production) does not map surfaces: its decoders write into the
 hub's exported regions, which are reused by lease.
 
 ## 10. Modulator control and firmware defects
@@ -3895,8 +3897,8 @@ until nothing is left to step for free or no tick runs over and no picture is gi
 that was predicted not to end by its deadline gave whole pictures up, each a frozen frame
 on its channel. Now it sheds effort first (`tb_m2v_encoder::shed`):
 
-- **The step.** One: the second pass of the motion search (`k_mvsmooth`, `[tuning.gpu]
-  motion_neighbors`, §14.x). A tick at *reduced effort* is coded without it, in every batch
+- **The step.** One: the second pass of the motion search (`k_mvsmooth`, the motion
+  neighbors, `SessionConfig::smooth`, §14.x). A tick at *reduced effort* is coded without it, in every batch
   of the tick; its pictures are all coded, with the vectors the search left. Measured, the
   pass is 5 % of a tick's time on the RTX 2000 Ada and on an RX 7900 XTX, and its vectors
   save 2.9 % of the bit rate when every picture has them (STATUS §1.6p, §1.6q).
@@ -4011,7 +4013,7 @@ The hub carries a switch out (`video.rs`):
 
 1. It opens the session of the new format first, in a slot of an extent of its kind
    (§13.4). A step down is opened whenever the encoder can place it, and one extent that
-   holds nothing is kept ready for it (`[tuning.gpu] spare_extents`); a step up only when
+   holds nothing is kept ready for it (`DEFAULT_SPARE_EXTENTS`); a step up only when
    placing it leaves that spare. If there is no room, or the open fails for another reason,
    nothing changes: the event says why, an extent is asked for, and the step is decided
    again.
@@ -4634,7 +4636,7 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   before used the old slot, this tick and all after it use the new one, and no tick sees
   both. The other state of a slot is rewritten every tick and is not copied. What is in
   host memory is not moved: a frame the caller wrote into the old slot's host region is
-  uploaded from there. A tick moves at most `[tuning.gpu] move_mib` (64) and at least one
+  uploaded from there. A tick moves at most `DEFAULT_MOVE_MIB` (64) and at least one
   session when it moves at all, and none while the encoder is behind (the tick before gave
   a picture up, or failed): a move is never worth a picture. A plan that fails with moves in
   it leaves the moved sessions to start again with a key frame, as a lost device does: what
@@ -4660,8 +4662,8 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   refuses is, and a session that waits for it has decoders leave the card ("Who gives",
   below). Measured beside a running
   encoder on an AMD card: below. To be measured on the plant's card before it is relied on:
-  `[tuning.gpu] extents_at_start` maps a number of extents before the first tick for a
-  plant where it turns out to disturb.
+  `ExtentPlan::at_start` maps a number of extents before the first tick for a plant where
+  it turns out to disturb (a setting, `extents_at_start`, until 2026-12-08: none, now).
 
   *Decoders [built 2026-12-02; on NVIDIA not yet run]* (`admit`). The server cannot place
   a decoder's memory, so it measures it. What it can read is the card's free memory (the
@@ -4932,7 +4934,7 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   important one that had not started.) A step **up** a ladder, or a raster followed, is granted when,
   and only when, the session of the new format can be placed now (`Pool::can_take`: a free
   slot of its kind, or an extent that holds nothing, mapped or grantable by the budget
-  without taking a decoder off the card) with `[tuning.gpu] spare_extents` (1) left over. A
+  without taking a decoder off the card) with `DEFAULT_SPARE_EXTENTS` (1) left over. A
   step **down**, a reload's switch and a program's start may take the spare, and may take
   decoders off the card. If even that leaves no room, the switch is not carried out and is
   tried again (the event says so): the program keeps the session it has.
@@ -5307,13 +5309,13 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   quarter of the AMD card's rate, and a fill of 256 MiB takes 1.27 ms. So there a session
   of 1080 lines moves in about a third of a millisecond, a tick's 64 MiB of moves is at
   most 0.66 ms of a 16.7 ms tick whose work took 10.0 ms on average with the 64-program
-  line-up, and the clearing of a batch laid out on air 1.3 ms. `move_mib` is a setting and
-  not derived from the card's rate: it bounds a tick's moves in bytes, and the time is the
+  line-up, and the clearing of a batch laid out on air 1.3 ms. `DEFAULT_MOVE_MIB` (a setting,
+  `move_mib`, until 2026-12-08) is not derived from the card's rate: it bounds a tick's moves in bytes, and the time is the
   rate's; 64 is right for both cards measured, and a slower card wants it lower. The
   64-program line-up ran 900 s on the plant with extents (22 extents of 256 MiB, slabs of
   24.8 MiB; the server's process 7,804 MiB where it was 8,664 MiB with the pool; no error,
   no late access unit). **Not measured on NVIDIA yet:** the allocation beside the encoder
-  (`--driver-churn 256`: `cuMemAlloc` in the context the kernels run in; `extents_at_start`
+  (`--driver-churn 256`: `cuMemAlloc` in the context the kernels run in; `ExtentPlan::at_start`
   is the way around it if it holds up a launch), and `moves cuda::`. A move on air says so
   in the log ("sessions moved together on the card").
 
@@ -5851,6 +5853,15 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   decode`, the first HLS input of a plant with no schedule file. (An experiment is not configuration:
   its own file, `--experiment`, is read again at each reload and applied at once, but for a
   passing program's passthrough block; GUIDE §13.)
+- **Restart-only keys removed (2026-12-08).** Internal constants now, the keys gone (the
+  loader refuses them as unknown): `[tuning.output] packets_per_datagram` (7),
+  `mux_lead_ms` (20), `start_preamble_ms` (200), `pacing` (the kernel where the interface
+  has fq, else the pacer thread); `[tuning.gpu] motion_neighbors` (the encoder's default,
+  1), `time_at_start` (on), `spare_extents` (1), `extents_at_start` (0), `move_mib` (64);
+  `[tuning.decode] keep_decoded_on_gpu` (on); `[tuning.guide] gps_leap_seconds` (18: none
+  announced since 2017, and none after 2035, CGPM 2022 Resolution 4). Nothing set them but
+  their tests. Changed by a reload since that day: `[guide] daylight_saving` (class
+  *tables*), `[control] ui_dir` and `token_file` (class *beside*).
 - **The restart-only keys, reviewed (2026-12-01; again 2026-12-03).** Moved: `[input]
   clock` (above); telemetry (2026-12-03, "Beside the signal path" above: the reasons given
   for it in 2026-12-01 were the work to do, a load without a lock in the event's path and
@@ -6055,19 +6066,15 @@ inherited keys are named under `defaults`.
 | `rating_system.*` | tables |  |
 | `rating_system[]` | tables |  |
 | `rating_system[].*` | tables |  |
-| `tuning.output.*` | restart | the output's sockets and pacers are made at start |
 | `tuning.output.carrier_rate_bps` | carrier |  |
 | `tuning.output.null_floor_share` | carrier |  |
 | `tuning.output.pcr_interval_ms` | carrier |  |
-| `tuning.output.mux_lead_ms` | restart | it moves the output time base (every program's Δ) |
-| `tuning.output.start_preamble_ms` | restart | it moves the output time base (every program's Δ) |
 | `tuning.gpu.*` | restart | the GPU and its arenas are set up at start |
 | `tuning.decode.ready_workers` | in place |  |
 | `tuning.decode.*` | restart | the decoder pool and its placement are set up at start |
 | `tuning.statmux.*` | in place |  |
 | `tuning.overload.*` | in place |  |
 | `tuning.passthrough.*` | gates |  |
-| `tuning.guide.gps_leap_seconds` | restart | the STT's fields are in each mux's configuration, made at start |
 | `tuning.guide.ett_unique_extension` | tables |  |
 | `tuning.guide.service_location` | tables |  |
 | `tuning.guide.placeholders` | tables |  |

@@ -43,7 +43,7 @@ pub fn mark_process_start() {
 
 /// How far ahead of the moment the time base is set its epoch is: the carriers, inputs,
 /// audio, tables, hub sessions, muxes and pacers are made meanwhile (about 27 ms on bagel) and the
-/// muxes fill their lead (`[tuning.output] mux_lead_ms`, 20 ms), so the
+/// muxes fill their lead (`OutputPlan::lead_ms`, 20 ms), so the
 /// first datagrams go at their slot times.
 const EPOCH_LEAD: Duration = Duration::from_millis(60);
 
@@ -1943,8 +1943,7 @@ fn kernel_choice(plant: &Plant, card: &CardOf) -> (KernelsSet, Option<bool>) {
                 driver = id.driver_version,
                 kernels = key.kernels,
                 "GPU kernels: none timed for this card, driver and kernels; the \
-                 usual ones run. A start times them when `[tuning.gpu] time_at_start` is on \
-                 and there is a state file; `totalblonder --config FILE --calibrate` does \
+                 usual ones run. A start times them when there is a state file; `totalblonder --config FILE --calibrate` does \
                  it with the server stopped; POST /api/gpu/calibrate times them on air and \
                  disturbs the output"
             );
@@ -2074,17 +2073,11 @@ fn carrier_sink(
     // A UDP socket: timed by the kernel where the interface's queue allows.
     let udp = |a: &std::net::SocketAddrV4| -> anyhow::Result<Box<dyn Sink>> {
         let mut sink = UdpSink::new(*a, iface.map(|i| i.address), iface.map_or(1, |i| i.ttl))?;
-        if plant.output.pacing != crate::config::Pacing::Thread {
-            match sink.timed_by_the_kernel() {
-                Ok(()) => {}
-                Err(e) if plant.output.pacing == crate::config::Pacing::Kernel => {
-                    bail!("carrier {}: pacing = \"kernel\": {e}", plan.id)
-                }
-                Err(e) => tracing::info!(
-                    carrier = plan.id.get(),
-                    "the pacer thread sends this carrier's datagrams at their times itself: {e}"
-                ),
-            }
+        if let Err(e) = sink.timed_by_the_kernel() {
+            tracing::info!(
+                carrier = plan.id.get(),
+                "the pacer thread sends this carrier's datagrams at their times itself: {e}"
+            );
         }
         Ok(Box::new(sink))
     };
@@ -2232,7 +2225,7 @@ impl crate::reload::CarrierFactory for RtCarriers {
                 return Err(
                     "its interface's pacer hands datagrams to the kernel ahead of time \
                      (SO_TXTIME) and this carrier's socket is not timed by the kernel: it \
-                     would be sent early (restart, or [output] pacing = \"thread\")"
+                     would be sent early (restart)"
                         .into(),
                 );
             }
