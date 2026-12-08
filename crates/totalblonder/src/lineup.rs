@@ -1724,7 +1724,7 @@ mod tests {
          [[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n\n\
          [[carrier.program]]\nnumber = 1\nid = \"a\"\nshort_name = \"A\"   # the name on the TV\n\
          virtual_channel = \"20.1\"\nsource_id = 1\nvideo = { format = \"480i\", max_kbps = 4000 }\n\n\
-         [[input.rtmp]]\nid = \"studio\"\nbind = \"127.0.0.1:1935\"\n";
+         [[input.rtmp]]\nid = \"studio\"\n";
 
     /// A server's control API with a real reload transaction (no threads to apply to: the
     /// tables' changes apply, carriers and programs added are refused), on a host file with
@@ -2601,7 +2601,7 @@ mod tests {
             g.body
         );
         // a POST that makes an element: 201, Location
-        let i = serde_json::json!({ "id": "cam", "bind": "127.0.0.1:1936" });
+        let i = serde_json::json!({ "id": "cam" });
         let g = s.json("POST", "/api/lineup/input/rtmp", &i, &[]);
         assert!(g.code == 201 || g.code == 422, "{}", g.body);
         let p = serde_json::json!({ "number": 2, "id": "b", "short_name": "B",
@@ -3235,7 +3235,7 @@ mod tests {
          \x20 source_id = 1\n\
          \x20 video = { format = \"480i\", max_kbps = 4000 }\n\n\
          # where the studio pushes\n\
-         [[input.rtmp]]\nid = \"studio\"\nbind = \"127.0.0.1:1935\"\n";
+         [[input.rtmp]]\nid = \"studio\"\n";
 
     /// Finding 4 (SPEC §13.5.5 "Comments and layout survive"): a JSON write is made on the
     /// parsed file as the least change that gives the new lineup. A whole-lineup PUT or a

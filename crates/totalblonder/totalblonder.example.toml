@@ -129,15 +129,17 @@ decode = "gpu"                # where live inputs' video is decoded: "gpu" (NVDE
                               # no room for, by what is measured, decodes on the CPU) or "cpu"
 clock = "follow"              # how an input's time is matched to the output's: "follow" (the producer's
                               # clock, by an estimate) or "lock" (held to the output's frames)
+srt_buffer_ms = 200           # SRT's receive buffer (its "latency") for every SRT input: how long it
+                              # waits for a lost packet (a caller may ask for more)
 
 [[input.file]]
 id = "loop"                   # an MPEG-TS file, looped, paced by its own time stamps
 path = "/srv/totalblonder/standby.ts"
 
 [[input.rtmp]]
-id = "studio"                 # an RTMP publisher (rtmp://HOST:1935/live/wall)
-bind = "127.0.0.1:1935"
-app = "live"                  # (the default); its stream key is in [input_secrets], below
+id = "studio"                 # an RTMP publisher, on the host's one RTMP listener ([listen] rtmp):
+app = "live"                  # rtmp://HOST:1935/APP/KEY. app: "live" by default; the key is in
+                              # [input_secrets], below
 
 # [[input.udp]]
 # id = "encoder"              # MPEG-TS over UDP or RTP
@@ -145,9 +147,9 @@ app = "live"                  # (the default); its stream key is in [input_secre
 # sender = "10.0.0.9"         # optional: take datagrams from this address only
 #
 # [[input.srt]]
-# id = "field"                # MPEG-TS over SRT, one caller at a time
-# bind = "0.0.0.0:9000"
-# buffer_ms = 200             # SRT's receive buffer (its "latency"): how long it waits for a lost packet
+# id = "field"                # MPEG-TS over SRT, one caller at a time, on the host's one SRT listener
+#                             # ([listen] srt): srt://HOST:9000?streamid=field; a passphrase, if
+#                             # any, is in [input_secrets]
 #
 # [[input.hls]]
 # id = "web"                  # HLS or Low-Latency HLS pull (guide events from its EXT-X-DATERANGEs, GUIDE §7.2)
@@ -218,9 +220,10 @@ ring_packets = 8192           # how far a viewer may fall behind (packets) befor
 # seed = "/etc/totalblonder/lineup-seed.toml"   # copied to `file` when it does not exist
 # file_dirs = ["/srv/totalblonder"]   # the directories the lineup file's paths may name (default: none)
 
-[listen]                      # the ports the host lets inputs listen on (its firewall opens these)
-# tcp_ports = [1935]          # [[input.rtmp]] (default: any port)
-# udp_ports = [5004, 9000]    # [[input.udp]], [[input.srt]] (default: any port)
+[listen]                      # where inputs listen (the host's firewall opens these)
+# rtmp = "0.0.0.0:1935"       # the one RTMP listener: every [[input.rtmp]], by application and key
+# srt = "0.0.0.0:9000"        # the one SRT listener: every [[input.srt]], by stream id (the input's id)
+# udp_ports = [5004, 5005]    # [[input.udp]]: a port each, among these (default: any port)
 
 [telemetry]                   # OpenTelemetry over OTLP/HTTP (docs/SERVER.md "Telemetry")
 enabled = false

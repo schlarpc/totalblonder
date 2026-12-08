@@ -496,17 +496,41 @@ mod tests {
         assert!(load("file_dirs = [\"/srv/media\"]\n", &capt).is_err());
         // the single-file mode: the one file is the host's
         crate::config::load(file).unwrap();
-        // the ports
-        let rtmp = "[[input.rtmp]]\nid = \"r\"\nbind = \"0.0.0.0:1936\"\n";
-        let secret = "[input_secrets]\nr = \"k\"\n";
-        let e = load(&format!("[listen]\ntcp_ports = [1935]\n{secret}"), rtmp)
+        // the ports: a UDP input's among udp_ports, one input each, not the SRT listener's
+        let udp = "[[input.udp]]\nid = \"u\"\nbind = \"0.0.0.0:5000\"\n";
+        let e = load("[listen]\nudp_ports = [5001]\n", udp)
             .unwrap_err()
             .to_string();
-        assert!(e.contains("port 1936 is not open"), "{e}");
-        load(&format!("[listen]\ntcp_ports = [1936]\n{secret}"), rtmp).unwrap();
-        load(secret, rtmp).unwrap();
-        let udp = "[[input.udp]]\nid = \"u\"\nbind = \"0.0.0.0:5000\"\n";
-        assert!(load("[listen]\ntcp_ports = [5000]\nudp_ports = []\n", udp).is_err());
+        assert!(e.contains("port 5000 is not open"), "{e}");
+        assert!(e.contains("input.udp.u.bind"), "{e}");
+        load("[listen]\nudp_ports = [5000]\n", udp).unwrap();
+        load("", udp).unwrap();
+        let two = format!("{udp}[[input.udp]]\nid = \"v\"\nbind = \"127.0.0.1:5000\"\n");
+        let e = load("", &two).unwrap_err().to_string();
+        assert!(e.contains("each UDP input has a port of its own"), "{e}");
+        let srt = format!("{udp}[[input.srt]]\nid = \"s\"\n");
+        let e = load("[listen]\nsrt = \"0.0.0.0:5000\"\n", &srt)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("the SRT listener's"), "{e}");
+        load("", &srt).unwrap();
+        // RTMP and SRT inputs are on the host's one listener of their kind
+        let rtmp = "[[input.rtmp]]\nid = \"r\"\n[[input.rtmp]]\nid = \"q\"\n";
+        let keys = "[input_secrets]\nr = \"k1\"\nq = \"k2\"\n";
+        let h = host(
+            dir.path(),
+            &format!("[listen]\nrtmp = \"127.0.0.1:1936\"\n{keys}"),
+        );
+        let p = crate::config::load(&join(&h, Some((&path, rtmp))).unwrap()).unwrap();
+        assert!(
+            p.inputs
+                .iter()
+                .all(|i| matches!(i, crate::config::InputPlan::Rtmp { bind, .. }
+            if *bind == "127.0.0.1:1936".parse().unwrap()))
+        );
+        let same = "[input_secrets]\nr = \"k\"\nq = \"k\"\n";
+        let e = load(same, rtmp).unwrap_err().to_string();
+        assert!(e.contains("same application and stream key"), "{e}");
     }
 
     /// The lineup file is replaced whole or not at all, and keeps no temporary file.

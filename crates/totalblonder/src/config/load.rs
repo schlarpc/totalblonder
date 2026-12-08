@@ -451,6 +451,24 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     };
 
     // ---------------------------------------------------------------- inputs
+    // (the one RTMP and the one SRT listener, every input of the kind's: `[listen]`)
+    let lsn = root.key("listen");
+    let listen_at = |k: &str, v: &O<String>, default: &str| -> Result<SocketAddr, ConfigError> {
+        match v {
+            Some(v) => socket(&lsn.of(k, v), v.get_ref()),
+            None => Ok(default
+                .parse()
+                .unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0)))),
+        }
+    };
+    let rtmp_at = listen_at("rtmp", &f.listen.rtmp, crate::config::DEFAULT_RTMP_LISTEN)?;
+    let srt_at = listen_at("srt", &f.listen.srt, crate::config::DEFAULT_SRT_LISTEN)?;
+    let (srt_ms, srt_l) = cx.or(
+        &root.key("input").key("srt_buffer_ms"),
+        &f.input.srt_buffer_ms,
+        200,
+    );
+    within(&srt_l, srt_ms, 20..=5000, " ms")?;
     let mut inputs = Vec::new();
     let mut input_kind: HashMap<String, (&'static str, Loc)> = HashMap::new();
     {
@@ -473,7 +491,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             let x = x.get_ref();
             inputs.push(InputPlan::Rtmp {
                 id: x.id.get_ref().clone(),
-                bind: socket(&loc.of("bind", &x.bind), x.bind.get_ref())?,
+                bind: rtmp_at,
                 app: x
                     .app
                     .as_ref()
@@ -494,6 +512,19 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                 ),
             });
         }
+        // (the one RTMP listener tells its inputs apart by application and stream key)
+        let mut pairs: HashMap<(String, String), String> = HashMap::new();
+        for p in &inputs {
+            if let InputPlan::Rtmp { id, app, key, .. } = p
+                && let Some(other) =
+                    pairs.insert((app.clone(), key.expose().to_owned()), id.clone())
+            {
+                return Err(li.key("rtmp").key(id).err(format!(
+                    "input {other:?} has the same application and stream key: the RTMP \
+                     listener tells its inputs apart by them"
+                )));
+            }
+        }
         for x in &i.udp {
             let loc = add(li.key("udp"), &x.get_ref().id, "udp")?;
             let x = x.get_ref();
@@ -510,7 +541,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             });
         }
         for x in &i.srt {
-            let loc = add(li.key("srt"), &x.get_ref().id, "srt")?;
+            add(li.key("srt"), &x.get_ref().id, "srt")?;
             let x = x.get_ref();
             let passphrase = match f.input_secrets.get(x.id.get_ref()) {
                 None => None,
@@ -520,13 +551,11 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                         .err("the passphrase must be 10 to 79 characters (SRT's limits)")
                 })?),
             };
-            let (ms, l) = cx.or(&loc.key("buffer_ms"), &x.buffer_ms, 200);
-            within(&l, ms, 20..=5000, " ms")?;
             inputs.push(InputPlan::Srt {
                 id: x.id.get_ref().clone(),
-                bind: socket(&loc.of("bind", &x.bind), x.bind.get_ref())?,
+                bind: srt_at,
                 passphrase,
-                latency: std::time::Duration::from_millis(ms),
+                latency: std::time::Duration::from_millis(srt_ms),
             });
         }
         for x in &i.hls {
@@ -1051,36 +1080,52 @@ fn lineup_plan(root: &Loc, f: &File, inputs: &[InputPlan]) -> Result<LineupPlan,
             }
         }
     }
-    let ports = |k: &str| f.listen_ports(k);
-    let (tcp_ports, udp_ports) = (ports("tcp_ports"), ports("udp_ports"));
+    // (the one RTMP and the one SRT listener; each UDP input on a port of its own, among
+    // those the host opened)
+    let lsn = root.key("listen");
+    let at_or = |k: &str, v: &O<String>, d: SocketAddr| match v {
+        Some(v) => socket(&lsn.of(k, v), v.get_ref()),
+        None => Ok(d),
+    };
+    let rtmp = at_or("rtmp", &f.listen.rtmp, LineupPlan::default().rtmp)?;
+    let srt = at_or("srt", &f.listen.srt, LineupPlan::default().srt)?;
+    let udp_ports = f.listen.udp_ports.as_ref().map(|v| v.get_ref().clone());
+    let srt_runs = inputs.iter().any(|i| matches!(i, InputPlan::Srt { .. }));
+    let mut udp_taken: HashMap<u16, &str> = HashMap::new();
     for i in inputs {
-        let (bind, open, k) = match i {
-            InputPlan::Rtmp { bind, .. } => (bind, &tcp_ports, "tcp_ports"),
-            InputPlan::TsUdp { bind, .. } | InputPlan::Srt { bind, .. } => {
-                (bind, &udp_ports, "udp_ports")
-            }
-            InputPlan::Hls { .. } | InputPlan::File { .. } => continue,
+        let InputPlan::TsUdp { bind, .. } = i else {
+            continue;
         };
-        if let Some(open) = open
+        let at = || root.key("input").key("udp").key(i.id()).key("bind");
+        if let Some(other) = udp_taken.insert(bind.port(), i.id()) {
+            return Err(at().err(format!(
+                "port {} is input {other:?}'s: each UDP input has a port of its own",
+                bind.port()
+            )));
+        }
+        if srt_runs && bind.port() == srt.port() {
+            return Err(at().err(format!(
+                "port {} is the SRT listener's ([listen] srt)",
+                bind.port()
+            )));
+        }
+        if let Some(open) = &udp_ports
             && !open.contains(&bind.port())
         {
-            return Err(root
-                .key("input")
-                .key(i.kind())
-                .key(i.id())
-                .key("bind")
-                .err(format!(
-                    "port {} is not open on this host for inputs ([listen] {k} = {open:?} in the \
-                 host file; on NixOS, services.totalblonder.inputPorts): open it there first",
-                    bind.port()
-                )));
+            return Err(at().err(format!(
+                "port {} is not open on this host for UDP inputs ([listen] udp_ports = {open:?} \
+                 in the host file; on NixOS, services.totalblonder.inputPorts.udp): pick one of \
+                 those, or open it there",
+                bind.port()
+            )));
         }
     }
     Ok(LineupPlan {
         file,
         seed,
         file_dirs,
-        tcp_ports,
+        rtmp,
+        srt,
         udp_ports,
     })
 }

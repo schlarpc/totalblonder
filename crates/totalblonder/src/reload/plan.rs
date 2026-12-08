@@ -383,7 +383,7 @@ impl Plan {
             };
             v.push(format!(
                 "where the lineup is kept and what the host allows it: the lineup file {}, the \
-                 seed {}; paths in {}; input ports TCP {}, UDP {} (this reload's lineup was \
+                 seed {}; paths in {}; RTMP on {}, SRT on {}, UDP inputs on {} (this reload's lineup was \
                  read and checked so; the API's writes from now on)",
                 l.file
                     .as_ref()
@@ -394,7 +394,8 @@ impl Plan {
                     .as_ref()
                     .map_or("none".to_owned(), |p| p.display().to_string()),
                 paths(&l.file_dirs),
-                ports(&l.tcp_ports),
+                l.rtmp,
+                l.srt,
                 ports(&l.udp_ports)
             ));
         }

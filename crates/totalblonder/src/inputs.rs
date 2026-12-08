@@ -735,13 +735,13 @@ impl InputSet {
                                 crate::ingest::run_ts_udp(bind, source, sink, ist, &clock)
                             }
                             InputPlan::Srt {
+                                id,
                                 bind,
                                 passphrase,
                                 latency,
-                                ..
-                            } => {
-                                crate::ingest::run_srt(bind, passphrase, latency, sink, ist, &clock)
-                            }
+                            } => crate::ingest::run_srt(
+                                bind, id, passphrase, latency, sink, ist, &clock,
+                            ),
                             InputPlan::Hls {
                                 url, max_bandwidth, ..
                             } => crate::hls_input::run_hls(

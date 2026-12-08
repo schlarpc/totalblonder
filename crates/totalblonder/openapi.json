@@ -7079,19 +7079,19 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-       "tcp_ports",
+       "rtmp",
+       "srt",
        "udp_ports"
       ],
-      "description": "`[listen]` of the host file (null: any port).",
+      "description": "`[listen]` of the host file: the one RTMP listener, the one SRT listener, and the UDP inputs' ports (null: any port).",
       "properties": {
-       "tcp_ports": {
-        "type": [
-         "array",
-         "null"
-        ],
-        "items": {
-         "type": "integer"
-        }
+       "rtmp": {
+        "type": "string",
+        "description": "ADDRESS:PORT of the RTMP listener every RTMP input is served on."
+       },
+       "srt": {
+        "type": "string",
+        "description": "ADDRESS:PORT of the SRT listener every SRT input is served on."
        },
        "udp_ports": {
         "type": [
@@ -7382,6 +7382,12 @@
       ],
       "description": "How a live input's time is matched to the output's: `follow` (the default) or `lock`."
      },
+     "srt_buffer_ms": {
+      "type": "integer",
+      "minimum": 20,
+      "maximum": 5000,
+      "description": "SRT's receive latency for every SRT input, ms (200 by default)."
+     },
      "decode": {
       "type": "string",
       "enum": [
@@ -7409,14 +7415,14 @@
       "items": {
        "$ref": "#/components/schemas/InputRtmp"
       },
-      "description": "An RTMP listener (push); its stream key is the host file's [input_secrets] by its id."
+      "description": "An RTMP publisher, on the host's one RTMP listener ([listen] rtmp), told apart by its application and stream key; its stream key is the host file's [input_secrets] by its id."
      },
      "srt": {
       "type": "array",
       "items": {
        "$ref": "#/components/schemas/InputSrt"
       },
-      "description": "MPEG-TS over SRT, a listener; its passphrase, if any, is the host file's [input_secrets]."
+      "description": "MPEG-TS over SRT, one caller at a time, on the host's one SRT listener ([listen] srt), whose stream id is the input's id; its passphrase, if any, is the host file's [input_secrets]."
      },
      "udp": {
       "type": "array",
@@ -7426,7 +7432,7 @@
       "description": "MPEG-TS over UDP or RTP (push)."
      }
     },
-    "description": "The inputs, one list per kind, each element by `id`; `decode` and `clock` for all. GUIDE \u00a75. An input's credential is never here: the host file's `[input_secrets]`."
+    "description": "The inputs, one list per kind, each element by `id`; `decode`, `clock` and `srt_buffer_ms` for all. GUIDE \u00a75. An input's credential is never here: the host file's `[input_secrets]`."
    },
    "InputFile": {
     "type": "object",
@@ -7491,6 +7497,15 @@
       ],
       "description": "How a live input's time is matched to the output's: `follow` (the default) or `lock`."
      },
+     "srt_buffer_ms": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "minimum": 20,
+      "maximum": 5000,
+      "description": "SRT's receive latency for every SRT input, ms (200 by default)."
+     },
      "decode": {
       "type": [
        "string",
@@ -7530,7 +7545,7 @@
       "items": {
        "$ref": "#/components/schemas/InputRtmp"
       },
-      "description": "An RTMP listener (push); its stream key is the host file's [input_secrets] by its id."
+      "description": "An RTMP publisher, on the host's one RTMP listener ([listen] rtmp), told apart by its application and stream key; its stream key is the host file's [input_secrets] by its id."
      },
      "srt": {
       "type": [
@@ -7540,7 +7555,7 @@
       "items": {
        "$ref": "#/components/schemas/InputSrt"
       },
-      "description": "MPEG-TS over SRT, a listener; its passphrase, if any, is the host file's [input_secrets]."
+      "description": "MPEG-TS over SRT, one caller at a time, on the host's one SRT listener ([listen] srt), whose stream id is the input's id; its passphrase, if any, is the host file's [input_secrets]."
      },
      "udp": {
       "type": [
@@ -7561,11 +7576,7 @@
     "properties": {
      "app": {
       "type": "string",
-      "description": "The RTMP application name (`live` by default)."
-     },
-     "bind": {
-      "type": "string",
-      "description": "ADDRESS:PORT to listen on; the port must be in the host file's [listen]."
+      "description": "The RTMP application name (`live` by default): rtmp://HOST:PORT/APP/KEY."
      },
      "id": {
       "type": "string",
@@ -7573,36 +7584,24 @@
       "description": "The input's id, unique across kinds: what programs name it by."
      }
     },
-    "description": "An RTMP listener (push); its stream key is the host file's [input_secrets] by its id.",
+    "description": "An RTMP publisher, on the host's one RTMP listener ([listen] rtmp), told apart by its application and stream key; its stream key is the host file's [input_secrets] by its id.",
     "required": [
-     "id",
-     "bind"
+     "id"
     ]
    },
    "InputSrt": {
     "type": "object",
     "additionalProperties": false,
     "properties": {
-     "bind": {
-      "type": "string",
-      "description": "ADDRESS:PORT to listen on; the port must be in the host file's [listen]."
-     },
-     "buffer_ms": {
-      "type": "integer",
-      "minimum": 20,
-      "maximum": 5000,
-      "description": "SRT's receive latency, ms."
-     },
      "id": {
       "type": "string",
       "minLength": 1,
       "description": "The input's id, unique across kinds: what programs name it by."
      }
     },
-    "description": "MPEG-TS over SRT, a listener; its passphrase, if any, is the host file's [input_secrets].",
+    "description": "MPEG-TS over SRT, one caller at a time, on the host's one SRT listener ([listen] srt), whose stream id is the input's id; its passphrase, if any, is the host file's [input_secrets].",
     "required": [
-     "id",
-     "bind"
+     "id"
     ]
    },
    "InputUdp": {
@@ -7611,7 +7610,7 @@
     "properties": {
      "bind": {
       "type": "string",
-      "description": "ADDRESS:PORT to listen on; the port must be in the host file's [listen]."
+      "description": "ADDRESS:PORT to listen on; the port must be in the host file's [listen] udp_ports, and no other UDP input's."
      },
      "id": {
       "type": "string",

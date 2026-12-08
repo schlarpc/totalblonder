@@ -157,7 +157,7 @@ picture with the channel's name. §4 adds inputs, sound and more programs.
 | `[[rating_system]]` | Parental-control rating systems of your own (§7.3) |
 | `[input_secrets]` | The inputs' credentials by input id: an RTMP stream key, an SRT passphrase (§5) |
 | `[lineup]` | Where the lineup is kept: one file, or a file of its own that the control API writes (§3.1) |
-| `[listen]` | The ports inputs may listen on (`tcp_ports`, `udp_ports`; default: any) |
+| `[listen]` | Where inputs listen: the one RTMP listener (`rtmp`, default `0.0.0.0:1935`), the one SRT listener (`srt`, default `0.0.0.0:9000`), and the ports UDP inputs may take, one each (`udp_ports`; default: any) (§5) |
 | `[tuning.output]`, `[tuning.gpu]`, `[tuning.decode]`, `[tuning.statmux]`, `[tuning.overload]`, `[tuning.passthrough]`, `[tuning.guide]`, `[tuning.telemetry]`, `[tuning.modulator]` | Internal tuning, restated standards and values measured on one machine. Every key has a default. Change one only for a reason you can measure. |
 
 The example configuration,
@@ -244,8 +244,9 @@ seed = "/etc/totalblonder/lineup-seed.toml"  # copied to `file` when `file` does
 file_dirs = ["/srv/totalblonder"]            # the only directories the lineup's paths may name
 
 [listen]
-tcp_ports = [1935]                           # the ports the lineup's inputs may listen on
-udp_ports = [5004]
+rtmp = "0.0.0.0:1935"                        # the one RTMP listener, every RTMP input's
+srt = "0.0.0.0:9000"                         # the one SRT listener, every SRT input's
+udp_ports = [5004, 5005]                     # the ports UDP inputs may take, one each
 ```
 
 Each key is in one of the two files only: a lineup table in the host file, or any other table
@@ -484,12 +485,18 @@ Video may be H.264, HEVC, MPEG-2, AV1 or VP9; audio AC-3, E-AC-3, AAC, MPEG audi
 stream in another codec (DTS, TrueHD, AAC in LATM) is left out. An input with no audio the
 server can decode gives a silent program, and the server logs a warning that says so.
 
+RTMP and SRT inputs have no address of their own: the server has one RTMP listener and one SRT
+listener (the host file's `[listen] rtmp` and `srt`, `0.0.0.0:1935` and `0.0.0.0:9000` by
+default), each started while an input of its kind runs. The RTMP listener tells its inputs apart
+by application and stream key, the SRT listener by stream id, which is the input's id. So adding
+one is never a firewall change. Each UDP input takes a port of its own among the host's
+`[listen] udp_ports`.
+
 ### RTMP (push)
 
 ```toml
 [[input.rtmp]]
 id = "studio"
-bind = "0.0.0.0:1935"
 app = "live"
 
 [input_secrets]
@@ -498,7 +505,8 @@ studio = "wall"   # the stream key, by the input's id
 
 The stream key is a credential, so it is kept apart from the input, in `[input_secrets]` under
 the input's id: in the host file when the lineup has its own file (§15.1), where the control API
-can neither read nor set it. An RTMP input with no key there is refused. The producer publishes to `rtmp://HOST:1935/live/wall`. In OBS, set the server to
+can neither read nor set it. An RTMP input with no key there is refused, and two RTMP inputs
+may not have the same application and key. The producer publishes to `rtmp://HOST:1935/live/wall`. In OBS, set the server to
 `rtmp://HOST/live` and the stream key to `wall`. With ffmpeg:
 
 ```sh
@@ -513,22 +521,24 @@ several audio tracks in one stream (they reach the program's audio tracks in ord
 ```toml
 [[input.srt]]
 id = "field"
-bind = "0.0.0.0:9000"
-buffer_ms = 200                         # how long lost packets may take to be resent
 
 [input_secrets]
 field = "at least ten characters"       # optional: the passphrase (AES-128), 10 to 79 characters
 ```
 
-`buffer_ms` (default 200, 20 to 5000) is SRT's receive buffer, which SRT calls "latency".
+The caller names the input by its stream id, the input's id: a caller with no stream id, or
+one no SRT input has, is refused. `[input] srt_buffer_ms` (default 200, 20 to 5000) is SRT's
+receive buffer, which SRT calls "latency", for every SRT input (it is the listener's; a caller
+may ask for more).
 
 SRT carries MPEG-TS and recovers lost packets, so it suits Wi-Fi and internet links. Because
 it carries MPEG-TS, several audio streams with their languages and captions come through as
-they are. The input serves one caller at a time.
+they are. The input serves one caller at a time: a new caller with its stream id replaces the
+one before.
 
 ```sh
 ffmpeg -re -i show.mp4 -map 0 -c:v libx264 -c:a aac -f mpegts \
-  "srt://HOST:9000?passphrase=at%20least%20ten%20characters&pbkeylen=16"
+  "srt://HOST:9000?streamid=field&passphrase=at%20least%20ten%20characters&pbkeylen=16"
 ```
 
 Use `-map 0` so that ffmpeg sends every audio stream, not only the first.
@@ -538,7 +548,7 @@ Use `-map 0` so that ffmpeg sends every audio stream, not only the first.
 ```toml
 [[input.udp]]
 id = "encoder"
-bind = "0.0.0.0:5000"
+bind = "0.0.0.0:5004"          # a port of the host's [listen] udp_ports, no other input's
 sender = "192.0.2.10"         # optional: take datagrams from this address only
 ```
 
@@ -1596,7 +1606,7 @@ The flake provides a NixOS module:
       modulator = { enabled = true; url = "http://10.42.0.184"; };
     };
     lineup.seed = ./totalblonder-lineup.toml;      # what a new install starts from
-    inputPorts.tcp = [ 1935 ];                     # the ports inputs may listen on
+    inputPorts.udp = lib.range 5000 5099;           # UDP inputs' ports (RTMP 1935, SRT 9000)
     openFirewall = true;
   };
 }
@@ -1633,10 +1643,12 @@ The flake then holds what runs, and the next switch is a reload that changes not
   `modulator.credentials_file` points at it unless the `[modulator]` table names another
   file. `telemetry.logs` and `telemetry.metrics` set `logs_url` and `metrics_url`, turn
   telemetry on, and set `instance_name` to the host's name. What `settings` says wins.
-- **Inputs and the firewall.** `inputPorts.tcp` and `inputPorts.udp` are written to the host
-  file's `[listen]`, so the server refuses an input on any other port, and `openFirewall`
-  opens exactly these. An input added through the API on a new port is refused until you add
-  the port here. An RTMP input's stream key (an SRT input's passphrase) goes in
+- **Inputs and the firewall.** `inputPorts.rtmp` (1935) and `inputPorts.srt` (9000) are the
+  ports of the server's one RTMP listener and one SRT listener, which serve every input of
+  their kind; `inputPorts.udp` is the ports UDP inputs may take, one each. They are written to
+  the host file's `[listen]`, so the server refuses a UDP input on any other port, and
+  `openFirewall` opens exactly these. Adding an RTMP or SRT input is never a firewall change;
+  a UDP input takes a port of the list. An RTMP input's stream key (an SRT input's passphrase) goes in
   `settings.input_secrets`, by the input's id; put it there from a secret file if the store
   must not hold it.
 - **Paths.** `lineup.fileDirs` lists the only directories a path of the lineup may name

@@ -46,17 +46,6 @@ pub(super) struct File {
     // §13, so a production file cannot carry one)
 }
 
-impl File {
-    /// `[listen] tcp_ports` or `udp_ports`.
-    pub(super) fn listen_ports(&self, k: &str) -> Option<Vec<u16>> {
-        match k {
-            "tcp_ports" => self.listen.tcp_ports.as_ref(),
-            _ => self.listen.udp_ports.as_ref(),
-        }
-        .map(|v| v.get_ref().clone())
-    }
-}
-
 /// `[output]`.
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
@@ -96,11 +85,14 @@ pub(super) struct LineupKeys {
     pub file_dirs: O<Vec<String>>,
 }
 
-/// `[listen]`: the ports the host lets inputs listen on.
+/// `[listen]`: where the inputs listen. One RTMP listener and one SRT listener serve every
+/// input of their kind (told apart by stream key and stream id); each UDP input has a port of
+/// `udp_ports` to itself.
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct ListenKeys {
-    pub tcp_ports: O<Vec<u16>>,
+    pub rtmp: O<String>,
+    pub srt: O<String>,
     pub udp_ports: O<Vec<u16>>,
 }
 
@@ -312,6 +304,8 @@ pub(super) struct InputKeys {
     pub decode: O<String>,
     /// How a live input's time is matched to the output's: `follow` or `lock`.
     pub clock: O<String>,
+    /// SRT's receive latency for every SRT input, ms.
+    pub srt_buffer_ms: O<u64>,
     pub rtmp: Vec<S<RtmpKeys>>,
     pub udp: Vec<S<UdpKeys>>,
     pub srt: Vec<S<SrtKeys>>,
@@ -324,7 +318,6 @@ pub(super) struct InputKeys {
 #[serde(deny_unknown_fields)]
 pub(super) struct RtmpKeys {
     pub id: S<String>,
-    pub bind: S<String>,
     pub app: O<String>,
 }
 
@@ -342,8 +335,6 @@ pub(super) struct UdpKeys {
 #[serde(deny_unknown_fields)]
 pub(super) struct SrtKeys {
     pub id: S<String>,
-    pub bind: S<String>,
-    pub buffer_ms: O<u64>,
 }
 
 /// `[[input.hls]]`.

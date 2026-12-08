@@ -186,7 +186,7 @@ Terms used below:
 | Carrier | One QAM channel of the modulator, fed by one MPTS. Numbered 1–16; carrier *n* is the box's input slot *n* (device §3 "statusedit.cgi"). |
 | Program | One TV channel inside an MPTS: one video stream and one to three audio streams. Numbered 1–6 per carrier. |
 | Service | The stable identity of a TV channel across restarts and lineup changes: a name, a virtual channel number and a `source_id`. A service is placed on one program of one carrier. |
-| Input | One producer connection (for example one RTMP listener). |
+| Input | One producer's stream, as the lineup names it (`[[input.KIND]]`): an RTMP publisher or an SRT caller on the server's one listener of its kind, a UDP port, an HLS pull, a file. |
 | Slot | The position of one 188-byte TS packet in a carrier's output. Slots are numbered from 0 at process start. |
 | R | The nominal TS rate of a carrier: 38,600,000 bit/s by default (38,800,000 until 2026-11-29; §10.5). |
 | STC | System time clock: the carrier's 27 MHz time base, carried in the stream as PCR. |
@@ -2154,8 +2154,33 @@ because a connected RTMP sink counts as demand there.
 - Each accepted connection is a new mapper session (§5.3). The producer starts every connection at
   a keyframe with timestamps from zero and reconnects on its own with backoff.
 - After a wake, the producer's real content returns about 15 s later. The fallback chain (§9.5) covers that interval.
-- The listener binds to a configured address. There is no authentication in RTMP as used
-  here; the bind address and the host firewall are the access control. **[proposed]**
+- **One listener for every RTMP input [built 2026-12-08]** (`ingest::run_rtmp`, `[listen]
+  rtmp`, §13.5.1). It starts with the first RTMP input and stops (its port closed) with the
+  last: each input's thread puts it on the listener (`ingest::Registered`) as a route by its
+  application and stream key, and takes it off when it stops. `connect` is accepted for an
+  application some input has, `publish` for the application and key of one; the publisher
+  feeds that input only, and a new publisher of the same input replaces the one before. An
+  input that stops (a reload, the server's stop) ends its open session with
+  `End(Local("input stopped"))` and its publisher's connection is closed on the listener's
+  next turn (at most 50 ms); the other inputs' publishers go on. The stream key is the access
+  control (`[input_secrets]`); two inputs with the same application and key are refused at
+  load. Tested by `ingest::tests::one_rtmp_listener_serves_every_input_by_its_key`, and the
+  listener's limits by the RTMP tests before it. Until 2026-12-08 each RTMP input had its own
+  listener on its own `bind`, so each needed its own firewall port.
+- **SRT likewise** (`ingest::run_srt`, `[listen] srt`): one listener (`srt-tokio`'s
+  multiplexed listener) for every SRT input; a caller's stream id names the input, and the
+  caller is accepted with that input's passphrase (AES-128) or none; a caller with no stream
+  id, or one no running input has, is refused (`Notfound`). Each input has one caller at a
+  time, a new one replacing it (its session finished first). The listener's latency is every
+  SRT input's (`[input] srt_buffer_ms`): srt-tokio sets it on the listener, not per caller,
+  and SRT takes the larger of the two ends'. Tested by
+  `ingest::tests::one_srt_listener_serves_every_input_by_its_stream_id` (an encrypted input
+  and an open one on one port, an unknown stream id and a missing passphrase refused, a
+  caller replaced, an input stopped with the other going on). On bagel (2026-12-08, the
+  RX 7900 XTX): two RTMP inputs on `127.0.0.1:19350`, each fed by its own ffmpeg (keys `k1`,
+  `k2`), both programs live from their own input; an SRT input added by a JSON Patch, fed by
+  ffmpeg's libsrt as a caller with `streamid=s1`, its program live; a caller with
+  `streamid=nope` refused with SRT's 404.
 
 ### 9.2 LL-HLS pull **[built 2026-11-28]**
 
@@ -6208,11 +6233,20 @@ with no change.
   are the host's to keep clean. The single-file mode has no fence: its one file is the
   host's.
 
-**`[listen]`** (host file): `tcp_ports` and `udp_ports`, the ports the host lets inputs
-listen on (the NixOS module opens exactly these in the firewall). With the table, an
-`[[input.rtmp]]` whose port is not in `tcp_ports`, or an `[[input.udp]]` or `[[input.srt]]`
-whose port is not in `udp_ports`, is refused at load: "port 1936 is not open on this host
-(`[listen] tcp_ports`)". Without it, any port. This replaces the module's derivation of the
+**`[listen]`** (host file; 2026-12-08: one listener per protocol where the protocol can tell
+streams apart): `rtmp`, the address of the one RTMP listener every `[[input.rtmp]]` is
+served on (default `0.0.0.0:1935`), told apart by application and stream key; `srt`, the
+one SRT listener every `[[input.srt]]` is served on (default `0.0.0.0:9000`), told apart by
+stream id, which is the input's id; and `udp_ports`, the ports an `[[input.udp]]` may take,
+one input each (UDP has no way to tell two streams on one port apart that survives NAT or
+two encoders on one machine). The NixOS module opens exactly these in the firewall. RTMP and
+SRT inputs have no `bind`, so adding one is never a firewall change. A UDP input whose port is
+not in `udp_ports`, is another UDP input's, or is the SRT listener's (while an SRT input
+runs) is refused at load ("port 5006 is not open on this host for UDP inputs ([listen]
+udp_ports = …)"); without `udp_ports`, any port. Two RTMP inputs with the same application
+and key are refused. Until 2026-12-08 each RTMP and SRT input had its own `bind` and
+`[listen]` listed `tcp_ports` too, so every push input added through the API needed a port
+opened in the host's configuration first. This replaces the module's derivation of the
 firewall from the inputs at evaluation, which the API would leave behind (§13.5.4).
 
 **A reload that changes `[lineup]` or `[listen]`** applies it in place (§13.4): no thread
@@ -6298,8 +6332,8 @@ resolved with its default and why, in `GET /api/config` (the explained plan, §1
 | `carrier[]` (`id`, `destination`, `tsid`, `interface_address`) | lineup | the lineup; `interface_address` picks one of the host's interfaces, which the loader checks |
 | `carrier[].program[]` (`number`, `id`, `short_name`, `long_name`, `virtual_channel`, `source_id`, `service_type`, `live_input`) | lineup | the services |
 | inherited keys at each level: `video.*` (`format`, `codec`, `max_kbps`, `min_kbps`, `weight`, `preset`, `threads`, `raster`, `aspect`, `film`, `ladder`, `passthrough`, `vbv_delay`), `audio[]` (`language`, `codec`, `layout`, `rate_kbps`, `label`, `input_track`, `passthrough`, `trusted_dialnorm`), `standby_input`, `captions.*` (`from`, `file`, `language`), `passthrough`, `importance` | lineup, under `defaults`, `carrier/{id}` and `…/program/{id}` | resolution, format, rates, sources and standby; `captions.file` within `[lineup] file_dirs` |
-| `input.decode`, `input.clock` | lineup | the operator's choice (`decode` needs a restart, and is refused live as in §13.4) |
-| `input.rtmp[]` (`id`, `bind`, `app`), `input.udp[]` (`id`, `bind`, `sender`), `input.srt[]` (`id`, `bind`, `buffer_ms`), `input.hls[]` (`id`, `url`, `max_variant_kbps`), `input.file[]` (`id`, `path`) | lineup | the sources; a port within `[listen]`, a path within `file_dirs` |
+| `input.decode`, `input.clock`, `input.srt_buffer_ms` | lineup | the operator's choice (`decode` needs a restart, and is refused live as in §13.4) |
+| `input.rtmp[]` (`id`, `app`), `input.udp[]` (`id`, `bind`, `sender`), `input.srt[]` (`id`), `input.hls[]` (`id`, `url`, `max_variant_kbps`), `input.file[]` (`id`, `path`) | lineup | the sources; a UDP port within `[listen] udp_ports`, a path within `file_dirs` (RTMP and SRT inputs are on the host's one listener of their kind) |
 | `guide.*` (`schedule_file`, `length_h`, `daylight_saving`), `rating_system[]` (`region`, `name`, `dimension[]`: `name`, `graduated`, `values[]`: `abbrev`, `text`) | lineup | guide data |
 | `statmux.enabled`, `overload.*` (`enabled`, `recover_s`, `ladder_1440`) | lineup | statmux and overload settings |
 | `modulator_plan.*` (`mode`, `level_dbmv`, `rf_module[]`: `first_rf_channel`, `modulation`, `channel_plan`, `carriers_on`) | lineup | the modulator's lineup sync |
@@ -6466,11 +6500,11 @@ The module (`nix/module.nix`) has two modes, `lineup.owner`:
 not known at evaluation, so nothing may be derived from it there:
 
 - *The firewall.* It was opened for the ports of the inputs in `settings`. Now it is opened
-  for `inputPorts.tcp` and `inputPorts.udp`, which the module also writes into the host
-  file's `[listen]`, so the server refuses an input on a port the firewall does not open
-  (§13.5.1). Adding an input on a new port through the API is therefore refused with that
-  reason; opening the port is a change of the host's configuration, as it should be. The
-  same in both modes.
+  for `inputPorts.rtmp` (TCP, 1935), `inputPorts.srt` (UDP, 9000) and `inputPorts.udp` (the
+  UDP inputs' ports), which the module also writes into the host file's `[listen]`, so the
+  server refuses a UDP input on a port the firewall does not open (§13.5.1). An RTMP or SRT
+  input added through the API needs no port; a UDP input takes one of the list. The same in
+  both modes.
 - *TasksMax.* It was derived from the carriers, inputs and programs. Now the server
   derives what a plan needs (`check::tasks_needed`, the same count: four, one per carrier
   and per interface, two per input a program uses, the decoder workers' limits, 16 per H.264

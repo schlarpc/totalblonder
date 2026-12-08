@@ -1236,7 +1236,7 @@ fn seven_one_audio() {
             &[&format!(
                 "{st}\nlive_input = \"in\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {audio} ]"
             )],
-            "[[input.rtmp]]\nid = \"in\"\nbind = \"0.0.0.0:1935\"\n[input_secrets]\nin = \"k\"\n",
+            "[[input.rtmp]]\nid = \"in\"\n[input_secrets]\nin = \"k\"\n",
         )
     };
     let par = "service_type = \"parameterized\"";
@@ -1931,11 +1931,11 @@ fn silent_changes_are_errors_or_warnings() {
 #[test]
 fn an_input_takes_only_the_keys_of_its_kind() {
     let ok = load(
-        "[[input.srt]]\nid = \"a\"\nbind = \"0.0.0.0:9000\"\n\
+        "[[input.srt]]\nid = \"a\"\n\
          [[input.file]]\nid = \"b\"\npath = \"/x.ts\"\n\
          [[input.udp]]\nid = \"c\"\nbind = \"0.0.0.0:5000\"\nsender = \"10.0.0.1\"\n\
          [[input.hls]]\nid = \"d\"\nurl = \"https://h/x.m3u8\"\nmax_variant_kbps = 8000\n\
-         [[input.rtmp]]\nid = \"e\"\nbind = \"0.0.0.0:1935\"\n\
+         [[input.rtmp]]\nid = \"e\"\n\
          [input_secrets]\na = \"0123456789\"\ne = \"k\"\n",
     )
     .unwrap();
@@ -1953,14 +1953,18 @@ fn an_input_takes_only_the_keys_of_its_kind() {
             "[[input.udp]]\nid = \"c\"\nbind = \"0.0.0.0:5000\"\nbuffer_ms = 200\n",
             "buffer_ms",
         ),
+        ("[[input.rtmp]]\nid = \"e\"\n", "[input_secrets] \"e\""),
+        ("[[input.rtmp]]\nid = \"e\"\nkey = \"k\"\n", "key"),
+        // (RTMP and SRT inputs are on the host's one listener of their kind: [listen])
         (
             "[[input.rtmp]]\nid = \"e\"\nbind = \"0.0.0.0:1935\"\n",
-            "[input_secrets] \"e\"",
+            "bind",
         ),
         (
-            "[[input.rtmp]]\nid = \"e\"\nbind = \"0.0.0.0:1935\"\nkey = \"k\"\n",
-            "key",
+            "[[input.srt]]\nid = \"a\"\nbind = \"0.0.0.0:9000\"\n",
+            "bind",
         ),
+        ("[[input.srt]]\nid = \"a\"\nbuffer_ms = 200\n", "buffer_ms"),
         ("[[input.tcp]]\nid = \"f\"\n", "tcp"),
         (
             "[[input.file]]\nid = \"b\"\npath = \"/x\"\n[[input.udp]]\nid = \"b\"\nbind = \"0.0.0.0:1\"\n",
@@ -1981,8 +1985,8 @@ fn an_input_takes_only_the_keys_of_its_kind() {
 fn secrets_are_redacted_wherever_a_plan_is_printed() {
     let p = load(
         "[telemetry.headers]\nAuthorization = \"Bearer hunter2-token\"\n\
-         [[input.srt]]\nid = \"a\"\nbind = \"0.0.0.0:9000\"\n\
-         [[input.rtmp]]\nid = \"b\"\nbind = \"0.0.0.0:1935\"\n\
+         [[input.srt]]\nid = \"a\"\n\
+         [[input.rtmp]]\nid = \"b\"\n\
          [input_secrets]\na = \"correct horse battery\"\nb = \"sekritkey\"\n",
     )
     .unwrap();

@@ -1,6 +1,8 @@
+[listen]
+rtmp = "127.0.0.1:19350"
+
 [[input.rtmp]]
 id = "in0"
-bind = "127.0.0.1:19350"
 app = "live"
 
 [input_secrets]

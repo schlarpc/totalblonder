@@ -5,9 +5,7 @@
 
 use serde_json::{Value, json};
 
-use super::{
-    CodecPlan, DecodePlan, Destination, InputPlan, Plant, ProgramPlan, VideoDevice,
-};
+use super::{CodecPlan, DecodePlan, Destination, InputPlan, Plant, ProgramPlan, VideoDevice};
 
 fn ms(ticks: u64) -> u64 {
     ticks / 27_000
@@ -242,7 +240,8 @@ pub fn json(plant: &Plant) -> Value {
             "file_dirs": plant.lineup.file_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         },
         "listen": {
-            "tcp_ports": plant.lineup.tcp_ports,
+            "rtmp": plant.lineup.rtmp.to_string(),
+            "srt": plant.lineup.srt.to_string(),
             "udp_ports": plant.lineup.udp_ports,
         },
         "state_file": plant.state.as_ref().map(|s| s.display().to_string()),

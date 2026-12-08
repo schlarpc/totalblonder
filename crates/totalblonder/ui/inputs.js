@@ -34,24 +34,43 @@ function allowed(kind) {
       ? `<p>The file must be inside ${dirs.map((d) => `<code>${esc(d)}</code>`).join(', ')}.</p>`
       : '<p>This host names no directory for files, so a file input is refused.</p>';
   }
-  if (kind === 'hls') return '';
-  const tcp = kind === 'rtmp';
-  const p = ports(tcp ? c.listen?.tcp_ports : c.listen?.udp_ports);
-  const proto = tcp ? 'TCP' : 'UDP';
-  return p == null
-    ? `<p>This host lets inputs listen on any ${proto} port.</p>`
-    : `<p>This host lets inputs listen on ${proto} ${p.includes(',') || p.includes('–') ? 'ports' : 'port'} ${esc(p) || 'none'}. Another port is opened in the host's configuration, not here.</p>`;
+  if (kind === 'udp') {
+    const p = ports(c.listen?.udp_ports);
+    return p == null
+      ? '<p>This host lets a UDP input take any port.</p>'
+      : `<p>A UDP input takes a port of its own among ${esc(p) || 'none'}. Another port is opened in the host's configuration, not here.</p>`;
+  }
+  return '';
 }
 
-const LABEL = { bind: 'Address', sender: 'Sender', buffer_ms: 'Latency', app: 'Application', url: 'URL', max_variant_kbps: 'Max variant', path: 'Path' };
-const UNIT = { buffer_ms: 'ms', max_variant_kbps: 'Mb/s' };
-const PLACEHOLDER = { bind: 'address:port', sender: 'any', buffer_ms: '200', app: 'live', url: 'https://…/master.m3u8', path: '/path/file.ts' };
+/** The port of the host's RTMP or SRT listener (`[listen]`). */
+const listenPort = (kind) => (L.S.config?.listen?.[kind] ?? '').split(':').pop();
+
+/** Where a producer sends an RTMP or SRT input's stream, on this server (the key aside). */
+export function publishUrl(x) {
+  const host = location.hostname.includes(':') ? `[${location.hostname}]` : location.hostname;
+  if (x.kind === 'rtmp') return `rtmp://${host}:${listenPort('rtmp')}/${L.inValue(x, 'app') || 'live'}/`;
+  if (x.kind === 'srt') return `srt://${host}:${listenPort('srt')}?streamid=${encodeURIComponent(x.id)}`;
+  return '';
+}
+
+/** A UDP port of the host's `[listen] udp_ports` that no UDP input has (now or pending). */
+export function freeUdpPort() {
+  const pool = L.S.config?.listen?.udp_ports;
+  if (!pool) return null;
+  const taken = new Set(L.inputs().filter((x) => x.kind === 'udp' && !x.removed)
+    .map((x) => Number(L.inValue(x, 'bind').split(':').pop())));
+  return [...pool].sort((a, b) => a - b).find((p) => !taken.has(p)) ?? null;
+}
+
+const LABEL = { bind: 'Address', sender: 'Sender', app: 'Application', url: 'URL', max_variant_kbps: 'Max variant', path: 'Path' };
+const UNIT = { max_variant_kbps: 'Mb/s' };
+const PLACEHOLDER = { bind: 'address:port', sender: 'any', app: 'live', url: 'https://…/master.m3u8', path: '/path/file.ts' };
 
 /** The control of one of an input's fields. */
 function control(x, f, id) {
   const v = L.shown(f, L.inValue(x, f));
   const ph = esc(PLACEHOLDER[f] ?? '');
-  if (f === 'buffer_ms') return `<input id="${id}" data-f="${f}" type="number" step="1" min="20" max="5000" placeholder="${ph}" value="${esc(v)}">`;
   if (f === 'max_variant_kbps') return `<input id="${id}" data-f="${f}" type="number" step="0.5" min="0" placeholder="highest" value="${esc(v)}">`;
   return `<input id="${id}" data-f="${f}" spellcheck="false" placeholder="${ph}" value="${esc(v)}">`;
 }
@@ -84,7 +103,9 @@ export function drawTable() {
         + ` <button type="button" class="btn" data-remove="${esc(x.id)}" aria-label="Remove ${esc(x.id)}"${blocked ? ' disabled title="In use: change what uses it first"' : ''}>Remove</button>`
         + (dirty ? ` <button type="button" class="btn" data-revert="${esc(x.id)}" aria-label="Revert ${esc(x.id)}">Revert</button>` : '');
     }
-    const source = x.removed
+    const source = !main
+      ? `<code>${esc(publishUrl(x))}</code>`
+      : x.removed
       ? esc(L.inOwn(x, main))
       : `<input id="${fid}" class="f-src" aria-label="${esc(x.id)} ${LABEL[main].toLowerCase()}" data-f="${main}" spellcheck="false" placeholder="${esc(PLACEHOLDER[main])}" value="${esc(L.inValue(x, main))}">`;
     return `<tr data-what="input" data-id="${esc(x.id)}"${x.removed ? ' class="is-removed"' : ''}>
@@ -114,7 +135,9 @@ function drawAll() {
     `<select id="pf-${f}" data-f="${f}">${L.opt('', v(f), `Default (${L.INPUT_DEFAULT[f]})`)}${choices.map(([c, t]) => L.opt(c, v(f), t)).join('')}</select>`);
   L.keepFocus(host, () => {
     host.innerHTML = row('decode', 'Decode', [['gpu', 'gpu (the card first)'], ['cpu', 'cpu']])
-      + row('clock', 'Clock', [['follow', 'follow'], ['lock', 'lock']]);
+      + row('clock', 'Clock', [['follow', 'follow'], ['lock', 'lock']])
+      + L.formRow(ch('srt_buffer_ms'), 'srt_buffer_ms', 'SRT latency',
+        `<input id="pf-srt_buffer_ms" data-f="srt_buffer_ms" type="number" step="1" min="20" max="5000" placeholder="${L.INPUT_DEFAULT.srt_buffer_ms}" value="${esc(v('srt_buffer_ms'))}">`, 'ms');
   });
 }
 
@@ -131,9 +154,9 @@ export function drawForm(x) {
     return L.formRow(ch(f), f, label, c, UNIT[f] ?? '');
   }).join('');
   const help = {
-    udp: '<h4>Address</h4><p>The address and port it listens on, as <code>0.0.0.0:5004</code>; a multicast group joins it.</p><h4>Sender</h4><p>Takes datagrams from this address only. Empty: from any.</p>',
-    srt: '<h4>Address</h4><p>The address and port it listens on, as <code>0.0.0.0:9000</code>. One caller at a time.</p><h4>Latency</h4><p>How long SRT waits for a lost packet, 20 to 5000 ms.</p><h4>Passphrase</h4><p>Set in the host’s configuration (<code>[input_secrets]</code>), never here.</p>',
-    rtmp: '<h4>Address</h4><p>The address and port it listens on, as <code>0.0.0.0:1935</code>.</p><h4>Application</h4><p>The publisher’s URL is <code>rtmp://HOST:PORT/APP/KEY</code>.</p><h4>Stream key</h4><p>Set in the host’s configuration (<code>[input_secrets]</code>), never here.</p>',
+    udp: '<h4>Address</h4><p>The address and port it listens on, as <code>0.0.0.0:5004</code>; a multicast group joins it. Each UDP input has a port of its own.</p><h4>Sender</h4><p>Takes datagrams from this address only. Empty: from any.</p>',
+    srt: '<h4>Where to send</h4><p>The server\u2019s one SRT listener, with this input\u2019s id as the stream id. One caller at a time; a new one replaces it.</p><h4>Passphrase</h4><p>Set in the host\u2019s configuration (<code>[input_secrets]</code>), never here. The SRT latency of every SRT input is under All inputs.</p>',
+    rtmp: '<h4>Where to publish</h4><p>The server\u2019s one RTMP listener: <code>rtmp://HOST:PORT/APP/KEY</code>. Inputs are told apart by application and key.</p><h4>Stream key</h4><p>Set in the host\u2019s configuration (<code>[input_secrets]</code>), never here.</p>',
     hls: '<h4>URL</h4><p>A multivariant or media playlist. The server fetches it from this host.</p><h4>Max variant</h4><p>The highest variant taken. Empty: the highest there is.</p>',
     file: '<h4>Path</h4><p>An MPEG-TS file, played in a loop at its own pace.</p>',
   }[x.kind];
@@ -148,7 +171,7 @@ export function drawForm(x) {
           <div class="row"><span class="lbl">Kind</span><span>${esc(L.KIND_NAME[x.kind])}</span></div>
           ${st ? `<div class="row"><span class="lbl">State</span><span class="is-warn">${st}</span></div>` : ''}
         </div></div>
-        <div class="sec"><h3>Source</h3><div class="rows">${fields}</div></div>
+        <div class="sec"><h3>Source</h3><div class="rows">${L.MAIN_FIELD[x.kind] ? '' : `<div class="row"><span class="lbl">Send to</span><code>${esc(publishUrl(x))}</code></div>`}${fields}</div></div>
         <div class="sec"><h3>Used by</h3><div class="rows"><div class="row">${used.length ? usedHtml(used) : '<span class="dim">No program uses it.</span>'}</div></div></div>
       </div>
       <aside class="help" aria-label="Help">
@@ -182,6 +205,9 @@ export function bind() {
     $('ai-err').textContent = err ?? '';
     if (err) return;
     const id = $('ai-id').value.trim();
+    // (a new UDP input: the first port of the host's list that no UDP input has)
+    const port = kind.value === 'udp' ? freeUdpPort() : null;
+    if (port != null) L.S.drafts.set(L.ik(id, 'bind'), `0.0.0.0:${port}`);
     $('ai-id').value = '';
     location.hash = `inputs/${encodeURIComponent(id)}`;
   });

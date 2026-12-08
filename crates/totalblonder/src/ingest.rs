@@ -2,15 +2,19 @@
 //! are pure (`tb-rtmp`, `tb-tsin`); this module owns the sockets and hands every
 //! `tb_media::InputEvent` to the input's [`EventSink`] (the sandboxed decoder's client).
 //!
-//! One thread per input. An RTMP input serves one publisher at a time (one program per
-//! input, as the producer pushes, SPEC §9.1), and beside it a few connections that have not
-//! published yet, so that none of those can keep a publisher out; a new publisher replaces the
-//! current one ([`run_rtmp`]). Timeouts come from the session (handshake, publish, idle), so a
-//! dead publisher frees the input.
+//! One thread per input. RTMP and SRT inputs are served by the server's one listener of their
+//! kind (`[listen] rtmp`, `srt`; SPEC §9.1, §13.5.1), which the input's thread joins and
+//! leaves ([`Registered`]): RTMP by application and stream key, SRT by stream id. Each input
+//! serves one publisher (or caller) at a time, and beside them the RTMP listener serves a few
+//! connections that have not published yet, so that none of those can keep a publisher out; a
+//! new publisher replaces the current one ([`run_rtmp`], [`run_srt`]). Timeouts come from the
+//! session (handshake, publish, idle), so a dead publisher frees the input.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -224,16 +228,16 @@ impl NonBlocking for tokio::net::TcpStream {
 }
 
 /// One RTMP connection: a socket that cannot block and its session.
-struct RtmpConn<S> {
+struct RtmpConn<S, P = AllowList> {
     stream: S,
     peer: SocketAddr,
-    sess: ServerSession<AllowList>,
+    sess: ServerSession<P>,
     /// Since when queued output has not moved, if it has not.
     stalled: Option<Duration>,
 }
 
-impl<S: NonBlocking> RtmpConn<S> {
-    fn new(stream: S, peer: SocketAddr, sess: ServerSession<AllowList>) -> Self {
+impl<S: NonBlocking, P: tb_rtmp::PublishPolicy> RtmpConn<S, P> {
+    fn new(stream: S, peer: SocketAddr, sess: ServerSession<P>) -> Self {
         Self {
             stream,
             peer,
@@ -304,7 +308,7 @@ impl<S: NonBlocking> RtmpConn<S> {
 
 /// Resolves when one of the connections may be readable, or writable while it has output
 /// queued. A turn of the loop then reads or writes it until `WouldBlock`, or closes it.
-async fn any_ready(conns: Vec<&RtmpConn<tokio::net::TcpStream>>) {
+async fn any_ready<P: tb_rtmp::PublishPolicy>(conns: Vec<&RtmpConn<tokio::net::TcpStream, P>>) {
     std::future::poll_fn(|cx| {
         for c in &conns {
             if c.stream.poll_read_ready(cx).is_ready() {
@@ -319,8 +323,8 @@ async fn any_ready(conns: Vec<&RtmpConn<tokio::net::TcpStream>>) {
     .await;
 }
 
-/// Log lines about connections that never published: at most one a second, so that whoever
-/// can reach the port cannot write the log at the rate it connects.
+/// Log lines about connections that never published (RTMP) or were refused (SRT): at most one
+/// a second, so that whoever can reach the port cannot write the log at the rate it connects.
 #[derive(Debug, Default)]
 struct Quiet {
     next: Duration,
@@ -329,30 +333,211 @@ struct Quiet {
 
 impl Quiet {
     fn closed(&mut self, now: Duration, peer: SocketAddr, app: &str, why: &dyn std::fmt::Debug) {
+        if self.hold(now) {
+            tracing::info!(%peer, app, others = self.held, "RTMP connection closed before publishing: {why:?}");
+            self.held = 0;
+        }
+    }
+
+    fn refused(&mut self, now: Duration, peer: SocketAddr, why: &str) {
+        if self.hold(now) {
+            tracing::info!(%peer, others = self.held, "SRT caller refused: {why}");
+            self.held = 0;
+        }
+    }
+
+    /// Whether a line may be written now (else one more is counted as held).
+    fn hold(&mut self, now: Duration) -> bool {
         if now < self.next {
             self.held += 1;
-            return;
+            return false;
         }
-        let others = std::mem::take(&mut self.held);
-        tracing::info!(%peer, app, others, "RTMP connection closed before publishing: {why:?}");
         self.next = now + Duration::from_secs(1);
+        true
     }
 }
 
-/// Hands a session's events to the sink and counts them.
-fn emit(evs: Vec<InputEvent>, sink: &mut dyn EventSink, st: &InputStats) {
-    for e in evs {
-        match &e {
-            InputEvent::Packet(_) => st.packets.inc(),
-            InputEvent::End(EndReason::Protocol(_) | EndReason::Transport(_)) => st.errors.inc(),
-            _ => {}
+// ------------------------------------------------------------------- the shared listeners
+
+/// One input's place on a shared listener (the RTMP and the SRT listener serve every input of
+/// their kind, SPEC §13.5.1 `[listen]`): its sink, which the listener's thread feeds while the
+/// input runs. The input's own thread holds it ([`Registered`]) and closes it when it stops.
+pub(crate) struct RouteSink {
+    sink: Box<dyn EventSink>,
+    st: InputStats,
+    /// The input's thread's context: what the listener gives the sink is given inside it.
+    span: tracing::Span,
+    /// A session's `Streams` was given and its `End` not yet.
+    open: bool,
+    /// The input stopped: nothing more is given.
+    closed: bool,
+    /// SRT: the passphrase its callers must use.
+    passphrase: Option<crate::config::SrtPassphrase>,
+}
+
+type Route = Arc<Mutex<RouteSink>>;
+
+impl RouteSink {
+    /// Gives one event, counted; `false` once the input has stopped.
+    fn give(&mut self, ev: InputEvent, after_loss: bool) -> bool {
+        if self.closed {
+            return false;
         }
-        sink.event(e);
+        match &ev {
+            InputEvent::Packet(_) => self.st.packets.inc(),
+            InputEvent::Streams(_) => self.open = true,
+            InputEvent::End(r) => {
+                self.open = false;
+                if matches!(r, EndReason::Protocol(_) | EndReason::Transport(_)) {
+                    self.st.errors.inc();
+                }
+            }
+        }
+        let _in = self.span.clone().entered();
+        self.sink.event_after_loss(ev, after_loss);
+        true
+    }
+
+    fn give_all(&mut self, evs: Vec<InputEvent>) -> bool {
+        evs.into_iter().all(|e| self.give(e, false))
+    }
+}
+
+fn lock(r: &Route) -> std::sync::MutexGuard<'_, RouteSink> {
+    r.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A listener's routes, by what tells its inputs apart.
+type Routes<K> = Arc<Mutex<HashMap<K, Route>>>;
+
+/// A running shared listener.
+struct Shared<K> {
+    routes: Routes<K>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The running shared listeners of one kind, by address.
+type Registry<K> = LazyLock<Mutex<HashMap<SocketAddr, Shared<K>>>>;
+
+/// The RTMP listeners, by address; routes by (application, stream key).
+static RTMP: Registry<(String, String)> = LazyLock::new(Default::default);
+/// The SRT listeners, by address; routes by stream id (the input's id).
+static SRT: Registry<String> = LazyLock::new(Default::default);
+
+/// An input on a shared listener. Dropped, the input is taken off: its route goes, a session
+/// it has open ends with `End(Local("input stopped"))`, and the listener stops (its port
+/// closed) when it was the last input on it.
+pub(crate) struct Registered<K: Eq + std::hash::Hash + Clone + Send + 'static> {
+    registry: &'static Registry<K>,
+    addr: SocketAddr,
+    key: K,
+    route: Route,
+}
+
+impl<K: Eq + std::hash::Hash + Clone + Send + 'static> Drop for Registered<K> {
+    fn drop(&mut self) {
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut r = lock(&self.route);
+            if r.open {
+                let _ = r.give(
+                    InputEvent::End(EndReason::Local("input stopped".into())),
+                    false,
+                );
+            }
+            r.closed = true;
+        }
+        let empty = reg.get(&self.addr).is_some_and(|s| {
+            let mut routes = s.routes.lock().unwrap_or_else(|e| e.into_inner());
+            if routes
+                .get(&self.key)
+                .is_some_and(|r| Arc::ptr_eq(r, &self.route))
+            {
+                routes.remove(&self.key);
+            }
+            routes.is_empty()
+        });
+        if empty && let Some(mut s) = reg.remove(&self.addr) {
+            s.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = s.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+/// Puts an input on the shared listener at `addr`, starting it (`start`, which binds and
+/// spawns its thread) when none runs there. Refused when another running input has `key`.
+fn register<K: Eq + std::hash::Hash + Clone + Send + std::fmt::Debug + 'static>(
+    registry: &'static Registry<K>,
+    addr: SocketAddr,
+    key: K,
+    route: RouteSink,
+    start: impl FnOnce(Routes<K>, Arc<AtomicBool>) -> std::io::Result<std::thread::JoinHandle<()>>,
+) -> std::io::Result<Registered<K>> {
+    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+    let s = match reg.entry(addr) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let routes: Routes<K> = Arc::default();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread = start(routes.clone(), stop.clone())?;
+            e.insert(Shared {
+                routes,
+                stop,
+                thread: Some(thread),
+            })
+        }
+    };
+    let route = Arc::new(Mutex::new(route));
+    let mut routes = s.routes.lock().unwrap_or_else(|e| e.into_inner());
+    if routes.contains_key(&key) {
+        return Err(std::io::Error::new(
+            ErrorKind::AddrInUse,
+            format!("another input runs on {addr} as {key:?}"),
+        ));
+    }
+    routes.insert(key.clone(), route.clone());
+    drop(routes);
+    Ok(Registered {
+        registry,
+        addr,
+        key,
+        route,
+    })
+}
+
+/// Waits, holding `held`, until `clock` stops.
+fn hold_until_stopped<T>(held: T, clock: &dyn Clock) {
+    while !clock.stopping() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(held);
+}
+
+/// The RTMP listener's policy: an application some input has, and in it a key some input has.
+#[derive(Clone)]
+struct Routed(Routes<(String, String)>);
+
+impl tb_rtmp::PublishPolicy for Routed {
+    fn check(&mut self, request: &tb_rtmp::Request<'_>) -> bool {
+        let routes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match *request {
+            tb_rtmp::Request::Connect { app, .. } => routes.keys().any(|(a, _)| a == app),
+            tb_rtmp::Request::Publish { app, key, .. } => {
+                routes.contains_key(&(app.to_owned(), key.expose().to_owned()))
+            }
+        }
     }
 }
 
 /// The publisher's connection ended: says why, in the log and on the connection's event.
-fn publisher_closed<S>(c: &RtmpConn<S>, wide: &tb_telemetry::Wide, app: &str) {
+fn publisher_closed<S, P: tb_rtmp::PublishPolicy>(
+    c: &RtmpConn<S, P>,
+    wide: &tb_telemetry::Wide,
+    app: &str,
+) {
     if let Some(r) = c.sess.close_reason() {
         let _in = wide.enter();
         tracing::info!(peer = %c.peer, app, "RTMP session closed: {r:?}");
@@ -360,33 +545,46 @@ fn publisher_closed<S>(c: &RtmpConn<S>, wide: &tb_telemetry::Wide, app: &str) {
     }
 }
 
+/// A publisher: its connection, its wide event, the input it feeds.
+struct Publisher {
+    conn: RtmpConn<tokio::net::TcpStream, Routed>,
+    wide: tb_telemetry::Wide,
+    route: Route,
+}
+
+impl Publisher {
+    fn give(&self, ev: Vec<InputEvent>) -> bool {
+        let _in = self.wide.enter();
+        lock(&self.route).give_all(ev)
+    }
+}
+
 async fn rtmp_listener(
     listener: std::net::TcpListener,
-    app: &str,
-    key: &StreamKey,
-    sink: &mut dyn EventSink,
-    st: &InputStats,
+    routes: Routes<(String, String)>,
     clock: &dyn Clock,
     limits: RtmpLimits,
 ) {
-    type Conn = RtmpConn<tokio::net::TcpStream>;
+    type Conn = RtmpConn<tokio::net::TcpStream, Routed>;
     let listener = match listener
         .set_nonblocking(true)
         .and_then(|()| tokio::net::TcpListener::from_std(listener))
     {
         Ok(l) => l,
         Err(e) => {
-            tracing::error!(app, "RTMP listener: {e}");
+            tracing::error!("RTMP listener: {e}");
             return;
         }
     };
     let bind = listener.local_addr().ok();
-    tracing::info!(?bind, app, "RTMP listening");
+    tracing::info!(?bind, "RTMP listening");
     let t0 = Instant::now();
-    let policy = AllowList::new().allow(app, key.clone());
-    // Connections that have not published, oldest first, and the one that has.
+    let policy = Routed(routes.clone());
+    // (bytes before a publish are no input's)
+    let unclaimed = InputStats::default();
+    // Connections that have not published, oldest first, and the publishers by their input.
     let mut waiting: VecDeque<Conn> = VecDeque::new();
-    let mut publisher: Option<(Conn, tb_telemetry::Wide)> = None;
+    let mut publishers: HashMap<(String, String), Publisher> = HashMap::new();
     let mut buf = vec![0u8; 64 << 10];
     let mut quiet = Quiet::default();
     let mut accept_after = Duration::ZERO;
@@ -395,7 +593,7 @@ async fn rtmp_listener(
         // sockets do; everything below it returns without waiting.
         let conns: Vec<&Conn> = waiting
             .iter()
-            .chain(publisher.iter().map(|(c, _)| c))
+            .chain(publishers.values().map(|p| &p.conn))
             .collect();
         let accepted = tokio::select! {
             biased;
@@ -406,13 +604,12 @@ async fn rtmp_listener(
         let now = t0.elapsed();
         match accepted {
             Some(Ok((stream, peer))) => {
-                st.connections.inc();
                 let _ = stream.set_nodelay(true);
-                tracing::debug!(%peer, app, "RTMP connection");
+                tracing::debug!(%peer, "RTMP connection");
                 if waiting.len() >= limits.max_waiting
                     && let Some(old) = waiting.pop_front()
                 {
-                    quiet.closed(now, old.peer, app, &"displaced by a newer connection");
+                    quiet.closed(now, old.peer, "", &"displaced by a newer connection");
                 }
                 let sess = ServerSession::new(limits.session, policy.clone(), now);
                 waiting.push_back(RtmpConn::new(stream, peer, sess));
@@ -426,72 +623,104 @@ async fn rtmp_listener(
         }
         let mut i = 0;
         while let Some(c) = waiting.get_mut(i) {
-            let ev = c.turn(now, &mut buf[..RTMP_WAITING_READ], limits.write_stall, st);
+            let ev = c.turn(
+                now,
+                &mut buf[..RTMP_WAITING_READ],
+                limits.write_stall,
+                &unclaimed,
+            );
             // A session emits events only once its publish was accepted.
-            if !ev.is_empty() || c.sess.published().is_some() {
-                let Some(c) = waiting.remove(i) else { break };
-                if let Some((mut old, wide)) = publisher.take() {
-                    let end = old.sess.close_local(now, "replaced by a new publisher");
-                    {
-                        let _in = wide.enter();
-                        emit(end, sink, st);
-                    }
-                    publisher_closed(&old, &wide, app);
+            let published = c
+                .sess
+                .published()
+                .map(|(a, k)| (a.to_owned(), k.expose().to_owned()));
+            if let Some(key) = published {
+                let Some(mut c) = waiting.remove(i) else {
+                    break;
+                };
+                let route = routes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .cloned();
+                let Some(route) = route else {
+                    // (its input went between the publish and now)
+                    let _ = c.sess.close_local(now, "the input stopped");
+                    continue;
+                };
+                let app = key.0.clone();
+                if let Some(mut old) = publishers.remove(&key) {
+                    let end = old
+                        .conn
+                        .sess
+                        .close_local(now, "replaced by a new publisher");
+                    old.give(end);
+                    publisher_closed(&old.conn, &old.wide, &app);
                 }
-                // The connection's wide event; the session's (input.session) is inside it.
-                let wide = tb_telemetry::wide!("rtmp.connection", peer = c.peer, "rtmp.app" = app);
+                let wide = {
+                    let _in = lock(&route).span.clone().entered();
+                    tb_telemetry::wide!("rtmp.connection", peer = c.peer, "rtmp.app" = app.as_str())
+                };
+                lock(&route).st.connections.inc();
+                let p = Publisher {
+                    conn: c,
+                    wide,
+                    route,
+                };
                 {
-                    let _in = wide.enter();
-                    tracing::info!(peer = %c.peer, app, "RTMP publisher connected");
-                    emit(ev, sink, st);
+                    let _in = p.wide.enter();
+                    tracing::info!(peer = %p.conn.peer, app, "RTMP publisher connected");
                 }
-                publisher = Some((c, wide));
+                p.give(ev);
+                publishers.insert(key, p);
             } else if c.sess.wants_close() {
                 let Some(c) = waiting.remove(i) else { break };
-                quiet.closed(now, c.peer, app, &c.sess.close_reason());
+                quiet.closed(now, c.peer, "", &c.sess.close_reason());
             } else {
                 i += 1;
             }
         }
-        let mut done = false;
-        if let Some((c, wide)) = &mut publisher {
-            let _in = wide.enter();
-            let ev = c.turn(now, &mut buf, limits.write_stall, st);
-            emit(ev, sink, st);
-            done = c.sess.wants_close();
-        }
-        if done && let Some((c, wide)) = publisher.take() {
-            publisher_closed(&c, &wide, app);
-        }
+        publishers.retain(|key, p| {
+            let st = lock(&p.route).st.clone();
+            let ev = p.conn.turn(now, &mut buf, limits.write_stall, &st);
+            // (the input stopped: its publisher is closed, and its session was ended there)
+            let live = !lock(&p.route).closed && p.give(ev);
+            if !live || p.conn.sess.wants_close() {
+                publisher_closed(&p.conn, &p.wide, &key.0);
+                return false;
+            }
+            true
+        });
     }
-    if let Some((mut c, wide)) = publisher.take() {
-        let _in = wide.enter();
-        emit(
-            c.sess.on_transport_error(t0.elapsed(), "server stopping"),
-            sink,
-            st,
-        );
+    for (_, mut p) in publishers.drain() {
+        let end = p
+            .conn
+            .sess
+            .on_transport_error(t0.elapsed(), "server stopping");
+        p.give(end);
     }
 }
 
-/// Serves RTMP publishers on `bind` for application `app` and stream key `key` until the
-/// clock stops.
+/// Serves an RTMP input on the server's RTMP listener at `bind` (`[listen] rtmp`), for
+/// application `app` and stream key `key`, until the clock stops.
 ///
-/// One thread serves every connection, and nothing in it waits on a connection: the sockets
-/// are read and written only through calls that return `WouldBlock`, the one wait of the loop
-/// ends after 50 ms at the latest, and each turn runs every session's timers and looks at the
-/// clock. So a peer that stops reading, stops sending, or sends without end can only get its
-/// own connection closed (by the session's timeouts and budgets, or after 5 s in which its
-/// queued output did not move).
+/// One listener serves every RTMP input, on one thread, and nothing in it waits on a
+/// connection: the sockets are read and written only through calls that return `WouldBlock`,
+/// the one wait of the loop ends after 50 ms at the latest, and each turn runs every session's
+/// timers and looks at the clock. So a peer that stops reading, stops sending, or sends
+/// without end can only get its own connection closed (by the session's timeouts and budgets,
+/// or after 5 s in which its queued output did not move).
 ///
-/// A connection that has not published does not hold the input: up to 8 of them are served
-/// side by side while the publisher's goes on, each with 5 s to publish and the session's
-/// budget for an unauthenticated peer; a ninth displaces the oldest. A connection becomes the
-/// publisher when its `publish` is accepted (the right application and key). If there is a
-/// publisher already, the new one replaces it: the old session ends with
-/// `End(Local("replaced by a new publisher"))` and its connection is closed. A publisher that
-/// reconnects after a network fault therefore does not wait for its dead connection to time
-/// out. Anyone who replaces a publisher knows the key.
+/// A connection that has not published holds no input: up to 8 of them are served side by
+/// side while the publishers go on, each with 5 s to publish and the session's budget for an
+/// unauthenticated peer; a ninth displaces the oldest. `connect` is accepted for an
+/// application some input has; `publish` for the application and key of one, whose publisher
+/// the connection becomes. If that input has a publisher already, the new one replaces it:
+/// the old session ends with `End(Local("replaced by a new publisher"))` and its connection is
+/// closed. A publisher that reconnects after a network fault therefore does not wait for its
+/// dead connection to time out. Anyone who replaces a publisher knows the key.
+///
+/// The listener starts with the first RTMP input and stops with the last (`Registered`).
 pub fn run_rtmp(
     bind: SocketAddr,
     app: String,
@@ -500,32 +729,40 @@ pub fn run_rtmp(
     st: InputStats,
     clock: &dyn Clock,
 ) {
-    let listener = match std::net::TcpListener::bind(bind) {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!(%bind, "RTMP listener: {e}");
-            return;
-        }
-    };
-    run_rtmp_with(
-        RtmpLimits::default(),
-        listener,
-        &app,
-        &key,
+    let route = RouteSink {
         sink,
-        &st,
-        clock,
-    );
+        st,
+        span: tracing::Span::current(),
+        open: false,
+        closed: false,
+        passphrase: None,
+    };
+    let start = |routes, stop| -> std::io::Result<std::thread::JoinHandle<()>> {
+        let listener = std::net::TcpListener::bind(bind)?;
+        std::thread::Builder::new()
+            .name("rtmp-listener".into())
+            .spawn(move || {
+                let clock = crate::time::RealClock::new(Instant::now(), stop);
+                serve_rtmp(RtmpLimits::default(), listener, routes, &clock);
+            })
+    };
+    match register(
+        &RTMP,
+        bind,
+        (app.clone(), key.expose().to_owned()),
+        route,
+        start,
+    ) {
+        Ok(r) => hold_until_stopped(r, clock),
+        Err(e) => tracing::error!(%bind, app, "RTMP listener: {e}"),
+    }
 }
 
-/// [`run_rtmp`] on a listener that is already bound, with the loop's limits given.
-fn run_rtmp_with(
+/// The RTMP listener's loop on a listener that is already bound, with its limits given.
+fn serve_rtmp(
     limits: RtmpLimits,
     listener: std::net::TcpListener,
-    app: &str,
-    key: &StreamKey,
-    mut sink: Box<dyn EventSink>,
-    st: &InputStats,
+    routes: Routes<(String, String)>,
     clock: &dyn Clock,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -534,19 +771,11 @@ fn run_rtmp_with(
     {
         Ok(rt) => rt,
         Err(e) => {
-            tracing::error!(app, "RTMP listener: {e}");
+            tracing::error!("RTMP listener: {e}");
             return;
         }
     };
-    rt.block_on(rtmp_listener(
-        listener,
-        app,
-        key,
-        sink.as_mut(),
-        st,
-        clock,
-        limits,
-    ));
+    rt.block_on(rtmp_listener(listener, routes, clock, limits));
 }
 
 /// Whether a datagram from `from` is the input's: any sender without a configured `source`,
@@ -602,18 +831,74 @@ pub fn run_ts_udp(
     }
 }
 
-/// Receives MPEG-TS over SRT (Haivision's Secure Reliable Transport; `srt-tokio`, pure Rust),
-/// listening on `bind` for one caller at a time until the clock stops. Each connection is a
-/// session of its own: when the caller goes, what it sent is finished with `End` and the next
-/// caller starts a new one. Lost packets are recovered by SRT within `latency`; payloads are
-/// TS packets (usually 7 per datagram), read like a UDP input's.
+/// Serves an SRT input on the server's SRT listener at `bind` (`[listen] srt`) until the
+/// clock stops: MPEG-TS over SRT (Haivision's Secure Reliable Transport; `srt-tokio`, pure
+/// Rust), from callers whose stream id is the input's `id`, with its `passphrase` if it has
+/// one.
+///
+/// One listener serves every SRT input, with every input's latency (`[input]
+/// srt_buffer_ms`; a caller may ask for more). A caller with no stream id, or one that no
+/// running input has, is refused (SRT's `Notfound`). Each input serves one caller at a time:
+/// a new caller with its stream id replaces the one before. Each connection is a session of
+/// its own: when the caller goes (or is replaced), what it sent is finished with `End` and the
+/// next caller starts a new one. Lost packets are recovered by SRT within the latency;
+/// payloads are TS packets (usually 7 per datagram), read like a UDP input's.
+///
+/// The listener starts with the first SRT input and stops with the last (`Registered`).
 pub fn run_srt(
     bind: SocketAddr,
+    id: String,
     passphrase: Option<crate::config::SrtPassphrase>,
     latency: Duration,
-    mut sink: Box<dyn EventSink>,
+    sink: Box<dyn EventSink>,
     st: InputStats,
     clock: &dyn Clock,
+) {
+    let route = RouteSink {
+        sink,
+        st,
+        span: tracing::Span::current(),
+        open: false,
+        closed: false,
+        passphrase,
+    };
+    let start = |routes, stop: Arc<AtomicBool>| -> std::io::Result<std::thread::JoinHandle<()>> {
+        let (ready, said) = std::sync::mpsc::channel();
+        let stop2 = stop.clone();
+        let t = std::thread::Builder::new()
+            .name("srt-listener".into())
+            .spawn(move || {
+                let clock = crate::time::RealClock::new(Instant::now(), stop2);
+                serve_srt(bind, latency, routes, &clock, &ready);
+            })?;
+        match said.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(t),
+            Ok(Err(e)) => {
+                let _ = t.join();
+                Err(e)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                Err(std::io::Error::other(
+                    "the SRT listener did not start in 5 s",
+                ))
+            }
+        }
+    };
+    match register(&SRT, bind, id.clone(), route, start) {
+        Ok(r) => hold_until_stopped(r, clock),
+        Err(e) => tracing::error!(%bind, id, "SRT listener: {e}"),
+    }
+}
+
+/// The SRT listener's loop: binds, says so on `ready`, and hands each caller to its input's
+/// driver until the clock stops.
+fn serve_srt(
+    bind: SocketAddr,
+    latency: Duration,
+    routes: Routes<String>,
+    clock: &dyn Clock,
+    ready: &std::sync::mpsc::Sender<std::io::Result<()>>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -621,70 +906,187 @@ pub fn run_srt(
     {
         Ok(rt) => rt,
         Err(e) => {
-            tracing::error!(%bind, "SRT input: {e}");
+            let _ = ready.send(Err(e));
             return;
         }
     };
-    let t0 = Instant::now();
     rt.block_on(async {
         use futures_util::StreamExt;
-        // A passphrase is 10 to 79 characters by its type (the builder panics otherwise).
-        let builder = || {
-            let b = srt_tokio::SrtSocket::builder().latency(latency);
-            match &passphrase {
-                Some(p) => b.encryption(16, p.expose().to_owned()),
-                None => b,
+        use srt_tokio::access::{RejectReason, ServerRejectReason};
+        let (mut listener, mut incoming) = match srt_tokio::SrtListener::builder()
+            .latency(latency)
+            .bind(bind)
+            .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                return;
             }
         };
+        let _ = ready.send(Ok(()));
+        tracing::info!(%bind, "SRT listening");
+        let done = Arc::new(AtomicBool::new(false));
+        let mut drivers: HashMap<String, (CallerTx, tokio::task::JoinHandle<()>)> = HashMap::new();
+        let mut quiet = Quiet::default();
+        let t0 = Instant::now();
         while !clock.stopping() {
-            tracing::info!(%bind, "SRT input listening");
-            // Wait for a caller, waking now and then to see whether the clock stopped.
-            let listen = builder().listen_on(bind);
-            tokio::pin!(listen);
-            let mut socket = loop {
-                if clock.stopping() {
-                    return;
+            let req =
+                match tokio::time::timeout(Duration::from_millis(200), incoming.incoming().next())
+                    .await
+                {
+                    Ok(Some(r)) => r,
+                    Ok(None) => break,
+                    Err(_) => continue,
+                };
+            let remote = req.remote();
+            let sid = req.stream_id().map(|s| s.to_string());
+            let route = sid.as_ref().and_then(|s| {
+                routes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(s)
+                    .cloned()
+            });
+            let (Some(sid), Some(route)) = (sid.clone(), route) else {
+                quiet.refused(
+                    t0.elapsed(),
+                    remote,
+                    &format!("stream id {sid:?}: no such input"),
+                );
+                let _ = req
+                    .reject(RejectReason::Server(ServerRejectReason::Notfound))
+                    .await;
+                continue;
+            };
+            let key =
+                lock(&route)
+                    .passphrase
+                    .as_ref()
+                    .map(|p| srt_protocol::settings::KeySettings {
+                        key_size: srt_protocol::options::KeySize::AES128,
+                        passphrase: srt_protocol::options::Passphrase::from(p.expose()),
+                    });
+            let socket = match tokio::time::timeout(Duration::from_secs(5), req.accept(key)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    quiet.refused(t0.elapsed(), remote, &format!("{sid}: {e}"));
+                    continue;
                 }
-                match tokio::time::timeout(Duration::from_millis(500), &mut listen).await {
-                    Ok(Ok(s)) => break s,
-                    Ok(Err(e)) => {
-                        tracing::warn!(%bind, "SRT listen: {e}");
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        listen.set(builder().listen_on(bind));
-                    }
-                    Err(_) => {}
+                Err(_) => {
+                    quiet.refused(t0.elapsed(), remote, &format!("{sid}: no handshake in 5 s"));
+                    continue;
                 }
             };
-            st.connections.inc();
-            tracing::info!(%bind, "SRT caller connected");
-            let mut input = TsInput::new(TsInputConfig::default());
-            while !clock.stopping() {
-                let evs =
-                    match tokio::time::timeout(Duration::from_millis(100), socket.next()).await {
-                        Ok(Some(Ok((_, data)))) => {
-                            st.bytes.add(data.len() as u64);
-                            input.on_datagram(t0.elapsed(), &data)
-                        }
-                        Ok(Some(Err(e))) => {
-                            tracing::warn!(%bind, "SRT receive: {e}");
-                            break;
-                        }
-                        Ok(None) => break,
-                        Err(_) => input.on_tick(t0.elapsed()),
-                    };
-                for e in evs {
-                    if matches!(e.event, InputEvent::Packet(_)) {
-                        st.packets.inc();
-                    }
-                    sink.event_after_loss(e.event, e.after_loss);
+            // (the input's one caller: a new one replaces it, through its driver)
+            let tx = match drivers.get(&sid) {
+                Some((tx, h)) if !h.is_finished() && !tx.is_closed() => tx.clone(),
+                _ => {
+                    let (tx, rx) = tokio::sync::mpsc::channel(2);
+                    let h = tokio::spawn(srt_driver(route, rx, done.clone()));
+                    drivers.insert(sid, (tx.clone(), h));
+                    tx
                 }
-            }
-            tracing::info!(%bind, "SRT caller gone");
-            for e in input.finish(t0.elapsed()) {
-                sink.event_after_loss(e.event, e.after_loss);
-            }
+            };
+            let _ = tx.send((socket, remote)).await;
         }
+        done.store(true, Ordering::Relaxed);
+        for (_, (tx, h)) in drivers.drain() {
+            drop(tx);
+            let _ = h.await;
+        }
+        listener.close().await;
     });
+}
+
+/// Where the SRT listener hands an input's callers.
+type CallerTx = tokio::sync::mpsc::Sender<(srt_tokio::SrtSocket, SocketAddr)>;
+
+/// What an input's driver waits for: a new caller, or its caller's next datagram.
+enum Got<T> {
+    Caller(Option<Box<(srt_tokio::SrtSocket, SocketAddr)>>),
+    /// `None`: nothing within 100 ms; `Some(None)`: the caller went.
+    Data(Option<Option<T>>),
+}
+
+/// One SRT input's sessions: its caller's datagrams read as MPEG-TS into its route, a new
+/// caller replacing the one before, until the input stops (its route closed) or the listener
+/// does (`done`).
+async fn srt_driver(
+    route: Route,
+    mut callers: tokio::sync::mpsc::Receiver<(srt_tokio::SrtSocket, SocketAddr)>,
+    done: Arc<AtomicBool>,
+) {
+    use futures_util::StreamExt;
+    let t0 = Instant::now();
+    let span = lock(&route).span.clone();
+    let give = |evs: Vec<tb_tsin::TsEvent>| -> bool {
+        let mut r = lock(&route);
+        evs.into_iter().all(|e| r.give(e.event, e.after_loss))
+    };
+    let mut cur: Option<(srt_tokio::SrtSocket, TsInput, SocketAddr)> = None;
+    while !done.load(Ordering::Relaxed) && !lock(&route).closed {
+        let got = {
+            let next = async {
+                match cur.as_mut() {
+                    Some((s, _, _)) => s.next().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                c = callers.recv() => Got::Caller(c.map(Box::new)),
+                d = tokio::time::timeout(Duration::from_millis(100), next) => Got::Data(d.ok()),
+            }
+        };
+        let evs = match got {
+            Got::Caller(None) => break,
+            Got::Caller(Some(c)) => {
+                let (socket, remote) = *c;
+                let mut evs = Vec::new();
+                if let Some((_, mut input, was)) = cur.take() {
+                    let _in = span.enter();
+                    tracing::info!(%was, by = %remote, "SRT caller replaced");
+                    evs = input.finish(t0.elapsed());
+                }
+                lock(&route).st.connections.inc();
+                {
+                    let _in = span.enter();
+                    tracing::info!(peer = %remote, "SRT caller connected");
+                }
+                cur = Some((socket, TsInput::new(TsInputConfig::default()), remote));
+                evs
+            }
+            Got::Data(Some(Some(Ok((_, data))))) => match cur.as_mut() {
+                Some((_, input, _)) => {
+                    lock(&route).st.bytes.add(data.len() as u64);
+                    input.on_datagram(t0.elapsed(), &data)
+                }
+                None => Vec::new(),
+            },
+            Got::Data(Some(r)) => {
+                // (the caller went, or its connection failed)
+                let Some((_, mut input, peer)) = cur.take() else {
+                    continue;
+                };
+                let _in = span.enter();
+                match r {
+                    Some(Err(e)) => tracing::warn!(%peer, "SRT receive: {e}"),
+                    _ => tracing::info!(%peer, "SRT caller gone"),
+                }
+                input.finish(t0.elapsed())
+            }
+            Got::Data(None) => match cur.as_mut() {
+                Some((_, input, _)) => input.on_tick(t0.elapsed()),
+                None => Vec::new(),
+            },
+        };
+        if !give(evs) {
+            return;
+        }
+    }
+    if let Some((_, mut input, _)) = cur.take() {
+        give(input.finish(t0.elapsed()));
+    }
 }
 
 /// One pass over a file input's file, in whichever container it is (`tb_container::sniff`):
@@ -1016,11 +1418,20 @@ mod tests {
             // Bound here, so the port is the listener's from the start.
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
-            let sink = Box::new(Collect(got.clone()));
-            let thread = std::thread::spawn(move || {
-                let st = InputStats::default();
-                run_rtmp_with(limits, listener, "live", &"k".into(), sink, &st, &clock)
-            });
+            // (one input: application "live", key "k")
+            let routes: Routes<(String, String)> = Arc::default();
+            routes.lock().unwrap().insert(
+                ("live".into(), "k".into()),
+                Arc::new(Mutex::new(RouteSink {
+                    sink: Box::new(Collect(got.clone())),
+                    st: InputStats::default(),
+                    span: tracing::Span::none(),
+                    open: false,
+                    closed: false,
+                    passphrase: None,
+                })),
+            );
+            let thread = std::thread::spawn(move || serve_rtmp(limits, listener, routes, &clock));
             Server {
                 addr,
                 got,
@@ -1482,6 +1893,178 @@ mod tests {
                 >= 50
         );
         assert!(matches!(v.last(), Some(InputEvent::End(_))));
+    }
+
+    /// An input run as the server runs it, on a shared listener: its events and its stop.
+    struct Running {
+        got: Arc<Mutex<Vec<InputEvent>>>,
+        stop: Arc<AtomicBool>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl Running {
+        fn start(f: impl FnOnce(Box<dyn EventSink>, &dyn Clock) + Send + 'static) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let (s2, g2) = (stop.clone(), got.clone());
+            let thread = std::thread::spawn(move || {
+                let clock = crate::time::RealClock::new(Instant::now(), s2);
+                f(Box::new(Collect(g2)), &clock);
+            });
+            Running { got, stop, thread }
+        }
+        fn kinds(&self) -> String {
+            kinds(&self.got.lock().unwrap())
+        }
+        fn wait_for(&self, what: &str, want: &str) {
+            let t = Instant::now();
+            while !self.kinds().starts_with(want) {
+                assert!(
+                    t.elapsed() < Duration::from_secs(5),
+                    "{what}: {}",
+                    self.kinds()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        /// Stops the input (as a reload or the server's stop does): its thread ends.
+        fn stop(self) -> String {
+            self.stop.store(true, Ordering::Relaxed);
+            let got = self.got.clone();
+            self.thread.join().unwrap();
+            kinds(&got.lock().unwrap())
+        }
+    }
+
+    fn free_port(udp: bool) -> SocketAddr {
+        if udp {
+            UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+        } else {
+            TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+        }
+    }
+
+    /// The one RTMP listener (SPEC §13.5.1 `[listen] rtmp`) serves every RTMP input, each by
+    /// its application and key: a publish goes to its own input only, a key no input has is
+    /// refused, an input that stops ends its session (`End(Local)`) and closes its publisher
+    /// while the others go on, and the port closes with the last input.
+    #[test]
+    fn one_rtmp_listener_serves_every_input_by_its_key() {
+        let addr = free_port(false);
+        let input = |key: &'static str| {
+            Running::start(move |sink, clock| {
+                run_rtmp(
+                    addr,
+                    "live".into(),
+                    key.into(),
+                    sink,
+                    InputStats::default(),
+                    clock,
+                )
+            })
+        };
+        let (a, b) = (input("ka"), input("kb"));
+        std::thread::sleep(Duration::from_millis(200));
+        let publish = |key: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let (mut c, bytes) = Client::publish(key);
+            s.write_all(&bytes).unwrap();
+            let _ = s.write_all(&c.headers());
+            (s, c)
+        };
+        let (mut sa, _) = publish("ka");
+        a.wait_for("a's publisher", "S");
+        assert_eq!(b.kinds(), "");
+        let (mut sb, mut cb) = publish("kb");
+        b.wait_for("b's publisher", "S");
+        let (mut sc, _) = publish("kc");
+        expect_closed(&mut sc, Duration::from_secs(3));
+        assert_eq!((a.kinds(), b.kinds()), ("S".into(), "S".into()));
+        // a stops: its session ends, its publisher is closed, b goes on
+        assert_eq!(a.stop(), "SL");
+        expect_closed(&mut sa, Duration::from_secs(3));
+        sb.write_all(&cb.frame(0)).unwrap();
+        b.wait_for("b's frame", "SP");
+        // b, the last: the port closes
+        assert_eq!(b.stop(), "SPL");
+        expect_closed(&mut sb, Duration::from_secs(3));
+        assert!(
+            TcpStream::connect(addr).is_err(),
+            "the RTMP listener's port is still open"
+        );
+    }
+
+    /// The one SRT listener (SPEC §13.5.1 `[listen] srt`) serves every SRT input, each by its
+    /// stream id (the input's id) and with its own passphrase: a caller reaches its input only,
+    /// one with an unknown stream id or without the input's passphrase is refused, and an
+    /// input that stops leaves the others on.
+    #[test]
+    fn one_srt_listener_serves_every_input_by_its_stream_id() {
+        const PASS: &str = "correct horse battery";
+        let addr = free_port(true);
+        let input = |id: &'static str, pass: Option<&'static str>| {
+            Running::start(move |sink, clock| {
+                let p = pass.and_then(|p| crate::config::SrtPassphrase::new(p.into()));
+                let ms = Duration::from_millis(120);
+                run_srt(addr, id.into(), p, ms, sink, InputStats::default(), clock)
+            })
+        };
+        let (a, b) = (input("a", Some(PASS)), input("b", None));
+        std::thread::sleep(Duration::from_millis(300));
+        let ts = include_bytes!("../../tb-player/src/testdata/server_mpeg2_captions.ts");
+        // (a runtime of its own threads: a caller's socket sends from its tasks)
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let call = |id: &str, pass: Option<&str>| {
+            rt.block_on(async {
+                let mut b = srt_tokio::SrtSocket::builder().latency(Duration::from_millis(120));
+                if let Some(p) = pass {
+                    b = b.encryption(16, p);
+                }
+                tokio::time::timeout(Duration::from_secs(3), b.call(addr, Some(id)))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            })
+        };
+        let send = |s: &mut srt_tokio::SrtSocket| {
+            rt.block_on(async {
+                use futures_util::SinkExt;
+                // (paced: a burst is more than SRT's sender takes at once, and it drops the rest)
+                for d in ts[..188 * 7 * 200].chunks(188 * 7) {
+                    s.send((Instant::now(), bytes::Bytes::copy_from_slice(d)))
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+        };
+        let mut cb = call("b", None).expect("b's caller");
+        send(&mut cb);
+        b.wait_for("b's caller", "S");
+        assert_eq!(a.kinds(), "");
+        assert!(call("zz", None).is_none(), "an unknown stream id was taken");
+        assert!(call("a", None).is_none(), "a's passphrase was not asked");
+        let mut ca = call("a", Some(PASS)).expect("a's caller");
+        send(&mut ca);
+        a.wait_for("a's caller", "S");
+        let ka = a.stop();
+        assert!(ka.starts_with('S') && ka.ends_with('L'), "{ka}");
+        let mut cb2 = call("b", None).expect("b's caller, after a stopped");
+        send(&mut cb2);
+        let kb = b.stop();
+        // (the second caller replaced the first: that session ended, another began)
+        assert!(kb.matches('S').count() >= 2, "{kb}");
+        drop((ca, cb, cb2));
     }
 
     #[test]

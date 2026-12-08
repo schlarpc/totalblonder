@@ -85,12 +85,13 @@ let
       lib.recursiveUpdate written { modulator.credentials_file = credentialPath; }
     else
       written;
-  # [listen]: the ports the firewall opens for inputs, which the server holds every input to
-  # (docs/SPEC.md §13.5.1); [lineup]: where the lineup is ("api"), or the lineup joined into
-  # the one file ("nix").
+  # [listen]: the RTMP and SRT listeners and the UDP inputs' ports, which the firewall opens
+  # and the server holds every input to (docs/SPEC.md §13.5.1); [lineup]: where the lineup is
+  # ("api"), or the lineup joined into the one file ("nix").
   hostExtra = {
     listen = {
-      tcp_ports = cfg.inputPorts.tcp;
+      rtmp = "0.0.0.0:${toString cfg.inputPorts.rtmp}";
+      srt = "0.0.0.0:${toString cfg.inputPorts.srt}";
       udp_ports = cfg.inputPorts.udp;
     };
   }
@@ -232,22 +233,33 @@ in
       };
     };
     inputPorts = {
-      tcp = lib.mkOption {
-        type = lib.types.listOf lib.types.port;
-        default = [ ];
-        example = [ 1935 ];
+      rtmp = lib.mkOption {
+        type = lib.types.port;
+        default = 1935;
         description = ''
-          The TCP ports inputs may listen on (`[[input.rtmp]]`), written to the host file's
-          `[listen] tcp_ports`: the server refuses an input on any other port, so an input
-          added through the control API cannot listen where the firewall is shut. Opened in
-          the firewall with `openFirewall`.
+          The TCP port of the server's one RTMP listener (`[listen] rtmp`), which serves every
+          `[[input.rtmp]]`, told apart by application and stream key. Opened in the firewall
+          with `openFirewall`.
+        '';
+      };
+      srt = lib.mkOption {
+        type = lib.types.port;
+        default = 9000;
+        description = ''
+          The UDP port of the server's one SRT listener (`[listen] srt`), which serves every
+          `[[input.srt]]`, told apart by stream id (the input's id).
         '';
       };
       udp = lib.mkOption {
         type = lib.types.listOf lib.types.port;
         default = [ ];
-        example = [ 5004 9000 ];
-        description = "As `tcp`, for `[[input.udp]]` and `[[input.srt]]` (`[listen] udp_ports`).";
+        example = lib.literalExpression "lib.range 5000 5099";
+        description = ''
+          The UDP ports `[[input.udp]]` may listen on, one input each (`[listen] udp_ports`):
+          the server refuses any other, so an input added through the control API cannot
+          listen where the firewall is shut, and the web UI gives a new UDP input the first
+          one free.
+        '';
       };
     };
     configFile = lib.mkOption {
@@ -366,7 +378,7 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Open the firewall for `inputPorts` (TCP for RTMP, UDP for UDP and SRT; HLS pulls and
+        Open the firewall for `inputPorts` (TCP for RTMP, UDP for SRT and UDP; HLS pulls and
         needs none), and the control API's TCP port (the port of the host file's
         `control.bind`, 8090 by default), which serves the web UI, the guide and viewing.
       '';
@@ -402,8 +414,8 @@ in
     networking.firewall = lib.mkIf cfg.openFirewall (
       let
         ports = {
-          allowedTCPPorts = cfg.inputPorts.tcp ++ controlPorts;
-          allowedUDPPorts = cfg.inputPorts.udp;
+          allowedTCPPorts = [ cfg.inputPorts.rtmp ] ++ controlPorts;
+          allowedUDPPorts = [ cfg.inputPorts.srt ] ++ cfg.inputPorts.udp;
         };
       in
       if cfg.firewallInterfaces == null then

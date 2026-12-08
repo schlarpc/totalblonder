@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A producer whose clock is PPM parts per million fast.
-usage: pace.py FILE.ts PERIOD_S PPM SECONDS DEST     DEST: srt://HOST:PORT or a file path
+usage: pace.py FILE.ts PERIOD_S PPM SECONDS DEST     DEST: srt://HOST:PORT[?streamid=ID&passphrase=P] (streamid in0 by default) or a file path
 Sends FILE.ts in a loop as MPEG-TS, 7 packets a datagram. Each loop's PCR/PTS/DTS are moved on by
 PERIOD_S (the clip's exact length), continuity counters run on, so the stream has no seam.
 A packet whose (interpolated) PCR is p leaves at t0 + (p - p0) / (1 + PPM/1e6) on CLOCK_MONOTONIC.
@@ -50,11 +50,18 @@ if dest.startswith('srt://'):
     L.srt_startup(); s=L.srt_create_socket()
     def opt(o,v):
         x=ctypes.c_int(v); assert L.srt_setsockflag(s,o,ctypes.byref(x),4)==0
-    opt(23,200)  # SRTO_LATENCY, ms
+    def sopt(o,v):
+        b=v.encode(); assert L.srt_setsockflag(s,o,ctypes.c_char_p(b),len(b))==0
+    q=dict(x.split('=',1) for x in (dest.split('?',1)+[''])[1].split('&') if '=' in x)
+    def opts():
+        opt(23,200)  # SRTO_LATENCY, ms
+        sopt(46,q.get('streamid','in0'))  # SRTO_STREAMID: the server's SRT listener routes by it
+        if 'passphrase' in q: sopt(26,q['passphrase'])  # SRTO_PASSPHRASE
+    opts()
     sa=struct.pack('=HH4s8x',socket.AF_INET,socket.htons(int(port)),socket.inet_aton(host))
     for _ in range(50):
         if L.srt_connect(s,sa,len(sa))==0: break
-        time.sleep(0.2); L.srt_close(s); s=L.srt_create_socket(); opt(23,200)
+        time.sleep(0.2); L.srt_close(s); s=L.srt_create_socket(); opts()
     else: sys.exit("srt connect failed")
     def send(b):
         if L.srt_send(s,b,len(b))<0: sys.exit("srt send failed: %s"%ctypes.string_at(L.srt_getlasterror_str()).decode())

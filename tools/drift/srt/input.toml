@@ -1,4 +1,5 @@
+[listen]
+srt = "127.0.0.1:9100"
+
 [[input.srt]]
 id = "in0"
-bind = "127.0.0.1:9100"
-buffer_ms = 200

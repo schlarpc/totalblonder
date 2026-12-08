@@ -62,7 +62,7 @@ impl Files {
              [modulator.program_table]\npatch = true\ncheck_interval_min = 360\n\
              alarm_after_h = 24\n\
              [lineup]\nfile = \"{p}/lineup.toml\"\nfile_dirs = [\"{p}/files\"]\n\
-             [listen]\ntcp_ports = [47101]\nudp_ports = [47102]\n"
+             [listen]\nrtmp = \"127.0.0.1:47101\"\nsrt = \"127.0.0.1:47103\"\nudp_ports = [47102]\n"
         );
         // (the keys a program inherits, given at `level` alone)
         let limits = "min_kbps = 1000, weight = 1.0";
@@ -422,7 +422,9 @@ fn file_dirs(s: &Server, _: &Report, _: &[HubReload]) {
 
 fn listen(s: &Server, _: &Report, _: &[HubReload]) {
     let l = s.running().lineup;
-    assert!((l.tcp_ports, l.udp_ports) != (Some(vec![47101]), Some(vec![47102])));
+    assert!(
+        (l.rtmp.port(), l.srt.port(), l.udp_ports) != (47101, 47103, Some(vec![47102]))
+    );
 }
 
 macro_rules! at_levels {
@@ -667,8 +669,14 @@ fn cases() -> Vec<Case> {
         },
         Case {
             level: 2,
-            key: "listen.tcp_ports",
-            change: |f| edit(&mut f.host, "[47101]", "[47101, 47103]"),
+            key: "listen.rtmp",
+            change: |f| edit(&mut f.host, ":47101", ":47105"),
+            taken: listen,
+        },
+        Case {
+            level: 2,
+            key: "listen.srt",
+            change: |f| edit(&mut f.host, ":47103", ":47106"),
             taken: listen,
         },
         Case {

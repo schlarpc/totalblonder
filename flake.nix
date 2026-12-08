@@ -190,9 +190,9 @@
               configFile = fileCfg;
               lineup.settings = {
                 modulator_plan = devicePlan;
-                input.rtmp = [ { id = "a"; bind = "0.0.0.0:1936"; } ];
+                input.rtmp = [ { id = "a"; } ];
               };
-              inputPorts.tcp = [ 1936 ];
+              inputPorts.rtmp = 1936;
               deviceCredentialsFile = "/run/secrets/eqam";
               openFirewall = true;
             };
@@ -251,21 +251,15 @@
             };
             open = eval {
               openFirewall = true;
-              inputPorts = {
-                tcp = [ 1935 ];
-                udp = [
-                  5004
-                  9000
-                ];
-              };
+              inputPorts.udp = [ 5004 ];
               settings = {
                 tuning.gpu.kind = "ref";
                 input_secrets.a = "k";
               };
               lineup.settings.input = {
-                rtmp = [ { id = "a"; bind = "0.0.0.0:1935"; } ];
+                rtmp = [ { id = "a"; } ];
                 udp = [ { id = "b"; bind = "[::]:5004"; } ];
-                srt = [ { id = "d"; bind = "0.0.0.0:9000"; } ];
+                srt = [ { id = "d"; } ];
               };
             };
             # the control API's one listener: its port opened, the default's or the file's
@@ -326,7 +320,8 @@
             ${check (!(svc plain).ProtectKernelTunables && !(svc plain).ProtectKernelLogs && !(svc plain).ProtectHostname) "a card: nothing mounted over /proc, a decoder worker mounts its own"}
             ${check (lib.elem "~syslog" (svc plain).SystemCallFilter) "a card: the syslog system call still shut"}
             ${check ((svc noGpu).ProtectKernelTunables && (svc noGpu).ProtectKernelLogs && (svc noGpu).ProtectHostname) "no card: the /proc options kept"}
-            grep -q 'tcp_ports = \[1935\]' ${conf open}
+            grep -q 'rtmp = "0.0.0.0:1935"' ${conf open}
+            grep -q 'udp_ports = \[5004\]' ${conf open}
             grep -q 'file = "/var/lib/totalblonder/lineup.toml"' ${conf seeded}
             grep -q 'seed = "/nix/store/' ${conf seeded}
             grep -q 'file_dirs = \["/srv/tb"\]' ${conf seeded}

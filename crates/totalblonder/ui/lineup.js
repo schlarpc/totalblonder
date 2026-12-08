@@ -22,14 +22,15 @@ export const FORMATS = ['1080i', '1080p', '720p', '480i'];
 /** The input kinds, as the lineup names them (`input.KIND[]`), and each one's keys. */
 export const KINDS = ['udp', 'srt', 'rtmp', 'hls', 'file'];
 export const KIND_NAME = { udp: 'UDP/RTP', srt: 'SRT', rtmp: 'RTMP', hls: 'HLS', file: 'File' };
-export const INPUT_FIELDS = { udp: ['bind', 'sender'], srt: ['bind', 'buffer_ms'], rtmp: ['bind', 'app'], hls: ['url', 'max_variant_kbps'], file: ['path'] };
-/** The key that says where a kind's stream comes from (required). */
-export const MAIN_FIELD = { udp: 'bind', srt: 'bind', rtmp: 'bind', hls: 'url', file: 'path' };
+export const INPUT_FIELDS = { udp: ['bind', 'sender'], srt: [], rtmp: ['app'], hls: ['url', 'max_variant_kbps'], file: ['path'] };
+/** The key that says where a kind's stream comes from (required); RTMP and SRT inputs are on
+ * the host's one listener of their kind (`[listen]`), and have none. */
+export const MAIN_FIELD = { udp: 'bind', hls: 'url', file: 'path' };
 /** What an input takes when it does not set a key (the loader's defaults). */
-export const INPUT_DEFAULT = { sender: 'any', buffer_ms: '200', app: 'live', decode: 'gpu', clock: 'follow' };
+export const INPUT_DEFAULT = { sender: 'any', app: 'live', decode: 'gpu', clock: 'follow', srt_buffer_ms: '200' };
 /** The fields a carrier's row and form edit. */
 export const CARRIER_FIELDS = ['destination', 'interface_address', 'tsid', 'format', 'max_kbps', 'standby_input'];
-const NUMBER = new Set(['max_kbps', 'max_variant_kbps', 'tsid', 'buffer_ms']);
+const NUMBER = new Set(['max_kbps', 'max_variant_kbps', 'tsid', 'srt_buffer_ms']);
 /** Rates the line-up keeps in kbit/s and the page shows in Mb/s. */
 const KBPS = new Set(['max_kbps', 'max_variant_kbps']);
 
@@ -140,7 +141,7 @@ export function usedBy(inputId) {
   return out;
 }
 
-const inputSummary = (x, get) => `${KIND_NAME[x.kind]} ${get(x, MAIN_FIELD[x.kind])}`.trim();
+const inputSummary = (x, get) => `${KIND_NAME[x.kind]} ${MAIN_FIELD[x.kind] ? get(x, MAIN_FIELD[x.kind]) : x.kind === 'rtmp' ? get(x, 'app') || 'live' : ''}`.trim();
 const carrierSummary = (k, get) => get(k, 'destination');
 
 /** The pending changes: each value whose draft differs from the lineup, and each element added or removed. */
@@ -172,6 +173,7 @@ export function pending() {
   const plant = [
     ['@decode', 'inputs', 'decode', S.lineup?.input?.decode],
     ['@clock', 'inputs', 'clock', S.lineup?.input?.clock],
+    ['@srt_buffer_ms', 'inputs', 'srt_buffer_ms', S.lineup?.input?.srt_buffer_ms != null ? String(S.lineup.input.srt_buffer_ms) : undefined],
     ['@mode', 'modulator', 'mode', S.lineup?.modulator_plan?.mode],
   ];
   for (const [key, what, field, from] of plant) {
@@ -538,7 +540,7 @@ const FIELD_NAME = {
   virtual_channel: 'Channel', short_name: 'Name', carrier: 'Carrier', format: 'Format',
   max_kbps: 'Max rate', live_input: 'Live input', standby_input: 'Standby input',
   min_kbps: 'Floor rate', long_name: 'Long name', source_id: 'Source id', number: 'Program number',
-  bind: 'Address', sender: 'Sender', app: 'Application', buffer_ms: 'Latency', url: 'URL',
+  bind: 'Address', sender: 'Sender', app: 'Application', srt_buffer_ms: 'SRT latency', url: 'URL',
   max_variant_kbps: 'Max variant', path: 'Path', destination: 'Destination', interface_address: 'Interface',
   tsid: 'TSID', decode: 'Decode', clock: 'Clock', mode: 'Mode', '@added': 'Added', '@removed': 'Removed',
 };
@@ -546,7 +548,7 @@ const FIELD_KEY = {
   virtual_channel: 'virtual_channel', short_name: 'short_name', carrier: '(moved)', format: 'video.format',
   max_kbps: 'video.max_kbps', live_input: 'live_input', standby_input: 'standby_input',
 };
-const UNIT = { buffer_ms: ' ms' };
+const UNIT = { srt_buffer_ms: ' ms' };
 
 /** A pending change's value as the operator reads it. */
 export function showValue(x, v) {

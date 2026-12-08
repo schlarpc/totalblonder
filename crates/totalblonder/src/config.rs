@@ -1658,11 +1658,11 @@ impl SrtPassphrase {
 /// A live input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputPlan {
-    /// An RTMP listener accepting one publisher on `app`/`key`.
+    /// RTMP: one publisher at a time on `app`/`key`, on the server's one RTMP listener.
     Rtmp {
         /// The input's id.
         id: String,
-        /// Where to listen.
+        /// The RTMP listener it is served on (`[listen] rtmp`, every RTMP input's).
         bind: std::net::SocketAddr,
         /// Application name.
         app: String,
@@ -1678,15 +1678,16 @@ pub enum InputPlan {
         /// The only address datagrams are taken from (`None`: any sender).
         source: Option<std::net::IpAddr>,
     },
-    /// MPEG-TS over SRT, as a listener serving one caller at a time.
+    /// MPEG-TS over SRT: one caller at a time with the input's id as its stream id, on the
+    /// server's one SRT listener.
     Srt {
         /// The input's id.
         id: String,
-        /// Where to listen.
+        /// The SRT listener it is served on (`[listen] srt`, every SRT input's).
         bind: std::net::SocketAddr,
         /// The passphrase callers must use (AES-128), if any.
         passphrase: Option<SrtPassphrase>,
-        /// The receive latency.
+        /// The receive latency (`[input] srt_buffer_ms`, every SRT input's: the listener's).
         latency: std::time::Duration,
     },
     /// An HLS or Low-Latency HLS pull.
@@ -1732,7 +1733,7 @@ impl InputPlan {
 }
 
 /// Where the lineup is kept and what the host allows it (SPEC §13.5.1).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineupPlan {
     /// The lineup file (`[lineup] file`): `None`, the single-file mode.
     pub file: Option<PathBuf>,
@@ -1740,10 +1741,31 @@ pub struct LineupPlan {
     pub seed: Option<PathBuf>,
     /// The directories the lineup file's paths may name (`[lineup] file_dirs`).
     pub file_dirs: Vec<PathBuf>,
-    /// The TCP ports an input may listen on (`[listen] tcp_ports`; `None`: any).
-    pub tcp_ports: Option<Vec<u16>>,
-    /// The UDP ports an input may listen on (`[listen] udp_ports`; `None`: any).
+    /// The one RTMP listener every RTMP input is served on (`[listen] rtmp`).
+    pub rtmp: std::net::SocketAddr,
+    /// The one SRT listener every SRT input is served on (`[listen] srt`).
+    pub srt: std::net::SocketAddr,
+    /// The UDP ports a UDP input may listen on, one input each (`[listen] udp_ports`;
+    /// `None`: any).
     pub udp_ports: Option<Vec<u16>>,
+}
+
+/// `[listen] rtmp`'s default: RTMP's port on every address.
+pub const DEFAULT_RTMP_LISTEN: &str = "0.0.0.0:1935";
+/// `[listen] srt`'s default.
+pub const DEFAULT_SRT_LISTEN: &str = "0.0.0.0:9000";
+
+impl Default for LineupPlan {
+    fn default() -> Self {
+        LineupPlan {
+            file: None,
+            seed: None,
+            file_dirs: Vec::new(),
+            rtmp: std::net::SocketAddr::from(([0, 0, 0, 0], 1935)),
+            srt: std::net::SocketAddr::from(([0, 0, 0, 0], 9000)),
+            udp_ports: None,
+        }
+    }
 }
 
 /// The whole validated configuration: immutable once loaded, and comparable, so two plans
