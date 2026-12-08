@@ -242,3 +242,102 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for Mpeg2 {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tb_device::ArenaSizes;
+    use tb_device_ref::RefDevice;
+    use tb_m2v_encoder::{EncoderOptions, SessionConfig};
+    use tb_m2v_syntax::profile::Profile;
+
+    use super::*;
+
+    /// progressive_frame of every picture in `data`: of its picture_coding_extension (H.262
+    /// §6.2.3.1), the bit after chroma_420_type, the first of the fifth byte after the start
+    /// code.
+    fn progressive_frames(data: &[u8]) -> Vec<bool> {
+        let mut out = Vec::new();
+        for i in 0..data.len().saturating_sub(9) {
+            if data[i..i + 4] == [0, 0, 1, 0xB5] && data[i + 4] >> 4 == 8 {
+                out.push(data[i + 8] & 0x80 != 0);
+            }
+        }
+        out
+    }
+
+    /// H.262 §6.3.10: progressive_frame = 1 says the two fields of the frame are of one
+    /// instant. A picture drawn whole on the host (the slate, black) is one instant: its
+    /// fields must be flagged so, or a receiver deinterlaces a still picture as motion (a bob
+    /// moves every horizontal edge by a line each field: the slate "bobs" in the browser
+    /// player). A repeat shows the frame before again and has its flag; a conversion says
+    /// itself whether its fields are of one instant, both ways.
+    #[test]
+    #[ignore = "H.262 §6.3.10: the slate is coded with progressive_frame = 0"]
+    fn a_still_is_coded_as_one_instant_and_a_repeat_keeps_the_flag() {
+        let arenas = ArenaSizes {
+            device: 8 << 20,
+            host: 1 << 20,
+        };
+        let cfg = SessionConfig {
+            w: 64,
+            h: 48,
+            interlaced: true,
+            gop: 15,
+            m: 1,
+            max_bitrate: 600_000,
+            vbv_bits: 196_608,
+            bitrate: 400_000,
+            capacity: 1,
+            profile: Profile::H262,
+            ..SessionConfig::default()
+        };
+        let mut eng = Engine::new(
+            RefDevice::new(arenas).unwrap(),
+            EncoderOptions::default(),
+            5.0,
+        );
+        let sid = eng.enc_mut().open(&cfg).unwrap();
+        eng.settle().unwrap();
+        let mut m = Mpeg2::new(sid, Format::F480i);
+        let frames = [
+            (Frame::Written, true),
+            (Frame::Again, true),
+            (Frame::Converted { progressive: false }, false),
+            (Frame::Again, false),
+            (Frame::Converted { progressive: true }, true),
+            (Frame::Again, true),
+            (Frame::Written, true),
+            (Frame::Again, true),
+        ];
+        let mut got = Vec::new();
+        for (k, (frame, _)) in frames.iter().enumerate() {
+            let mut cx = Cx {
+                eng: &mut eng,
+                dc: None,
+            };
+            if matches!(frame, Frame::Written) {
+                ProgramEncoder::<RefDevice>::black(&mut m, &mut cx).unwrap();
+            }
+            ProgramEncoder::<RefDevice>::submit(
+                &mut m,
+                &mut cx,
+                *frame,
+                k as i64 * 3003,
+                &[],
+                None,
+            )
+            .unwrap();
+            eng.tick(None).unwrap();
+            let mut cx = Cx {
+                eng: &mut eng,
+                dc: None,
+            };
+            while let Some(c) = ProgramEncoder::<RefDevice>::take(&mut m, &mut cx) {
+                got.extend(progressive_frames(&c.data));
+            }
+        }
+        let want: Vec<bool> = frames.iter().map(|f| f.1).collect();
+        assert!(!got.is_empty(), "no pictures");
+        assert_eq!(got, want[..got.len()], "progressive_frame, in coding order");
+    }
+}
