@@ -116,6 +116,14 @@ const watchOf = (id) => {
   const p = c?.programs.find((x) => x.id === id);
   return p ? viewer.button(p.id, `${p.virtual_channel} ${p.short_name}`) : '';
 };
+/** The loader's own default where no level sets a video key (`config::load`): 480i, and a
+ * ceiling by the format's height (kbit/s). */
+export function loaderDefault(f, format) {
+  if (f === 'format') return '480i';
+  if (f === 'max_kbps') return String(format.startsWith('1080') ? 15000 : format.startsWith('720') ? 10000 : 4000);
+  return '';
+}
+
 /** What a program gets when it does not set the field (from the plan that runs). */
 function inherited(id, f) {
   // (its carrier's value, else the plant's default, as the pending changes have them; else,
@@ -128,7 +136,10 @@ function inherited(id, f) {
   // (a pending move: what the new carrier gives, not what the program runs with now)
   const moving = e && !e.isNew && value(e.c, e.p, 'carrier') !== String(e.c.id);
   if (!lp || moving || e?.p[f] != null || (VIDEO[f] && e?.p.video?.[VIDEO[f]] != null)) {
-    return f === 'standby_input' ? 'none' : '';
+    if (f === 'standby_input') return 'none';
+    if (f === 'format') return loaderDefault(f, '');
+    const fmt = (e && value(e.c, e.p, 'format')) || inherited(id, 'format');
+    return loaderDefault(f, fmt);
   }
   if (f === 'format') return lp.formats[0];
   if (f === 'max_kbps') return String(Math.round(lp.max_bps / 1000));
@@ -163,7 +174,11 @@ export const caValue = (k, f) => (S.drafts.has(ck(k.id, f)) ? S.drafts.get(ck(k.
 /** What a carrier's program gets when neither it nor the carrier sets the field. */
 export function carrierDefault(id, f) {
   const d = S.lineup?.defaults;
-  if (VIDEO[f]) return d?.video?.[VIDEO[f]] != null ? String(d.video[VIDEO[f]]) : '';
+  if (VIDEO[f]) {
+    if (d?.video?.[VIDEO[f]] != null) return String(d.video[VIDEO[f]]);
+    const k = carriers().find((x) => x.id === String(id));
+    return loaderDefault(f, (k && caValue(k, 'format')) || d?.video?.format || '480i');
+  }
   if (f === 'standby_input') return d?.standby_input ?? '';
   if (f === 'tsid') return String(0x0100 + Number(id));
   return '';
@@ -651,8 +666,8 @@ function drawDefaults() {
   const v = (f) => shown(f, defValue(f));
   const row = (f, label, control, unit) => formRow(ch(f), f, label, control, unit, 'df');
   keepFocus(host, () => {
-    host.innerHTML = row('format', 'Format', `<select id="df-format" data-f="format">${opt('', v('format'), 'None set')}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)
-      + row('max_kbps', 'Max rate', `<input id="df-max_kbps" data-f="max_kbps" type="number" step="0.5" min="0" value="${esc(v('max_kbps'))}">`, 'Mb/s')
+    host.innerHTML = row('format', 'Format', `<select id="df-format" data-f="format">${opt('', v('format'), 'Default (480i)')}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)
+      + row('max_kbps', 'Max rate', `<input id="df-max_kbps" data-f="max_kbps" type="number" step="0.5" min="0" placeholder="${esc(shown('max_kbps', loaderDefault('max_kbps', defValue('format') || '480i')))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')
       + row('standby_input', 'Standby input', `<select id="df-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), 'None (the slate)')}</select>`)
       + `<div class="row${ch('audio') ? ' is-changed' : ''}"><span class="lbl">Audio</span>${audio.editor(defValue('audio'), null)}</div>`;
   });
@@ -763,7 +778,11 @@ export function showValue(x, v) {
     const inh = k?.c?.audio ?? (defValue('audio') ? JSON.parse(defValue('audio')) : []);
     return `Default (${audio.summary(inh)})`;
   }
-  if (x.what === 'defaults' && v === '') return 'None';
+  if (x.what === 'defaults' && v === '') {
+    if (x.field === 'format') return 'Default (480i)';
+    if (x.field === 'max_kbps') return `Default (${(Number(loaderDefault('max_kbps', defValue('format') || '480i')) / 1000).toFixed(1)} Mb/s)`;
+    return 'None';
+  }
   if (v === '') {
     if (x.what === 'program') {
       // (what a program inherits: its video's format and ceiling, its standby input)

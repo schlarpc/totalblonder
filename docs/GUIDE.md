@@ -323,7 +323,9 @@ or with E-AC-3 tracks and no AC-3 one (§6). Many TVs do not show such a channel
 **The video format.** `format` is `"1080i"` or `"1080p"` (29.97 frames/s), `"720p"` (59.94)
 or `"480i"` (29.97). Every source is scaled and fitted to the program's format. Active Format
 Description and bar data tell the TV which part of the frame is picture. `max_kbps` is the
-program's highest video rate. `min_kbps` and `weight` are the statmux's (§8).
+program's highest video rate. `min_kbps` and `weight` are the statmux's (§8). Set at no level
+(the program, its carrier, `[defaults]`), a program is 480i at 4000 kbit/s (720p: 10000;
+1080: 15000).
 
 **The video codec.** A program's video is MPEG-2 by default, coded on the GPU. It can be
 H.264 instead:

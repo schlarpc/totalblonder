@@ -1691,12 +1691,13 @@ fn program(
     // video
     let fv = lv.video(|v| &v.format);
     let floc = inherited(ploc, "video.format", fv);
+    // (none set at any level: 480i, the format six programs fit a carrier in; until
+    // 2026-12-08 a refusal whose words were the file's keys, which the web UI does not show)
     let format = match fv {
         Some((s, _)) => format_of(&floc, s.get_ref())?,
         None => {
-            return Err(
-                floc.err("no format: set video.format here, in the carrier or in [defaults]")
-            );
+            cx.derived(&floc, "480i", "none set: the format six programs fit a carrier in");
+            Format::F480i
         }
     };
     let fl = lv.video(|v| &v.film);
@@ -1704,12 +1705,21 @@ fn program(
     let codec = codec_plan(cx, ploc, lv, format, cfg.delay_ms, film)?;
     let mk = lv.video(|v| &v.max_kbps);
     let mloc = inherited(ploc, "video.max_kbps", mk);
-    let max_kbps = *mk
-        .ok_or_else(|| {
-            mloc.err("no ceiling: set video.max_kbps here, in the carrier or in [defaults]")
-        })?
-        .0
-        .get_ref();
+    // (none set at any level: by the format's height, as the example sets them, within the
+    // codec's limit)
+    let max_kbps = match mk {
+        Some((v, _)) => *v.get_ref(),
+        None => {
+            let by_height = match format.size().1 {
+                h if h >= 1080 => 15_000,
+                h if h >= 720 => 10_000,
+                _ => 4_000,
+            };
+            let k = by_height.min(codec.max_bps(format) / 1000);
+            cx.derived(&mloc, k, format!("none set: the usual ceiling of {}", format.name()));
+            k
+        }
+    };
     let max_bps = max_kbps * 1000;
     if max_bps < 1_000_000 || max_bps > codec.max_bps(format) {
         return Err(mloc.err(format!(
