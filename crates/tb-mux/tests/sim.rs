@@ -195,6 +195,36 @@ fn an_ordinary_guide_is_not_deferred() {
     assert_eq!((m.table_overruns(), m.table_deferrals()), (0, 0));
 }
 
+/// Each section of EIT-0 comes round within 500 ms (A/65 §7.1, recommended; SCTE 54 §7.8.1.2),
+/// read by `tb-ts-verify` from the real output, for an ordinary guide over 95 s (the 30 s EITs
+/// fall due three times): when the
+/// later EITs fall due together, EIT-0 does not wait behind them for the table budget. (The
+/// second walkthrough of 2026-12-08 saw EIT-0 73 ms late, 518 ms after the one before, about
+/// once in 30 s: its 450 ms phase meets the 3 s phase of EIT-1 to EIT-3 now and then, and the
+/// guide's packets went most overdue first, about 5 ms each from the budget.)
+#[test]
+#[ignore = "EIT-0 waits behind the later EITs for the budget (A/65 §7.1: 500 ms recommended)"]
+fn eit0_keeps_its_interval_when_the_later_eits_fall_due() {
+    let programs = 6;
+    let mut m = mux(programs, 5_400_000);
+    m.set_tables(&tables(programs));
+    let (_, _, out) = run_mux(m, programs, 5_400_000, 95, None);
+    let bytes: Vec<u8> = out.iter().flat_map(|(_, p)| p.0).collect();
+    let report = tb_ts_verify::check(
+        &bytes,
+        &tb_ts_verify::Options {
+            rate: Some(38_800_000.0),
+            ..tb_ts_verify::Options::default()
+        },
+    );
+    assert_eq!(
+        report.count(tb_ts_verify::Rule::Eit0Interval),
+        0,
+        "{}",
+        report.details()
+    );
+}
+
 #[test]
 fn two_programs_twenty_seconds() {
     let dump = std::env::var("TB_MUX_DUMP").ok();
@@ -631,7 +661,11 @@ fn the_stt_takes_a_new_daylight_saving_rule() {
             if pid != 0x1FFB || b[1] & 0x40 == 0 {
                 continue;
             }
-            let at = if b[3] & 0x20 != 0 { 5 + usize::from(b[4]) } else { 4 };
+            let at = if b[3] & 0x20 != 0 {
+                5 + usize::from(b[4])
+            } else {
+                4
+            };
             let s = &b[at + 1 + usize::from(b[at])..];
             if s[0] == 0xCD {
                 ds.push(s[14] >> 7);
@@ -642,7 +676,10 @@ fn the_stt_takes_a_new_daylight_saving_rule() {
     let before = stts(&mut m, 3);
     m.set_dst(tb_psip::gps::DstRule::None);
     let after = stts(&mut m, 3);
-    assert!(before.len() >= 2 && after.len() >= 2, "{before:?} {after:?}");
+    assert!(
+        before.len() >= 2 && after.len() >= 2,
+        "{before:?} {after:?}"
+    );
     assert!(before.iter().all(|&d| d == 1), "the US rule: {before:?}");
     assert!(after.iter().all(|&d| d == 0), "no rule: {after:?}");
 }
