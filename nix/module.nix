@@ -252,13 +252,14 @@ in
       };
       udp = lib.mkOption {
         type = lib.types.listOf lib.types.port;
-        default = [ ];
+        default = lib.range 5000 5009;
+        defaultText = lib.literalExpression "lib.range 5000 5009";
         example = lib.literalExpression "lib.range 5000 5099";
         description = ''
           The UDP ports `[[input.udp]]` may listen on, one input each (`[listen] udp_ports`):
           the server refuses any other, so an input added through the control API cannot
           listen where the firewall is shut, and the web UI gives a new UDP input the first
-          one free.
+          one free. Ten by default; `[ ]` allows no UDP input.
         '';
       };
     };

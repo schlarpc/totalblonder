@@ -1669,7 +1669,8 @@ The flake then holds what runs, and the next switch is a reload that changes not
   their kind; `inputPorts.udp` is the ports UDP inputs may take, one each. They are written to
   the host file's `[listen]`, so the server refuses a UDP input on any other port, and
   `openFirewall` opens exactly these. Adding an RTMP or SRT input is never a firewall change;
-  a UDP input takes a port of the list. The server makes an RTMP input's stream key (an SRT
+  a UDP input takes a port of the list, which is 5000 to 5009 unless you set it (`[ ]` allows
+  none). The server makes an RTMP input's stream key (an SRT
   input's passphrase) and keeps it in its state directory; to choose one, put it in
   `settings.input_secrets` by the input's id (from a secret file if the store must not hold
   it), where it wins.

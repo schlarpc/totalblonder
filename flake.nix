@@ -322,6 +322,7 @@
             ${check ((svc noGpu).ProtectKernelTunables && (svc noGpu).ProtectKernelLogs && (svc noGpu).ProtectHostname) "no card: the /proc options kept"}
             grep -q 'rtmp = "0.0.0.0:1935"' ${conf open}
             grep -q 'udp_ports = \[5004\]' ${conf open}
+            grep -q 'udp_ports = \[5000, 5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009\]' ${conf plain}
             grep -q 'file = "/var/lib/totalblonder/lineup.toml"' ${conf seeded}
             grep -q 'seed = "/nix/store/' ${conf seeded}
             grep -q 'file_dirs = \["/srv/tb"\]' ${conf seeded}
