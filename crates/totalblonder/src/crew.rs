@@ -92,6 +92,10 @@ pub fn keep_beside() {
     }
 }
 
+/// A thread that keeps the stream's time was refused real-time scheduling
+/// ([`Crew::spawn_timely`]): the watcher says so with late datagrams.
+pub static NOT_REALTIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Crew {
     /// Starts a thread the server cannot run without. If it ends, by panic or by returning,
     /// while `stop` is clear, [`Crew::fallen`] names it and the server stops.
@@ -130,6 +134,7 @@ impl Crew {
             match tb_sandbox::sched::fifo(priority) {
                 Ok(()) => tracing::debug!(thread = label, priority, "SCHED_FIFO"),
                 Err(e) => SAID.call_once(|| {
+                    NOT_REALTIME.store(true, std::sync::atomic::Ordering::Relaxed);
                     tracing::warn!(
                         thread = label,
                         "no real-time scheduling for the threads that keep the stream's time \

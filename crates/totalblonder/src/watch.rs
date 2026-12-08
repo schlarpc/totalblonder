@@ -904,12 +904,20 @@ impl Watch {
                     detail: format!(
                         "datagrams lost in the last {} s ({}, since the start); TVs on it see \
                          broken pictures. Late datagrams mean the threads that keep the \
-                         stream's time wake late: the host's load, or no real-time scheduling",
+                         stream's time wake late: {}",
                         SELFCHECK_HOLD.as_secs(),
                         rose.iter()
                             .map(|(w, n)| format!("{n} {w}"))
                             .collect::<Vec<_>>()
-                            .join(", ")
+                            .join(", "),
+                        if crate::crew::NOT_REALTIME.load(std::sync::atomic::Ordering::Relaxed) {
+                            "this server has no real-time scheduling, so any load on the host \
+                             (decoding, a browser playing Watch, other programs) delays them \
+                             (systemd: LimitRTPRIO=50; GUIDE §2; --check --env)"
+                        } else {
+                            "they have real-time scheduling, so the host is overloaded (the \
+                             CPU cores, or interrupts)"
+                        }
                     ),
                 });
             }
