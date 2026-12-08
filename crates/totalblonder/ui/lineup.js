@@ -11,11 +11,15 @@ import { esc, clock } from './fmt.js';
 import * as viewer from './viewer.js';
 import * as inputsView from './inputs.js';
 import * as carriersView from './carriers.js';
+import * as audio from './audio.js';
 
 export const $ = (id) => document.getElementById(id);
 
-/** The fields a program's row edits. */
-const FIELDS = ['virtual_channel', 'short_name', 'carrier', 'format', 'max_kbps', 'live_input', 'standby_input'];
+/** The fields a program's row and form edit (`number` and `source_id` while it is new). */
+const FIELDS = ['virtual_channel', 'short_name', 'long_name', 'carrier', 'format', 'max_kbps', 'live_input', 'standby_input', 'audio', 'number', 'source_id'];
+/** The plant's defaults the Line-up page edits (`[defaults]`). */
+export const DEFAULT_FIELDS = ['format', 'max_kbps', 'standby_input', 'audio'];
+export const dk = (f) => `d:|${f}`;
 /** The fields kept in a `video` table (a program's or a carrier's). */
 export const VIDEO = { format: 'format', max_kbps: 'max_kbps' };
 export const FORMATS = ['1080i', '1080p', '720p', '480i'];
@@ -30,7 +34,9 @@ export const MAIN_FIELD = { udp: 'bind', hls: 'url', file: 'path' };
 export const INPUT_DEFAULT = { sender: 'any', app: 'live', decode: 'gpu', clock: 'follow', srt_buffer_ms: '200' };
 /** The fields a carrier's row and form edit. */
 export const CARRIER_FIELDS = ['destination', 'interface_address', 'tsid', 'format', 'max_kbps', 'standby_input'];
-const NUMBER = new Set(['max_kbps', 'max_variant_kbps', 'tsid', 'srt_buffer_ms']);
+const NUMBER = new Set(['max_kbps', 'max_variant_kbps', 'tsid', 'srt_buffer_ms', 'number', 'source_id']);
+/** Fields whose draft is JSON (a whole list). */
+const JSON_FIELDS = new Set(['audio']);
 /** Rates the line-up keeps in kbit/s and the page shows in Mb/s. */
 const KBPS = new Set(['max_kbps', 'max_variant_kbps']);
 
@@ -42,8 +48,9 @@ export const S = {
   // "p:<program>|field", "i:<input>|field", "c:<carrier>|field", "@mode", "@decode", "@clock"
   // → value ('' = not set there)
   drafts: new Map(),
-  added: { input: new Map(), carrier: new Set() }, // new inputs (id → kind), new carriers (id)
-  removed: { input: new Set(), carrier: new Set() },
+  // new inputs (id → kind), carriers (id), programs (id → its carrier's id)
+  added: { input: new Map(), carrier: new Set(), program: new Map() },
+  removed: { input: new Set(), carrier: new Set(), program: new Set() },
   checked: null,  // the patch the last Check planned
   busy: false,
   live: null,
@@ -58,10 +65,16 @@ const runOf = (live) => `${live.started_at_unix_ms}:${live.generation}`;
 
 // ------------------------------------------------------------------ the lineup and its drafts
 
+/** Every program: the lineup's, each marked when a pending change removes it, then the new
+ * ones (each under the carrier it was added to; its fields are drafts). */
 export const programs = () => {
   const out = [];
   for (const c of S.lineup?.carrier ?? []) {
-    for (const p of c.program ?? []) out.push({ c, p });
+    for (const p of c.program ?? []) out.push({ c, p, isNew: false, removed: S.removed.program.has(p.id) });
+  }
+  for (const [id, cid] of S.added.program) {
+    const c = (S.lineup?.carrier ?? []).find((k) => String(k.id) === cid) ?? { id: Number(cid) };
+    out.push({ c, p: { id, number: Number(S.drafts.get(pk(id, 'number')) ?? 0) }, isNew: true, removed: false });
   }
   return out.sort((a, b) => a.c.id - b.c.id || a.p.number - b.p.number);
 };
@@ -70,7 +83,28 @@ export const programs = () => {
 function own(c, p, f) {
   if (f === 'carrier') return String(c.id);
   if (VIDEO[f]) return p.video?.[VIDEO[f]] != null ? String(p.video[VIDEO[f]]) : '';
+  if (JSON_FIELDS.has(f)) return p[f] != null ? JSON.stringify(p[f]) : '';
   return p[f] != null ? String(p[f]) : '';
+}
+/** The plant's own default of a field ('' when `[defaults]` does not set it). */
+export function defOwn(f) {
+  const d = S.lineup?.defaults;
+  if (VIDEO[f]) return d?.video?.[VIDEO[f]] != null ? String(d.video[VIDEO[f]]) : '';
+  if (JSON_FIELDS.has(f)) return d?.[f] != null ? JSON.stringify(d[f]) : '';
+  return d?.[f] != null ? String(d[f]) : '';
+}
+export const defValue = (f) => (S.drafts.has(dk(f)) ? S.drafts.get(dk(f)) : defOwn(f));
+
+/** A program's audio tracks once the pending changes are made, and where they come from:
+ * its own, its carrier's, the plant's defaults, or none (no sound). */
+export function audioOf(c, p) {
+  const mine = value(c, p, 'audio');
+  if (mine !== '') return { list: JSON.parse(mine), from: 'program' };
+  const k = carriers().find((x) => x.id === value(c, p, 'carrier'));
+  if (k?.c?.audio) return { list: k.c.audio, from: `carrier ${k.id}` };
+  const d = defValue('audio');
+  if (d !== '') return { list: JSON.parse(d), from: 'defaults' };
+  return { list: [], from: 'none' };
 }
 export const liveProgram = (id) => S.live?.carriers.flatMap((c) => c.programs).find((p) => p.id === id);
 /** A program's Watch control, by where it is on the air now (not where a change puts it). */
@@ -82,7 +116,13 @@ const watchOf = (id) => {
 /** What a program gets when it does not set the field (from the plan that runs). */
 function inherited(id, f) {
   const lp = liveProgram(id);
-  if (!lp) return '';
+  if (!lp) {
+    // (a program the server does not run yet: its carrier's value, else the plant's default)
+    const e = programs().find((x) => x.p.id === id);
+    const k = e && carriers().find((x) => x.id === value(e.c, e.p, 'carrier'));
+    const v = (k && caValue(k, f)) || defValue(f);
+    return v || (f === 'standby_input' ? 'none' : '');
+  }
   if (f === 'format') return lp.formats[0];
   if (f === 'max_kbps') return String(Math.round(lp.max_bps / 1000));
   if (f === 'standby_input') return lp.standby_input ?? 'none';
@@ -123,13 +163,13 @@ export function carrierDefault(id, f) {
 }
 
 /** The programs on a carrier once the pending changes are made. */
-export const programsOn = (id) => programs().filter(({ c, p }) => value(c, p, 'carrier') === String(id));
+export const programsOn = (id) => programs().filter((e) => !e.removed && value(e.c, e.p, 'carrier') === String(id));
 
 /** Who names an input once the pending changes are made: programs, carriers, the defaults. */
 export function usedBy(inputId) {
   const out = [];
-  for (const { c, p } of programs()) {
-    if (S.removed.carrier.has(String(c.id))) continue;
+  for (const { c, p, removed } of programs()) {
+    if (removed || S.removed.carrier.has(String(c.id))) continue;
     for (const [f, word] of [['live_input', 'live'], ['standby_input', 'standby']]) {
       if (value(c, p, f) === inputId) out.push({ href: `#lineup/${encodeURIComponent(p.id)}`, label: `${programLabel(p.id)} (${word})` });
     }
@@ -148,11 +188,17 @@ const carrierSummary = (k, get) => get(k, 'destination');
 export function pending() {
   const out = [];
   const push = (x) => { if (x.to !== x.from) out.push(x); };
-  for (const { c, p } of programs()) {
+  for (const { c, p, isNew, removed } of programs()) {
+    const sum = (get) => `${get(c, p, 'virtual_channel')} ${get(c, p, 'short_name')}, carrier ${get(c, p, 'carrier')}`;
+    if (removed) { out.push({ what: 'program', id: p.id, carrier: c.id, field: '@removed', from: sum(own), to: '' }); continue; }
+    if (isNew) { out.push({ what: 'program', id: p.id, carrier: c.id, field: '@added', from: '', to: sum(value) }); continue; }
     for (const f of FIELDS) {
       const k = pk(p.id, f);
       if (S.drafts.has(k)) push({ what: 'program', id: p.id, carrier: c.id, field: f, from: own(c, p, f), to: S.drafts.get(k) });
     }
+  }
+  for (const f of DEFAULT_FIELDS) {
+    if (S.drafts.has(dk(f))) push({ what: 'defaults', id: null, field: f, from: defOwn(f), to: S.drafts.get(dk(f)) });
   }
   for (const x of inputs()) {
     if (x.removed) { out.push({ what: 'input', id: x.id, kind: x.kind, field: '@removed', from: inputSummary(x, inOwn), to: '' }); continue; }
@@ -182,7 +228,7 @@ export function pending() {
   return out;
 }
 
-const typedValue = (f, t) => (NUMBER.has(f) ? Number(t) : t);
+const typedValue = (f, t) => (NUMBER.has(f) ? Number(t) : JSON_FIELDS.has(f) ? JSON.parse(t) : t);
 
 /** The pending changes as one JSON Patch over the lineup (RFC 6902; SPEC §13.5.2). */
 export function patch() {
@@ -236,6 +282,26 @@ export function patch() {
     }
     ops.push({ op: 'add', path: `/carrier/${seg(x.id)}`, value: v });
   }
+  // The plant's defaults.
+  const defs = of('defaults');
+  if (defs.length) {
+    if (L.defaults == null) ops.push({ op: 'add', path: '/defaults', value: {} });
+    for (const x of defs.filter((x) => !VIDEO[x.field])) set(`/defaults/${x.field}`, x);
+    video('/defaults', !!L.defaults?.video, defs.filter((x) => VIDEO[x.field]));
+  }
+  // The new programs, each under its carrier, with what it was given.
+  for (const x of of('program', '@added')) {
+    const e = programs().find((y) => y.p.id === x.id);
+    const v = { id: x.id };
+    for (const f of FIELDS) {
+      if (f === 'carrier') continue;
+      const t = S.drafts.get(pk(x.id, f)) ?? '';
+      if (t === '') continue;
+      if (VIDEO[f]) (v.video ??= {})[VIDEO[f]] = typedValue(f, t);
+      else v[f] = typedValue(f, t);
+    }
+    ops.push({ op: 'add', path: `/carrier/${seg(value(e.c, e.p, 'carrier'))}/program/${seg(x.id)}`, value: v });
+  }
   for (const x of edits('input')) set(`/input/${x.kind}/${seg(x.id)}/${x.field}`, x);
   const byCarrier = new Map();
   for (const x of edits('carrier')) {
@@ -251,7 +317,7 @@ export function patch() {
 
   // The programs.
   const byProgram = new Map();
-  for (const x of of('program')) {
+  for (const x of edits('program')) {
     if (!byProgram.has(x.id)) byProgram.set(x.id, []);
     byProgram.get(x.id).push(x);
   }
@@ -276,6 +342,7 @@ export function patch() {
   }
 
   // What goes, last: nothing that is removed is named by what stays (the loader checks).
+  for (const x of of('program', '@removed')) ops.push({ op: 'remove', path: `/carrier/${seg(x.carrier)}/program/${seg(x.id)}` });
   for (const x of of('carrier', '@removed')) ops.push({ op: 'remove', path: `/carrier/${seg(x.id)}` });
   for (const x of of('input', '@removed')) ops.push({ op: 'remove', path: `/input/${x.kind}/${seg(x.id)}` });
   for (const x of of('modulator')) {
@@ -294,10 +361,22 @@ function stage(what, id, f, raw) {
   else if (what === 'input') S.drafts.set(ik(id, f), v);
   else if (what === 'carrier') S.drafts.set(ck(id, f), v);
   else if (what === 'inputs') S.drafts.set(`@${f}`, v);
+  else if (what === 'defaults') S.drafts.set(dk(f), v);
   S.checked = null;
 }
 
-/** Drops an element's drafts (`prefix` is `i:<id>|` or `c:<id>|`). */
+/** The audio list a host of the page (a program's form, the defaults box) has now. */
+function audioDraft(host) {
+  if (host.dataset.what === 'defaults') {
+    const d = defValue('audio');
+    return d ? JSON.parse(d) : [];
+  }
+  const e = programs().find((x) => x.p.id === host.dataset.id);
+  const v = e ? value(e.c, e.p, 'audio') : '';
+  return v ? JSON.parse(v) : [];
+}
+
+/** Drops an element's drafts (`prefix` is `p:<id>|`, `i:<id>|` or `c:<id>|`). */
 function dropDrafts(prefix) {
   for (const k of [...S.drafts.keys()]) if (k.startsWith(prefix)) S.drafts.delete(k);
 }
@@ -312,6 +391,44 @@ export function addInput(kind, rawId) {
   S.checked = null;
   return null;
 }
+/** Adds a program to carrier `cid` (the error to show, or null): its number the first free
+ * there, its channel after the carrier's last, a source id no program has. */
+export function addProgram(cid, rawId) {
+  const id = rawId.trim();
+  if (!id) return 'A program needs an id.';
+  if (programs().some((e) => e.p.id === id)) return `A program named ${id} exists.`;
+  if (!carriers().some((k) => k.id === cid && !k.removed)) return 'Pick a carrier.';
+  const on = programsOn(cid);
+  const taken = new Set(on.map((e) => Number(value(e.c, e.p, 'number') || e.p.number)));
+  let n = 1;
+  while (taken.has(n)) n++;
+  if (n > 6) return `Carrier ${cid} has six programs, its most.`;
+  const all = programs();
+  const vcs = all.map((e) => value(e.c, e.p, 'virtual_channel')).filter(Boolean);
+  const minor = (x) => Number(x.split('.')[1]);
+  const last = on.map((e) => value(e.c, e.p, 'virtual_channel')).filter(Boolean).sort((a, b) => minor(a) - minor(b)).pop();
+  // (after the carrier's last channel; a carrier with none takes a major number of its own,
+  // 20 on a plant with none)
+  let vc = '';
+  const majors = vcs.map((x) => Number(x.split('.')[0])).filter(Number.isFinite);
+  const [maj, min] = last && on.length && /^\d+\.\d+$/.test(last)
+    ? last.split('.').map(Number)
+    : [majors.length ? Math.max(...majors) + 1 : 20, 0];
+  let m = min + 1;
+  while (vcs.includes(`${maj}.${m}`)) m++;
+  vc = `${maj}.${m}`;
+  // (never one given before, to any service: the state file's, GET /api/config)
+  const given = Object.keys(S.config?.source_ids_given ?? {}).map(Number);
+  const sid = Math.max(0, ...given, ...all.map((e) => Number(value(e.c, e.p, 'source_id')) || 0)) + 1;
+  S.added.program.set(id, cid);
+  S.drafts.set(pk(id, 'number'), String(n));
+  S.drafts.set(pk(id, 'source_id'), String(sid));
+  S.drafts.set(pk(id, 'short_name'), id.slice(0, 7).toUpperCase());
+  if (vc) S.drafts.set(pk(id, 'virtual_channel'), vc);
+  S.checked = null;
+  return null;
+}
+
 /** Adds a carrier (the error to show, or null). */
 export function addCarrier(id, destination) {
   if (!/^([1-9]|1[0-6])$/.test(id)) return 'Pick a free carrier.';
@@ -341,6 +458,9 @@ export async function load() {
   const haveC = new Set((S.lineup.carrier ?? []).map((c) => String(c.id)));
   for (const id of [...S.added.carrier]) if (haveC.has(id)) S.added.carrier.delete(id);
   for (const id of [...S.removed.carrier]) if (!haveC.has(id)) S.removed.carrier.delete(id);
+  const haveP = new Set(programs().filter((e) => !e.isNew).map((e) => e.p.id));
+  for (const id of [...S.added.program.keys()]) if (haveP.has(id)) S.added.program.delete(id);
+  for (const id of [...S.removed.program]) if (!haveP.has(id)) S.removed.program.delete(id);
   showErr(null);
   draw();
 }
@@ -421,6 +541,7 @@ export function draw() {
     if (page === 'carriers') form = carriers().find((k) => k.id === id) ?? null;
   }
   $('lineup-list').hidden = page !== 'lineup' || !!form;
+  $('defaults-box').hidden = page !== 'lineup' || !!form;
   $('inputs-list').hidden = page !== 'inputs' || !!form;
   $('inputs-all').hidden = page !== 'inputs' || !!form;
   $('carriers-list').hidden = page !== 'carriers' || !!form;
@@ -446,29 +567,64 @@ function drawTable() {
   const pend = pending();
   const isChanged = (id, f) => pend.some((x) => x.what === 'program' && x.id === id && x.field === f);
   const carrierOpts = (cur) => carriers().filter((k) => !k.removed || k.id === cur).map((k) => opt(k.id, cur, k.id)).join('');
-  const rows = programs().map(({ c, p }) => {
+  const rows = programs().map(({ c, p, isNew, removed }) => {
     const id = p.id;
     const v = (f) => shown(f, value(c, p, f));
-    const dirty = pend.some((x) => x.what === 'program' && x.id === id);
+    const dirty = pend.some((x) => x.what === 'program' && x.id === id && !x.field.startsWith('@'));
+    if (removed) {
+      return `<tr data-what="program" data-id="${esc(id)}" class="is-removed">
+        ${['virtual_channel', 'short_name', 'carrier', 'format', 'max_kbps', 'live_input', 'standby_input'].map((f) => cell(true, esc(v(f)))).join('')}
+        <td></td><td class="c-act"><button type="button" class="btn" data-restore="${esc(id)}" aria-label="Keep ${esc(id)}">Keep</button></td></tr>`;
+    }
+    const isChangedHere = (f) => isNew || isChanged(id, f);
+    const quiet = !audioOf(c, p).list.length;
     const fid = (f) => `f-${f}-${id}`.replace(/[^A-Za-z0-9_-]/g, '_');
     const inh = (f) => shown(f, inherited(id, f));
     const lp = liveProgram(id);
     return `<tr data-what="program" data-id="${esc(id)}">
-      ${cell(isChanged(id, 'virtual_channel'), `<input id="${fid('vc')}" class="f-vc" aria-label="${esc(id)} virtual channel" value="${esc(v('virtual_channel'))}" data-f="virtual_channel">`)}
-      ${cell(isChanged(id, 'short_name'), `<input id="${fid('sn')}" class="f-sn" aria-label="${esc(id)} short name" value="${esc(v('short_name'))}" data-f="short_name" maxlength="7">`)}
-      ${cell(isChanged(id, 'carrier'), `<select id="${fid('ca')}" aria-label="${esc(id)} carrier" data-f="carrier">${carrierOpts(value(c, p, 'carrier'))}</select>`)}
-      ${cell(isChanged(id, 'format'), `<select id="${fid('fm')}" aria-label="${esc(id)} format" data-f="format">${opt('', v('format'), `Default (${inh('format')})`)}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
-      ${cell(isChanged(id, 'max_kbps'), `<input id="${fid('mk')}" aria-label="${esc(id)} max rate, Mb/s" type="number" step="0.5" min="0" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}" data-f="max_kbps" class="f-num">`)}
-      ${cell(isChanged(id, 'live_input'), `<select id="${fid('li')}" aria-label="${esc(id)} live input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
-      ${cell(isChanged(id, 'standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOptions(v('standby_input'), `Default (${inh('standby_input')})`)}</select>`)}
-      <td class="c-now"><span class="src ${lp?.source === 'slate' ? 'is-bad' : 'is-warn'}">${esc(nowWord(lp))}</span></td>
-      <td class="c-act"><a href="#lineup/${encodeURIComponent(id)}">Edit</a> ${watchOf(id)}${dirty ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
+      ${cell(isChangedHere('virtual_channel'), `<input id="${fid('vc')}" class="f-vc" aria-label="${esc(id)} virtual channel" value="${esc(v('virtual_channel'))}" data-f="virtual_channel">`)}
+      ${cell(isChangedHere('short_name'), `<input id="${fid('sn')}" class="f-sn" aria-label="${esc(id)} short name" value="${esc(v('short_name'))}" data-f="short_name" maxlength="7">`)}
+      ${cell(isChangedHere('carrier'), `<select id="${fid('ca')}" aria-label="${esc(id)} carrier" data-f="carrier">${carrierOpts(value(c, p, 'carrier'))}</select>`)}
+      ${cell(isChangedHere('format'), `<select id="${fid('fm')}" aria-label="${esc(id)} format" data-f="format">${opt('', v('format'), `Default (${inh('format')})`)}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
+      ${cell(isChangedHere('max_kbps'), `<input id="${fid('mk')}" aria-label="${esc(id)} max rate, Mb/s" type="number" step="0.5" min="0" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}" data-f="max_kbps" class="f-num">`)}
+      ${cell(isChangedHere('live_input'), `<select id="${fid('li')}" aria-label="${esc(id)} live input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
+      ${cell(isChangedHere('standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOptions(v('standby_input'), `Default (${inh('standby_input')})`)}</select>`)}
+      <td class="c-now"><span class="src ${lp?.source === 'slate' ? 'is-bad' : 'is-warn'}">${esc(nowWord(lp))}</span>${quiet ? ' <span class="is-warn">no sound</span>' : ''}</td>
+      <td class="c-act"><a href="#lineup/${encodeURIComponent(id)}">Edit</a> ${isNew ? '' : watchOf(id)} <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove ${esc(id)}">Remove</button>${dirty && !isNew ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
     </tr>`;
   }).join('');
   keepFocus(host, () => {
     host.innerHTML = `<table class="t lineup"><thead><tr>
       <th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Carrier</th><th scope="col">Format</th><th scope="col">Max Mb/s</th><th scope="col">Live input</th><th scope="col">Standby</th><th scope="col">On air</th><th scope="col"><span class="vh">Actions</span></th>
       </tr></thead><tbody>${rows || '<tr><td colspan="9">No programs.</td></tr>'}</tbody></table>`;
+  });
+  drawAddProgram();
+  drawDefaults();
+}
+
+/** The add row's carriers (those that stay or are new). */
+function drawAddProgram() {
+  const sel = $('ap-carrier');
+  const list = carriers().filter((k) => !k.removed);
+  const cur = list.some((k) => k.id === sel.value) ? sel.value : list[0]?.id;
+  const html = list.map((k) => opt(k.id, cur, `Carrier ${k.id}`)).join('');
+  if (sel.innerHTML !== html) sel.innerHTML = html;
+  $('ap-add').disabled = list.length === 0;
+  $('ap-none').hidden = list.length > 0;
+}
+
+/** What every program takes when neither it nor its carrier sets it (`[defaults]`). */
+function drawDefaults() {
+  const host = $('defaults-rows');
+  const pend = pending();
+  const ch = (f) => pend.find((x) => x.what === 'defaults' && x.field === f);
+  const v = (f) => shown(f, defValue(f));
+  const row = (f, label, control, unit) => formRow(ch(f), f, label, control, unit);
+  keepFocus(host, () => {
+    host.innerHTML = row('format', 'Format', `<select id="pf-format" data-f="format">${opt('', v('format'), 'None set')}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)
+      + row('max_kbps', 'Max rate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="0" value="${esc(v('max_kbps'))}">`, 'Mb/s')
+      + row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), 'None (the slate)')}</select>`)
+      + `<div class="row${ch('audio') ? ' is-changed' : ''}"><span class="lbl">Audio</span>${audio.editor(defValue('audio'), null)}</div>`;
   });
 }
 
@@ -488,7 +644,13 @@ function drawForm(c, p) {
   const row = (f, label, control, unit) => formRow(ch(f), f, label, control, unit);
   const cur = value(c, p, 'carrier');
   const carrierOpts = carriers().filter((k) => !k.removed || k.id === cur).map((k) => opt(k.id, cur, k.id)).join('');
-  $('lineup-crumb').innerHTML = `<a href="#lineup">Line-up</a> › Carrier ${esc(c.id)} › ${esc(p.virtual_channel ?? id)}`;
+  const e = programs().find((x) => x.p.id === id);
+  const isNew = !!e?.isNew;
+  // (a new program: its number among those free on its carrier, and its source id, are its own to set)
+  const taken = new Set(programsOn(cur).filter((x) => x.p.id !== id).map((x) => Number(value(x.c, x.p, 'number') || x.p.number)));
+  const numbers = [1, 2, 3, 4, 5, 6].filter((n) => !taken.has(n) || String(n) === v('number'));
+  const au = audioOf(c, p);
+  $('lineup-crumb').innerHTML = `<a href="#lineup">Line-up</a> › Carrier ${esc(cur)} › ${esc(v('virtual_channel') || id)}`;
   host.dataset.what = 'program';
   host.dataset.id = id;
   keepFocus(host, () => {
@@ -497,8 +659,12 @@ function drawForm(c, p) {
         <div class="sec"><h3>Identity</h3><div class="rows">
           ${row('virtual_channel', 'Virtual channel', `<input id="pf-virtual_channel" data-f="virtual_channel" value="${esc(v('virtual_channel'))}">`)}
           ${row('short_name', 'Short name', `<input id="pf-short_name" data-f="short_name" maxlength="7" value="${esc(v('short_name'))}">`)}
-          <div class="row"><span class="lbl">Program number</span><span>${esc(p.number)}</span></div>
-          <div class="row"><span class="lbl">Program id</span><code>${esc(id)}</code></div>
+          ${row('long_name', 'Long name', `<input id="pf-long_name" data-f="long_name" value="${esc(v('long_name'))}">`)}
+          ${isNew
+            ? row('number', 'Program number', `<select id="pf-number" data-f="number">${numbers.map((n) => opt(n, v('number'))).join('')}</select>`)
+              + row('source_id', 'Source id', `<input id="pf-source_id" data-f="source_id" type="number" min="1" max="4095" value="${esc(v('source_id'))}">`)
+            : `<div class="row"><span class="lbl">Program number</span><span>${esc(p.number)}</span></div>`}
+          <div class="row"><span class="lbl">Program id</span><code>${esc(id)}</code>${isNew ? '<span class="was">new</span>' : ''}</div>
         </div></div>
         <div class="sec"><h3>Placement</h3><div class="rows">
           ${row('carrier', 'Carrier', `<select id="pf-carrier" data-f="carrier">${carrierOpts}</select>`)}
@@ -511,6 +677,9 @@ function drawForm(c, p) {
           ${row('live_input', 'Live input', `<select id="pf-live_input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
           ${row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), `Default (${inh('standby_input')})`)}</select>`)}
         </div></div>
+        <div class="sec"><h3>Audio</h3><div class="rows${ch('audio') ? ' is-changed' : ''}">
+          ${audio.editor(value(c, p, 'audio'), au.from === 'program' ? null : au)}
+        </div></div>
       </div>
       <aside class="help" aria-label="Help">
         <h4>Defaults</h4><p>An empty field takes the plant's default, shown in gray.</p>
@@ -518,6 +687,7 @@ function drawForm(c, p) {
         <h4>Max rate</h4><p>The most the statmux grants this program. Under load the encoder may lower the format first.</p>
         <h4>Carrier</h4><p>A move takes the program off one carrier and onto another. Check says what viewers see.</p>
         <h4>Inputs</h4><p>An input that is not listed is added on the <a href="#inputs">Inputs</a> page, in the same changes.</p>
+        <h4>Audio</h4><p>Up to three tracks, each in a language taken from the input by its language. With none set here, the program takes its carrier's tracks or the plant's defaults (on the Line-up page); with none anywhere it has no sound.</p>
         <h4>Check</h4><p>Plans the pending changes and says what Apply would do. Nothing goes to air.</p>
       </aside>
     </div>`;
@@ -543,17 +713,27 @@ const FIELD_NAME = {
   min_kbps: 'Floor rate', long_name: 'Long name', source_id: 'Source id', number: 'Program number',
   bind: 'Address', sender: 'Sender', app: 'Application', srt_buffer_ms: 'SRT latency', url: 'URL',
   max_variant_kbps: 'Max variant', path: 'Path', destination: 'Destination', interface_address: 'Interface',
-  tsid: 'TSID', decode: 'Decode', clock: 'Clock', mode: 'Mode', '@added': 'Added', '@removed': 'Removed',
+  tsid: 'TSID', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
 };
 const FIELD_KEY = {
   virtual_channel: 'virtual_channel', short_name: 'short_name', carrier: '(moved)', format: 'video.format',
   max_kbps: 'video.max_kbps', live_input: 'live_input', standby_input: 'standby_input',
+  long_name: 'long_name', audio: 'audio', number: 'number', source_id: 'source_id', '@added': '', '@removed': '',
 };
 const UNIT = { srt_buffer_ms: ' ms' };
 
 /** A pending change's value as the operator reads it. */
 export function showValue(x, v) {
   if (x.field === '@added' || x.field === '@removed') return v === '' ? '—' : v;
+  if (x.field === 'audio') {
+    if (v !== '') return audio.summary(JSON.parse(v));
+    if (x.what === 'defaults') return 'None';
+    const e = programs().find((y) => y.p.id === x.id);
+    const k = e && carriers().find((y) => y.id === value(e.c, e.p, 'carrier'));
+    const inh = k?.c?.audio ?? (defValue('audio') ? JSON.parse(defValue('audio')) : []);
+    return `Default (${audio.summary(inh)})`;
+  }
+  if (x.what === 'defaults' && v === '') return 'None';
   if (v === '') {
     if (x.what === 'program') return x.field === 'live_input' ? 'None' : `Default (${shown(x.field, inherited(x.id, x.field))})`;
     const d = x.what === 'carrier' ? carrierDefault(x.id, x.field) : INPUT_DEFAULT[x.field] ?? '';
@@ -570,6 +750,7 @@ function subject(x) {
     case 'input': return [`Input ${x.id}`, `input.${x.kind}.${x.id}${x.field.startsWith('@') ? '' : `.${x.field}`}`];
     case 'carrier': return [`Carrier ${x.id}`, `carrier.${x.id}${x.field.startsWith('@') ? '' : `.${VIDEO[x.field] ? 'video.' : ''}${x.field}`}`];
     case 'inputs': return ['Inputs', `input.${x.field}`];
+    case 'defaults': return ['Defaults', `defaults.${VIDEO[x.field] ? 'video.' : ''}${x.field}`];
     default: return ['Modulator', 'modulator_plan.mode'];
   }
 }
@@ -667,6 +848,8 @@ function clearAll() {
   S.added.carrier.clear();
   S.removed.input.clear();
   S.removed.carrier.clear();
+  S.added.program.clear();
+  S.removed.program.clear();
   S.checked = null;
 }
 
@@ -716,11 +899,39 @@ export function bind() {
   const page = $('page-lineup');
   page.addEventListener('change', (e) => {
     const t = e.target;
-    const f = t.dataset.f;
-    if (!f) return;
     const host = t.closest('[data-what]');
     if (!host) return;
+    if (t.dataset.audK) {
+      // (a track's field: the whole list is the value)
+      const list = audio.read(t.closest('.aud'), audioDraft(host));
+      stage(host.dataset.what, host.dataset.id, 'audio', JSON.stringify(list));
+      draw();
+      return;
+    }
+    const f = t.dataset.f;
+    if (!f) return;
     stage(host.dataset.what, host.dataset.id, f, t.value);
+    draw();
+  });
+  page.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-audio-own], [data-audio-add], [data-audio-del], [data-audio-inherit]');
+    if (!b) return;
+    const host = b.closest('[data-what]');
+    let list = audioDraft(host);
+    if (b.dataset.audioOwn != null) {
+      const e2 = programs().find((x) => x.p.id === host.dataset.id);
+      const inh = e2 ? audioOf(e2.c, e2.p).list : [];
+      list = inh.length ? inh.map((t) => ({ ...t })) : [{ ...audio.NEW_TRACK }];
+    } else if (b.dataset.audioAdd != null) {
+      list = [...list, { ...audio.NEW_TRACK }].slice(0, audio.MOST);
+    } else if (b.dataset.audioDel != null) {
+      list = list.filter((_, i) => i !== Number(b.dataset.audioDel));
+    } else {
+      list = null;
+    }
+    // (no own list: the program inherits; the plant's defaults with none have none)
+    const v = list == null || (host.dataset.what === 'defaults' && !list.length) ? '' : JSON.stringify(list);
+    stage(host.dataset.what, host.dataset.id, 'audio', v);
     draw();
   });
   // (the form is a box of fields, not a submission: Enter does not send it anywhere)
@@ -735,21 +946,31 @@ export function bind() {
       else dropDrafts(what === 'input' ? `i:${id}|` : `c:${id}|`);
     } else if (b.dataset.remove != null) {
       const id = b.dataset.remove;
-      const added = what === 'input' ? S.added.input : S.added.carrier;
+      const added = S.added[what];
       if (added.has(id)) {
         added.delete(id);
-        dropDrafts(what === 'input' ? `i:${id}|` : `c:${id}|`);
+        dropDrafts(`${what[0]}:${id}|`);
       } else {
-        (what === 'input' ? S.removed.input : S.removed.carrier).add(id);
+        S.removed[what].add(id);
       }
     } else {
-      (what === 'input' ? S.removed.input : S.removed.carrier).delete(b.dataset.restore);
+      S.removed[what].delete(b.dataset.restore);
     }
     S.checked = null;
     draw();
   });
   inputsView.bind();
   carriersView.bind();
+  $('ap-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const err = addProgram($('ap-carrier').value, $('ap-id').value);
+    $('ap-err').hidden = !err;
+    $('ap-err').textContent = err ?? '';
+    if (err) return;
+    const id = $('ap-id').value.trim();
+    $('ap-id').value = '';
+    location.hash = `lineup/${encodeURIComponent(id)}`;
+  });
   $('btn-check').addEventListener('click', check);
   $('btn-apply').addEventListener('click', apply);
   $('btn-discard').addEventListener('click', () => { clearAll(); draw(); });

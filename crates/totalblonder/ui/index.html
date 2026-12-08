@@ -117,6 +117,17 @@
       <section class="box" id="lineup-list">
         <h2>Programs</h2>
         <div class="scroll" id="lineup-table" tabindex="0" aria-label="Line-up table (scrolls sideways)"></div>
+        <form class="addrow" id="ap-form">
+          <label for="ap-carrier">Carrier</label><select id="ap-carrier"></select>
+          <label for="ap-id">Id</label><input id="ap-id" spellcheck="false" autocomplete="off">
+          <button type="submit" class="btn" id="ap-add">Add Program</button>
+          <span class="dim" id="ap-none" hidden>Add a carrier first, on the <a href="#carriers">Carriers</a> page.</span>
+          <span class="err" id="ap-err" role="alert" hidden></span>
+        </form>
+      </section>
+      <section class="box" id="defaults-box">
+        <h2>Defaults</h2>
+        <div class="rows" id="defaults-rows" data-what="defaults"></div>
       </section>
       <section class="box" id="inputs-list" hidden>
         <h2>Inputs</h2>

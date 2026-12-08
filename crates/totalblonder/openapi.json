@@ -7362,6 +7362,16 @@
        "null"
       ],
       "description": "`[control] token_file`: the control API's token file (its path only, never the token)."
+     },
+     "source_ids_given": {
+      "type": [
+       "object",
+       "null"
+      ],
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "The source ids given out (by the state file), each with the service it was given to: never given to another service (A/65 \u00a76.3). Null: no state file."
      }
     }
    },

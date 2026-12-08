@@ -144,6 +144,9 @@ tr.is-removed td.c-act { text-decoration: none; }
 .addrow input { width: 14em; }
 .addrow .err { padding: 0; }
 .row code.url { word-break: break-all; }
+.aud .row input.f-lang { width: 4em; }
+.aud .row select { width: auto; }
+.aud > .dim { padding: 3px 10px; display: inline-block; }
 .form { display: flex; flex-wrap: wrap; align-items: stretch; }
 .fields { flex: 999 1 400px; min-width: 0; }
 .help { flex: 1 1 200px; background: #f3f5f8; border-left: 1px solid #d2d9e2; padding: 8px 12px; font-size: 11px; color: #2a3440; }

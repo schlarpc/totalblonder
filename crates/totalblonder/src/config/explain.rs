@@ -234,6 +234,11 @@ pub fn json(plant: &Plant) -> Value {
             "placeholders": plant.guide.placeholders,
             "service_location": plant.guide.service_location,
         },
+        // (the source ids given out, by the state file: never given to another service, so a
+        // client that makes a program picks one that is not among them)
+        "source_ids_given": plant.state.as_ref().map(|p| {
+            crate::tables::StateFile::new(p.clone()).source_ids()
+        }),
         "lineup": {
             "file": plant.lineup.file.as_ref().map(|p| p.display().to_string()),
             "seed": plant.lineup.seed.as_ref().map(|p| p.display().to_string()),

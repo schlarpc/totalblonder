@@ -166,6 +166,20 @@ impl StateFile {
         self.write(root)
     }
 
+    /// The source ids given out, each with the service it was given to (never given to
+    /// another: [`StateFile::claim_source_ids`]).
+    pub fn source_ids(&self) -> std::collections::BTreeMap<u16, String> {
+        self.read()
+            .get("source_ids")
+            .and_then(|v| v.as_object())
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| Some((k.parse().ok()?, v.as_str()?.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The source ids given out before that the plant would give to another service now:
     /// `(source_id, the service it had, the service that wants it)`.
     pub fn reused_source_ids(&self, plant: &[(u16, String)]) -> Vec<(u16, String, String)> {

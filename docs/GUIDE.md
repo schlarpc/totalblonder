@@ -1481,7 +1481,12 @@ under the title says only what is wrong. *Event Log* has the last 200 events. *L
 the lineup in a table, or one program at a time with Edit; each edit waits under Pending
 changes: Check is a dry run with the reload's report, Apply applies exactly what was
 checked, with `If-Match`, so a lineup changed meanwhile is refused with 412 and Re-read
-takes it up. *Inputs* and *Carriers* edit the same pending changes: add an input by its kind
+takes it up. *Line-up* also adds a program (a carrier and an id; it then opens the program's page, with
+its number, channel and source id filled in) and removes one, and the program's page sets its
+audio tracks (language, layout, codec; up to three). The *Defaults* box sets what every
+program takes when it and its carrier say nothing: format, max rate, standby input and audio
+tracks. A program with no tracks anywhere has no sound, and the table says so.
+*Inputs* and *Carriers* edit the same pending changes: add an input by its kind
 and id, change where it listens or what it reads, and remove it once nothing uses it (its
 *Used by* column says what does); add a carrier on a free slot, change its destination,
 interface, TSID and what its programs inherit, and remove it once no program is on it. So an

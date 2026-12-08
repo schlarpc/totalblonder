@@ -7422,6 +7422,25 @@ on the left; the page in white boxes with gray title bars. The pages, on the URL
   checked again). The page says when the line-up changed under pending changes, by the live
   document's generation and the server's start (`started_at_unix_ms`): another client's
   write, or a restart. The source force is on the Watch page.
+- *Programs added and removed, audio, defaults* **[built 2026-12-08]** (the end-to-end
+  walkthrough found a fresh install could not make a program, or give one sound, through the
+  page): under the programs' table an add row (a carrier and an id) adds a program with the
+  first free number on that carrier, a channel after the carrier's last (a carrier with none
+  takes a major number of its own, 20 on an empty plant), its id upper-cased as its short
+  name, and a source id after every one in the line-up and every one the state file gave out
+  (`GET /api/config` `source_ids_given`: never given to another service), then opens its
+  form, where the number and the source id are its own to set while it is new; Remove and
+  Keep as for inputs, a program removed with the patch's removals. The form has the long name
+  and an Audio section (`audio.js`): up to three tracks, each a language, a layout and a
+  codec, the keys it does not show kept; with none of its own, what it takes and from where
+  (its carrier, the defaults) and Set tracks here, else Use the default. A box Defaults on the
+  page edits `[defaults]` (format, max rate, standby input, audio tracks), what a program and
+  its carrier leave unset takes. A program with no tracks anywhere is marked "no sound" (it
+  went out video only, unsaid). Tested in Chrome on bagel against a server started empty: a
+  carrier, an RTMP input, the defaults (480i, 4 Mb/s, one English track) and two programs
+  (one with English and Spanish tracks of its own) in one Check and Apply; ffmpeg on the
+  RTMP input; on the wire the first program's AC-3 eng and spa and the second's eng; one
+  removed through the page.
 - *Inputs* (`#inputs`) and *Carriers* (`#carriers`) **[built 2026-12-07]**: the same pending
   changes, Check, Apply and Result as *Line-up* (one section of the page, `lineup.js`, with
   `inputs.js` and `carriers.js`), so a change across them is one JSON Patch and one reload
