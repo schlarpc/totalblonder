@@ -1465,7 +1465,14 @@ under the title says only what is wrong. *Event Log* has the last 200 events. *L
 the lineup in a table, or one program at a time with Edit; each edit waits under Pending
 changes: Check is a dry run with the reload's report, Apply applies exactly what was
 checked, with `If-Match`, so a lineup changed meanwhile is refused with 412 and Re-read
-takes it up. *Modulator* shows the box's
+takes it up. *Inputs* and *Carriers* edit the same pending changes: add an input by its kind
+and id, change where it listens or what it reads, and remove it once nothing uses it (its
+*Used by* column says what does); add a carrier on a free slot, change its destination,
+interface, TSID and what its programs inherit, and remove it once no program is on it. So an
+input added, a program pointed at it and the old input removed are one Check and one Apply.
+A port the host's `[listen]` does not open is refused by Check: open it in the host's
+configuration. An RTMP stream key and an SRT passphrase are never on these pages (they are
+in the host file's `[input_secrets]`). *Modulator* shows the box's
 16 slots, desired against observed, with pause and resume, and, when the box did not take a
 write, why the writes halted and a Resume writes button (§9.3). **Watch** beside a program
 (on *Status* and in the line-up table) opens the *Watch* page, which plays that channel live,

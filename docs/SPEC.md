@@ -7347,6 +7347,27 @@ on the left; the page in white boxes with gray title bars. The pages, on the URL
   checked again). The page says when the line-up changed under pending changes, by the live
   document's generation and the server's start (`started_at_unix_ms`): another client's
   write, or a restart. The source force is on the Watch page.
+- *Inputs* (`#inputs`) and *Carriers* (`#carriers`) **[built 2026-12-07]**: the same pending
+  changes, Check, Apply and Result as *Line-up* (one section of the page, `lineup.js`, with
+  `inputs.js` and `carriers.js`), so a change across them is one JSON Patch and one reload
+  (an input added, a program pointed at it, the old input removed; a carrier added, a
+  program moved onto it, the old carrier removed). *Inputs*: every `input.KIND[]` element in
+  a table (id, kind, the key that says where its stream comes from, editable: `bind`, `url`
+  or `path`; who names it once the pending changes are made, as links; *away* when the live
+  document says so), one input's form (`#inputs/<id>`: its kind's keys, who uses it, and in
+  the help column the ports `[listen]` opens for its kind or the `file_dirs` it may read,
+  from `GET /api/config`), an add row (kind and id; the id must be new across kinds) and the
+  settings of all inputs (`input.decode`, `input.clock`). *Carriers*: every carrier (slot,
+  RF channel, destination, interface from the host's `[[output.interface]]`, TSID, its
+  programs), one carrier's form (`#carriers/<id>`: also the `video.format`,
+  `video.max_kbps` and `standby_input` its programs inherit), an add row (a free slot and a
+  destination). An id and a kind do not change (a new element, then a removal). Remove is
+  offered only once nothing names the input (programs, carriers, `[defaults]`) or no
+  program is on the carrier, after the pending changes; a removed row is struck through
+  until Apply, with Keep. The patch's order: the inputs' settings and new inputs, new
+  carriers, edits, the programs' changes and moves, then removals, so nothing named is gone
+  before what names it changes. Neither page shows a credential (`[input_secrets]`) or sets
+  a port: a port the host does not open is the loader's refusal, which Check shows.
 - *Modulator* (`#modulator`): its mode (or paused, or unreachable), the drift count while
   there is drift, the last read's age when it is late; its 16 slots in one table by RF
   module, the plan against the box, each marked only when it drifts (being corrected, or
@@ -7411,7 +7432,8 @@ where the UI's own pages have `'none'`), and under a Content-Security-Policy als
 
 **How it is made** (`crates/totalblonder/ui/`). Plain HTML, CSS and JavaScript modules, no
 framework, no bundler, nothing built: `api.js` (requests, a poll kept with `If-None-Match`),
-`overview.js` (Status), `lineup.js`, `modulator.js`, `viewer.js`, `fmt.js`, `main.js` (the pages on the URL's
+`overview.js` (Status), `lineup.js` (the pending changes and the programs), `inputs.js`,
+`carriers.js`, `modulator.js`, `viewer.js`, `fmt.js`, `main.js` (the pages on the URL's
 hash, the band and the strip, the alarms, the events, the polling). It polls `GET /api/live` every 500 ms with one request at
 a time, reads `/api/events?since=` when `events_last` moves (and from 0 when
 `started_at_unix_ms` says the server restarted), and `GET /api/modulator` every 2 s (the Status
@@ -7456,7 +7478,18 @@ the pending change kept; Re-read, Check, Apply applied it); a forced slate raise
 alarm, acknowledged from the page, cleared when set back to `auto`; the UDP input stopped
 (away, its program to the slate then standby, alarm) and fed again (delivering, back to live,
 the alarm cleared and waiting for a reset); the supervisor paused and resumed; no horizontal
-scroll at 390 px.
+scroll at 390 px. *Inputs and Carriers* (2026-12-07, Chrome on bagel, the server on the RX
+7900 XTX, two carriers of one program each, two file inputs, `[listen] udp_ports = [5004,
+5005, 9000]`): a UDP input added with a sender, a program pointed at it and its old file input
+removed, checked and applied as reload 1 (the new input started, the old one stopped, the
+file changed by those lines); a UDP port not in `[listen]` refused by Check with the host's
+list, Apply off; carrier 3 added with a format and a ceiling, a program moved onto it and
+carrier 2 removed, as reload 2; Remove off while an input is named or a carrier holds a
+program, on once the pending changes move them; no horizontal scroll at 390 px. Two things
+of the server seen there, not the UI's: a change of an existing carrier's `tsid` alone is
+refused live ("carriers are changed only at start"), where §13.4 says a running carrier is
+made anew in two steps; and the new carrier's `video` table is written as `[carrier.video]`
+after its `[[carrier.program]]` (valid TOML, the same lineup, but out of the file's order).
 
 *The viewer, tested* (2026-12-06, Chrome on bagel, the server on the RX 7900 XTX with three
 programs from a 1080p59.94 H.264 file input: MPEG-2 1080i, x264 1080i, x264 720p; the UI, the

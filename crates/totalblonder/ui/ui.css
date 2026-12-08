@@ -132,6 +132,17 @@ table.car { table-layout: fixed; min-width: 700px; }
 .lineup .f-vc { width: 5em; } .lineup .f-sn { width: 7em; } .lineup .f-num { width: 5.5em; }
 .lineup tbody tr td.is-changed, .row.is-changed { background: var(--chg); }
 .lineup .c-id code { font-size: 11px; }
+.inputs, .carriers { min-width: 860px; }
+.inputs td, .carriers td { white-space: nowrap; }
+.inputs td.c-used, .carriers td.c-used { white-space: normal; }
+.inputs input, .carriers input, .carriers select, .addrow input, .addrow select { font: 12px var(--f-ui); padding: 1px 3px; border: 1px solid #7d8996; background: var(--panel); color: var(--ink); border-radius: 0; }
+.inputs .f-src { width: 22em; } .carriers .f-dst { width: 16em; } .carriers .f-num { width: 6em; }
+.inputs tbody tr td.is-changed, .carriers tbody tr td.is-changed { background: var(--chg); }
+tr.is-removed td { text-decoration: line-through; }
+tr.is-removed td.c-act { text-decoration: none; }
+.addrow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 6px 8px; border-top: 1px solid var(--rule); }
+.addrow input { width: 14em; }
+.addrow .err { padding: 0; }
 .form { display: flex; flex-wrap: wrap; align-items: stretch; }
 .fields { flex: 999 1 400px; min-width: 0; }
 .help { flex: 1 1 200px; background: #f3f5f8; border-left: 1px solid #d2d9e2; padding: 8px 12px; font-size: 11px; color: #2a3440; }

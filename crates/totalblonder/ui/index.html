@@ -26,9 +26,9 @@
     <h3>Information</h3>
     <ul><li><a href="#status" data-page="status">Status</a></li><li><a href="#events" data-page="events">Event Log</a></li></ul>
     <h3>Programs</h3>
-    <ul><li><a href="#lineup" data-page="lineup">Line-up</a></li><li><a href="#watch" data-page="watch">Watch</a></li></ul>
+    <ul><li><a href="#lineup" data-page="lineup">Line-up</a></li><li><a href="#inputs" data-page="inputs">Inputs</a></li><li><a href="#watch" data-page="watch">Watch</a></li></ul>
     <h3>Plant</h3>
-    <ul><li><a href="#modulator" data-page="modulator">Modulator</a></li></ul>
+    <ul><li><a href="#carriers" data-page="carriers">Carriers</a></li><li><a href="#modulator" data-page="modulator">Modulator</a></li></ul>
     <ul class="nav-end" id="forget-li" hidden><li><a href="#" id="forget">Forget token</a></li></ul>
   </nav>
 
@@ -116,6 +116,30 @@
       <section class="box" id="lineup-list">
         <h2>Programs</h2>
         <div class="scroll" id="lineup-table" tabindex="0" aria-label="Line-up table (scrolls sideways)"></div>
+      </section>
+      <section class="box" id="inputs-list" hidden>
+        <h2>Inputs</h2>
+        <div class="scroll" id="inputs-table" tabindex="0" aria-label="Inputs table (scrolls sideways)"></div>
+        <form class="addrow" id="ai-form">
+          <label for="ai-kind">Kind</label><select id="ai-kind"></select>
+          <label for="ai-id">Id</label><input id="ai-id" spellcheck="false" autocomplete="off">
+          <button type="submit" class="btn">Add Input</button>
+          <span class="err" id="ai-err" role="alert" hidden></span>
+        </form>
+      </section>
+      <section class="box" id="inputs-all" hidden>
+        <h2>All inputs</h2>
+        <div class="rows" id="inputs-all-rows" data-what="inputs"></div>
+      </section>
+      <section class="box" id="carriers-list" hidden>
+        <h2>Carriers</h2>
+        <div class="scroll" id="carriers-table" tabindex="0" aria-label="Carriers table (scrolls sideways)"></div>
+        <form class="addrow" id="ac-form">
+          <label for="ac-id">Carrier</label><select id="ac-id"></select>
+          <label for="ac-dst">Destination</label><input id="ac-dst" spellcheck="false" autocomplete="off" placeholder="udp://address:port">
+          <button type="submit" class="btn" id="ac-add">Add Carrier</button>
+          <span class="err" id="ac-err" role="alert" hidden></span>
+        </form>
       </section>
       <form class="box" id="lineup-form" hidden></form>
       <section class="box">
