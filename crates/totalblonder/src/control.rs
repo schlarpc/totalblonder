@@ -180,13 +180,68 @@ pub struct Registry {
     live: Option<crate::watch::Live>,
     /// The modulator's supervisor as it last saw the box (`GET /api/modulator`).
     modulator: Option<crate::device::view::ModulatorView>,
-    /// The web UI's files (`/ui/`, SPEC §13.8).
-    ui: Option<std::path::PathBuf>,
+    /// The web UI's files and the API's token, which a reload changes in place.
+    doors: Doors,
     /// Viewing (SPEC §13.6): `/api/channels`, the streams, the player.
     viewing: Option<Arc<crate::tuner::Tuner>>,
-    /// The API's token and its file ([`Registry::set_auth`]); none set: every route that
-    /// needs the token is refused (401).
-    auth: Option<Auth>,
+}
+
+/// What a reload changes of the control API in place (SPEC §13.4, class *beside*): the web
+/// UI's directory (`[control] ui_dir`) and the API's token (`[control] token_file`). A
+/// request reads them as they are when it is answered.
+#[derive(Clone, Default)]
+pub struct Doors {
+    /// The web UI's files (`/ui/`, SPEC §13.8; none: `/ui/` answers 404).
+    ui: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
+    /// The API's token and its file; none set: every route that needs the token is
+    /// refused (401).
+    auth: Arc<std::sync::RwLock<Option<Auth>>>,
+}
+
+impl Doors {
+    fn ui(&self) -> Option<std::path::PathBuf> {
+        self.ui.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn auth(&self) -> Option<Auth> {
+        self.auth.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The reload's two steps (SPEC §13.4): the new token file is read, or the token made
+    /// there, now (what can fail: the reload fails with nothing changed); the commit puts
+    /// the new directory and token in use. `ui`: the UI's new directory, if it changes;
+    /// `token`: the new token file, if it changes.
+    pub fn prepare(
+        &self,
+        ui: Option<Option<std::path::PathBuf>>,
+        token: Option<std::path::PathBuf>,
+    ) -> Result<crate::reload::beside::Commit, String> {
+        let auth = match token {
+            Some(file) => Some(Auth {
+                token: crate::token::load_or_make(&file)
+                    .map_err(|e| format!("[control] token_file: {e}"))?,
+                file,
+            }),
+            None => None,
+        };
+        let doors = self.clone();
+        Ok(Box::new(move || {
+            if let Some(dir) = ui {
+                tracing::info!(
+                    dir = dir.as_ref().map(|d| d.display().to_string()),
+                    "control API: the web UI's directory, from a reload"
+                );
+                *doors.ui.write().unwrap_or_else(|e| e.into_inner()) = dir;
+            }
+            if let Some(a) = auth {
+                tracing::info!(
+                    file = %a.file.display(),
+                    "control API: the token is the token file's, from a reload"
+                );
+                *doors.auth.write().unwrap_or_else(|e| e.into_inner()) = Some(a);
+            }
+        }))
+    }
 }
 
 /// The API's token, and the file it was read from (`GET /api/auth` names it).
@@ -836,7 +891,12 @@ impl Registry {
 
     /// Serves the web UI's files from `dir` under `/ui/` (`None`: `/ui/` answers 404).
     pub fn set_ui(&mut self, dir: Option<std::path::PathBuf>) {
-        self.ui = dir;
+        *self.doors.ui.write().unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
+    /// What a reload changes in place: the UI's directory and the token.
+    pub fn doors(&self) -> Doors {
+        self.doors.clone()
     }
 
     /// Sets viewing: `/api/channels`, the streams and the player (none set: `/api/channels`
@@ -848,7 +908,7 @@ impl Registry {
     /// Sets the API's token and the file it was read from: the routes that need it take a
     /// request that gives it ([`needs_token`]).
     pub fn set_auth(&mut self, auth: Auth) {
-        self.auth = Some(auth);
+        *self.doors.auth.write().unwrap_or_else(|e| e.into_inner()) = Some(auth);
     }
 
     /// Sets the modulator's view (`GET /api/modulator`).
@@ -1145,7 +1205,7 @@ pub fn needs_token(method: &str, path: &str) -> bool {
 /// case, RFC 9110 §11.1), and the token, compared in constant time. With no token set,
 /// nothing does.
 fn authorized(reg: &Registry, req: &HttpRequest) -> bool {
-    let Some(auth) = &reg.auth else {
+    let Some(auth) = reg.doors.auth() else {
         return false;
     };
     let mut given = req.headers.iter().filter(|(n, _)| n == "authorization");
@@ -1273,7 +1333,7 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
             format!(
                 "{}\n",
                 serde_json::json!({
-                    "token_file": reg.auth.as_ref().map(|a| a.file.display().to_string()),
+                    "token_file": reg.doors.auth().map(|a| a.file.display().to_string()),
                 })
             ),
         ),
@@ -1328,7 +1388,7 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
             a.headers.push(("Location", "/ui/".to_owned()));
             a
         }
-        ("GET", "/ui/" | "/ui/{path}") => ui_file(reg.ui.as_deref(), &req.path),
+        ("GET", "/ui/" | "/ui/{path}") => ui_file(reg.doors.ui().as_deref(), &req.path),
         ("GET", "/player") => {
             let mut a = answer(
                 "308 Permanent Redirect",
@@ -2416,6 +2476,67 @@ mod tests {
             ask("GET", "/api/live", "", Some(&tag)).status,
             "304 Not Modified"
         );
+    }
+
+    /// SPEC §13.4, class *beside*: a reload changes the web UI's directory and the API's
+    /// token in place, with the listener and every request in flight untouched. A token file
+    /// that holds no token fails the reload's first step, and nothing changes; one that is
+    /// not there is made. Once the commit has run, the old token is refused and the new one
+    /// taken, `/api/auth` names the new file, and `/ui/` serves the new directory (or 404
+    /// with none); before it, all of it is as it was.
+    #[test]
+    fn a_reload_changes_the_ui_and_the_token_in_place() {
+        let d = tempfile::tempdir().unwrap();
+        let (one, two) = (d.path().join("one"), d.path().join("two"));
+        for (dir, text) in [(&one, "one"), (&two, "two")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("index.html"), text).unwrap();
+        }
+        let mut r = authed();
+        r.set_ui(Some(one.clone()));
+        let doors = r.doors();
+        let get = |r: &Registry, path: &str, token: Option<&str>| {
+            let mut req = HttpRequest {
+                method: "GET".into(),
+                path: path.into(),
+                ..HttpRequest::default()
+            };
+            if let Some(t) = token {
+                req.headers
+                    .push(("authorization".into(), format!("Bearer {t}")));
+            }
+            handle(r, &req)
+        };
+        let page = |r: &Registry| get(r, "/ui/", None).body;
+        let takes =
+            |r: &Registry, t: &str| get(r, "/api/config", Some(t)).status != "401 Unauthorized";
+        assert_eq!(page(&r), "one");
+        assert!(takes(&r, testing::TOKEN));
+
+        // a token file that holds no token: refused at the first step, nothing changes
+        let bad = d.path().join("bad-token");
+        std::fs::write(&bad, "").unwrap();
+        assert!(doors.prepare(Some(Some(two.clone())), Some(bad)).is_err());
+        assert_eq!(page(&r), "one");
+        assert!(takes(&r, testing::TOKEN));
+
+        // a new file, made by the first step; nothing in use until the commit
+        let file = d.path().join("keys").join("api-token");
+        let commit = doors.prepare(Some(Some(two)), Some(file.clone())).unwrap();
+        let new = std::fs::read_to_string(&file).unwrap().trim().to_owned();
+        assert_eq!(new.len(), crate::token::CHARS);
+        assert_eq!(page(&r), "one");
+        assert!(takes(&r, testing::TOKEN) && !takes(&r, &new));
+        commit();
+        assert_eq!(page(&r), "two");
+        assert!(!takes(&r, testing::TOKEN) && takes(&r, &new));
+        let auth = get(&r, "/api/auth", None).body;
+        assert!(auth.contains(&file.display().to_string()), "{auth}");
+
+        // no UI any more; the token untouched
+        doors.prepare(Some(None), None).unwrap()();
+        assert_eq!(get(&r, "/ui/", None).status, "404 Not Found");
+        assert!(takes(&r, &new));
     }
 
     /// The web UI's files (SPEC §13.8): `/` and `/ui` are sent to `/ui/`, which is

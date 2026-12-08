@@ -25,6 +25,10 @@ pub struct BesideChange {
     pub telemetry: Option<TelemetryPlan>,
     /// `[control]`: the control API's address (`Some(None)`: turned off).
     pub control: Option<Option<std::net::SocketAddr>>,
+    /// `[control] ui_dir`: the web UI's directory (`Some(None)`: none, `/ui/` answers 404).
+    pub ui: Option<Option<std::path::PathBuf>>,
+    /// `[control] token_file`: the file the API's token is read from, or made in.
+    pub token: Option<std::path::PathBuf>,
     /// `[state] file`: the state file's path (`Some(None)`: nothing is kept any more).
     pub state: Option<Option<std::path::PathBuf>>,
     /// `[modulator]`, `[tuning.modulator]`, but what the running supervisor takes in place
@@ -40,6 +44,8 @@ impl BesideChange {
     pub fn is_empty(&self) -> bool {
         self.telemetry.is_none()
             && self.control.is_none()
+            && self.ui.is_none()
+            && self.token.is_none()
             && self.state.is_none()
             && self.supervisor.is_none()
     }
@@ -74,6 +80,24 @@ impl BesideChange {
                     .to_owned(),
             ),
             None => {}
+        }
+        match &self.ui {
+            Some(Some(d)) => v.push(format!(
+                "control API: the web UI is served from {}; no carrier is touched",
+                d.display()
+            )),
+            Some(None) => v.push(
+                "control API: no web UI any more (/ui/ answers 404); no carrier is touched"
+                    .to_owned(),
+            ),
+            None => {}
+        }
+        if let Some(f) = &self.token {
+            v.push(format!(
+                "control API: the token is read from {} (made there if it is not there), and \
+                 the old token is refused from then on; no carrier is touched",
+                f.display()
+            ));
         }
         match &self.state {
             Some(Some(p)) => v.push(format!(

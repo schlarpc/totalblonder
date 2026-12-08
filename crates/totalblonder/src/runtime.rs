@@ -3549,6 +3549,7 @@ pub fn run_with(
             // The control API, and the reload socket `totalblonder --reload` asks through:
             // found by the file's path, so it is there whatever `[control]` says.
             let api = crate::control::Api::start(reg.clone(), plant.control);
+            let doors = reg.doors();
             if let Some(path) = &reloads.path
                 && let Err(e) = crate::control::ReloadSocket::serve(path, reg.clone())
             {
@@ -3561,6 +3562,7 @@ pub fn run_with(
             reloader.beside = Some(Box::new(crate::beside::Parts {
                 exporters,
                 api,
+                doors,
                 state,
                 supervisor,
             }));

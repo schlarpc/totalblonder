@@ -15,6 +15,8 @@ pub struct Parts {
     pub exporters: crate::telemetry::Exporters,
     /// The control API's listener.
     pub api: crate::control::Api,
+    /// What a reload changes of the control API in place: the UI's directory, the token.
+    pub doors: crate::control::Doors,
     /// The state file, as its users reach it.
     pub state: crate::tables::StateSlot,
     /// The modulator's supervisor.
@@ -69,6 +71,12 @@ impl Beside for Parts {
                 self.api
                     .prepare(addr)
                     .map_err(|e| format!("[control]: {e}"))?,
+            );
+        }
+        if change.ui.is_some() || change.token.is_some() {
+            commits.push(
+                self.doors
+                    .prepare(change.ui.clone(), change.token.clone())?,
             );
         }
         if let Some(d) = &change.supervisor {

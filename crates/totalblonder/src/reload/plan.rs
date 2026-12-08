@@ -1063,6 +1063,18 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         m.control = new.control;
         out.beside.control = Some(new.control);
     }
+    if old.ui_dir != new.ui_dir {
+        m.ui_dir.clone_from(&new.ui_dir);
+        out.beside.ui = Some(new.ui_dir.clone());
+    }
+    // (a file that names no token file keeps the token that runs: there is nowhere to read
+    // another from)
+    if old.token_file != new.token_file
+        && let Some(f) = &new.token_file
+    {
+        m.token_file = Some(f.clone());
+        out.beside.token = Some(f.clone());
+    }
     // viewing (SPEC §13.6): its settings are read by the requests from the plan that runs,
     // in place
     if old.tuner != new.tuner {
@@ -1741,6 +1753,16 @@ mod tests {
             run(&off, &a).unwrap().beside.control,
             Some("0.0.0.0:8090".parse().ok())
         );
+        // the UI's directory and the token file: in place, the listener untouched
+        let doors = a.replace(
+            "[statmux]",
+            "[control]\nui_dir = \"/x/ui\"\ntoken_file = \"/x/api-token\"\n[statmux]",
+        );
+        let p = run(&a, &doors).unwrap();
+        assert_eq!(p.beside.ui, Some(Some("/x/ui".into())));
+        assert_eq!(p.beside.token, Some("/x/api-token".into()));
+        assert_eq!(p.beside.control, None);
+        assert!(p.describe().iter().any(|l| l.contains("/x/api-token")));
         // viewing's settings: in place, no listener touched
         let v_more = a.replace("[statmux]", "[tuner]\nmax_viewers = 3\n[statmux]");
         let v_ring = a.replace("[statmux]", "[tuner]\nring_packets = 1024\n[statmux]");

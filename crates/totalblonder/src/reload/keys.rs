@@ -195,14 +195,8 @@ pub const KEYS: &[KeyRule] = &[
     r("gpu.index", HARDWARE),
     r("control.enabled", Beside),
     r("control.bind", Beside),
-    r(
-        "control.token_file",
-        Restart("the control API's token is read, or made, at start"),
-    ),
-    r(
-        "control.ui_dir",
-        Restart("the control API serves the UI's directory it was started with"),
-    ),
+    r("control.token_file", Beside),
+    r("control.ui_dir", Beside),
     r("state.file", Beside),
     // where the lineup is kept, and what the host allows it (SPEC §13.5.1): the reload that
     // changes them has read the lineup from the new place already, and checked it

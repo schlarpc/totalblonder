@@ -1507,7 +1507,7 @@ An SSH tunnel still works (`ssh -N -L 8090:127.0.0.1:8090 nixark`, then
 `http://127.0.0.1:8090/`); it is no longer needed for the API, but Watch needs it from another machine (above).
 
 The page's files come with the package; `[control] ui_dir` serves another directory
-(a restart takes it).
+(a reload takes it).
 
 **Watching a channel in a browser (the virtual tuner).** The server can show any channel to
 a desktop browser, as it goes out on the cable. It is always on, on the server's one
@@ -2371,7 +2371,7 @@ seconds.
 | Send logs and metrics somewhere else, or turn them on or off | `[telemetry]`, reload (nothing on air) |
 | Move the control API, or turn it on or off | `[control]`, reload (nothing on air) |
 | Change the virtual tuner's settings | `[tuner]`, a reload |
-| Use another token file for the API | `[control] token_file`, a restart |
+| Use another token file for the API | `[control] token_file`, reload (nothing on air; the old token is refused from then on) |
 | Move the state file | `[state] file`, reload (nothing on air; the old file's content goes with it) |
 | Do several of these with a change that takes steps (a carrier's tsid and the control address in one file) | reload once: the control API, the state file and telemetry change at the first step, the supervisor at the last; `--reload` follows it to the end |
 | Point the supervisor at another box, or change its mode | `[modulator]` `url`, or `[modulator_plan]` `mode`, `--reload --dry-run`, read its modulator lines, reload |

@@ -4113,8 +4113,9 @@ its trailing newline (`\n` or `\r\n`) taken off. An empty file, one that cannot 
 or one whose key is not text a header can carry (visible ASCII, one line, no space) stops the
 start with an error that names the path. No `token_file` and no `$XDG_CONFIG_HOME` or `$HOME`
 also stops it. The path is logged at start, never the token; `GET /api/config` names the
-path. A change of `token_file` needs a restart (as `ui_dir`; `bind` is a reload). To make a
-new token, delete the file and restart.
+path. A change of `token_file` is a reload (§13.4, class *beside*: the new file is read, or
+the token made there, before anything changes; then the old token is refused). To make a
+new token, delete the file and restart, or name another file and reload.
 
 **Any name** (2026-12-07; the check of the `Host`'s name, 421 `misdirected`, and `[control]
 hosts`, built 2026-12-06 against DNS rebinding, are gone by the owner's decision). Why it is
@@ -5742,7 +5743,13 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
     new address is bound while the old one is, so another address on the port in use
     (`0.0.0.0:8090` for `127.0.0.1:8090`) is not free. Move to another port, or restart.
     Turned off, nothing listens; `--reload` (the reload socket) and `SIGHUP` still reload,
-    and can turn it on again.
+    and can turn it on again. The web UI's directory and the token (`ui_dir`,
+    `token_file`; `control::Doors`) change in place, on the listener that serves: the new
+    token file is read, or the token made there, at the first step (a file that holds no
+    token fails the reload); the swap puts both in use, and from then the old token is
+    refused. A file that names no token file keeps the token that runs.
+    (`control::tests::a_reload_changes_the_ui_and_the_token_in_place`, made 2026-12-08;
+    restart-only until then.)
   - *The state file* (`[state] file`; `tables::StateSlot`). No user of the file keeps its
     path: the table thread, the video hub's memory thread, the kernel timing and the
     reload ask the slot for the file when they write, and hold the slot's lock while they
@@ -5977,8 +5984,8 @@ inherited keys are named under `defaults`.
 | `gpu.index` | restart | the GPU and its arenas are set up at start |
 | `control.enabled` | beside |  |
 | `control.bind` | beside |  |
-| `control.token_file` | restart | the control API's token is read, or made, at start |
-| `control.ui_dir` | restart | the control API serves the UI's directory it was started with |
+| `control.token_file` | beside |  |
+| `control.ui_dir` | beside |  |
 | `state.file` | beside |  |
 | `lineup.*` | in place |  |
 | `listen.*` | in place |  |
@@ -7414,7 +7421,7 @@ text only (a file that is not UTF-8 is 404); with `Content-Security-Policy: defa
 nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-cache`, so a new build is
 seen at the next load. The directory is `[control] ui_dir`, else the build's `TB_UI_DIR` (the
 Nix package `ui`, which `nix/rust.nix` gives the server's build, as the tuner's player is
-given; a change of `ui_dir` needs a restart). A test holds the paths of the API the scripts
+given; a change of `ui_dir` is a reload, §13.4). A test holds the paths of the API the scripts
 name to `control::ROUTES` (`control::tests::the_ui_calls_only_routes_that_exist`), and the
 flake's check `ui-syntax` parses every module.
 
