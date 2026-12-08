@@ -2361,8 +2361,7 @@ error on air, and names it:
 - a carrier
   added on an interface whose sender hands datagrams to the kernel ahead of time when the new
   carrier's socket cannot be (the result is `failed`, nothing applied; restart);
-- `[input] decode`; the first HLS input of a plant with no schedule file (its
-  guide reader is made at start);
+- `[input] decode`;
 - the output (`[output]`, and `[tuning.output]` but the carrier rate, the PCR interval and
   the null floor), the GPU, the decoders, turning the statmux on or off.
 

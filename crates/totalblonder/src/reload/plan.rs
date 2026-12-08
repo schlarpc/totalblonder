@@ -63,6 +63,8 @@ pub struct TablesChange {
     pub guide: tb_psip::build::GuideConfig,
     /// The rating systems of our own.
     pub ratings: Vec<tb_psip::rating::RatingSystem>,
+    /// Whether the plant has an HLS input (the guide reads its events).
+    pub hls: bool,
     /// The schedule file.
     pub schedule: Option<std::path::PathBuf>,
     /// The STT's daylight-saving rule.
@@ -1025,13 +1027,8 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
             .iter()
             .any(|i| matches!(i, crate::config::InputPlan::Hls { .. }))
     };
-    if hls(new) && !hls(old) && old.schedule.is_none() {
-        refused.push(refuse(
-            "the first HLS input",
-            "the guide's reader of HLS inputs' events (with no schedule file) is made at start \
-             when the plant has an HLS input",
-        ));
-    }
+    // (the guide's reader of HLS inputs' events: the table thread makes it again when the
+    // first HLS input comes or the last goes; until 2026-12-08 the first was refused live)
     // the tables: what they are built from
     let lineups_changed = m.carriers.len() != old.carriers.len()
         || m.carriers
@@ -1043,6 +1040,7 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         || old.ratings != new.ratings
         || old.schedule != new.schedule
         || old.dst != new.dst
+        || hls(old) != hls(new)
     {
         m.guide = new.guide;
         // (the STT's daylight-saving rule goes to every mux with its next table set)
@@ -1076,6 +1074,7 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
             guide: new.guide,
             ratings: new.ratings.clone(),
             schedule: new.schedule.clone(),
+            hls: hls(new),
             dst: new.dst,
         });
     }
@@ -2028,9 +2027,8 @@ mod tests {
     }
 
     /// A program's inputs, and the inputs, are live (`crate::inputs`): a live input
-    /// reassigned, a standby added, an input re-addressed, added and removed. Adding the
-    /// first HLS input to a plant with no schedule file is refused (the guide's reader is
-    /// made at start).
+    /// reassigned, a standby added, an input re-addressed, added and removed; the first HLS
+    /// input added and the last removed, the tables' guide reader made again.
     #[test]
     fn inputs_are_live() {
         let a = base("", "");
@@ -2058,9 +2056,14 @@ mod tests {
         assert!(p.programs[0].inputs, "{p:?}");
         let more = format!("{a}\n[[input.udp]]\nid = \"in3\"\nbind = \"127.0.0.1:5006\"\n");
         assert!(run(&a, &more).unwrap().inputs);
+        // the first HLS input: live, the table thread told to read its events (and the last
+        // one's going), its guide's reader made again (refused until 2026-12-08)
         let hls = format!("{a}\n[[input.hls]]\nid = \"h\"\nurl = \"http://127.0.0.1:1/x.m3u8\"\n");
-        let r = refused(&a, &hls);
-        assert!(r.contains("HLS"), "{r}");
+        for (x, y, has) in [(&a, &hls, true), (&hls, &a, false)] {
+            let p = run(x, y).unwrap();
+            assert!(p.inputs, "{p:?}");
+            assert_eq!(p.tables.as_ref().map(|t| t.hls), Some(has), "{p:?}");
+        }
         // `[input] clock`: every input started again
         let locked = format!("{a}\n[input]\nclock = \"lock\"\n");
         for (x, y) in [(&a, &locked), (&locked, &a)] {

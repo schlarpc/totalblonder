@@ -2464,10 +2464,9 @@ fn priorities(plant: &Plant) -> std::collections::HashMap<String, crate::decode:
 /// feeds (real time) and the plant's services (`tables::MakeSchedule`).
 fn make_schedule(
     feeds: Option<crate::schedule::Feeds>,
-    has_hls: bool,
     services: Vec<String>,
 ) -> tables::MakeSchedule {
-    Box::new(move |path, ratings| match path {
+    Box::new(move |path, ratings, has_hls| match path {
         Some(p) => {
             let s = crate::schedule::ScheduleFile::with_ratings(p, ratings.to_vec());
             let s = match &feeds {
@@ -2814,13 +2813,13 @@ pub fn run_with(
                 guide: plant.guide,
                 ratings: plant.ratings.clone(),
                 schedule: plant.schedule.clone(),
+                hls: false,
                 leap: plant.leap,
                 dst: plant.dst,
                 period: 10 * HZ,
                 file: tables::StateSlot::new(plant.state.clone()),
                 make_schedule: make_schedule(
                     None,
-                    false,
                     source_ids(&plant).into_iter().map(|(_, s)| s).collect(),
                 ),
                 reload: Some(mailbox.clone()),
@@ -3261,13 +3260,13 @@ pub fn run_with(
                 guide: plant.guide,
                 ratings: plant.ratings.clone(),
                 schedule: plant.schedule.clone(),
+                hls: has_hls,
                 leap: plant.leap,
                 dst: plant.dst,
                 period: 10 * HZ,
                 file: state.clone(),
                 make_schedule: make_schedule(
                     Some(feeds.clone()),
-                    has_hls,
                     source_ids(&plant).into_iter().map(|(_, s)| s).collect(),
                 ),
                 reload: Some(mailbox.clone()),

@@ -429,13 +429,14 @@ pub type TablesMailbox = std::sync::Arc<std::sync::Mutex<Option<crate::reload::T
 /// reload took off, ended) is dropped by the thread.
 pub type TableJoins = std::sync::Arc<std::sync::Mutex<Vec<TableTarget>>>;
 
-/// Makes the schedule file's reader for a path and the rating systems (`None`: no schedule),
-/// with the HLS inputs' guide feeds and the plant's services: at start, and when a reload
-/// changes either.
+/// Makes the schedule file's reader for a path, the rating systems and whether the plant has
+/// an HLS input (`None`: no schedule), with the HLS inputs' guide feeds and the plant's
+/// services: at start, and when a reload changes any of them.
 pub type MakeSchedule = Box<
     dyn Fn(
             Option<std::path::PathBuf>,
             &[tb_psip::rating::RatingSystem],
+            bool,
         ) -> Option<crate::schedule::ScheduleFile>
         + Send,
 >;
@@ -448,6 +449,8 @@ pub struct TablesSetup {
     pub ratings: Vec<tb_psip::rating::RatingSystem>,
     /// The schedule file's path.
     pub schedule: Option<std::path::PathBuf>,
+    /// Whether the plant has an HLS input (whose events the guide reads).
+    pub hls: bool,
     /// GPS − UTC.
     pub leap: LeapSeconds,
     /// The STT's daylight-saving rule (`[guide] daylight_saving`), sent to each carrier with
@@ -478,6 +481,7 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
         mut guide,
         mut ratings,
         schedule: mut schedule_path,
+        mut hls,
         leap,
         mut dst,
         period,
@@ -487,7 +491,7 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
         joins,
         published,
     } = setup;
-    let mut schedule = make_schedule(schedule_path.clone(), &ratings);
+    let mut schedule = make_schedule(schedule_path.clone(), &ratings, hls);
     let mut t = clock.now();
     let mut due = t;
     loop {
@@ -517,10 +521,11 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
             }
             guide = c.guide;
             dst = c.dst;
-            if c.schedule != schedule_path || c.ratings != ratings {
-                schedule = make_schedule(c.schedule.clone(), &c.ratings);
+            if c.schedule != schedule_path || c.ratings != ratings || c.hls != hls {
+                schedule = make_schedule(c.schedule.clone(), &c.ratings, c.hls);
             }
             schedule_path = c.schedule;
+            hls = c.hls;
             ratings = c.ratings;
             tracing::info!("tables: a reload's changes taken; rebuilt now");
             due = t;

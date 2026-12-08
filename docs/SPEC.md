@@ -2880,8 +2880,12 @@ running.
 4. Every program role whose input changed is marked rewired (§9.5).
 
 A new listener that cannot bind refuses the reload up front, as `--check --env` does: the
-ports the running inputs hold count as the server's own. Adding the first HLS input to a
-plant with no schedule file is refused (the guide's reader of HLS events is made at start).
+ports the running inputs hold count as the server's own. The first HLS input added to a plant
+with no schedule file (and the last one removed) makes the table thread's guide reader of HLS
+events again (`TablesChange::hls`); until 2026-12-08 it was refused, the reader made at start
+only, and the end-to-end walkthrough could add an HLS input only by a restart
+(`reload::plan::tests::inputs_are_live`; on bagel, a server started with no HLS input took one
+by a JSON Patch and its program went live on it).
 
 **What a stopped runner gives back**, and how: its threads end and are joined at the next
 reload (`JoinHandle::is_finished`); its decoder worker is shut down, and the worker's shared
@@ -5891,7 +5895,7 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
 - Refused, needing a restart: the output's time base and its interfaces' sockets
   (`output`, pacing, interfaces), the GPU, the decoder pool,
   turning the statmux on or off, `[input]
-  decode`, the first HLS input of a plant with no schedule file. (An experiment is not configuration:
+  decode` (the first HLS input of a plant with no schedule file until 2026-12-08). (An experiment is not configuration:
   its own file, `--experiment`, is read again at each reload and applied at once, but for a
   passing program's passthrough block; GUIDE §13.)
 - **Restart-only keys removed (2026-12-08).** Internal constants now, the keys gone (the
