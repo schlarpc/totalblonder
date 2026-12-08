@@ -519,13 +519,15 @@ fn real_main() -> anyhow::Result<()> {
         } else {
             "realtime"
         },
-        carriers = plant.carriers.len(),
-        programs = plant
+        // (the plan at the start: every event of the run carries these, a reload's too, so
+        // they are named as the start's, not as what runs)
+        "start.carriers" = plant.carriers.len(),
+        "start.programs" = plant
             .carriers
             .iter()
             .map(|c| c.programs.len())
             .sum::<usize>(),
-        inputs = plant.inputs.len(),
+        "start.inputs" = plant.inputs.len(),
         "video.device" = format!("{:?}", plant.video),
         statmux = plant.statmux.is_some(),
         device = plant.device.is_some(),

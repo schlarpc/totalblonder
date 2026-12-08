@@ -297,7 +297,7 @@ reports an instant one.
 
 | Event | When | Notable fields |
 |---|---|---|
-| `server.start`, `server.run` | start; exit | config path, mode, carriers, programs, video device; `stop` (signal, duration), `outcome` |
+| `server.start`, `server.run` | start; exit | config path, mode, the start's `start.carriers`, `start.programs`, `start.inputs` (every event of the run carries them), video device; `stop` (signal, duration), `outcome` |
 | `input.session` | an input's `Streams` … `End` | `stream.N.codec`, `.size`, `.fps`, `.sample_rate`; packets, keyframes, bytes; `outcome` (closed, transport, protocol, local) and `reason` |
 | `rtmp.connection` | an RTMP publisher's connection | `peer`, `rtmp.app`, `rtmp.close` |
 | `decoder.worker` | a sandboxed decoder's life | generation, confinement, pictures, audio blocks, `exit` |
