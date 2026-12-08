@@ -93,6 +93,15 @@ control API then reads the lineup but changes nothing), or give the lineup a fil
 that the server writes for the control API (§3.1): in `my.toml`, `[lineup] file` at a path
 the server's user may write, and a `seed` to start from if you like.
 
+**Real-time scheduling off NixOS.** The threads that keep the stream's time (the sender, the
+muxes, the video hub, audio) ask for `SCHED_FIFO`, priorities 20 to 40, so the decoders
+cannot make them wake late. The NixOS unit allows it (`LimitRTPRIO=50`). Elsewhere give it
+the same way: `LimitRTPRIO=50` in a systemd unit, or `ulimit -r 50` in the shell that starts
+the server, where the hard limit allows (`rtprio` in `/etc/security/limits.conf`). Without
+it the server runs all the same, says so once in its log ("no real-time scheduling …"), and
+under a decoding load its datagrams go out late: gaps on the wire, a "stream has gaps"
+alarm. `totalblonder --check --env` says which it has.
+
 Do not put the system's library directory on `LD_LIBRARY_PATH` yourself: its C library
 replaces the server's and the server does not start. `totalblonder --bench` prints where the
 libraries came from on its first line.
@@ -1633,6 +1642,18 @@ The flake provides a NixOS module:
 }
 ```
 
+**What it needs at least.** `enable = true` alone builds and starts: an empty lineup, the web
+UI and control API on port 8090 with the token in `/var/lib/totalblonder/api-token` (§10),
+both GPUs' device nodes so the server uses the card it finds, RTMP inputs on 1935, SRT on
+9000, UDP on 5000 to 5009. Then, as the plant needs them:
+
+- `openFirewall = true`, for producers and the web UI on other hosts.
+- `settings.output.interface`, when carriers must leave from a given address (the modulator's
+  networks, §9.1). Without it they leave as the routing table sends them.
+- `deviceCredentialsFile` and `settings.modulator`, for the server to keep the modulator's
+  settings (§9).
+- `lineup.seed`, to start from a lineup of your own rather than an empty one.
+
 `settings` is the host file as Nix values (§3.1); `configFile` names a TOML file instead, read
 when the system is evaluated and then treated exactly as `settings`. The lineup's tables
 (`carrier`, `defaults`, `input`, `guide`, `statmux`, `overload`, `rating_system`,
@@ -1683,8 +1704,9 @@ The flake then holds what runs, and the next switch is a reload that changes not
   plant the modulator takes needs. The server counts what a plan needs (its HTTP server's
   threads among it; a viewer takes none), and refuses a reload that needs more than the unit allows
   (`--check --env` prints both numbers).
-- **`gpuVendor`** picks the GPU's device nodes the unit gets. `null`: AMD when
-  `tuning.gpu.kind` is `"hip"`, else NVIDIA.
+- **`gpuVendor`** picks the GPU's device nodes the unit gets. `null` (the default): by
+  `tuning.gpu.kind`, AMD's for `"hip"`, NVIDIA's for `"cuda"`, and both for `"auto"`, where
+  the server uses the card it finds. Set it only to give the unit one vendor's nodes.
 - **A configuration change reloads.** The unit reads the checked file from
   `/etc/totalblonder/config.toml`, a link into the store, and the file is in the unit's
   `reloadTriggers`. So when `nixos-rebuild switch` changes the host file (or the seed, which

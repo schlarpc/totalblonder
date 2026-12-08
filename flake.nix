@@ -305,6 +305,8 @@
             ${check (lib.elem "/dev/kfd rw" (svc amd).DeviceAllow) "AMD: /dev/kfd"}
             ${check (lib.elem "render" (svc amd).SupplementaryGroups) "AMD: render group"}
             ${check (lib.elem "/dev/nvidia0 rw" (svc plain).DeviceAllow) "NVIDIA nodes by default"}
+            ${check (lib.elem "/dev/kfd rw" (svc plain).DeviceAllow) "and AMD's: the server finds the card"}
+            ${check (!lib.elem "/dev/nvidia0 rw" (svc amd).DeviceAllow) "kind hip: AMD's alone"}
             ${check (lib.elem 1935 open.networking.firewall.allowedTCPPorts) "RTMP port"}
             ${check (lib.elem 5004 open.networking.firewall.allowedUDPPorts) "TS/UDP port"}
             ${check (lib.elem 9000 open.networking.firewall.allowedUDPPorts) "SRT port"}

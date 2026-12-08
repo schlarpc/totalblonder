@@ -142,6 +142,50 @@ pub fn tasks_max() -> Option<u64> {
     max.trim().parse().ok()
 }
 
+/// The highest `SCHED_FIFO` priority the server's threads ask for (`runtime::RT_PACER`).
+const RT_WANTED: u64 = 40;
+
+/// Whether the threads that keep the stream's time may have real-time scheduling, from
+/// `/proc/self/limits` and `/proc/self/status`: `RLIMIT_RTPRIO` of at least [`RT_WANTED`], or
+/// `CAP_SYS_NICE`. Without it they run all the same, and wake late when the decoders load the
+/// machine: datagrams skipped late, gaps on the wire (the second walkthrough's run outside
+/// systemd). A note, never a failure: the NixOS unit sets `LimitRTPRIO`; elsewhere it is the
+/// operator's to give.
+fn realtime(limits: Option<&str>, status: Option<&str>) -> Finding {
+    let rtprio = limits.and_then(|l| {
+        l.lines()
+            .find_map(|x| x.strip_prefix("Max realtime priority"))
+            .and_then(|x| x.split_whitespace().next())
+            .map(|x| {
+                if x == "unlimited" {
+                    u64::MAX
+                } else {
+                    x.parse().unwrap_or(0)
+                }
+            })
+    });
+    // (CAP_SYS_NICE is bit 23)
+    let nice = status.is_some_and(|s| {
+        s.lines()
+            .find_map(|x| x.strip_prefix("CapEff:"))
+            .and_then(|x| u64::from_str_radix(x.trim(), 16).ok())
+            .is_some_and(|c| c & (1 << 23) != 0)
+    });
+    match rtprio {
+        _ if nice => Finding::ok("real-time scheduling: allowed (CAP_SYS_NICE)"),
+        Some(n) if n >= RT_WANTED => {
+            Finding::ok(format!("real-time scheduling: allowed (RLIMIT_RTPRIO {n})"))
+        }
+        Some(n) => Finding::ok(format!(
+            "real-time scheduling: not allowed (RLIMIT_RTPRIO {n}; it needs {RT_WANTED}): the \
+             threads that keep the stream's time run all the same, and wake late when the \
+             decoders load the machine (gaps on the wire). systemd: LimitRTPRIO=50; a shell: \
+             ulimit -r 50 where the hard limit allows it (limits.conf rtprio)"
+        )),
+        None => Finding::ok("real-time scheduling: not known (no /proc/self/limits)"),
+    }
+}
+
 /// Whether the plan's tasks fit this control group's limit ([`tasks_max`]).
 pub fn tasks_here(plant: &Plant) -> Finding {
     tasks(plant, tasks_max())
@@ -152,10 +196,13 @@ fn tasks(plant: &Plant, limit: Option<u64>) -> Finding {
     let need = tasks_needed(plant);
     match limit {
         Some(max) if need > max => Finding::fail(format!(
-            "tasks: the plan needs about {need}, the unit allows {max} (TasksMax; on NixOS \
-             services.totalblonder.tasksMax): fewer programs or inputs, or a higher limit"
+            "tasks: the plan needs about {need}, this control group allows {max} (systemd's \
+             TasksMax; on NixOS services.totalblonder.tasksMax): fewer programs or inputs, or \
+             a higher limit"
         )),
-        Some(max) => Finding::ok(format!("tasks: about {need} of the {max} the unit allows")),
+        Some(max) => Finding::ok(format!(
+            "tasks: about {need} of the {max} this control group allows"
+        )),
         None => Finding::ok(format!(
             "tasks: about {need}; no limit on this control group"
         )),
@@ -202,6 +249,10 @@ fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
     let mut v = Vec::new();
     // the control group's task limit (SPEC §13.5.4)
     v.push(tasks_here(plant));
+    v.push(realtime(
+        std::fs::read_to_string("/proc/self/limits").ok().as_deref(),
+        std::fs::read_to_string("/proc/self/status").ok().as_deref(),
+    ));
     // the GPU
     let node = match plant.video {
         VideoDevice::Cuda(_) => Some("/dev/nvidiactl"),
@@ -354,6 +405,28 @@ fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Real-time scheduling is read from the limits and the capabilities, and is never a
+    /// failure.
+    #[test]
+    fn real_time_scheduling_is_a_note() {
+        let lim = |n: &str| {
+            format!("Limit Soft Limit Hard Limit Units\nMax realtime priority     {n}  {n}\n")
+        };
+        let cap = |c: &str| format!("Name: x\nCapEff:\t{c}\n");
+        let f = realtime(Some(&lim("0")), Some(&cap("0000000000000000")));
+        assert!(
+            f.ok && f.what.contains("not allowed (RLIMIT_RTPRIO 0"),
+            "{f:?}"
+        );
+        let f = realtime(Some(&lim("50")), Some(&cap("0000000000000000")));
+        assert_eq!(f.what, "real-time scheduling: allowed (RLIMIT_RTPRIO 50)");
+        let f = realtime(Some(&lim("0")), Some(&cap("0000000000800000")));
+        assert_eq!(f.what, "real-time scheduling: allowed (CAP_SYS_NICE)");
+        let f = realtime(Some(&lim("unlimited")), None);
+        assert!(f.what.contains("allowed (RLIMIT_RTPRIO"), "{f:?}");
+        assert!(realtime(None, None).ok);
+    }
 
     /// A reload in steps (SPEC §13.4: a running carrier made anew) checks each step against
     /// the ports the server holds now. Step 1 takes the carrier off, and with it the one

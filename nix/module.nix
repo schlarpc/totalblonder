@@ -133,14 +133,24 @@ let
   tasksDefault = 16384;
   # The GPU's device nodes: NVIDIA's (CUDA, NVDEC), or AMD's (HIP through /dev/kfd, VA-API and
   # HIP through the DRM render nodes).
-  vendor =
+  # (unset, with the server's kind "auto": both, and the server uses the card it finds; nodes
+  # a host does not have are not there to open. Until 2026-12-08 NVIDIA's alone, and an AMD
+  # host had to say so twice, here and in tuning.gpu.kind.)
+  kind = settings.tuning.gpu.kind or "auto";
+  vendors =
     if cfg.gpuVendor != null then
-      cfg.gpuVendor
-    else if (settings.tuning.gpu.kind or "auto") == "hip" then
-      "amd"
+      [ cfg.gpuVendor ]
+    else if kind == "hip" then
+      [ "amd" ]
+    else if kind == "cuda" then
+      [ "nvidia" ]
     else
-      "nvidia";
-  gpuDevices =
+      [
+        "nvidia"
+        "amd"
+      ];
+  gpuDevices = lib.concatMap (
+    v:
     {
       nvidia = [
         "/dev/nvidiactl rw"
@@ -154,7 +164,8 @@ let
         "char-drm rw"
       ];
     }
-    .${vendor};
+    .${v}
+  ) vendors;
   # The control API's one listener (docs/SPEC.md §13.1): the port of `[control] bind`, the
   # server's default when the host file names none; none while `[control] enabled = false`.
   control = written.control or { };
@@ -298,9 +309,9 @@ in
       default = null;
       description = ''
         Whose device nodes the unit gets: NVIDIA's (`/dev/nvidia*`) or AMD's (`/dev/kfd` and
-        the DRM nodes, with the `render` and `video` groups). `null`: AMD when
-        `settings.tuning.gpu.kind` is "hip", else NVIDIA (the server itself finds the card
-        it has: kind "auto").
+        the DRM nodes, with the `render` and `video` groups). `null`: by
+        `settings.tuning.gpu.kind`, AMD's for "hip", NVIDIA's for "cuda", and both for
+        "auto" (the default), where the server uses the card it finds.
       '';
     };
     workerPackage = lib.mkOption {
@@ -503,7 +514,7 @@ in
         PrivateDevices = !cfg.gpu;
         DeviceAllow = lib.optionals cfg.gpu gpuDevices;
         # AMD's nodes belong to these groups (NVIDIA's are world-accessible)
-        SupplementaryGroups = lib.optionals (cfg.gpu && vendor == "amd") [
+        SupplementaryGroups = lib.optionals (cfg.gpu && lib.elem "amd" vendors) [
           "render"
           "video"
         ];
@@ -512,7 +523,7 @@ in
         # NVIDIA: the kernel image is PTX, which the driver compiles for the card when it is
         # loaded (about 2 s) and keeps in this cache; without a place to keep it (the unit has
         # no home directory) every start would compile again, before the carriers begin.
-        lib.optionalAttrs (cfg.gpu && vendor == "nvidia") {
+        lib.optionalAttrs (cfg.gpu && lib.elem "nvidia" vendors) {
           CUDA_CACHE_PATH = "%S/totalblonder/cuda-cache";
         }
         // lib.optionalAttrs (cfg.workerPackage != null) {
