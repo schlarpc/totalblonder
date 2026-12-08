@@ -105,7 +105,7 @@ const PLACEHOLDER = { bind: 'address:port', sender: 'any', app: 'live', url: 'ht
 function control(x, f, id) {
   const v = L.shown(f, L.inValue(x, f));
   const ph = esc(PLACEHOLDER[f] ?? '');
-  if (f === 'max_variant_kbps') return `<input id="${id}" data-f="${f}" type="number" step="0.5" min="0" placeholder="highest" value="${esc(v)}">`;
+  if (f === 'max_variant_kbps') return `<input id="${id}" data-f="${f}" type="number" step="0.5" min="0.1" max="100" placeholder="highest" value="${esc(v)}">`;
   return `<input id="${id}" data-f="${f}" spellcheck="false" placeholder="${ph}" value="${esc(v)}">`;
 }
 

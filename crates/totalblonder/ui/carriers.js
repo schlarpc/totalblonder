@@ -101,7 +101,7 @@ export function drawForm(k) {
         </div></div>
         <div class="sec"><h3>Programs</h3><div class="rows">
           ${row('format', 'Format', `<select id="pf-format" data-f="format">${L.opt('', v('format'), dflt('format'))}${L.FORMATS.map((f) => L.opt(f, v('format'))).join('')}</select>`)}
-          ${row('max_kbps', 'Max rate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="0" placeholder="${esc(def('max_kbps'))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')}
+          ${row('max_kbps', 'Max rate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(def('max_kbps'))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')}
           ${row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${L.inputOptions(v('standby_input'), dflt('standby_input'))}</select>`)}
           <div class="row"><span class="lbl">On it</span><span>${progs || '<span class="dim">No programs.</span>'}</span></div>
         </div></div>

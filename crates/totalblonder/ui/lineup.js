@@ -631,7 +631,7 @@ function drawTable() {
       ${cell(isChangedHere('short_name'), `<input id="${fid('sn')}" class="f-sn" aria-label="${esc(id)} short name" value="${esc(v('short_name'))}" data-f="short_name" maxlength="7">`)}
       ${cell(isChangedHere('carrier'), `<select id="${fid('ca')}" aria-label="${esc(id)} carrier" data-f="carrier">${carrierOpts(value(c, p, 'carrier'))}</select>`)}
       ${cell(isChangedHere('format'), `<select id="${fid('fm')}" aria-label="${esc(id)} format" data-f="format">${opt('', v('format'), `Default (${inh('format')})`)}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
-      ${cell(isChangedHere('max_kbps'), `<input id="${fid('mk')}" aria-label="${esc(id)} max rate, Mb/s" type="number" step="0.5" min="0" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}" data-f="max_kbps" class="f-num">`)}
+      ${cell(isChangedHere('max_kbps'), `<input id="${fid('mk')}" aria-label="${esc(id)} max rate, Mb/s" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}" data-f="max_kbps" class="f-num">`)}
       ${cell(isChangedHere('live_input'), `<select id="${fid('li')}" aria-label="${esc(id)} live input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
       ${cell(isChangedHere('standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOptions(v('standby_input'), `Default (${inh('standby_input')})`)}</select>`)}
       <td class="c-now"><span class="src ${lp?.source === 'slate' ? 'is-bad' : 'is-warn'}">${esc(nowWord(lp))}</span>${quiet ? ' <span class="is-warn">no sound</span>' : ''}</td>
@@ -667,7 +667,7 @@ function drawDefaults() {
   const row = (f, label, control, unit) => formRow(ch(f), f, label, control, unit, 'df');
   keepFocus(host, () => {
     host.innerHTML = row('format', 'Format', `<select id="df-format" data-f="format">${opt('', v('format'), 'Default (480i)')}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)
-      + row('max_kbps', 'Max rate', `<input id="df-max_kbps" data-f="max_kbps" type="number" step="0.5" min="0" placeholder="${esc(shown('max_kbps', loaderDefault('max_kbps', defValue('format') || '480i')))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')
+      + row('max_kbps', 'Max rate', `<input id="df-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(shown('max_kbps', loaderDefault('max_kbps', defValue('format') || '480i')))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')
       + row('standby_input', 'Standby input', `<select id="df-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), 'None (the slate)')}</select>`)
       + `<div class="row${ch('audio') ? ' is-changed' : ''}"><span class="lbl">Audio</span>${audio.editor(defValue('audio'), null)}</div>`;
   });
@@ -716,7 +716,7 @@ function drawForm(c, p) {
         </div></div>
         <div class="sec"><h3>Video</h3><div class="rows">
           ${row('format', 'Format', `<select id="pf-format" data-f="format">${opt('', v('format'), `Default (${inh('format')})`)}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
-          ${row('max_kbps', 'Max rate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="0" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')}
+          ${row('max_kbps', 'Max rate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')}
         </div></div>
         <div class="sec"><h3>Sources</h3><div class="rows">
           ${row('live_input', 'Live input', `<select id="pf-live_input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
@@ -732,7 +732,7 @@ function drawForm(c, p) {
         <h4>Max rate</h4><p>The most the statmux grants this program. Under load the encoder may lower the format first.</p>
         <h4>Carrier</h4><p>A move takes the program off one carrier and onto another. Check says what viewers see.</p>
         <h4>Inputs</h4><p>An input that is not listed is added on the <a href="#inputs">Inputs</a> page, in the same changes.</p>
-        <h4>Audio</h4><p>Up to three tracks, each in a language taken from the input by its language. With none set here, the program takes its carrier's tracks or the plant's defaults (on the Line-up page); with none anywhere it has no sound.</p>
+        <h4>Audio</h4><p>With no tracks set here, on its carrier or in the defaults (on the Line-up page), the program has its input's audio streams, each in its language and layout. Set tracks to fix them: up to three, each taken from the input by its language.</p>
         <h4>Check</h4><p>Plans the pending changes and says what Apply would do. Nothing goes to air.</p>
       </aside>
     </div>`;
