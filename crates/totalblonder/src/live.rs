@@ -1243,7 +1243,22 @@ pub fn run_decoder(
                                         st
                                     }
                                 };
-                                placed(name, &st, "announced");
+                                // (a stream that does not say its size and rate, an MPEG-TS
+                                // one among them, is taken at the largest until its pictures
+                                // are decoded: said so, not as what it announced)
+                                let v = &i.video;
+                                let assumed = v.width.is_none()
+                                    || v.height.is_none()
+                                    || v.frame_rate.is_none();
+                                placed(
+                                    name,
+                                    &st,
+                                    if assumed {
+                                        "assumed until decoded"
+                                    } else {
+                                        "announced"
+                                    },
+                                );
                                 st
                             });
                             let placement = seat.as_ref().map_or(Placement::Host, Seat::placement);

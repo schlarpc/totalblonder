@@ -190,6 +190,9 @@ impl RefillGate for CardGate {
     fn wait(&self, stop: &AtomicBool) -> bool {
         let began = Instant::now();
         let mut said = began;
+        // (said after SAY_AFTER, then at twice the wait each time: a card that stays busy for
+        // an hour is said a handful of times, not every 30 s)
+        let mut next = SAY_AFTER;
         loop {
             if stop.load(Ordering::Acquire) {
                 return false;
@@ -205,8 +208,9 @@ impl RefillGate for CardGate {
                     return true;
                 }
                 Err(short_us) => {
-                    if said.elapsed() >= SAY_AFTER {
+                    if said.elapsed() >= next {
                         said = Instant::now();
+                        next = next.saturating_mul(2);
                         tracing::warn!(
                             waited_s = began.elapsed().as_secs(),
                             short_us,
