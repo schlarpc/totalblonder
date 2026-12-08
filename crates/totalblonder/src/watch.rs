@@ -172,7 +172,7 @@ pub fn source_name(code: u64) -> &'static str {
 /// An input's state as the watcher follows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Presence {
-    /// Not decided yet (within [`FIRST_DATA_GRACE`] of the start, nothing yet).
+    /// Not decided yet (within [`FIRST_DATA_GRACE`] of the watcher first seeing it, nothing yet).
     Unknown,
     Present,
     Away,
@@ -185,8 +185,10 @@ pub struct Watch {
     /// The same, Unix milliseconds: a client sees a restart by it (the event ids start again).
     started_ms: i64,
     history: VecDeque<Look>,
-    /// Per input: the sum of its counters, when it last moved, what was decided.
-    inputs: HashMap<String, (u64, Option<Instant>, Presence)>,
+    /// Per input: the sum of its counters, when it last moved, what was decided, and when the
+    /// watcher first saw it (its grace for a first datagram runs from then: an input added by
+    /// a reload is not away the moment it is added).
+    inputs: HashMap<String, (u64, Option<Instant>, Presence, Instant)>,
     /// Per program (service): its source, force and rung at the last look.
     programs: HashMap<String, (u64, u64, u64)>,
     /// Per program (service): when the watcher first saw it.
@@ -424,7 +426,7 @@ impl Watch {
             let e = self
                 .inputs
                 .entry(id.clone())
-                .or_insert((total, None, Presence::Unknown));
+                .or_insert((total, None, Presence::Unknown, now));
             if total != e.0 {
                 e.0 = total;
                 e.1 = Some(now);
@@ -433,9 +435,7 @@ impl Watch {
                 e.1.is_some_and(|t| now.saturating_duration_since(t) < PRESENT_WITHIN);
             let decided = if fresh {
                 Presence::Present
-            } else if e.1.is_some()
-                || now.saturating_duration_since(self.started) >= FIRST_DATA_GRACE
-            {
+            } else if e.1.is_some() || now.saturating_duration_since(e.3) >= FIRST_DATA_GRACE {
                 Presence::Away
             } else {
                 Presence::Unknown

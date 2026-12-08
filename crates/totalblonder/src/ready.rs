@@ -386,8 +386,8 @@ impl ReadyWorkers {
         );
         if inputs > 0 {
             line.push_str(&format!(
-                "; this reload starts {inputs} input{}: {from_pool} take{} a ready worker at \
-                 once",
+                "; this reload starts {inputs} decoder{} (one per network input, one per \
+                 program and role of a file input): {from_pool} take{} a ready worker at once",
                 if inputs == 1 { "" } else { "s" },
                 if from_pool == 1 { "s" } else { "" },
             ));
