@@ -1860,7 +1860,11 @@ MPEG-2 allows 1080p at 29.97 or 30 fps, so no interlacing is needed for it (stan
   counts each following program's one track); with it, from the carrier's flexible audio
   budget once the statmux has made room. A reload of the files carries a program's tracks
   from its input (`reload::carry_follow`, the same program on the same live input), so it
-  does not take them back to the file's one. Tested: `config::tests::audio_follows_the_input_when_none_is_set`,
+  does not take them back to the file's one. Whether a program follows changes in place
+  (`ProgramChange::follows`): until 2026-12-08 removing the `audio` that gave a program the
+  same one track it then had by default was `unchanged`, the plan that runs kept the old
+  setting, and the program did not follow (found on nixark when its `[defaults] audio` was
+  removed; `reload::plan::tests::audio_follows_changes_in_place`). Tested: `config::tests::audio_follows_the_input_when_none_is_set`,
   `reload::in_place::a_reload_keeps_the_tracks_a_program_s_input_gave_it`; on bagel, a UDP
   input fed MPEG-TS with English, then English and Spanish, then English: the program's
   tracks on the wire one, two (eng, spa), one, each change logged; a 75 s raw capture across

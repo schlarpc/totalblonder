@@ -111,6 +111,11 @@ pub struct ProgramChange {
     /// point, on new queues (`crate::reload`, `crate::inputs`); an MPEG-2 program whose video
     /// opts in or out also switches its encoder (`video`).
     pub gates: bool,
+    /// Whether its audio tracks follow its live input changes (no level sets `audio`, or one
+    /// now does, SPEC §8.3): nothing on air at once; the follower reads it from the plan that
+    /// runs. (Until 2026-12-08 such a reload was `unchanged`, the plan that runs kept the old
+    /// setting, and a program whose `audio` was removed did not follow its input.)
+    pub follows: bool,
 }
 
 /// A reload's change of a program's audio tracks (SPEC §13.4): one step per track, in an
@@ -349,6 +354,13 @@ impl Plan {
                      leaves through its switch, then down the chain and back up)",
                 );
             }
+            if p.follows {
+                what.push(if p.plan.audio_follows {
+                    "its audio tracks follow its input's audio streams from now"
+                } else {
+                    "its audio tracks no longer follow its input"
+                });
+            }
             if what.is_empty() {
                 what.push("names");
             }
@@ -541,6 +553,7 @@ fn program(
         audio: None,
         inputs: false,
         gates: false,
+        follows: false,
     };
     // names, and the identity on air (the channel number, the source_id, the service
     // type): only in the tables (the CVCT, the EIT and ETT, a PMT's component names). A/65
@@ -645,6 +658,7 @@ fn program(
     }
     // (whether its tracks follow its input: in place, the follower reads it from the plan
     // that runs, SPEC §8.3)
+    c.follows = old.audio_follows != new.audio_follows;
     m.audio_follows = new.audio_follows;
     if old.min_bps != new.min_bps || old.weight != new.weight {
         m.min_bps = new.min_bps;
@@ -685,7 +699,8 @@ fn program(
         || c.captions
         || c.audio.is_some()
         || c.inputs
-        || c.gates;
+        || c.gates
+        || c.follows;
     Ok((any.then_some(c), m))
 }
 
@@ -713,6 +728,7 @@ pub fn audio_only(
         audio: Some(audio_steps(old, new, lineup)?),
         inputs: false,
         gates: false,
+        follows: false,
     })
 }
 
@@ -2099,6 +2115,24 @@ mod tests {
         for (x, y) in [(&a, &locked), (&locked, &a)] {
             let p = run(x, y).unwrap();
             assert!(p.inputs && p.clock && p.programs.is_empty(), "{p:?}");
+        }
+    }
+
+    /// Removing the `audio` that made a program's one track, when the track the program then
+    /// has (its input's main audio, `layout = "auto"`) is the same, is still a change: the
+    /// program's tracks follow its input from then (`ProgramChange::follows`), and back.
+    #[test]
+    fn audio_follows_changes_in_place() {
+        let set = base("", "").replace(
+            "audio = [ { language = \"eng\", label = \"Main\" } ]",
+            "audio = [ { layout = \"auto\" } ]",
+        );
+        let none = set.replace("audio = [ { layout = \"auto\" } ]", "");
+        for (a, b, follows) in [(&set, &none, true), (&none, &set, false)] {
+            let p = run(a, b).unwrap();
+            let c = &p.programs[0];
+            assert!(c.follows && c.audio.is_none() && !p.is_empty(), "{p:?}");
+            assert_eq!(c.plan.audio_follows, follows);
         }
     }
 
