@@ -45,6 +45,11 @@ function allowed(kind) {
 }
 
 /** The port of the host's RTMP or SRT listener (`[listen]`). */
+const listenHost = () => {
+  const a = L.S.config?.listen?.rtmp ?? L.S.config?.listen?.srt ?? '';
+  const h = a.slice(0, a.lastIndexOf(':'));
+  return h || '0.0.0.0';
+};
 const listenPort = (kind) => (L.S.config?.listen?.[kind] ?? '').split(':').pop();
 
 /** Where a producer sends an RTMP or SRT input's stream, on this server; with `key`, the
@@ -105,7 +110,7 @@ const PLACEHOLDER = { bind: 'address:port', sender: 'any', app: 'live', url: 'ht
 function control(x, f, id) {
   const v = L.shown(f, L.inValue(x, f));
   const ph = esc(PLACEHOLDER[f] ?? '');
-  if (f === 'max_variant_kbps') return `<input id="${id}" data-f="${f}" type="number" step="0.5" min="0.1" max="100" placeholder="highest" value="${esc(v)}">`;
+  if (f === 'max_variant_kbps') return `<input id="${id}" data-f="${f}" type="number" step="0.5" min="0.5" max="100" placeholder="highest" value="${esc(v)}">`;
   return `<input id="${id}" data-f="${f}" spellcheck="false" placeholder="${ph}" value="${esc(v)}">`;
 }
 
@@ -265,7 +270,9 @@ export function bind() {
     const id = $('ai-id').value.trim();
     // (a new UDP input: the first port of the host's list that no UDP input has)
     const port = kind.value === 'udp' ? freeUdpPort() : null;
-    if (port != null) L.S.drafts.set(L.ik(id, 'bind'), `0.0.0.0:${port}`);
+    // (on the address the host's RTMP and SRT listeners have, 0.0.0.0 by default: a host
+    // that listens on one address only takes UDP inputs there too)
+    if (port != null) L.S.drafts.set(L.ik(id, 'bind'), `${listenHost()}:${port}`);
     $('ai-id').value = '';
     location.hash = `inputs/${encodeURIComponent(id)}`;
   });

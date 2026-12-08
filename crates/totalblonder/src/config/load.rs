@@ -1723,10 +1723,11 @@ fn program(
     let max_bps = max_kbps * 1000;
     if max_bps < 1_000_000 || max_bps > codec.max_bps(format) {
         return Err(mloc.err(format!(
-            "{max_kbps}: 1000..={} for {} in {}",
-            codec.max_bps(format) / 1000,
+            "{max_kbps} kbit/s: {} in {} takes 1000 to {} kbit/s (1 to {} Mb/s)",
             format.name(),
-            codec.codec().name()
+            codec.codec().name(),
+            codec.max_bps(format) / 1000,
+            codec.max_bps(format) / 1_000_000
         )));
     }
     let vbv_bits = codec.vbv_bits(format, max_bps);

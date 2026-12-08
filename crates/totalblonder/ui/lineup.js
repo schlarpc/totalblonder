@@ -167,6 +167,16 @@ function inherited(id, f) {
   if (f === 'standby_input') return lp.standby_input ?? 'none';
   return '';
 }
+/** What program `id` runs with now for a field it does not set (the server's plan), before
+ * any pending change: the From side of a change. */
+function inheritedNow(id, f) {
+  const lp = liveProgram(id);
+  if (!lp) return inherited(id, f);
+  if (f === 'format') return lp.formats[0];
+  if (f === 'max_kbps') return String(Math.round(lp.max_bps / 1000));
+  if (f === 'standby_input') return lp.standby_input ?? 'none';
+  return inherited(id, f);
+}
 export const value = (c, p, f) => (S.drafts.has(pk(p.id, f)) ? S.drafts.get(pk(p.id, f)) : own(c, p, f));
 
 /** Every input: the lineup's, each marked when a pending change removes it, then the new ones. */
@@ -537,7 +547,7 @@ export function onLive(live) {
   S.live = live;
   if (!S.lineup) return;
   // (the selects' options, the inputs' state and the inherited values come from the live document)
-  if (JSON.stringify(live.inputs) !== before) draw();
+  if (JSON.stringify(live.inputs) !== before) drawKeepingFocus();
   // (read before the first live document: it is that one's)
   if (S.generation == null) S.generation = runOf(live);
   // (the server restarted: the report on the page is the server before's)
@@ -574,6 +584,12 @@ export function cell(changed, html, cls = '') {
 }
 
 /** The options of an input select: every input that stays or is new (a removed one while chosen). */
+/** A TSID as every page says it: decimal, as it is entered, with its hex (the PAT's). */
+export const tsidName = (n) => (n === '' || n == null ? '' : `${n} (0x${Number(n).toString(16).padStart(4, '0')})`);
+
+/** A standby input as the pages name it: none is the slate (one wording on every page). */
+export const standbyName = (v) => (!v || v === 'none' ? 'none: the slate' : v);
+
 export function inputOptions(cur, none) {
   const list = inputs().filter((x) => !x.removed || x.id === cur);
   return opt('', cur, none) + list.map((x) => opt(x.id, cur, `${x.id} (${KIND_NAME[x.kind]})`)).join('');
@@ -653,7 +669,7 @@ function drawTable() {
       ${cell(isChangedHere('format'), `<select id="${fid('fm')}" aria-label="${esc(id)} format" data-f="format">${opt('', v('format'), `Default (${inh('format')})`)}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
       ${cell(isChangedHere('max_kbps'), `<input id="${fid('mk')}" aria-label="${esc(id)} max rate, Mb/s" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}" data-f="max_kbps" class="f-num">`)}
       ${cell(isChangedHere('live_input'), `<select id="${fid('li')}" aria-label="${esc(id)} live input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
-      ${cell(isChangedHere('standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOptions(v('standby_input'), `Default (${inh('standby_input')})`)}</select>`)}
+      ${cell(isChangedHere('standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOptions(v('standby_input'), `Default (${standbyName(inh('standby_input'))})`)}</select>`)}
       <td class="c-now"><span class="src ${lp?.source === 'slate' ? 'is-bad' : 'is-warn'}">${esc(nowWord(lp))}</span>${quiet ? ' <span class="is-warn">no sound</span>' : ''}</td>
       <td class="c-act"><a href="#lineup/${encodeURIComponent(id)}">Edit</a> ${isNew ? '' : watchOf(id)} <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove ${esc(id)}">Remove</button>${dirty && !isNew ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
     </tr>`;
@@ -688,14 +704,14 @@ function drawDefaults() {
   keepFocus(host, () => {
     host.innerHTML = row('format', 'Format', `<select id="df-format" data-f="format">${opt('', v('format'), 'Default (480i)')}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)
       + row('max_kbps', 'Max rate', `<input id="df-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(shown('max_kbps', loaderDefault('max_kbps', defValue('format') || '480i')))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')
-      + row('standby_input', 'Standby input', `<select id="df-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), 'None (the slate)')}</select>`)
+      + row('standby_input', 'Standby input', `<select id="df-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), 'None: the slate')}</select>`)
       + `<div class="row${ch('audio') ? ' is-changed' : ''}"><span class="lbl">Audio</span>${audio.editor(defValue('audio'), null)}</div>`;
   });
 }
 
 /** A form's row: its label, its control, its unit, and what it was while it is changed. */
 export function formRow(x, f, label, control, unit = '', pre = 'pf') {
-  return `<div class="row${x ? ' is-changed' : ''}"><label for="${pre}-${f}">${label}</label>${control}${unit ? `<span class="unit">${unit}</span>` : ''}${x ? `<span class="was">was ${esc(showValue(x, x.from))}</span>` : ''}</div>`;
+  return `<div class="row${x ? ' is-changed' : ''}"><label for="${pre}-${f}">${label}</label>${control}${unit ? `<span class="unit">${unit}</span>` : ''}${x ? `<span class="was">was ${esc(showValue(x, x.from, 'from'))}</span>` : ''}</div>`;
 }
 
 /** One program's settings, WRT-style: sections with their labels, a help column. */
@@ -740,7 +756,7 @@ function drawForm(c, p) {
         </div></div>
         <div class="sec"><h3>Sources</h3><div class="rows">
           ${row('live_input', 'Live input', `<select id="pf-live_input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
-          ${row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), `Default (${inh('standby_input')})`)}</select>`)}
+          ${row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), `Default (${standbyName(inh('standby_input'))})`)}</select>`)}
         </div></div>
         <div class="sec"><h3>Audio</h3><div class="rows${ch('audio') ? ' is-changed' : ''}">
           ${audio.editor(value(c, p, 'audio'), au.from === 'program' ? null : au)}
@@ -788,7 +804,7 @@ const FIELD_KEY = {
 const UNIT = { srt_buffer_ms: ' ms' };
 
 /** A pending change's value as the operator reads it. */
-export function showValue(x, v) {
+export function showValue(x, v, side = 'to') {
   if (x.field === '@added' || x.field === '@removed') return v === '' ? '—' : v;
   if (x.field === 'audio') {
     if (v !== '') return audio.summary(JSON.parse(v));
@@ -801,18 +817,25 @@ export function showValue(x, v) {
   if (x.what === 'defaults' && v === '') {
     if (x.field === 'format') return 'Default (480i)';
     if (x.field === 'max_kbps') return `Default (${(Number(loaderDefault('max_kbps', defValue('format') || '480i')) / 1000).toFixed(1)} Mb/s)`;
-    return 'None';
+    return x.field === 'standby_input' ? 'None: the slate' : 'None';
   }
   if (v === '') {
     if (x.what === 'program') {
       // (what a program inherits: its video's format and ceiling, its standby input)
       if (!['format', 'max_kbps', 'standby_input'].includes(x.field)) return 'None';
-      return `Default (${shown(x.field, inherited(x.id, x.field))})`;
+      // (the From side: what the program runs with now, before a pending move)
+      const inh = side === 'from' ? inheritedNow(x.id, x.field) : inherited(x.id, x.field);
+      if (x.field === 'standby_input') return `Default (${standbyName(inh)})`;
+      if (x.field === 'max_kbps' && inh) return `Default (${(Number(inh) / 1000).toFixed(1)} Mb/s)`;
+      return `Default (${shown(x.field, inh)})`;
     }
     const d = x.what === 'carrier' ? carrierDefault(x.id, x.field) : INPUT_DEFAULT[x.field] ?? '';
+    if (x.field === 'standby_input') return `Default (${standbyName(d)})`;
+    if (x.field === 'tsid') return `Default (${tsidName(d)})`;
     return d ? `Default (${KBPS.has(x.field) ? `${(Number(d) / 1000).toFixed(1)} Mb/s` : `${d}${UNIT[x.field] ?? ''}`})` : 'Default';
   }
   if (KBPS.has(x.field)) return `${(Number(v) / 1000).toFixed(1)} Mb/s`;
+  if (x.field === 'tsid') return tsidName(v);
   return `${v}${UNIT[x.field] ?? ''}`;
 }
 
@@ -837,7 +860,7 @@ export function drawPending() {
   } else {
     host.innerHTML = `<div class="scroll"><table class="t pend"><thead><tr><th scope="col">Item</th><th scope="col">Field</th><th scope="col">From</th><th scope="col">To</th></tr></thead><tbody>${pend.map((x) => {
       const [who, key] = subject(x);
-      return `<tr title="${esc(key)}"><td>${esc(who)}</td><td>${esc(FIELD_NAME[x.field] ?? x.field)}</td><td>${esc(showValue(x, x.from))}</td><td>${esc(showValue(x, x.to))}</td></tr>`;
+      return `<tr title="${esc(key)}"><td>${esc(who)}</td><td>${esc(FIELD_NAME[x.field] ?? x.field)}</td><td>${esc(showValue(x, x.from, 'from'))}</td><td>${esc(showValue(x, x.to))}</td></tr>`;
     }).join('')}</tbody></table></div>${notes.map((n) => `<p class="note">${esc(n)}</p>`).join('')}`;
   }
   drawActions();
@@ -877,6 +900,28 @@ function list(title, items) {
 }
 
 /** Shows an answer of a write: its reload report as the API gives it, or its error. */
+/** Where an error of the loader is, as the pages name it, from its key's path
+ * (`/carrier/2/program/remote/video/max_kbps`: "Program remote, Max rate"): the person
+ * using the pages never sees the file, so its line number says nothing to them. */
+function whereOf(url) {
+  const segs = (url ?? '').split('#').pop().split('/').filter(Boolean).map(decodeURIComponent);
+  const out = [];
+  for (let i = 0; i < segs.length; i++) {
+    const k = segs[i];
+    if (k === 'carrier' && segs[i + 1] != null) { out.push(`Carrier ${segs[++i]}`); continue; }
+    if (k === 'program' && segs[i + 1] != null) { out.length = 0; out.push(`Program ${programLabel(segs[++i])}`); continue; }
+    if (k === 'input' && segs[i + 2] != null) { out.push(`Input ${segs[i + 2]}`); i += 2; continue; }
+    if (k === 'defaults') { out.push('Defaults'); continue; }
+    if (FIELD_NAME[k]) out.push(FIELD_NAME[k]);
+  }
+  return out.join(', ');
+}
+
+/** A message of the loader in the pages' words: its keys by the fields' names. */
+function inPageWords(m) {
+  return String(m ?? '').replace(/\b(video\.)?([a-z_]+)\b/g, (w, _v, k) => (FIELD_NAME[k] && k.includes('_') ? `${FIELD_NAME[k]} (${k})` : w));
+}
+
 export function report(a, what) {
   const host = $('report');
   const r = a.body?.report;
@@ -889,7 +934,7 @@ export function report(a, what) {
   let html = `<div class="rep-head"><span class="outcome out-${esc(r.result)}">${esc(r.result)}</span><span class="rep-meta">${esc(meta.join(' · '))}</span></div>`;
   if (r.steps && (r.steps.of > 1 || r.result === 'started')) html += `<p class="rep-meta">steps ${r.steps.done} of ${r.steps.of}${r.result === 'started' ? ' · in flight' : ''}</p>`;
   if (r.error && !r.errors.length) html += `<p class="err">${esc(r.error)}</p>`;
-  html += list('Errors', r.errors.map((e) => `<span title="${esc(e.url)}">${esc(e.message)}</span>${e.line != null ? `<span class="sub">line ${e.line} of the line-up</span>` : ''}`));
+  html += list('Errors', r.errors.map((e) => `<span title="${esc(e.url)}">${esc(inPageWords(e.message))}</span>${whereOf(e.url) ? `<span class="sub">${esc(whereOf(e.url))}</span>` : ''}`));
   html += list('Refused', r.refusals.map((x) => `${esc(x.subject)}: ${esc(x.message)}`));
   html += list('On the air', r.changes.map((c) => `<span title="${esc(c.url)} (${esc(c.class)})">${esc(changeLabel(c))}</span><span class="sub">${esc(c.impact)}</span>`));
   html += list(r.result === 'planned' ? 'Would do' : 'Done', r.actions.map(esc));
@@ -968,6 +1013,39 @@ export function stageMode(mode) {
 }
 export const stagedMode = () => (S.drafts.has('@mode') ? S.drafts.get('@mode') : null);
 
+/** Stages what is typed in the focused field before a redraw replaces it: its change fires
+ * only as it is left, and a value put back into the new field by code fires none. */
+function flushActive() {
+  const a = document.activeElement;
+  const f = a?.dataset?.f;
+  const host = a?.closest?.('[data-what]');
+  if (!f || !host || !$('page-lineup').contains(a) || a.tagName === 'SELECT') return;
+  if (a.value === a.defaultValue) return;
+  stage(host.dataset.what, host.dataset.id, f, a.value);
+  a.defaultValue = a.value;
+}
+
+/** [`draw`] once focus has gone where the person put it, and that field (by its id) keeps
+ * the focus, what is typed in it and the cursor. A change fires as a field is left, before
+ * the next one has focus: drawing at once replaced the next field under the person, and what
+ * they typed went nowhere (the third walkthrough). */
+function drawKeepingFocus() {
+  setTimeout(() => {
+    flushActive();
+    const a = document.activeElement;
+    const keep = a?.id && $('page-lineup').contains(a)
+      ? { id: a.id, value: a.value, start: a.selectionStart, end: a.selectionEnd }
+      : null;
+    draw();
+    if (!keep) return;
+    const n = document.getElementById(keep.id);
+    if (!n || n === a) return;
+    if (n.tagName === 'INPUT' && keep.value != null && n.value !== keep.value) n.value = keep.value;
+    n.focus();
+    try { if (keep.start != null) n.setSelectionRange(keep.start, keep.end); } catch { /* not a text field */ }
+  }, 0);
+}
+
 export function bind() {
   const page = $('page-lineup');
   page.addEventListener('change', (e) => {
@@ -978,13 +1056,13 @@ export function bind() {
       // (a track's field: the whole list is the value)
       const list = audio.read(t.closest('.aud'), audioDraft(host));
       stage(host.dataset.what, host.dataset.id, 'audio', JSON.stringify(list));
-      draw();
+      drawKeepingFocus();
       return;
     }
     const f = t.dataset.f;
     if (!f) return;
     stage(host.dataset.what, host.dataset.id, f, t.value);
-    draw();
+    drawKeepingFocus();
   });
   page.addEventListener('click', (e) => {
     const b = e.target.closest('[data-audio-own], [data-audio-add], [data-audio-del], [data-audio-inherit]');

@@ -72,6 +72,7 @@ function setText(el, t) { if (el.textContent !== t) el.textContent = t; }
 function alarms(a) {
   const list = a.alarms;
   $('alarms-none').hidden = list.length > 0;
+  setText($('alarms-none'), 'No alarms.');
   $('alarms-t').hidden = list.length === 0;
   const host = $('alarms');
   for (const [k, tr] of rows) {

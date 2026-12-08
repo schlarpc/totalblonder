@@ -47,7 +47,7 @@ export function drawTable() {
       <td class="n">${esc(lc?.rf_channel ?? '')}</td>
       ${L.cell(gone || changed(id, 'destination'), gone ? esc(L.caOwn(k, 'destination')) : `<input id="${fid('dst')}" class="f-dst" aria-label="Carrier ${esc(id)} destination" data-f="destination" spellcheck="false" placeholder="udp://address:port" value="${esc(v('destination'))}">`)}
       ${L.cell(gone || changed(id, 'interface_address'), gone ? esc(L.caOwn(k, 'interface_address')) : `<select id="${fid('if')}" aria-label="Carrier ${esc(id)} interface" data-f="interface_address">${interfaceOptions(v('interface_address'))}</select>`)}
-      ${L.cell(gone || changed(id, 'tsid'), gone ? esc(L.caOwn(k, 'tsid')) : `<input id="${fid('ts')}" class="f-num" aria-label="Carrier ${esc(id)} TSID" data-f="tsid" type="number" min="0" max="65535" step="1" placeholder="${esc(L.carrierDefault(id, 'tsid'))}" value="${esc(v('tsid'))}">`)}
+      ${L.cell(gone || changed(id, 'tsid'), gone ? esc(L.caOwn(k, 'tsid')) : `<input id="${fid('ts')}" class="f-num" aria-label="Carrier ${esc(id)} TSID" data-f="tsid" type="number" min="0" max="65535" step="1" placeholder="${esc(L.tsidName(L.carrierDefault(id, 'tsid')))}" value="${esc(v('tsid'))}">`)}
       ${L.cell(gone, held ? programsHtml(id) : '<span class="dim">none</span>', 'c-used')}
       <td class="c-act">${act}</td>
     </tr>`;
@@ -83,7 +83,7 @@ export function drawForm(k) {
   const row = (f, label, control, unit) => L.formRow(ch(f), f, label, control, unit);
   const lc = liveCarrier(id);
   const progs = programsHtml(id);
-  const dflt = (f) => (def(f) ? `Default (${def(f)})` : 'Default');
+  const dflt = (f) => (f === 'standby_input' ? `Default (${L.standbyName(def(f))})` : def(f) ? `Default (${def(f)})` : 'Default');
   $('lineup-crumb').innerHTML = `<a href="#carriers">Carriers</a> › Carrier ${esc(id)}`;
   host.dataset.what = 'carrier';
   host.dataset.id = id;
@@ -93,7 +93,7 @@ export function drawForm(k) {
         <div class="sec"><h3>Identity</h3><div class="rows">
           <div class="row${k.isNew || k.removed ? ' is-changed' : ''}"><span class="lbl">Carrier</span><span>${esc(id)}</span>${k.isNew ? '<span class="was">new</span>' : k.removed ? '<span class="was">removed</span>' : ''}</div>
           ${lc?.rf_channel != null ? `<div class="row"><span class="lbl">RF channel</span><span>${esc(lc.rf_channel)}</span></div>` : ''}
-          ${row('tsid', 'TSID', `<input id="pf-tsid" data-f="tsid" type="number" min="0" max="65535" step="1" placeholder="${esc(def('tsid'))}" value="${esc(v('tsid'))}">`)}
+          ${row('tsid', 'TSID', `<input id="pf-tsid" data-f="tsid" type="number" min="0" max="65535" step="1" placeholder="${esc(L.tsidName(def('tsid')))}" value="${esc(v('tsid'))}">`)}
         </div></div>
         <div class="sec"><h3>Output</h3><div class="rows">
           ${row('destination', 'Destination', `<input id="pf-destination" data-f="destination" spellcheck="false" placeholder="udp://address:port" value="${esc(v('destination'))}">`)}

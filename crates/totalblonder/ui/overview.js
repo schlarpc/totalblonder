@@ -4,6 +4,9 @@
 import { captionsWord, esc, mbps, pct } from './fmt.js';
 import * as viewer from './viewer.js';
 
+/** A TSID as every page says it: decimal, as it is entered, with its hex (the PAT's). */
+const tsidName = (n) => `${n} (0x${Number(n).toString(16).padStart(4, '0')})`;
+
 const $ = (id) => document.getElementById(id);
 const KEYS = 6;
 
@@ -23,7 +26,7 @@ function build(carriers) {
     const said = [
       c.rf_channel != null ? `RF ${c.rf_channel}` : null,
       `${mbps(c.rate_bps)} Mb/s`,
-      `TSID 0x${c.tsid.toString(16).padStart(4, '0')}`,
+      `TSID ${tsidName(c.tsid)}`,
       c.destination,
     ].filter(Boolean).join(' · ');
     const key = c.programs.map((p, i) => `<span><span class="sq k${(i % KEYS) + 1}" aria-hidden="true"></span>${esc(p.virtual_channel)}</span>`).join('');
@@ -93,7 +96,7 @@ export function draw(live) {
   say('n-red', pct(g.reduced_share));
   const dec = g.decoder_card_use_percent;
   meter('b-dec', dec == null ? null : dec / 100, 0.92);
-  say('n-dec', dec == null ? '—' : `${dec} %`);
+  say('n-dec', dec == null ? 'not known (some cards do not report it)' : `${dec} %`);
   say('n-late', pct(g.late_share, 1), g.late_share ? 'is-warn' : '');
   say('n-gup', g.given_up ? `${g.given_up} in 2 s` : 'none', g.given_up ? 'is-bad' : '');
 
