@@ -145,8 +145,9 @@ export function drawTable() {
         + ` <button type="button" class="btn" data-remove="${esc(x.id)}" aria-label="Remove ${esc(x.id)}"${blocked ? ' disabled title="In use: change what uses it first"' : ''}>Remove</button>`
         + (dirty ? ` <button type="button" class="btn" data-revert="${esc(x.id)}" aria-label="Revert ${esc(x.id)}">Revert</button>` : '');
     }
+    // (the key stays on the input's own page; the list says where it is)
     const source = !main
-      ? `<code>${esc(publishUrl(x))}</code>`
+      ? `<code>${esc(publishUrl(x))}</code>${x.kind === 'rtmp' ? ' <span class="dim">+ its stream key (Edit)</span>' : x.kind === 'srt' ? ' <span class="dim">+ its passphrase, if any (Edit)</span>' : ''}`
       : x.removed
       ? esc(L.inOwn(x, main))
       : `<input id="${fid}" class="f-src" aria-label="${esc(x.id)} ${LABEL[main].toLowerCase()}" data-f="${main}" spellcheck="false" placeholder="${esc(PLACEHOLDER[main])}" value="${esc(L.inValue(x, main))}">`;

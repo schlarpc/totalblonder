@@ -116,6 +116,27 @@ const watchOf = (id) => {
   const p = c?.programs.find((x) => x.id === id);
   return p ? viewer.button(p.id, `${p.virtual_channel} ${p.short_name}`) : '';
 };
+/** The program number program `p` has once moved to carrier `to`: its own, unless the
+ * running lineup's carrier there has it, then the first one free. */
+function movedNumber(p, to) {
+  const target = (S.lineup?.carrier ?? []).find((k) => String(k.id) === String(to));
+  const taken = new Set((target?.program ?? []).map((q) => q.number));
+  let n = p.number;
+  if (taken.has(n)) {
+    n = 1;
+    while (taken.has(n)) n++;
+  }
+  return n;
+}
+
+/** The program number a program's page shows: with a move pending, the one it takes there. */
+function numberShown(e) {
+  const to = value(e.c, e.p, 'carrier');
+  if (e.isNew || to === String(e.c.id)) return e.p.number;
+  const n = movedNumber(e.p, to);
+  return n === e.p.number ? n : `${n} on carrier ${to} (its ${e.p.number} is taken there)`;
+}
+
 /** The loader's own default where no level sets a video key (`config::load`): 480i, and a
  * ceiling by the format's height (kbit/s). */
 export function loaderDefault(f, format) {
@@ -352,11 +373,8 @@ export function patch() {
     if (move) {
       const to = `/carrier/${seg(move.to)}/program/${seg(id)}`;
       ops.push({ op: 'move', from: base, path: to });
-      const target = (L.carrier ?? []).find((k) => String(k.id) === move.to);
-      const taken = new Set((target?.program ?? []).map((q) => q.number));
-      if (taken.has(p.number)) {
-        let n = 1;
-        while (taken.has(n)) n++;
+      const n = movedNumber(p, move.to);
+      if (n !== p.number) {
         ops.push({ op: 'replace', path: `${to}/number`, value: n });
         notes.push(`${id} takes program number ${n} on carrier ${move.to} (its ${p.number} is taken there)`);
       }
@@ -364,7 +382,9 @@ export function patch() {
       for (const f of ['standby_input', 'format', 'max_kbps']) {
         if (value(c, p, f) !== '') continue;
         const from = carriers().find((k) => k.id === String(c.id));
-        const was = (from && caValue(from, f)) || defValue(f) || (f === 'standby_input' ? 'none' : '');
+        const wasOf = (g) => (from && caValue(from, g)) || defValue(g);
+        // (none set at any level: the loader's own default, as `inherited` gives it)
+        const was = wasOf(f) || (f === 'standby_input' ? 'none' : loaderDefault(f, value(c, p, 'format') || wasOf('format') || '480i'));
         const now = inherited(id, f) || (f === 'standby_input' ? 'none' : '');
         if (was !== now) {
           const name = { standby_input: 'standby input', format: 'format', max_kbps: 'max rate' }[f];
@@ -708,7 +728,7 @@ function drawForm(c, p) {
           ${isNew
             ? row('number', 'Program number', `<select id="pf-number" data-f="number">${numbers.map((n) => opt(n, v('number'))).join('')}</select>`)
               + row('source_id', 'Source id', `<input id="pf-source_id" data-f="source_id" type="number" min="1" max="4095" value="${esc(v('source_id'))}">`)
-            : `<div class="row"><span class="lbl">Program number</span><span>${esc(p.number)}</span></div>`}
+            : `<div class="row"><span class="lbl">Program number</span><span>${esc(numberShown(e))}</span></div>`}
           <div class="row"><span class="lbl">Program id</span><code>${esc(id)}</code>${isNew ? '<span class="was">new</span>' : ''}</div>
         </div></div>
         <div class="sec"><h3>Placement</h3><div class="rows">
