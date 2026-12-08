@@ -244,11 +244,24 @@ fn new_inline(at: &str, o: &Map<String, Json>) -> Result<InlineTable, String> {
 }
 
 /// A JSON value as a new TOML item at the schema path `at`: an object is a table (inline
-/// when `inline`), an array of objects an array of tables (so the file reads as a person
-/// would write it), anything else a value; keys in the schema's order.
+/// when `inline`, or when it holds values only and is not at the top: `video = { … }` among
+/// a carrier's keys, as the example writes it), an array of objects an array of tables (so
+/// the file reads as a person would write it), anything else a value; keys in the schema's
+/// order. (A new table below the top has no place in the file, and was written after every
+/// table that has one: `[carrier.video]` after the carrier's `[[carrier.program]]`, until
+/// 2026-12-08.)
 fn new_item(at: &str, j: &Json, inline: bool) -> Result<Item, String> {
+    let leaf = |o: &Map<String, Json>| {
+        o.values().all(|v| match v {
+            Json::Object(_) => false,
+            Json::Array(a) => !a.iter().any(Json::is_object),
+            _ => true,
+        })
+    };
     Ok(match j {
-        Json::Object(o) if !inline => Item::Table(new_table(at, o)?),
+        Json::Object(o) if !inline && !(at.contains('.') && leaf(o)) => {
+            Item::Table(new_table(at, o)?)
+        }
         Json::Array(a) if !inline && !a.is_empty() && a.iter().all(Json::is_object) => {
             let mut t = ArrayOfTables::new();
             for x in a {
@@ -2286,6 +2299,43 @@ mod tests {
             Json::Array(a) => &mut a[s.parse::<usize>().unwrap()],
             j => &mut j[s.as_str()],
         })
+    }
+
+    /// A new element's tables as a person writes them (SPEC §13.5.5): a carrier added with
+    /// its `video`, and a program moved onto it, in one JSON Patch (the web UI's Carriers
+    /// page). The new `video` is an inline table among the carrier's keys, as the example
+    /// writes it; until 2026-12-08 it was a `[carrier.video]` table after the moved
+    /// program's `[[carrier.program]]` (the same lineup, out of the file's order).
+    #[test]
+    fn a_new_element_s_table_is_written_among_its_keys() {
+        let text = "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n\n\
+                    \x20 [[carrier.program]]\n  number = 1\n  id = \"a\"\n  short_name = \"A\"\n\
+                    \x20 virtual_channel = \"20.1\"\n  source_id = 1\n";
+        let ops = serde_json::json!([
+            { "op": "add", "path": "/carrier/2", "value": {
+                "id": 2, "destination": "udp://239.1.1.2:5000",
+                "video": { "format": "720p", "max_kbps": 9000 } } },
+            { "op": "move", "from": "/carrier/1/program/a", "path": "/carrier/2/program/a" },
+            { "op": "remove", "path": "/carrier/1" },
+        ]);
+        let out = changed(
+            text,
+            &Request {
+                method: Method::Patch,
+                path: Vec::new(),
+                body: ops.to_string().into_bytes(),
+                toml: false,
+                guessed: false,
+                json_patch: true,
+                if_match: None,
+                dry: false,
+            },
+        )
+        .unwrap();
+        assert!(!out.contains("[carrier.video]"), "{out}");
+        let video = out.find("video = { format = \"720p\", max_kbps = 9000 }");
+        let program = out.find("[[carrier.program]]");
+        assert!(video.is_some() && video < program, "{out}");
     }
 
     /// The least change of a file (SPEC §13.5.5), on the example's whole lineup: each value

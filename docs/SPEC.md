@@ -6531,7 +6531,11 @@ inline; an element of a list is matched by its id (else its place; an element wh
 new takes the place of one whose id is no longer wanted, so a rename keeps its layout); a
 key no longer wanted goes, with the comment above it; a new key goes after the last key the
 schema has before it (`config::schema_order`, the loader's own types walked), indented as
-the key-value line next to it, and a new table is inline when its neighbors are. So a whole
+the key-value line next to it, and a new table is inline when its neighbors are, or when it
+holds values only and is not at the top (`video = { … }` among a carrier's keys, as the
+example writes it; until 2026-12-08 such a table had no place in the file and was written
+after every table that had one, `[carrier.video]` after the carrier's
+`[[carrier.program]]`: `lineup::tests::a_new_element_s_table_is_written_among_its_keys`). So a whole
 JSON `PUT` that changes one value changes one line, as a `PATCH` of that value does. Only
 elements of a list put in another order lose their places in the file (they are laid out in
 the new order). The result is read back and must be the lineup asked for; if it ever is
@@ -7500,8 +7504,9 @@ carrier 2 removed, as reload 2; Remove off while an input is named or a carrier 
 program, on once the pending changes move them; no horizontal scroll at 390 px. Two things
 of the server seen there, not the UI's: a change of an existing carrier's `tsid` was
 refused live ("carriers are changed only at start"), where §13.4 says a running carrier is
-made anew in two steps (fixed 2026-12-08: §13.4, "A running carrier made anew"); and the new carrier's `video` table is written as `[carrier.video]`
-after its `[[carrier.program]]` (valid TOML, the same lineup, but out of the file's order).
+made anew in two steps (fixed 2026-12-08: §13.4, "A running carrier made anew"); and the new carrier's `video` table was written as `[carrier.video]`
+after its `[[carrier.program]]` (valid TOML, the same lineup, but out of the file's order;
+fixed 2026-12-08, §13.5.5).
 
 *The viewer, tested* (2026-12-06, Chrome on bagel, the server on the RX 7900 XTX with three
 programs from a 1080p59.94 H.264 file input: MPEG-2 1080i, x264 1080i, x264 720p; the UI, the
