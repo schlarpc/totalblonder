@@ -55,6 +55,7 @@ export const S = {
   busy: false,
   live: null,
   changedUnder: false,
+  started: null,  // the server's start as last seen (a restart clears the report)
 };
 export const pk = (id, f) => `p:${id}|${f}`;
 export const ik = (id, f) => `i:${id}|${f}`;
@@ -115,13 +116,15 @@ const watchOf = (id) => {
 };
 /** What a program gets when it does not set the field (from the plan that runs). */
 function inherited(id, f) {
+  // (its carrier's value, else the plant's default, as the pending changes have them; else,
+  // the loader's default, what the server runs, for a program it runs)
+  const e = programs().find((x) => x.p.id === id);
+  const k = e && carriers().find((x) => x.id === value(e.c, e.p, 'carrier'));
+  const set = (k && caValue(k, f)) || defValue(f);
+  if (set) return set;
   const lp = liveProgram(id);
-  if (!lp) {
-    // (a program the server does not run yet: its carrier's value, else the plant's default)
-    const e = programs().find((x) => x.p.id === id);
-    const k = e && carriers().find((x) => x.id === value(e.c, e.p, 'carrier'));
-    const v = (k && caValue(k, f)) || defValue(f);
-    return v || (f === 'standby_input' ? 'none' : '');
+  if (!lp || e?.p[f] != null || (VIDEO[f] && e?.p.video?.[VIDEO[f]] != null)) {
+    return f === 'standby_input' ? 'none' : '';
   }
   if (f === 'format') return lp.formats[0];
   if (f === 'max_kbps') return String(Math.round(lp.max_bps / 1000));
@@ -344,7 +347,14 @@ export function patch() {
   // What goes, last: nothing that is removed is named by what stays (the loader checks).
   for (const x of of('program', '@removed')) ops.push({ op: 'remove', path: `/carrier/${seg(x.carrier)}/program/${seg(x.id)}` });
   for (const x of of('carrier', '@removed')) ops.push({ op: 'remove', path: `/carrier/${seg(x.id)}` });
-  for (const x of of('input', '@removed')) ops.push({ op: 'remove', path: `/input/${x.kind}/${seg(x.id)}` });
+  // (the last input of a kind: its whole list, so the file keeps no empty one)
+  for (const kind of KINDS) {
+    const gone = of('input', '@removed').filter((x) => x.kind === kind);
+    if (!gone.length) continue;
+    const stays = inputs().some((x) => x.kind === kind && !x.removed);
+    if (stays) for (const x of gone) ops.push({ op: 'remove', path: `/input/${kind}/${seg(x.id)}` });
+    else ops.push({ op: 'remove', path: `/input/${kind}` });
+  }
   for (const x of of('modulator')) {
     const has = L.modulator_plan?.mode != null;
     ops.push({ op: has ? 'replace' : 'add', path: '/modulator_plan/mode', value: x.to });
@@ -480,6 +490,11 @@ export function onLive(live) {
   if (JSON.stringify(live.inputs) !== before) draw();
   // (read before the first live document: it is that one's)
   if (S.generation == null) S.generation = runOf(live);
+  // (the server restarted: the report on the page is the server before's)
+  if (S.started != null && live.started_at_unix_ms !== S.started) {
+    $('report').innerHTML = '<p class="quiet">Nothing checked yet.</p>';
+  }
+  S.started = live.started_at_unix_ms;
   if (runOf(live) !== S.generation) {
     if (pending().length === 0 && !S.busy) { load(); return; }
     if (!S.changedUnder) {
@@ -619,18 +634,18 @@ function drawDefaults() {
   const pend = pending();
   const ch = (f) => pend.find((x) => x.what === 'defaults' && x.field === f);
   const v = (f) => shown(f, defValue(f));
-  const row = (f, label, control, unit) => formRow(ch(f), f, label, control, unit);
+  const row = (f, label, control, unit) => formRow(ch(f), f, label, control, unit, 'df');
   keepFocus(host, () => {
-    host.innerHTML = row('format', 'Format', `<select id="pf-format" data-f="format">${opt('', v('format'), 'None set')}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)
-      + row('max_kbps', 'Max rate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="0" value="${esc(v('max_kbps'))}">`, 'Mb/s')
-      + row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), 'None (the slate)')}</select>`)
+    host.innerHTML = row('format', 'Format', `<select id="df-format" data-f="format">${opt('', v('format'), 'None set')}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)
+      + row('max_kbps', 'Max rate', `<input id="df-max_kbps" data-f="max_kbps" type="number" step="0.5" min="0" value="${esc(v('max_kbps'))}">`, 'Mb/s')
+      + row('standby_input', 'Standby input', `<select id="df-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), 'None (the slate)')}</select>`)
       + `<div class="row${ch('audio') ? ' is-changed' : ''}"><span class="lbl">Audio</span>${audio.editor(defValue('audio'), null)}</div>`;
   });
 }
 
 /** A form's row: its label, its control, its unit, and what it was while it is changed. */
-export function formRow(x, f, label, control, unit = '') {
-  return `<div class="row${x ? ' is-changed' : ''}"><label for="pf-${f}">${label}</label>${control}${unit ? `<span class="unit">${unit}</span>` : ''}${x ? `<span class="was">was ${esc(showValue(x, x.from))}</span>` : ''}</div>`;
+export function formRow(x, f, label, control, unit = '', pre = 'pf') {
+  return `<div class="row${x ? ' is-changed' : ''}"><label for="${pre}-${f}">${label}</label>${control}${unit ? `<span class="unit">${unit}</span>` : ''}${x ? `<span class="was">was ${esc(showValue(x, x.from))}</span>` : ''}</div>`;
 }
 
 /** One program's settings, WRT-style: sections with their labels, a help column. */
@@ -735,7 +750,11 @@ export function showValue(x, v) {
   }
   if (x.what === 'defaults' && v === '') return 'None';
   if (v === '') {
-    if (x.what === 'program') return x.field === 'live_input' ? 'None' : `Default (${shown(x.field, inherited(x.id, x.field))})`;
+    if (x.what === 'program') {
+      // (what a program inherits: its video's format and ceiling, its standby input)
+      if (!['format', 'max_kbps', 'standby_input'].includes(x.field)) return 'None';
+      return `Default (${shown(x.field, inherited(x.id, x.field))})`;
+    }
     const d = x.what === 'carrier' ? carrierDefault(x.id, x.field) : INPUT_DEFAULT[x.field] ?? '';
     return d ? `Default (${KBPS.has(x.field) ? `${(Number(d) / 1000).toFixed(1)} Mb/s` : `${d}${UNIT[x.field] ?? ''}`})` : 'Default';
   }

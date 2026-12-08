@@ -31,6 +31,8 @@ const PAGES = ['status', 'events', 'lineup', 'inputs', 'carriers', 'watch', 'mod
 const SECTION = { inputs: 'lineup', carriers: 'lineup' };
 const SECTIONS = ['status', 'events', 'lineup', 'watch', 'modulator'];
 function show(hash) {
+  // (a field being typed in is committed before its page goes: its change is a pending one)
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   const [name, ...rest] = hash.split('/');
   const page = PAGES.includes(name) ? name : 'status';
   const section = SECTION[page] ?? page;
