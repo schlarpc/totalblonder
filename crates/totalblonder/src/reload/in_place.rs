@@ -147,9 +147,18 @@ struct Server {
 
 impl Server {
     fn new(level: usize) -> Self {
-        let files = Files::new(level);
+        Self::of(Files::new(level))
+    }
+
+    /// The server that runs `files` as they are written.
+    fn of(files: Files) -> Self {
         let read = source::read(&files.host_path()).unwrap();
-        let plant = crate::config::load_with(&read.text, &Host::default()).unwrap();
+        // (as a start: with the keys the server keeps for RTMP and SRT inputs)
+        let host = Host {
+            made_secrets: crate::secrets::fill(&read.text, crate::secrets::Make::Keep).unwrap(),
+            ..Host::default()
+        };
+        let plant = crate::config::load_with(&read.text, &host).unwrap();
         let (hub, hub_rx) = std::sync::mpsc::sync_channel(64);
         let (audio, audio_rx) = std::sync::mpsc::channel();
         let (car, car_rx) = std::sync::mpsc::sync_channel(64);
@@ -830,5 +839,31 @@ fn the_fence_is_the_new_files() {
     assert_eq!(
         s.running().carriers[0].programs[0].subtitles.as_deref(),
         Some(Path::new(&p))
+    );
+}
+
+/// A reload in steps (a carrier made anew, SPEC §13.4) loads each step with the keys the
+/// server keeps for RTMP and SRT inputs (`crate::secrets`). A step's file is written from the
+/// parsed tables, without the mark that names the lineup file, and until 2026-12-08 the store
+/// was found by that mark only: every step lost the server's keys and was refused ("no stream
+/// key"), for an input on another carrier, or on none.
+#[test]
+fn a_reload_in_steps_keeps_the_server_s_keys() {
+    let mut files = Files::new(2);
+    files.lineup += "[[input.rtmp]]\nid = \"cam\"\n";
+    files.write();
+    let mut s = Server::of(files);
+    let store = s.files.path(crate::secrets::FILE_NAME);
+    assert!(crate::secrets::read(&store).unwrap().contains_key("cam"));
+    edit(&mut s.files.lineup, "id = 1\ndestination", "id = 1\ntsid = 0x0999\ndestination");
+    s.files.write();
+    let r = s.r.dry_run(&s.files.host_path(), 1_800_000_000);
+    // (this server makes no carrier, so it refuses the steps for that reason alone)
+    assert!(r.error.is_none(), "{r:?}");
+    assert!(!r.refused.is_empty(), "{r:?}");
+    assert!(
+        r.refused.iter().all(|x| x.contains("only at start")),
+        "{:?}",
+        r.refused
     );
 }

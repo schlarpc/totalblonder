@@ -36,9 +36,20 @@ pub enum Make {
 }
 
 /// Where the server keeps the keys it makes for the joined configuration `joined`: beside its
-/// lineup file, or nowhere (the single-file mode).
+/// lineup file, or nowhere (the single-file mode). The lineup file is the one the join's mark
+/// names, else the host's `[lineup] file`: a step of a reload in steps is written from the
+/// parsed tables, without the mark (until 2026-12-08 such a step found no store, and lost the
+/// server's keys).
 pub fn store_of(joined: &str) -> Option<PathBuf> {
     let (file, _) = crate::config::source::split(joined);
+    let file = file.or_else(|| {
+        toml::from_str::<toml::Table>(joined)
+            .ok()?
+            .get("lineup")?
+            .get("file")?
+            .as_str()
+            .map(PathBuf::from)
+    });
     file.map(|f| {
         f.parent()
             .map_or_else(|| PathBuf::from(FILE_NAME), |d| d.join(FILE_NAME))

@@ -6200,7 +6200,11 @@ allows breaking the format; no aliases):
   `host_key`). Note the change for an SRT input that ran open: from this version it has a
   passphrase of the server's unless the host file gives one. Tested by
   `secrets::tests::the_server_makes_a_key_for_each_input_without_one` and
-  `lineup::tests::the_api_says_an_input_s_key_and_makes_a_new_one`.
+  `lineup::tests::the_api_says_an_input_s_key_and_makes_a_new_one`. A step of a reload in
+  steps (§13.4) finds the store by the host's `[lineup] file` (its file is written from the
+  parsed tables, without the mark that names the lineup file); until 2026-12-08 every step
+  lost the server's keys and a carrier made anew was refused ("no stream key", for an input on
+  no carrier of the change): `reload::in_place::a_reload_in_steps_keeps_the_server_s_keys`.
 
 Nothing else moves. The API's shapes are the file's (§13.5.2), so there is no second schema
 to converge: the JSON of a resource is the TOML table it is, in another encoding.
