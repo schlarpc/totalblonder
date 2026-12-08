@@ -855,7 +855,11 @@ fn a_reload_in_steps_keeps_the_server_s_keys() {
     let mut s = Server::of(files);
     let store = s.files.path(crate::secrets::FILE_NAME);
     assert!(crate::secrets::read(&store).unwrap().contains_key("cam"));
-    edit(&mut s.files.lineup, "id = 1\ndestination", "id = 1\ntsid = 0x0999\ndestination");
+    edit(
+        &mut s.files.lineup,
+        "id = 1\ndestination",
+        "id = 1\ntsid = 0x0999\ndestination",
+    );
     s.files.write();
     let r = s.r.dry_run(&s.files.host_path(), 1_800_000_000);
     // (this server makes no carrier, so it refuses the steps for that reason alone)
