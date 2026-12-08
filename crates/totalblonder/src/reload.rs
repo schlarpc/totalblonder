@@ -589,7 +589,14 @@ pub struct Targets {
     pub table_joins: Option<crate::tables::TableJoins>,
     /// Each running carrier's flag, set once its stream has ended.
     pub ended: Vec<(crate::ids::CarrierId, Arc<std::sync::atomic::AtomicBool>)>,
+    /// The running carriers' multicast sockets, for a new TTL (`None`: offline).
+    pub ttl: Option<TtlTargets>,
 }
+
+/// The multicast sockets of the running carriers, each with its interface's index (`None`:
+/// no interface), whose TTL a reload sets (`[[output.interface]] multicast_ttl`). A carrier's
+/// entry outlives it harmlessly: its handle then changes nothing, and is dropped.
+pub type TtlTargets = Arc<Mutex<Vec<(Option<usize>, tb_output::sink::TtlHandle)>>>;
 
 /// What a program a reload adds is made of, made before anything of the reload is applied
 /// (SPEC §13.4): its session for the video hub (its frames from its input's ends, or its
@@ -2607,6 +2614,19 @@ impl Reloader {
             && !self.replacing
         {
             h.set_table(*t);
+        }
+        // the interfaces' multicast TTL, on the sockets of the carriers that run (a socket
+        // that refuses keeps its TTL, and says so)
+        if let (Some(ttls), Some(t)) = (&p.multicast_ttl, &self.targets.ttl) {
+            let mut l = t.lock().unwrap_or_else(|e| e.into_inner());
+            l.retain(|(_, h)| h.get().is_some());
+            for (i, h) in l.iter() {
+                if let Some(ttl) = i.and_then(|i| ttls.get(i))
+                    && let Some(Err(e)) = h.set(*ttl)
+                {
+                    tracing::warn!("multicast TTL {ttl}: {e}");
+                }
+            }
         }
         if let Some(t) = &p.tables {
             *self

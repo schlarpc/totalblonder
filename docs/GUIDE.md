@@ -1070,7 +1070,8 @@ Each carrier leaves on the interface of its modulator port. A carrier's own
 `interface_address` overrides this; it must be the address of one of the interfaces. With only
 one interface, every carrier uses it, and `modulator_port` may be left out. With several
 interfaces, a carrier that matches none of them is an error. Each interface has its own pacer
-thread.
+thread. A reload changes an interface's `multicast_ttl` on the sockets that send; its
+address, port and the list of interfaces need a restart.
 
 Multicast with TTL 1 on a network where the box is the only receiver reaches it whether or not
 the switch handles IGMP.

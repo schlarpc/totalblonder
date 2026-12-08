@@ -5862,7 +5862,7 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   announced since 2017, and none after 2035, CGPM 2022 Resolution 4). Nothing set them but
   their tests. Changed by a reload since that day: `[guide] daylight_saving` (class
   *tables*), `[control] ui_dir` and `token_file` (class *beside*), `[tuning.decode]
-  spare_cpu_cores` (*in place*).
+  spare_cpu_cores` and `[[output.interface]] multicast_ttl` (*in place*).
 - **The restart-only keys, reviewed (2026-12-01; again 2026-12-03).** Moved: `[input]
   clock` (above); telemetry (2026-12-03, "Beside the signal path" above: the reasons given
   for it in 2026-12-01 were the work to do, a load without a lock in the event's path and
@@ -5989,7 +5989,7 @@ inherited keys are named under `defaults`.
 | `output.interface[]` | restart | the output's sockets and pacers are made at start |
 | `output.interface[].address` | restart | the output's sockets and pacers are made at start |
 | `output.interface[].modulator_port` | restart | the output's sockets and pacers are made at start |
-| `output.interface[].multicast_ttl` | restart | the output's sockets and pacers are made at start |
+| `output.interface[].multicast_ttl` | in place | set on the running carriers' sockets (`tb_output::sink::TtlHandle`); the datagrams after it have it. Restart-only until 2026-12-08 |
 | `guide.schedule_file` | tables |  |
 | `guide.length_h` | tables |  |
 | `guide.daylight_saving` | tables | the table thread sends the rule with each carrier's table set; each mux's next STT has it (restart-only until 2026-12-08) |

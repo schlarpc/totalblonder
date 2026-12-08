@@ -2064,10 +2064,12 @@ fn pacer_timing(timed: bool, lead_ms: u64) -> PacerTiming {
 }
 
 /// Carrier `plan`'s sink and framing: a UDP socket (timed by the kernel where the
-/// interface's queue allows and `[output] pacing` wants it), or a file.
+/// interface's queue allows), or a file. Its multicast socket, if it has one, is put in
+/// `ttls` with its interface, for a reload that changes the interface's TTL.
 fn carrier_sink(
     plan: &crate::config::CarrierPlan,
     plant: &Plant,
+    ttls: &crate::reload::TtlTargets,
 ) -> anyhow::Result<(Box<dyn Sink>, Framing)> {
     let iface = plan.interface.and_then(|i| plant.output.interfaces.get(i));
     // A UDP socket: timed by the kernel where the interface's queue allows.
@@ -2078,6 +2080,11 @@ fn carrier_sink(
                 carrier = plan.id.get(),
                 "the pacer thread sends this carrier's datagrams at their times itself: {e}"
             );
+        }
+        if let Some(h) = sink.ttl_handle() {
+            let mut l = locked(ttls);
+            l.retain(|(_, h)| h.get().is_some());
+            l.push((plan.interface, h));
         }
         Ok(Box::new(sink))
     };
@@ -2106,6 +2113,8 @@ struct RtShared {
     mux_threads: Arc<std::sync::Mutex<Vec<std::thread::JoinHandle<Option<CarrierState>>>>>,
     drained: Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>>,
     tx_stats: Shared<(crate::ids::CarrierId, Arc<pacer::TxStats>, Arc<AtomicBool>)>,
+    /// The carriers' multicast sockets, for a reload's new TTL.
+    ttls: crate::reload::TtlTargets,
     /// The virtual tuner's taps on the carriers (SPEC §13.6): every carrier has one, so a
     /// reload can turn viewing on; without a viewer a tap costs its mux a look at an empty
     /// queue per pump.
@@ -2196,7 +2205,7 @@ impl crate::reload::CarrierFactory for RtCarriers {
         let (mut c, tx) = carrier_state(&empty, plant, stc0).map_err(e)?;
         let tables = carrier_tables(&empty, plant);
         c.tables = Some(tables.clone());
-        let (sink, framing) = carrier_sink(plan, plant).map_err(e)?;
+        let (sink, framing) = carrier_sink(plan, plant, &self.shared.ttls).map_err(e)?;
         // (its first datagram 100 ms from now, or later if its pacer comes to it later than
         // the lead before that (SPEC §4.3): the mux fills its lead before; then its start
         // preamble, SPEC §5.6)
@@ -2839,6 +2848,7 @@ pub fn run_with(
                 reloads.text.clone(),
                 plant.clone(),
                 crate::reload::Targets {
+                    ttl: None,
                     hub: Some(hub_tx),
                     tables: mailbox,
                     priorities: priorities(&plant),
@@ -3292,6 +3302,7 @@ pub fn run_with(
                 reloads.text.clone(),
                 plant.clone(),
                 crate::reload::Targets {
+                    ttl: Some(shared.ttls.clone()),
                     hub: Some(hub_tx),
                     tables: mailbox,
                     priorities: prio,
@@ -3389,7 +3400,7 @@ pub fn run_with(
                 );
             }
             for (c, plan) in built.carriers.into_iter().zip(&plant.carriers) {
-                let (sink, framing) = carrier_sink(plan, &plant)?;
+                let (sink, framing) = carrier_sink(plan, &plant, &shared.ttls)?;
                 let start = c.mux.clock().slot_at_or_after(tb_ts::Stc(c.stc0 + out_at));
                 let (feeder, tx) = pacer::carrier_output(
                     *c.mux.clock(),

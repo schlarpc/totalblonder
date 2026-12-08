@@ -1800,6 +1800,7 @@ mod tests {
             read.text,
             plant.clone(),
             crate::reload::Targets {
+                ttl: None,
                 hub: Some(hub),
                 tables: crate::tables::TablesMailbox::default(),
                 priorities: std::collections::HashMap::new(),

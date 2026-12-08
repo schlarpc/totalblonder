@@ -41,7 +41,8 @@ pub trait Sink: Send {
 /// its creation: when the transmit queue of the interface is full, [`Sink::send`] returns
 /// [`io::ErrorKind::WouldBlock`] at once and the datagram is dropped.
 pub struct UdpSink {
-    sock: Socket,
+    /// (shared with its [`TtlHandle`]s, which do not keep it open)
+    sock: std::sync::Arc<Socket>,
     dest: SockAddr,
     dest_v4: SocketAddrV4,
     iface: Option<Ipv4Addr>,
@@ -102,7 +103,7 @@ impl UdpSink {
             sock.bind(&SockAddr::from(SocketAddrV4::new(a, 0)))?;
         }
         Ok(UdpSink {
-            sock,
+            sock: std::sync::Arc::new(sock),
             dest: SockAddr::from(dest),
             dest_v4: dest,
             iface,
@@ -123,13 +124,42 @@ impl UdpSink {
             return Err(TimedError::Qdisc { name, found: kinds });
         }
         rustix::net::sockopt::set_txtime(
-            &self.sock,
+            &*self.sock,
             rustix::time::ClockId::Monotonic,
             rustix::net::TxTimeFlags::empty(),
         )
         .map_err(io::Error::from)?;
         self.timed = true;
         Ok(())
+    }
+
+    /// A handle that changes the multicast TTL of this sink's socket while the sink sends
+    /// from another thread (a reload's `multicast_ttl`); `None` for a unicast destination,
+    /// which has none. The handle does not keep the socket open: once the sink is gone it
+    /// changes nothing.
+    pub fn ttl_handle(&self) -> Option<TtlHandle> {
+        self.dest_v4
+            .ip()
+            .is_multicast()
+            .then(|| TtlHandle(std::sync::Arc::downgrade(&self.sock)))
+    }
+}
+
+/// The multicast TTL of a [`UdpSink`]'s socket, changed from another thread
+/// ([`UdpSink::ttl_handle`]): `setsockopt` on the socket the sink sends on, which the kernel
+/// applies to the datagrams sent after it.
+#[derive(Debug, Clone)]
+pub struct TtlHandle(std::sync::Weak<Socket>);
+
+impl TtlHandle {
+    /// Sets the TTL of the datagrams sent from now on. `None`: the sink is gone.
+    pub fn set(&self, ttl: u32) -> Option<io::Result<()>> {
+        self.0.upgrade().map(|s| s.set_multicast_ttl_v4(ttl))
+    }
+
+    /// The TTL the socket has now. `None`: the sink is gone.
+    pub fn get(&self) -> Option<io::Result<u32>> {
+        self.0.upgrade().map(|s| s.multicast_ttl_v4())
     }
 }
 
@@ -149,7 +179,7 @@ impl Sink for UdpSink {
             return self.send(datagram);
         }
         rustix::net::sendmsg_addr(
-            &self.sock,
+            &*self.sock,
             &self.dest_v4,
             &[io::IoSlice::new(datagram)],
             &mut cmsg,
@@ -206,6 +236,24 @@ mod tests {
     use super::*;
     use std::net::UdpSocket;
     use std::time::Duration;
+
+    /// A multicast sink's TTL changes while it is the sender's: the handle sets the socket's
+    /// `IP_MULTICAST_TTL`, which the sink sends with from then on; once the sink is dropped
+    /// the handle changes nothing and keeps no socket open. A unicast sink has no handle.
+    #[test]
+    fn a_ttl_handle_changes_the_sink_s_socket_and_dies_with_it() {
+        let dest = SocketAddrV4::new(Ipv4Addr::new(239, 1, 1, 9), 5000);
+        let sink = UdpSink::new(dest, None, 1).unwrap();
+        let h = sink.ttl_handle().unwrap();
+        assert_eq!(h.get().unwrap().unwrap(), 1);
+        h.set(16).unwrap().unwrap();
+        assert_eq!(sink.sock.multicast_ttl_v4().unwrap(), 16);
+        assert_eq!(h.get().unwrap().unwrap(), 16);
+        drop(sink);
+        assert!(h.set(4).is_none() && h.get().is_none());
+        let unicast = UdpSink::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5000), None, 1).unwrap();
+        assert!(unicast.ttl_handle().is_none());
+    }
 
     fn local(rx: &UdpSocket) -> SocketAddrV4 {
         match rx.local_addr().unwrap() {

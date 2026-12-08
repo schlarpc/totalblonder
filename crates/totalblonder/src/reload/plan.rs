@@ -186,6 +186,10 @@ pub struct Plan {
     /// `[tuning.decode] spare_cpu_cores`, when it changes: the cores the decoders' placement
     /// keeps idle from now (`placement::Policy::spare_cores`); no input is moved by it.
     pub spare_cores: Option<f64>,
+    /// `[[output.interface]] multicast_ttl`, when one changes: each interface's TTL, by its
+    /// index, set on the sockets of the carriers sent through it (`tb_output::sink::TtlHandle`);
+    /// the datagrams sent after it have it.
+    pub multicast_ttl: Option<Vec<u32>>,
     /// The modulator supervisor's desired state, when it changes: the programs each stream
     /// carries (compared, never written), and the slots and the RF plan's `carriers_on` as the
     /// carriers added and taken off make them (written only in `apply` mode,
@@ -230,6 +234,7 @@ impl Plan {
             && !self.gates
             && self.ready_workers.is_none()
             && self.spare_cores.is_none()
+            && self.multicast_ttl.is_none()
             && self.modulator.is_none()
             && self.program_table.is_none()
             && self.carriers_added.is_empty()
@@ -254,6 +259,12 @@ impl Plan {
             v.push(format!(
                 "decoder workers kept ready ahead: {n} (more are made one at a time, when \
                  the card has room; with fewer the newest go)"
+            ));
+        }
+        if let Some(t) = &self.multicast_ttl {
+            v.push(format!(
+                "the output interfaces' multicast TTL: {t:?}, set on their carriers' sockets \
+                 (the datagrams sent from now on; no carrier stops)"
             ));
         }
         if let Some(c) = self.spare_cores {
@@ -847,6 +858,25 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         m.output.pcr_interval_ms = new.output.pcr_interval_ms;
         m.output.null_floor = new.output.null_floor;
         out.output = Some(new.output.pcr_interval_ms);
+    }
+    // the interfaces' multicast TTL: set on the running carriers' sockets, in place (the
+    // addresses the same; anything else of an interface still needs a restart)
+    if old.output.interfaces.len() == new.output.interfaces.len()
+        && old
+            .output
+            .interfaces
+            .iter()
+            .zip(&new.output.interfaces)
+            .all(|(a, b)| a.address == b.address)
+        && old
+            .output
+            .interfaces
+            .iter()
+            .zip(&new.output.interfaces)
+            .any(|(a, b)| a.ttl != b.ttl)
+    {
+        m.output.interfaces.clone_from(&new.output.interfaces);
+        out.multicast_ttl = Some(new.output.interfaces.iter().map(|i| i.ttl).collect());
     }
     // carriers taken off and added (matched by id): every program of one taken off is taken
     // off, every program of one added is added; the carrier itself is made or ended around
@@ -2074,6 +2104,18 @@ mod tests {
         assert_eq!(p.spare_cores, Some(3.0));
         assert!(!p.inputs && p.programs.is_empty() && p.ready_workers.is_none());
         assert!(p.describe().iter().any(|l| l.contains("3 cores kept idle")));
+        // an interface's multicast TTL: set on the sockets in place (refused until
+        // 2026-12-08); its address still needs a restart
+        let iface = |a: &str, ttl: u32| {
+            format!(
+                "[[output.interface]]\naddress = \"{a}\"\nmulticast_ttl = {ttl}\n{}",
+                base("", "")
+            )
+        };
+        let p = run(&iface("127.0.0.1", 1), &iface("127.0.0.1", 16)).unwrap();
+        assert_eq!(p.multicast_ttl, Some(vec![16]));
+        assert!(p.programs.is_empty() && p.carriers_added.is_empty());
+        assert!(refused(&iface("127.0.0.1", 1), &iface("127.0.0.2", 1)).contains("[output]"));
         assert!(
             refused(&base("", ""), &with("inputs_per_worker = 2")).contains("inputs per worker")
         );

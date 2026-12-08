@@ -185,7 +185,7 @@ pub const KEYS: &[KeyRule] = &[
     r("output.interface[]", SOCKETS),
     r("output.interface[].address", SOCKETS),
     r("output.interface[].modulator_port", SOCKETS),
-    r("output.interface[].multicast_ttl", SOCKETS),
+    r("output.interface[].multicast_ttl", InPlace),
     // [guide]
     r("guide.schedule_file", Tables),
     r("guide.length_h", Tables),

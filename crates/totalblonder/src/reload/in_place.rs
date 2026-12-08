@@ -53,6 +53,7 @@ impl Files {
         let host = format!(
             "[tuning.gpu]\nkind = \"ref\"\n\
              [tuning.decode]\nready_workers = 4\nspare_cpu_cores = 2.0\n\
+             [[output.interface]]\naddress = \"127.0.0.1\"\nmulticast_ttl = 1\n\
              [tuning.statmux]\nalpha = 0.85\nmax_step_share = 0.15\nmin_change_share = 0.03\n\
              [tuning.overload]\nwindow_s = 10.0\nthreshold_share = 0.05\nheadroom_share = 0.1\n\
              [tuner]\nmax_viewers = 8\nring_packets = 8192\nplayer_dir = \"{p}/player\"\n\
@@ -140,6 +141,8 @@ struct Server {
     hub: Receiver<HubReload>,
     priority: crate::decode::Priority,
     table: crate::device::DeviceDesired,
+    /// A carrier's multicast socket on the file's interface, as the runtime registers it.
+    sink: tb_output::sink::UdpSink,
 }
 
 impl Server {
@@ -171,10 +174,21 @@ impl Server {
         );
         let running = Arc::new(Mutex::new(plant.clone()));
         let status = super::SharedStatus::default();
+        let sink = tb_output::sink::UdpSink::new(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(239, 1, 1, 1), 5000),
+            None,
+            1,
+        )
+        .unwrap();
+        let ttls = super::TtlTargets::default();
+        ttls.lock()
+            .unwrap()
+            .push((Some(0), sink.ttl_handle().unwrap()));
         let mut r = Reloader::new(
             read.text,
             plant.clone(),
             super::Targets {
+                ttl: Some(ttls),
                 hub: Some(hub),
                 tables: crate::tables::TablesMailbox::default(),
                 priorities: [(service, priority.clone())].into_iter().collect(),
@@ -217,6 +231,7 @@ impl Server {
             hub: hub_rx,
             priority,
             table,
+            sink,
         }
     }
 
@@ -369,6 +384,17 @@ fn spare_cpu_cores(s: &Server, r: &Report, _: &[HubReload]) {
     assert!((s.running().spare_cpu_cores - 3.0).abs() < 1e-9);
     assert!(
         r.actions.iter().any(|a| a.contains("3 cores kept idle")),
+        "{:?}",
+        r.actions
+    );
+}
+
+fn multicast_ttl(s: &Server, r: &Report, _: &[HubReload]) {
+    assert_eq!(s.running().output.interfaces[0].ttl, 8);
+    // (the socket the carrier sends on has it)
+    assert_eq!(s.sink.ttl_handle().unwrap().get().unwrap().unwrap(), 8);
+    assert!(
+        r.actions.iter().any(|a| a.contains("multicast TTL: [8]")),
         "{:?}",
         r.actions
     );
@@ -580,6 +606,12 @@ fn cases() -> Vec<Case> {
             key: "tuning.decode.spare_cpu_cores",
             change: |f| edit(&mut f.host, "spare_cpu_cores = 2.0", "spare_cpu_cores = 3.0"),
             taken: spare_cpu_cores,
+        },
+        Case {
+            level: 2,
+            key: "output.interface[].multicast_ttl",
+            change: |f| edit(&mut f.host, "multicast_ttl = 1", "multicast_ttl = 8"),
+            taken: multicast_ttl,
         },
         Case {
             level: 2,
