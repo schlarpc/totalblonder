@@ -159,9 +159,30 @@ fn program_selection_and_pmt_changes() {
     );
     w.pes(0x100, 0xE0, 0, None, &h264_au(true, 10, 1), true);
     w.pes(0x200, 0xE0, 0, None, &h264_au(true, 10, 2), true);
-    // Program 7's PMT: same version again (ignored), then version 1 adds AC-3 via the DVB
-    // descriptor and drops AAC.
+    // Program 7's PMT: the same version with another content (a producer that restarted at
+    // version 0: taken, its streams announced, not ignored as until 2026-12-08), then
+    // version 1 adds AC-3 via the DVB descriptor; then version 1 again, the same section
+    // (a repeat: nothing announced).
     w.pmt(0x1010, 7, 0, 0x200, &[h264(0x200)]);
+    w.pmt(
+        0x1010,
+        7,
+        1,
+        0x200,
+        &[
+            h264(0x200),
+            Es {
+                stream_type: 0x06,
+                pid: 0x202,
+                descriptors: vec![0x6A, 1, 0],
+            },
+            Es {
+                stream_type: 0x11,
+                pid: 0x203,
+                descriptors: vec![],
+            },
+        ],
+    );
     w.pmt(
         0x1010,
         7,
@@ -210,6 +231,7 @@ fn program_selection_and_pmt_changes() {
         announced,
         [
             vec![(0x200, CodecId::H264), (0x201, CodecId::Aac)],
+            vec![(0x200, CodecId::H264)],
             vec![(0x200, CodecId::H264), (0x202, CodecId::Ac3)],
         ]
     );

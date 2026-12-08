@@ -8,7 +8,11 @@
 //!   PID keeps its index across PMT versions). Time base 90 kHz; no extradata (Annex B,
 //!   ADTS, sync frames) except Opus's `OpusHead`; language from the ISO 639 descriptor.
 //!   `Streams` is emitted when the first PMT with a usable stream arrives, and again when a
-//!   new PMT version changes that set (an identical set is not re-announced).
+//!   new PMT changes that set (an identical set is not re-announced). A new PMT is one of
+//!   another version, or of the same version with other content (its CRC_32): H.222.0
+//!   §2.4.4.9 has a sender change the version with the table, but a producer that restarts
+//!   (ffmpeg, among others) starts again at version 0 with whatever streams it now has, and
+//!   following the version alone missed a language added or dropped that way.
 //! - **PES.** Payloads are reassembled per PID from payload_unit_start to the next one (or to
 //!   PES_packet_length when it is non-zero, so audio is not held for a packet). One PES is
 //!   one [`Packet`] (Opus: one per access unit), with PTS/DTS unwrapped from 33 bits (one
@@ -150,6 +154,8 @@ pub struct Demuxer {
     pmt: SectionAssembler,
     pmt_cc: Option<u8>,
     pmt_version: Option<u8>,
+    /// The CRC_32 of the PMT section taken (with its version: what makes a PMT new).
+    pmt_crc: Option<[u8; 4]>,
     /// The last PMT of the program followed, as parsed.
     program_map: Option<psi::Pmt>,
     streams: BTreeMap<Pid, PesState>,
@@ -173,6 +179,7 @@ impl Demuxer {
             pmt: SectionAssembler::default(),
             pmt_cc: None,
             pmt_version: None,
+            pmt_crc: None,
             program_map: None,
             streams: BTreeMap::new(),
             announced: None,
@@ -338,7 +345,10 @@ impl Demuxer {
         if h.table_id != 2 || !h.current || h.id != sel.program {
             return;
         }
-        if self.pmt_version == Some(h.version) {
+        let crc: Option<[u8; 4]> = s
+            .get(s.len().saturating_sub(4)..)
+            .and_then(|c| c.try_into().ok());
+        if self.pmt_version == Some(h.version) && self.pmt_crc == crc {
             return;
         }
         let Some(pmt) = psi::parse_pmt(body) else {
@@ -346,6 +356,7 @@ impl Demuxer {
             return;
         };
         self.pmt_version = Some(h.version);
+        self.pmt_crc = crc;
         self.program_map = Some(pmt.clone());
         let mut infos = Vec::new();
         for es in &pmt.streams {
