@@ -4633,7 +4633,7 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
 
   | Memory | Whose | Sized by | When |
   |---|---|---|---|
-  | The base arena | the server | the picture converter's staging area (32 MiB) | at start |
+  | The base arena | the server | the picture converter's staging area (32 MiB, whatever the line-up: until 2026-12-08 none for a server started with no program, whose converter then could not be made, so the live inputs a reload added were never shown and their programs carried the slate while the UI said live; found by the end-to-end walkthrough, and on bagel a program added to an empty server by `PUT /api/lineup` shows its RTMP input) | at start |
   | The H.264 programs' **picture slots**: one picture of the largest format in host memory (3.0 MiB), and one on the card where pictures are converted there (an extent of 256 MiB holds 86) | the server | the programs that are H.264 now | a slot is taken when a program becomes H.264 and given back when it is not; its host memory is locked by the memory thread, and unlocked 30 s after nobody holds it **[2026-12-03]** |
   | **Extents**: blocks of `[tuning.gpu] extent_mib` (256), each a driver allocation of its own | the server | the sessions that are open; one for the picture converter's classes | mapped and unmapped at run time, by the memory thread (the converter's at start) |
   | An extent's **host slab**: page-locked host memory for its batch (24.8 MiB at 256 MiB) | the server | the largest batch of any format the server codes | locked when its extent is made and given back with it, by the memory thread **[2026-12-03]** |

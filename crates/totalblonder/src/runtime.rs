@@ -423,7 +423,7 @@ impl CardLink {
     fn conv(&self) -> (u64, u64) {
         (
             crate::devconv::device_bytes(self.programs),
-            crate::devconv::stage_bytes(self.programs),
+            crate::devconv::STAGE_BYTES,
         )
     }
 }
@@ -2767,7 +2767,7 @@ pub fn run_with(
                     worker_bytes: 0,
                     state: tables::StateSlot::default(),
                     conv_bytes: crate::devconv::device_bytes(programs),
-                    stage_bytes: crate::devconv::stage_bytes(programs),
+                    stage_bytes: crate::devconv::STAGE_BYTES,
                     keep: false,
                     stats: crate::devconv::ConvStats::default(),
                 }

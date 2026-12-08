@@ -44,7 +44,9 @@ pub fn device_bytes(programs: usize) -> u64 {
     (64 << 20) + programs as u64 * (32 << 20)
 }
 
-/// Bytes of the staging area, in the device arena and again in the host arena: where pictures
+/// Bytes of the staging area (a server's whatever its line-up: a reload may give a server that
+/// started with no program live inputs, and the arenas are sized at start; until 2026-12-08 a
+/// server started with none had no staging area, and its converter could not be made), in the device arena and again in the host arena: where pictures
 /// in host memory (decoded in software, or with no slot in their decoder's region) are
 /// uploaded for the tick that converts them. It is also the most the hub copies and uploads
 /// in one tick, whatever the number of programs: a picture that does not fit is not converted
@@ -52,11 +54,6 @@ pub fn device_bytes(programs: usize) -> u64 {
 /// cost their own programs frames, never the other programs their tick. (Before, the area
 /// grew with the programs and so did the copying: fifty programs through host memory took
 /// 50 to 120 ms of a 16.7 ms tick.) One 10-bit picture of 2160 lines fits, or ten of 1080.
-pub fn stage_bytes(programs: usize) -> u64 {
-    if programs == 0 { 0 } else { STAGE_BYTES }
-}
-
-/// [`stage_bytes`].
 pub const STAGE_BYTES: u64 = 32 << 20;
 
 /// One conversion of a picture into a frame.
@@ -737,13 +734,13 @@ mod tests {
         };
         let bytes = device_bytes(1);
         let arenas =
-            crate::video::arena_sizes(std::slice::from_ref(&cfg), bytes, stage_bytes(1), (0, 0))
+            crate::video::arena_sizes(std::slice::from_ref(&cfg), bytes, STAGE_BYTES, (0, 0))
                 .unwrap();
         let dev = RefDevice::new(arenas).unwrap();
         let mut eng = Engine::new(dev, crate::video::encoder_options(), 5.0);
         let sid = eng.enc_mut().open(&cfg).unwrap();
         eng.settle().unwrap();
-        let dc = DevConv::new(&mut eng, bytes, stage_bytes(1), ConvStats::default()).unwrap();
+        let dc = DevConv::new(&mut eng, bytes, STAGE_BYTES, ConvStats::default()).unwrap();
         (eng, sid, dc)
     }
 
