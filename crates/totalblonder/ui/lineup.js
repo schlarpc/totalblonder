@@ -125,7 +125,9 @@ function inherited(id, f) {
   const set = (k && caValue(k, f)) || defValue(f);
   if (set) return set;
   const lp = liveProgram(id);
-  if (!lp || e?.p[f] != null || (VIDEO[f] && e?.p.video?.[VIDEO[f]] != null)) {
+  // (a pending move: what the new carrier gives, not what the program runs with now)
+  const moving = e && !e.isNew && value(e.c, e.p, 'carrier') !== String(e.c.id);
+  if (!lp || moving || e?.p[f] != null || (VIDEO[f] && e?.p.video?.[VIDEO[f]] != null)) {
     return f === 'standby_input' ? 'none' : '';
   }
   if (f === 'format') return lp.formats[0];
@@ -342,6 +344,17 @@ export function patch() {
         while (taken.has(n)) n++;
         ops.push({ op: 'replace', path: `${to}/number`, value: n });
         notes.push(`${id} takes program number ${n} on carrier ${move.to} (its ${p.number} is taken there)`);
+      }
+      // (what it inherits from its carrier and does not set itself: the move changes it)
+      for (const f of ['standby_input', 'format', 'max_kbps']) {
+        if (value(c, p, f) !== '') continue;
+        const from = carriers().find((k) => k.id === String(c.id));
+        const was = (from && caValue(from, f)) || defValue(f) || (f === 'standby_input' ? 'none' : '');
+        const now = inherited(id, f) || (f === 'standby_input' ? 'none' : '');
+        if (was !== now) {
+          const name = { standby_input: 'standby input', format: 'format', max_kbps: 'max rate' }[f];
+          notes.push(`${programLabel(id)}: its ${name} becomes ${showValue({ what: 'carrier', id: move.to, field: f }, now)} on carrier ${move.to} (it takes it from its carrier; it was ${showValue({ what: 'carrier', id: String(c.id), field: f }, was)})`);
+        }
       }
     }
   }
