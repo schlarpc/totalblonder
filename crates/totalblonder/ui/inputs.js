@@ -113,8 +113,16 @@ function control(x, f, id) {
 function stateOf(x) {
   if (x.removed || x.isNew) return '';
   const li = L.S.live?.inputs.find((i) => i.id === x.id);
-  return li?.present === false ? 'away' : '';
+  if (li?.present === false) return 'away';
+  // (an input runs, and a push input's listener takes its stream, only while a program uses
+  // it: on the server, not as pending changes would have it)
+  const named = L.S.live?.carriers.some((c) => c.programs.some((p) => p.live_input === x.id || p.standby_input === x.id));
+  if (L.S.live && !named && x.kind !== 'hls' && x.kind !== 'file') return 'not listening';
+  return '';
 }
+
+/** A state as the page marks it: away is a fault, not listening a note. */
+const stateHtml = (st) => (!st ? '' : st === 'away' ? `<span class="is-warn">${st}</span>` : `<span class="dim" title="No program uses it on the server: a producer is refused until one does">${st}</span>`);
 
 const usedHtml = (used) => used.map((u) => (u.href ? `<a href="${esc(u.href)}">${esc(u.label)}</a>` : esc(u.label))).join(', ');
 
@@ -147,7 +155,7 @@ export function drawTable() {
       ${L.cell(x.isNew || x.removed, esc(L.KIND_NAME[x.kind]))}
       ${L.cell(x.removed || changed(x.id, main), source)}
       ${L.cell(x.removed, used.length ? usedHtml(used) : '<span class="dim">none</span>', 'c-used')}
-      <td>${st ? `<span class="is-warn">${st}</span>` : ''}</td>
+      <td>${stateHtml(st)}</td>
       <td class="c-act">${act}</td>
     </tr>`;
   }).join('');
@@ -192,7 +200,7 @@ export function drawForm(x) {
     srt: '<h4>Send to</h4><p>The server\u2019s one SRT listener, with this input\u2019s id as the stream id. One caller at a time; a new one replaces it.</p><h4>Passphrase</h4><p>Made by the server when the input is added. New key makes another: the caller with the old one is cut off. A passphrase in the host\u2019s configuration (<code>[input_secrets]</code>) wins. The SRT latency of every SRT input is under All inputs.</p>',
     rtmp: '<h4>Send to</h4><p>The server\u2019s one RTMP listener: <code>rtmp://HOST:PORT/APP/KEY</code>. In OBS: the server is the URL up to the application, the stream key the rest.</p><h4>Stream key</h4><p>Made by the server when the input is added. New key makes another: the publisher with the old one is cut off. A key in the host\u2019s configuration (<code>[input_secrets]</code>) wins.</p>',
     hls: '<h4>URL</h4><p>A multivariant or media playlist. The server fetches it from this host.</p><h4>Max variant</h4><p>The highest variant taken. Empty: the highest there is.</p>',
-    file: '<h4>Path</h4><p>An MPEG-TS file, played in a loop at its own pace.</p>',
+    file: '<h4>Path</h4><p>An MPEG-TS, Matroska or MP4 file, played in a loop at its own pace.</p>',
   }[x.kind];
   $('lineup-crumb').innerHTML = `<a href="#inputs">Inputs</a> › ${esc(x.id)}`;
   host.dataset.what = 'input';
@@ -203,7 +211,7 @@ export function drawForm(x) {
         <div class="sec"><h3>Identity</h3><div class="rows">
           <div class="row${x.isNew || x.removed ? ' is-changed' : ''}"><span class="lbl">Input id</span><code>${esc(x.id)}</code>${x.isNew ? '<span class="was">new</span>' : x.removed ? '<span class="was">removed</span>' : ''}</div>
           <div class="row"><span class="lbl">Kind</span><span>${esc(L.KIND_NAME[x.kind])}</span></div>
-          ${st ? `<div class="row"><span class="lbl">State</span><span class="is-warn">${st}</span></div>` : ''}
+          ${st ? `<div class="row"><span class="lbl">State</span>${stateHtml(st)}${st === 'not listening' ? ' <span class="dim">(until a program uses it: a producer is refused now)</span>' : ''}</div>` : ''}
         </div></div>
         <div class="sec"><h3>Source</h3><div class="rows">${L.MAIN_FIELD[x.kind] ? '' : sendRows(x)}${fields}</div></div>
         <div class="sec"><h3>Used by</h3><div class="rows"><div class="row">${used.length ? usedHtml(used) : '<span class="dim">No program uses it.</span>'}</div></div></div>
@@ -224,7 +232,7 @@ export function updateNow() {
     const x = L.inputs().find((i) => i.id === tr.dataset.id);
     const td = tr.children[4];
     const st = x ? stateOf(x) : '';
-    const html = st ? `<span class="is-warn">${st}</span>` : '';
+    const html = stateHtml(st);
     if (td && td.innerHTML !== html) td.innerHTML = html;
   });
 }

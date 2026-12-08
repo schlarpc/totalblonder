@@ -7467,6 +7467,11 @@ on the left; the page in white boxes with gray title bars. The pages, on the URL
   cut off; its report in Result); a key of the host file's is not shown. A new input's key is
   made at Apply. Neither page sets a port: a UDP input takes the first free one of
   `udp_ports`, and a port the host does not open is the loader's refusal, which Check shows.
+  An input runs (and a push input's listener takes its stream) only while a program uses
+  it, so a push input no program on the server names is marked *not listening*, with why,
+  in its row and on its page (2026-12-08: the walkthrough published to a new input's address
+  and was refused, with nothing on the page to say why). An input is marked *away* only when
+  a program uses it and it has not delivered.
 - *Modulator* (`#modulator`): its mode (or paused, or unreachable), the drift count while
   there is drift, the last read's age when it is late; its 16 slots in one table by RF
   module, the plan against the box, each marked only when it drifts (being corrected, or
