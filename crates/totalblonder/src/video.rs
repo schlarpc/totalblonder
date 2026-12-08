@@ -5822,6 +5822,32 @@ pub fn run<D: SurfaceDevice>(
                     store.give(sessions[i].plan.id.get(), wake);
                 }
                 match opened {
+                    Err(e) if !room => {
+                        // (no room on the card now: an extent was asked for, and the step is
+                        // decided again once it is there, as designed; a step that waits, not
+                        // an error: until 2026-12-08 it was logged as one, at every start)
+                        step_ev
+                            .outcome("waits")
+                            .set("reason", e)
+                            .level(tracing::Level::INFO);
+                        if why == "reload" {
+                            reload_switch[i] = Some(wake + HZ);
+                        }
+                        if why == "up"
+                            && let Some(g) = gov.as_mut()
+                        {
+                            g.refused(wake);
+                        }
+                        let old_params = params_of(&sessions[i].plan);
+                        if let Some(Ok(r)) = sm
+                            .as_mut()
+                            .and_then(|m| m.ctl_mut(carrier))
+                            .map(|ctl| ctl.restart(index, old_params, old_last_dts))
+                            && let Err(e) = encs[i].set_rate(&mut cx, r)
+                        {
+                            tracing::warn!("step deferred: set_rate: {e}");
+                        }
+                    }
                     Err(e) => {
                         step_ev.error(format!("the new session was refused: {e}"));
                         if why == "raster" && room {

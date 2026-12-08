@@ -714,9 +714,15 @@ impl Watch {
                     key: "gpu".into(),
                     severity: *severity,
                     origin: "gpu",
-                    title: "GPU at its limit".into(),
+                    // (the ticks are late, or coded with reduced effort: the card's load, or
+                    // the host's, whose CPU and scheduling wake the hub; until 2026-12-08 "GPU
+                    // at its limit", which the walkthrough saw with the card a fifth busy and
+                    // the CPU the limit)
+                    title: "The encoder is at its limit".into(),
                     detail: format!(
-                        "{detail} (as last seen, {} s ago; it clears after {} s without)",
+                        "{detail}: the GPU's load, or the host's (its CPU, and the scheduling of \
+                         the threads that keep the stream's time) (as last seen, {} s ago; it \
+                         clears after {} s without)",
                         now.saturating_duration_since(*t).as_secs(),
                         GPU_HOLD.as_secs()
                     ),
