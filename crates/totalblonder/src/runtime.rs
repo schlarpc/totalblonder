@@ -3646,6 +3646,8 @@ pub fn run_with(
                 // (a reload of several steps, or one that waits: its next step when it may;
                 // how it ends is in the log and in `GET /api/config`)
                 let _ = reloader.poll(unix_now());
+                // (programs whose audio follows their input: their tracks follow it)
+                reloader.follow_audio(unix_now());
                 std::thread::sleep(Duration::from_millis(100));
             }
             let why = if fallen.is_some() {

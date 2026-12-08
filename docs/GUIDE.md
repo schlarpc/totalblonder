@@ -738,9 +738,13 @@ which makes the start about a tenth of a second longer for each.
 
 A program has one to three audio tracks. Each is encoded to AC-3 (the default) or E-AC-3,
 with loudness normalized to −24 LKFS and true peaks limited to −2 dBTP. With no `audio` set
-for the program, its carrier or `[defaults]`, a program has one track that takes its input's
-main audio in its input's layout (`layout = "auto"`); `audio = []` makes a program without
-sound. Set `audio` to announce more languages or a fixed layout or codec.
+for the program, its carrier or `[defaults]`, a program's tracks follow its live input: one
+track for each audio stream the input carries (up to three), each in the stream's language
+(English when it has none) and its channel layout, changing on air when the input adds or
+drops a stream (a viewer's TV sees the new track list within a second or two). A program on
+its standby input or the slate keeps the tracks its live input gave it. `audio = []` makes a
+program without sound. Set `audio` to fix the tracks: languages to announce whatever the
+input carries, a fixed layout, E-AC-3.
 
 ```toml
 audio = [

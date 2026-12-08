@@ -871,3 +871,45 @@ fn a_reload_in_steps_keeps_the_server_s_keys() {
         r.refused
     );
 }
+
+/// A reload of the files keeps the tracks a program's input gave it (SPEC §8.3: its audio
+/// follows its input, `Reloader::follow_audio`): the file says one track, the program runs
+/// with its input's two, and the reload's new plan carries the two (with its carrier's
+/// lineup), so the reload changes nothing; a program moved to another live input does not
+/// carry them (its new input gives it its own).
+#[test]
+fn a_reload_keeps_the_tracks_a_program_s_input_gave_it() {
+    let inputs = "[[input.udp]]\nid = \"in\"\nbind = \"127.0.0.1:5000\"\n\
+                  [[input.udp]]\nid = \"in2\"\nbind = \"127.0.0.1:5002\"\n";
+    let program = |live: &str| {
+        crate::config::tests::plant(
+            "",
+            &[&format!(
+                "live_input = \"{live}\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}"
+            )],
+            inputs,
+        )
+    };
+    let mut running = crate::config::load(&program("in")).unwrap();
+    {
+        let c = &mut running.carriers[0];
+        let q = &mut c.programs[0];
+        let (plans, entries) =
+            crate::config::follow_audio(q, &[Some(*b"eng"), Some(*b"spa")]).unwrap();
+        q.audio = plans;
+        q.psip.audio = entries;
+        c.lineup = tb_psip::lineup::Carrier::new(
+            c.lineup.tsid(),
+            c.programs.iter().map(|p| p.psip.clone()).collect(),
+        )
+        .unwrap();
+    }
+    let mut new = crate::config::load(&program("in")).unwrap();
+    assert_eq!(new.carriers[0].programs[0].audio.len(), 1);
+    super::carry_follow(&running, &mut new);
+    assert_eq!(new.carriers[0].programs[0], running.carriers[0].programs[0]);
+    assert_eq!(new.carriers[0].lineup, running.carriers[0].lineup);
+    let mut moved = crate::config::load(&program("in2")).unwrap();
+    super::carry_follow(&running, &mut moved);
+    assert_eq!(moved.carriers[0].programs[0].audio.len(), 1);
+}

@@ -24,7 +24,7 @@ mod schema;
 pub mod source;
 
 pub use error::ConfigError;
-pub use load::{default_rate, load_with, max_rate};
+pub use load::{default_rate, follow_audio, load_with, max_rate};
 
 /// Every key of the file's schema with its JSON type (`schema_keys::typed_keys`), for the
 /// OpenAPI document's test (SPEC §13.5.6).
@@ -1053,6 +1053,11 @@ pub struct ProgramPlan {
     pub priority: i32,
     /// Audio tracks.
     pub audio: Vec<AudioPlan>,
+    /// No level sets `audio`: the tracks follow the live input's audio streams (SPEC §8.3),
+    /// one per stream, at most three, each in its stream's language and layout
+    /// ([`load::follow_audio`]); the file gives one, the input's main audio, until the input
+    /// has said what it carries.
+    pub audio_follows: bool,
     /// The live input feeding it, if any.
     pub live: Option<String>,
     /// Timed text to caption, if any.

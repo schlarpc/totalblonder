@@ -688,6 +688,55 @@ pub trait ProgramFactory: Send {
 /// presented, so no decoder joins the old stream's last frames to the new one's first.
 pub const PID_GUARD_S: i64 = 5;
 
+/// Seconds an input's audio streams are the same before a program whose audio follows it
+/// takes them ([`Reloader::follow_audio`]): a session's first announcements settle first.
+pub const FOLLOW_SETTLE_S: i64 = 2;
+
+/// An input's audio streams as a following program last saw them (their languages), and
+/// since when (Unix seconds).
+type FollowSeen = (Vec<Option<[u8; 3]>>, i64);
+
+/// Gives each program of `new` whose audio follows its live input the tracks it has in
+/// `running` (its input gave them, `Reloader::follow_audio`), when it is the same program on
+/// the same live input with the same service type: a reload of the files does not take them
+/// back to the file's one track. Its carrier's lineup is made again with them.
+fn carry_follow(running: &Plant, new: &mut Plant) {
+    for c in &mut new.carriers {
+        let mut changed = false;
+        for p in &mut c.programs {
+            if !p.audio_follows {
+                continue;
+            }
+            let Some(r) = running
+                .carriers
+                .iter()
+                .flat_map(|k| &k.programs)
+                .find(|r| r.id == p.id && r.audio_follows && r.live == p.live)
+            else {
+                continue;
+            };
+            if r.audio.first().map(|a| a.service) != p.audio.first().map(|a| a.service)
+                || r.psip.number != p.psip.number
+            {
+                continue;
+            }
+            if r.audio != p.audio || r.psip.audio != p.psip.audio {
+                p.audio = r.audio.clone();
+                p.psip.audio = r.psip.audio.clone();
+                changed = true;
+            }
+        }
+        if changed
+            && let Ok(l) = tb_psip::lineup::Carrier::new(
+                c.lineup.tsid(),
+                c.programs.iter().map(|p| p.psip.clone()).collect(),
+            )
+        {
+            c.lineup = l;
+        }
+    }
+}
+
 /// Where a reload's change of a program's audio tracks goes (SPEC §13.4).
 pub struct AudioTargets {
     /// The audio thread's mailbox.
@@ -976,6 +1025,9 @@ pub struct Reloader {
     /// The parts beside the signal path, as a reload replaces them ([`beside`]; `None`: this
     /// run has none, offline, and a change of one is refused).
     pub beside: Option<Box<dyn beside::Beside>>,
+    /// Per program whose audio follows its input: the input's audio streams as last seen,
+    /// and since when (Unix seconds) they are so ([`Reloader::follow_audio`]).
+    follow_seen: HashMap<crate::ids::ProgramId, FollowSeen>,
 }
 
 impl Reloader {
@@ -1024,6 +1076,7 @@ impl Reloader {
             start_cpus: Host::from_env().cpus,
             experiment: None,
             beside: None,
+            follow_seen: HashMap::new(),
         }
     }
 
@@ -1154,6 +1207,233 @@ impl Reloader {
     /// lineup file on disk must be for the API to write it.
     pub fn lineup(&self) -> SharedLineup {
         self.lineup.clone()
+    }
+
+    /// The programs whose audio follows their live input (SPEC §8.3: no level sets `audio`)
+    /// take its audio streams: one track per stream, at most three, each in its stream's
+    /// language and layout (`config::follow_audio`). When the input's streams (as its
+    /// decoder last saw them announced: `live::AudioSeen`) have been the same for
+    /// [`FOLLOW_SETTLE_S`] and differ from the program's tracks, its tracks are changed on
+    /// air as a reload changes them (`apply_audio`: each track added, coded anew or taken
+    /// off at its frame, the PMT with it), and the plan that runs and the tables take the
+    /// new tracks. Not while a reload is in flight or a change of the program's tracks is on
+    /// its way; not for a program on its standby input or the slate (its tracks stay as its
+    /// live input left them); not on a PID taken off within [`PID_GUARD_S`]; without the
+    /// statmux, a track more only where the carrier's budget has room for it (`left`), and
+    /// with it, from the carrier's flexible budget, once the statmux has made room.
+    pub fn follow_audio(&mut self, now: i64) {
+        if self.flight.is_some() {
+            return;
+        }
+        let Some(inputs) = self.targets.inputs.as_ref() else {
+            return;
+        };
+        let seen = {
+            let set = inputs.lock().unwrap_or_else(|e| e.into_inner());
+            let s = set.audio_seen();
+            s.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        };
+        let mut todo = Vec::new();
+        for c in &self.plant.carriers {
+            for p in &c.programs {
+                if !p.audio_follows {
+                    continue;
+                }
+                let Some(langs) = p.live.as_ref().and_then(|l| seen.get(l)) else {
+                    continue;
+                };
+                // (an input with no audio: the tracks stay)
+                if langs.is_empty() {
+                    continue;
+                }
+                let langs: Vec<_> = langs.iter().take(3).copied().collect();
+                let since = match self.follow_seen.get(&p.id) {
+                    Some((l, t)) if *l == langs => *t,
+                    _ => {
+                        self.follow_seen.insert(p.id, (langs.clone(), now));
+                        now
+                    }
+                };
+                if now - since < FOLLOW_SETTLE_S {
+                    continue;
+                }
+                let (plans, entries) = match crate::config::follow_audio(p, &langs) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        tracing::warn!(service = %p.service, "audio follows the input: {e}");
+                        continue;
+                    }
+                };
+                if plans == p.audio && entries == p.psip.audio {
+                    continue;
+                }
+                todo.push((c.id, p.id, plans, entries));
+            }
+        }
+        for (cid, pid, plans, entries) in todo {
+            if let Err(e) = self.follow_one(cid, pid, plans, entries, now) {
+                tracing::debug!(program = pid.get(), "audio follows the input, not now: {e}");
+            }
+        }
+    }
+
+    /// One program's change of tracks to follow its input ([`Reloader::follow_audio`]).
+    fn follow_one(
+        &mut self,
+        cid: crate::ids::CarrierId,
+        pid: crate::ids::ProgramId,
+        plans: Vec<crate::config::AudioPlan>,
+        entries: Vec<tb_psip::lineup::Audio>,
+        now: i64,
+    ) -> Result<(), String> {
+        let c = self
+            .plant
+            .carriers
+            .iter()
+            .find(|c| c.id == cid)
+            .ok_or("no such carrier")?;
+        let old = c
+            .programs
+            .iter()
+            .find(|p| p.id == pid)
+            .ok_or("no such program")?
+            .clone();
+        // (its live input on the air: a program on standby or the slate keeps its tracks)
+        if self
+            .targets
+            .inputs
+            .as_ref()
+            .and_then(|i| i.lock().unwrap_or_else(|e| e.into_inner()).source_of(pid))
+            .is_some_and(|s| s.source.get() != 1)
+        {
+            return Err("the program is not on its live input".into());
+        }
+        if let Some(a) = &self.targets.audio {
+            let busy = |m: &HashMap<_, Arc<std::sync::atomic::AtomicBool>>| {
+                m.get(&pid)
+                    .is_some_and(|b| b.load(std::sync::atomic::Ordering::Relaxed))
+            };
+            if busy(&a.busy) || busy(&a.pass_busy) {
+                return Err("a change of its tracks is on its way".into());
+            }
+            for e in &entries {
+                let x = e.pid.pid().get();
+                if !old.psip.audio.iter().any(|o| o.pid == e.pid)
+                    && a.removed
+                        .iter()
+                        .any(|(p, q, at)| *p == pid && *q == x && now < at + PID_GUARD_S)
+                {
+                    return Err(format!("PID {x:#x} rests"));
+                }
+            }
+        } else {
+            return Err("the audio thread takes no changes".into());
+        }
+        // (without the statmux, a track more only within the carrier's unspent rate)
+        if self.plant.statmux.is_none() {
+            let left = c
+                .budget
+                .iter()
+                .find(|l| l.what == "left")
+                .map_or(0, |l| l.bps.max(0) as u64);
+            // (what the loader counted: each following program's one track)
+            let extra = |p: &crate::config::ProgramPlan, a: &[crate::config::AudioPlan]| -> u64 {
+                if !p.audio_follows {
+                    return 0;
+                }
+                a.iter()
+                    .skip(1)
+                    .map(|t| crate::config::audio_ts_bps(t.kbps))
+                    .sum()
+            };
+            let others: u64 = c
+                .programs
+                .iter()
+                .filter(|p| p.id != pid)
+                .map(|p| extra(p, &p.audio))
+                .sum();
+            if others + extra(&old, &plans) > left {
+                return Err(format!(
+                    "the carrier's budget has {left} bit/s left, not enough for a track more"
+                ));
+            }
+        }
+        let mut new = old.clone();
+        new.audio = plans;
+        new.psip.audio = entries;
+        let lineup = tb_psip::lineup::Carrier::new(
+            c.lineup.tsid(),
+            c.programs
+                .iter()
+                .map(|p| {
+                    if p.id == pid {
+                        new.psip.clone()
+                    } else {
+                        p.psip.clone()
+                    }
+                })
+                .collect(),
+        )
+        .map_err(|e| e.to_string())?;
+        let change = plan::audio_only(&old, &new, &lineup)?;
+        self.apply_audio(&change, now)?;
+        // the plan that runs, and the tables, have the new tracks
+        let langs: Vec<String> = new
+            .audio
+            .iter()
+            .map(|a| String::from_utf8_lossy(&a.lang.bytes()).into_owned())
+            .collect();
+        tracing::info!(
+            service = %new.service,
+            tracks = new.audio.len(),
+            languages = %langs.join(", "),
+            "audio follows the input: the program's tracks change"
+        );
+        if let Some(k) = self.plant.carriers.iter_mut().find(|k| k.id == cid) {
+            if let Some(q) = k.programs.iter_mut().find(|q| q.id == pid) {
+                *q = new.clone();
+            }
+            k.lineup = lineup.clone();
+        }
+        {
+            let mut r = self
+                .targets
+                .running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(k) = r.carriers.iter_mut().find(|k| k.id == cid) {
+                if let Some(q) = k.programs.iter_mut().find(|q| q.id == pid) {
+                    *q = new.clone();
+                }
+                k.lineup = lineup.clone();
+            }
+        }
+        let p = &self.plant;
+        *self
+            .targets
+            .tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(TablesChange {
+            lineups: p
+                .carriers
+                .iter()
+                .map(|c| (c.id, c.lineup.clone()))
+                .collect(),
+            services: p
+                .carriers
+                .iter()
+                .map(|c| (c.id, c.programs.iter().map(|q| q.service.clone()).collect()))
+                .collect(),
+            guide: p.guide,
+            ratings: p.ratings.clone(),
+            schedule: p.schedule.clone(),
+            hls: p
+                .inputs
+                .iter()
+                .any(|i| matches!(i, crate::config::InputPlan::Hls { .. })),
+            dst: p.dst,
+        });
+        Ok(())
     }
 
     /// Carries the reload in flight on, at Unix time `now`: makes each next step that
@@ -1309,6 +1589,8 @@ impl Reloader {
         }
         // (a program that stays where it is keeps its id; any other is a new program)
         crate::ids::carry(running, &mut new, ids);
+        // (a program whose audio follows its input keeps the tracks its input gave it)
+        carry_follow(running, &mut new);
         // what changed, and what applying it takes
         let (Ok(old_t), Ok(new_t)) = (
             toml::from_str::<toml::Table>(running_text),

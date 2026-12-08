@@ -264,7 +264,15 @@ pub struct LiveTarget {
     /// Every audio stream of the input is decoded, whether a program takes it or not (a
     /// network input, which a reload may attach programs to: [`opens`]).
     pub all_audio: bool,
+    /// Where the input's audio streams are said as it announces them, under its id: the
+    /// languages, in its order ([`AudioSeen`]).
+    pub seen: Option<(AudioSeen, String)>,
 }
+
+/// Each input's audio streams as it last announced them, by input id: their languages in its
+/// order (`None`: a stream without one). The programs whose audio follows their input take
+/// their tracks from it (`crate::reload`, SPEC §8.3).
+pub type AudioSeen = Arc<std::sync::Mutex<HashMap<String, Vec<Option<[u8; 3]>>>>>;
 
 /// A live input's routes to its program's audio tracks: what each asks of the input and its
 /// queue. A reload changes them (SPEC §13.4): a new or recoded track is added before its
@@ -1052,6 +1060,16 @@ pub fn run_decoder(
                     match &mut ev {
                         InputEvent::Streams(s) if arr_open && arr_streams.as_ref() == Some(s) => {}
                         InputEvent::Streams(s) => {
+                            if let Some((seen, name)) = &target.seen {
+                                let langs = s
+                                    .iter()
+                                    .filter(|i| i.codec.kind() == MediaKind::Audio)
+                                    .map(|i| i.language)
+                                    .collect();
+                                seen.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(name.clone(), langs);
+                            }
                             cont.announced();
                             for t in taps.iter_mut() {
                                 t.subs.streams(s, t.t.cues.as_ref());

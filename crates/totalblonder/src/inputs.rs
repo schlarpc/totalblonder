@@ -215,6 +215,8 @@ pub struct InputSet {
     free_regions: Vec<usize>,
     /// The runners' metric series.
     series: SeriesGroup,
+    /// Each input's audio streams as announced (`live::AudioSeen`).
+    audio_seen: crate::live::AudioSeen,
 }
 
 impl InputSet {
@@ -251,7 +253,13 @@ impl InputSet {
             retiring: Vec::new(),
             free_regions,
             series,
+            audio_seen: crate::live::AudioSeen::default(),
         }
+    }
+
+    /// Each input's audio streams as announced (`live::AudioSeen`).
+    pub fn audio_seen(&self) -> crate::live::AudioSeen {
+        self.audio_seen.clone()
     }
 
     /// A program a reload adds (SPEC §13.4): its ends, which the next [`InputSet::apply`]
@@ -699,6 +707,7 @@ impl InputSet {
                     pass,
                     server_stop: self.stop.clone(),
                     all_audio: matches!(w.key, RunnerKey::Shared(_)),
+                    seen: Some((self.audio_seen.clone(), name.clone())),
                 };
                 let clock = RealClock::new(rb.epoch, self.stop.clone()).or_stop(own.clone());
                 let input = w.input.clone();

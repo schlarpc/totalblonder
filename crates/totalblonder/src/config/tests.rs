@@ -2358,3 +2358,57 @@ fn captions_from_an_input_subtitle_track() {
     );
     assert!(err(&other).contains("input_subtitles"), "{}", err(&other));
 }
+
+/// A program no level sets `audio` for follows its input (SPEC §8.3): one track, the input's
+/// main audio in its layout, until the input says what it carries; then one track per stream,
+/// at most three, each in its stream's language (English without one), the first the main
+/// audio, the others the input's stream at their place, on the program's PIDs. `audio = []`
+/// set is a program without sound, which does not follow.
+#[test]
+fn audio_follows_the_input_when_none_is_set() {
+    let p = load(&plant(
+        "",
+        &["live_input = \"in\"\nvideo = { format = \"480i\", max_kbps = 4000 }"],
+        INPUTS,
+    ))
+    .unwrap();
+    let q = &p.carriers[0].programs[0];
+    assert!(q.audio_follows);
+    assert_eq!(q.audio.len(), 1);
+    assert!(
+        q.audio[0].auto && q.audio[0].input_track.is_none(),
+        "{:?}",
+        q.audio[0]
+    );
+    let (plans, entries) =
+        follow_audio(q, &[Some(*b"spa"), None, Some(*b"fra"), Some(*b"deu")]).unwrap();
+    assert_eq!(plans.len(), 3);
+    assert_eq!(
+        plans.iter().map(|a| a.lang.bytes()).collect::<Vec<_>>(),
+        [*b"spa", *b"eng", *b"fra"]
+    );
+    assert_eq!(
+        plans.iter().map(|a| a.input_track).collect::<Vec<_>>(),
+        [None, Some(2), Some(3)]
+    );
+    assert!(plans.iter().all(|a| a.auto));
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| e.pid.pid().get())
+            .collect::<Vec<_>>(),
+        [0x34, 0x35, 0x36]
+    );
+    // a tag that is no language: English
+    let (plans, _) = follow_audio(q, &[Some(*b"XX1")]).unwrap();
+    assert_eq!(plans[0].lang.bytes(), *b"eng");
+    // set empty: no sound, not following
+    let p = load(&plant(
+        "",
+        &["live_input = \"in\"\naudio = []\nvideo = { format = \"480i\", max_kbps = 4000 }"],
+        INPUTS,
+    ))
+    .unwrap();
+    let q = &p.carriers[0].programs[0];
+    assert!(!q.audio_follows && q.audio.is_empty());
+}

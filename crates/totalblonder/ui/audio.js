@@ -24,13 +24,15 @@ export function summary(list) {
 export function editor(cur, inherited) {
   if (cur === '') {
     if (inherited) {
-      const said = inherited.list.length
+      const said = inherited.from === 'the input'
+        ? 'As the input: a track for each of its audio streams (up to three), in their languages and layouts'
+        : inherited.list.length
         ? `${esc(summary(inherited.list))} <span class="dim">(from ${esc(inherited.from)})</span>`
         : `<span class="is-warn">No sound</span> <span class="dim">(set so: no tracks, from ${esc(inherited.from)})</span>`;
       return `<div class="aud"><div class="row"><span class="lbl">Tracks</span><span>${said}</span>
         <button type="button" class="btn" data-audio-own>Set tracks here</button></div></div>`;
     }
-    return `<div class="aud"><span class="dim">None set: a program without its own takes its input's main audio, in its layout.</span>
+    return `<div class="aud"><span class="dim">None set: a program without its own has its input's audio streams, each in its language and layout.</span>
       <button type="button" class="btn" data-audio-add>Add track</button></div>`;
   }
   const list = JSON.parse(cur);

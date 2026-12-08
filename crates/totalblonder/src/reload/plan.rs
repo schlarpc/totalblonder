@@ -643,6 +643,9 @@ fn program(
         m.audio = new.audio.clone();
         m.psip.audio = new.psip.audio.clone();
     }
+    // (whether its tracks follow its input: in place, the follower reads it from the plan
+    // that runs, SPEC §8.3)
+    m.audio_follows = new.audio_follows;
     if old.min_bps != new.min_bps || old.weight != new.weight {
         m.min_bps = new.min_bps;
         m.weight = new.weight;
@@ -684,6 +687,33 @@ fn program(
         || c.inputs
         || c.gates;
     Ok((any.then_some(c), m))
+}
+
+/// A change of program `old`'s audio tracks alone to `new`'s, on its carrier's lineup with
+/// the new tracks (`lineup`): what a program whose audio follows its live input makes when
+/// the input's streams change (SPEC §8.3, `crate::reload::Reloader::follow_audio`), with the
+/// steps a reload's change of tracks has. `Err`: the change cannot be made on air.
+pub fn audio_only(
+    old: &ProgramPlan,
+    new: &ProgramPlan,
+    lineup: &tb_psip::lineup::Carrier,
+) -> Result<ProgramChange, String> {
+    if old.passthrough.is_some() || old.audio.iter().any(|a| a.passthrough.is_some()) {
+        return Err("the program passes its input through".into());
+    }
+    Ok(ProgramChange {
+        service: old.service.clone(),
+        plan: new.clone(),
+        video: false,
+        limits: false,
+        priority: false,
+        identity: false,
+        captions: false,
+        pmt_video: false,
+        audio: Some(audio_steps(old, new, lineup)?),
+        inputs: false,
+        gates: false,
+    })
 }
 
 /// The steps of a change of `old`'s audio tracks to `new`'s, in an order whose every state

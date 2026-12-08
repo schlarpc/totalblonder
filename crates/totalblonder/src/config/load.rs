@@ -2043,6 +2043,7 @@ fn program(
     let id = crate::ids::ProgramId::new(seen.next_program);
     seen.next_program += 1;
     let mut plan = ProgramPlan {
+        audio_follows: audio_v.is_none(),
         id,
         service: service.clone(),
         psip,
@@ -2162,6 +2163,75 @@ fn language(loc: &Loc, code: &str) -> Result<Lang, ConfigError> {
         )));
     }
     Lang::new(code).map_err(|e| loc.wrap(e))
+}
+
+/// The audio tracks of a program whose audio follows its live input
+/// ([`ProgramPlan::audio_follows`], SPEC §8.3) when the input carries audio streams in the
+/// languages `langs` (in its order; `None`: a stream without one): one track per stream, at
+/// most three, each `layout = "auto"` in its stream's language (else English), the first the
+/// input's main audio (the routing's rules), each other the input's stream at its place
+/// (`input_track`). Made as the file's tracks are (`track`), with the program's service type
+/// and passthrough, on its PIDs (+4, +5, +6). With no stream: the one track of the file.
+pub fn follow_audio(
+    plan: &ProgramPlan,
+    langs: &[Option<[u8; 3]>],
+) -> Result<(Vec<AudioPlan>, Vec<Audio>), String> {
+    let mut cx = Cx {
+        notes: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let root = Loc::root(Lines::of(""));
+    let ploc = root
+        .key("carrier")
+        .key("program")
+        .key(&plan.service)
+        .key("audio");
+    let first = plan.audio.first().ok_or("the program has no audio track")?;
+    let svc = first.service;
+    let parameterized = svc == tb_ac3::broadcast::ServiceType::Parameterized;
+    let pass = first.passthrough.is_some();
+    let base = plan.psip.pmt_pid.pid().get();
+    let n = langs.len().clamp(1, 3);
+    let mut plans = Vec::new();
+    let mut entries = Vec::new();
+    for k in 0..n {
+        let lang = langs
+            .get(k)
+            .copied()
+            .flatten()
+            .and_then(|b| std::str::from_utf8(&b).ok().map(str::to_owned))
+            .filter(|c| crate::iso639::is_code(c));
+        let keys = AudioKeys {
+            language: lang.map(|l| toml::Spanned::new(0..0, l)),
+            layout: Some(toml::Spanned::new(0..0, "auto".to_owned())),
+            input_track: (k > 0)
+                .then(|| toml::Spanned::new(0..0, u8::try_from(k + 1).unwrap_or(3))),
+            ..AudioKeys::default()
+        };
+        let aloc = ploc.nth(k + 1);
+        let (p, desc) = track(
+            &mut cx,
+            &aloc,
+            k,
+            &keys,
+            parameterized,
+            svc,
+            pass,
+            plan.live.is_some(),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        entries.push(Audio {
+            pid: EsPid::new(base + 4 + k as u16).map_err(|e| e.to_string())?,
+            codec: desc,
+            audio_type: 0,
+            component_name: None,
+            max_channels: tb_psip::descriptor::MaxChannels::new(p.channels)
+                .ok_or("audio channels")?,
+        });
+        plans.push(p);
+    }
+    Ok((plans, entries))
 }
 
 /// One audio track: its plan and its PMT descriptor.

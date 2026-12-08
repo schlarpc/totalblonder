@@ -1839,9 +1839,34 @@ MPEG-2 allows 1080p at 29.97 or 30 fps, so no interlacing is needed for it (stan
   list set empty (`audio = []`) is a program without sound. Until then a program none set
   went out with video only and nothing said so (the end-to-end walkthrough of 2026-12-08:
   six programs made without audio, all silent). `--check --explain` lists the default with
-  why. On bagel: a program with no audio, fed 5.1 AAC over RTMP, sends 5.1 AC-3. Not yet: the
-  tracks following the input's set of streams (how many, their languages) as captions follow
-  theirs (`captions.from = "auto"`, §7.10): planned.
+  why. On bagel: a program with no audio, fed 5.1 AAC over RTMP, sends 5.1 AC-3.
+- **The tracks follow the input's streams [built 2026-12-08]**, as captions follow theirs
+  (`captions.from = "auto"`). A program with no `audio` set (`ProgramPlan::audio_follows`)
+  has one track per audio stream of its live input, at most three, each `layout = "auto"`
+  in its stream's language (English when it has none or one that is no ISO 639-2 code), the
+  first the input's main audio, the others its stream at their place (`input_track`), on the
+  program's PIDs +4 to +6 (`config::follow_audio`). The decoder says each input's audio
+  streams as the input announces them (`live::AudioSeen`; an MPEG-TS input announces again
+  at a new PMT version, `tb_tsin`); the reload transaction's follower
+  (`Reloader::follow_audio`, every 100 ms on the main thread) compares them with the
+  program's tracks once they have held for 2 s, and changes the tracks on air as a reload
+  does (`reload::plan::audio_only`, `apply_audio`: each track added, coded anew or taken off
+  at its frame, its PMT, MGT and CVCT with it, each state between legal), then the plan that
+  runs and the table thread's lineups take them. Not while a reload is in flight or a change
+  of the program's tracks is on its way; not while the program is off its live input (it
+  keeps what its live input gave it, so a failover does not change its tables); not on a
+  PID taken off within `PID_GUARD_S`; not for a program that passes its input through.
+  Rate: without the statmux, a track more only within the carrier's `left` (the budget
+  counts each following program's one track); with it, from the carrier's flexible audio
+  budget once the statmux has made room. A reload of the files carries a program's tracks
+  from its input (`reload::carry_follow`, the same program on the same live input), so it
+  does not take them back to the file's one. Tested: `config::tests::audio_follows_the_input_when_none_is_set`,
+  `reload::in_place::a_reload_keeps_the_tracks_a_program_s_input_gave_it`; on bagel, a UDP
+  input fed MPEG-TS with English, then English and Spanish, then English: the program's
+  tracks on the wire one, two (eng, spa), one, each change logged; a 75 s raw capture across
+  three changes, `tb-ts-verify` S1 to S4 all 0. Not done: a program's tracks stay as they
+  are when its input has no audio at all; a stream's language changing within the same set
+  is a change of that track (coded anew); a standby input's streams are not followed.
 
 - Codec: AC-3, 48 kHz, 192 kbit/s stereo or 384 kbit/s 5.1 for main tracks, at most
   448 kbit/s (software-survey §3.2; standards-digest §5.3). **[changed 2026-11-26]** The
