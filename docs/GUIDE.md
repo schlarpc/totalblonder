@@ -752,7 +752,9 @@ with loudness normalized to −24 LKFS and true peaks limited to −2 dBTP. With
 for the program, its carrier or `[defaults]`, a program's tracks follow its live input: one
 track for each audio stream the input carries (up to three), each in the stream's language
 (English when it has none) and its channel layout, changing on air when the input adds or
-drops a stream (a viewer's TV sees the new track list within a second or two). A program on
+drops a stream (a viewer's TV sees the new track list within a second or two). Without the
+statmux (§8) a track beyond the first takes what its carrier's rate has left; a carrier
+without room carries the first streams that fit and raises an alarm naming the rest. A program on
 its standby input or the slate keeps the tracks its live input gave it. `audio = []` makes a
 program without sound. Set `audio` to fix the tracks: languages to announce whatever the
 input carries, a fixed layout, E-AC-3.

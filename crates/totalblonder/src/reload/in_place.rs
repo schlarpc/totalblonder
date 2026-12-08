@@ -944,3 +944,53 @@ fn a_reload_keeps_each_program_s_rung() {
     cell.set(0);
     assert_eq!(now.get(), 0);
 }
+
+/// A program whose audio follows its input carries as many of the input's streams as its
+/// carrier has room for, in the input's order, and says what it leaves out (SPEC §8.3; the
+/// watcher raises it). Without the statmux the tracks beyond the one the loader counted take
+/// what the carrier's budget has left. Until 2026-12-08 a third language that did not fit was
+/// refused at debug level on every look, with no log line or alarm (the third walkthrough).
+#[test]
+fn a_following_program_carries_what_fits_and_says_what_it_leaves_out() {
+    let mut s = Server::new(2);
+    {
+        let p = &mut s.r.plant.carriers[0].programs[0];
+        p.live = Some("in".into());
+        p.audio_follows = true;
+    }
+    s.r.plant.statmux = None;
+    // (room for one track more: a 5.1 AC-3 track takes 423 kbit/s of packets)
+    for l in &mut s.r.plant.carriers[0].budget {
+        if l.what == "left" {
+            l.bps = 500_000;
+        }
+    }
+    let seen = |l: &[&[u8; 3]]| -> std::collections::HashMap<String, Vec<Option<[u8; 3]>>> {
+        [("in".to_owned(), l.iter().map(|x| Some(**x)).collect())]
+            .into_iter()
+            .collect()
+    };
+    let three = seen(&[b"eng", b"spa", b"fra"]);
+    s.r.follow_with(&three, 100);
+    s.r.follow_with(&three, 100 + super::FOLLOW_SETTLE_S);
+    let langs = |s: &Server| -> Vec<String> {
+        s.running().carriers[0].programs[0]
+            .audio
+            .iter()
+            .map(|a| String::from_utf8_lossy(&a.lang.bytes()).into_owned())
+            .collect()
+    };
+    assert_eq!(langs(&s), ["eng", "spa"]);
+    let note = s.status.lock().unwrap().audio_left_out.get("s").cloned();
+    let note = note.expect("what it leaves out is said");
+    assert!(
+        note.contains("3 audio streams (eng, spa, fra); it carries 2 (eng, spa)"),
+        "{note}"
+    );
+    // the input gives two: nothing left out
+    let two = seen(&[b"eng", b"spa"]);
+    s.r.follow_with(&two, 200);
+    s.r.follow_with(&two, 200 + super::FOLLOW_SETTLE_S);
+    assert_eq!(langs(&s), ["eng", "spa"]);
+    assert!(s.status.lock().unwrap().audio_left_out.is_empty());
+}

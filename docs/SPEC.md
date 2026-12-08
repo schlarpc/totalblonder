@@ -1867,7 +1867,12 @@ MPEG-2 allows 1080p at 29.97 or 30 fps, so no interlacing is needed for it (stan
   PID taken off within `PID_GUARD_S`; not for a program that passes its input through.
   Rate: without the statmux, a track more only within the carrier's `left` (the budget
   counts each following program's one track); with it, from the carrier's flexible audio
-  budget once the statmux has made room. A reload of the files carries a program's tracks
+  budget once the statmux has made room. A carrier without room carries fewer: as many of
+  the input's streams as fit, in its order (`Reloader::follow_fits`), and the program says
+  what it leaves out and why, a warning once and a minor alarm while it lasts
+  (`Status::audio_left_out`, `audio:<service>`). Until 2026-12-08 the change was refused
+  whole at debug level on each look, with nothing said
+  (`reload::in_place::a_following_program_carries_what_fits_and_says_what_it_leaves_out`). A reload of the files carries a program's tracks
   from its input (`reload::carry_follow`, the same program on the same live input), so it
   does not take them back to the file's one. Whether a program follows changes in place
   (`ProgramChange::follows`): until 2026-12-08 removing the `audio` that gave a program the

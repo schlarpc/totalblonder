@@ -333,6 +333,38 @@ impl Watch {
                 detail: why,
             });
         }
+        // (a program whose audio follows its input, carrying less of it than it has)
+        let left_out = src.status.as_ref().map(|s| {
+            s.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .audio_left_out
+                .clone()
+        });
+        for (svc, why) in left_out.into_iter().flatten() {
+            let Some(p) = plant
+                .carriers
+                .iter()
+                .flat_map(|c| &c.programs)
+                .find(|p| p.service == svc)
+            else {
+                continue;
+            };
+            standing.push(Condition {
+                key: format!("audio:{svc}"),
+                severity: Severity::Minor,
+                origin: "program",
+                title: format!(
+                    "{} {}: audio of its input left out",
+                    p.psip.channel.short_name.text(),
+                    format_args!(
+                        "{}.{}",
+                        p.psip.channel.number.major(),
+                        p.psip.channel.number.minor()
+                    )
+                ),
+                detail: why,
+            });
+        }
         if let Some(m) = &src.modulator {
             standing.extend(m.conditions());
             for (level, text) in m.take_notes() {

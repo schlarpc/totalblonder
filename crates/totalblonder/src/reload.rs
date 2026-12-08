@@ -30,7 +30,7 @@ pub mod stage;
 pub use keys::{Change, Effect, KEYS, KeyChange, changed_keys};
 pub use plan::{Limits, Member, Plan, ProgramChange, Refusal, TablesChange};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -394,6 +394,9 @@ pub struct Status {
     pub last_file: Option<Report>,
     /// The last [`KEPT`] reloads, the newest first, each as it stands (`GET /api/reloads`).
     pub kept: std::collections::VecDeque<Report>,
+    /// By program (service): what of its input's audio a program that follows it does not
+    /// carry, and why (the watcher's alarm, [`Reloader::follow_audio`]).
+    pub audio_left_out: BTreeMap<String, String>,
 }
 
 /// How many reloads `GET /api/reloads` keeps.
@@ -1253,6 +1256,26 @@ impl Reloader {
             let s = set.audio_seen();
             s.lock().unwrap_or_else(|e| e.into_inner()).clone()
         };
+        self.follow_with(&seen, now);
+    }
+
+    /// [`Reloader::follow_audio`] with `seen`, by input, the languages of the audio streams
+    /// each announces.
+    fn follow_with(&mut self, seen: &HashMap<String, Vec<Option<[u8; 3]>>>, now: i64) {
+        {
+            // (a program gone, or that no longer follows its input, leaves nothing out)
+            let follows: Vec<&str> = self
+                .plant
+                .carriers
+                .iter()
+                .flat_map(|c| &c.programs)
+                .filter(|p| p.audio_follows)
+                .map(|p| p.service.as_str())
+                .collect();
+            let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            st.audio_left_out
+                .retain(|k, _| follows.contains(&k.as_str()));
+        }
         let mut todo = Vec::new();
         for c in &self.plant.carriers {
             for p in &c.programs {
@@ -1277,24 +1300,130 @@ impl Reloader {
                 if now - since < FOLLOW_SETTLE_S {
                     continue;
                 }
-                let (plans, entries) = match crate::config::follow_audio(p, &langs) {
-                    Ok(x) => x,
-                    Err(e) => {
-                        tracing::warn!(service = %p.service, "audio follows the input: {e}");
-                        continue;
+                // (the input's streams, up to three; as many of them as the carrier can
+                // carry, in the input's order: a plant that is full carries fewer, and says
+                // so, SPEC §8.3)
+                let mut tries = Vec::new();
+                for k in (1..=langs.len()).rev() {
+                    match crate::config::follow_audio(p, &langs[..k]) {
+                        Ok(x) => tries.push((k, x)),
+                        Err(e) => {
+                            tracing::warn!(service = %p.service, "audio follows the input: {e}");
+                            break;
+                        }
                     }
-                };
-                if plans == p.audio && entries == p.psip.audio {
+                }
+                todo.push((c.id, p.id, p.service.clone(), langs, tries));
+            }
+        }
+        for (cid, pid, service, langs, tries) in todo {
+            let mut why = None;
+            for (k, (plans, entries)) in tries {
+                if let Err(e) = self.follow_fits(cid, pid, &plans) {
+                    why.get_or_insert(e);
                     continue;
                 }
-                todo.push((c.id, p.id, plans, entries));
+                let current = self
+                    .plant
+                    .carriers
+                    .iter()
+                    .flat_map(|c| &c.programs)
+                    .find(|q| q.id == pid)
+                    .is_some_and(|q| q.audio == plans && q.psip.audio == entries);
+                if !current && let Err(e) = self.follow_one(cid, pid, plans, entries, now) {
+                    // (a moment's: the next look tries again)
+                    tracing::debug!(program = pid.get(), "audio follows the input, not now: {e}");
+                    break;
+                }
+                // what of the input it leaves out, and why
+                let note = (k < langs.len()).then(|| {
+                    let name = |l: &Option<[u8; 3]>| {
+                        l.map_or_else(
+                            || String::from("und"),
+                            |b| String::from_utf8_lossy(&b).into_owned(),
+                        )
+                    };
+                    format!(
+                        "its input has {} audio streams ({}); it carries {} ({}): {}",
+                        langs.len(),
+                        langs.iter().map(name).collect::<Vec<_>>().join(", "),
+                        k,
+                        langs[..k].iter().map(name).collect::<Vec<_>>().join(", "),
+                        why.as_deref().unwrap_or("the carrier has no room")
+                    )
+                });
+                self.left_out(&service, note);
+                break;
             }
         }
-        for (cid, pid, plans, entries) in todo {
-            if let Err(e) = self.follow_one(cid, pid, plans, entries, now) {
-                tracing::debug!(program = pid.get(), "audio follows the input, not now: {e}");
+    }
+
+    /// Notes what program `service` leaves out of its input's audio (`None`: nothing), for
+    /// the watcher's alarm, and says a change of it once.
+    fn left_out(&mut self, service: &str, note: Option<String>) {
+        let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let was = st.audio_left_out.get(service).cloned();
+        if was == note {
+            return;
+        }
+        match note {
+            Some(n) => {
+                tracing::warn!(service, "audio follows the input: {n}");
+                st.audio_left_out.insert(service.to_owned(), n);
+            }
+            None => {
+                st.audio_left_out.remove(service);
             }
         }
+    }
+
+    /// Whether program `pid` of carrier `cid` may carry the tracks `plans` (its input's): with
+    /// the statmux the pool shares their rate; without it, the tracks beyond the one the
+    /// loader counted take what the carrier's budget has left, with those of every other
+    /// following program.
+    fn follow_fits(
+        &self,
+        cid: crate::ids::CarrierId,
+        pid: crate::ids::ProgramId,
+        plans: &[crate::config::AudioPlan],
+    ) -> Result<(), String> {
+        if self.plant.statmux.is_some() {
+            return Ok(());
+        }
+        let c = self
+            .plant
+            .carriers
+            .iter()
+            .find(|c| c.id == cid)
+            .ok_or("no such carrier")?;
+        let left = c
+            .budget
+            .iter()
+            .find(|l| l.what == "left")
+            .map_or(0, |l| l.bps.max(0) as u64);
+        // (what the loader counted: each following program's one track)
+        let extra = |a: &[crate::config::AudioPlan]| -> u64 {
+            a.iter()
+                .skip(1)
+                .map(|t| crate::config::audio_ts_bps(t.kbps))
+                .sum()
+        };
+        let others: u64 = c
+            .programs
+            .iter()
+            .filter(|p| p.id != pid && p.audio_follows)
+            .map(|p| extra(&p.audio))
+            .sum();
+        let need = extra(plans);
+        if others + need > left {
+            return Err(format!(
+                "the carrier's rate has {} kbit/s left, and it takes {} (the statmux would \
+                 share it; or a lower max rate on the carrier)",
+                left.saturating_sub(others) / 1000,
+                need / 1000
+            ));
+        }
+        Ok(())
     }
 
     /// One program's change of tracks to follow its input ([`Reloader::follow_audio`]).
@@ -1349,35 +1478,7 @@ impl Reloader {
         } else {
             return Err("the audio thread takes no changes".into());
         }
-        // (without the statmux, a track more only within the carrier's unspent rate)
-        if self.plant.statmux.is_none() {
-            let left = c
-                .budget
-                .iter()
-                .find(|l| l.what == "left")
-                .map_or(0, |l| l.bps.max(0) as u64);
-            // (what the loader counted: each following program's one track)
-            let extra = |p: &crate::config::ProgramPlan, a: &[crate::config::AudioPlan]| -> u64 {
-                if !p.audio_follows {
-                    return 0;
-                }
-                a.iter()
-                    .skip(1)
-                    .map(|t| crate::config::audio_ts_bps(t.kbps))
-                    .sum()
-            };
-            let others: u64 = c
-                .programs
-                .iter()
-                .filter(|p| p.id != pid)
-                .map(|p| extra(p, &p.audio))
-                .sum();
-            if others + extra(&old, &plans) > left {
-                return Err(format!(
-                    "the carrier's budget has {left} bit/s left, not enough for a track more"
-                ));
-            }
-        }
+        self.follow_fits(cid, pid, &plans)?;
         let mut new = old.clone();
         new.audio = plans;
         new.psip.audio = entries;
