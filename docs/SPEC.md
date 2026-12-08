@@ -5354,7 +5354,11 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   the first sessions', `Memory::spare_now`): 256 MiB, the unit the card's memory is traded
   in, and the same for two programs as for sixty-four. A converter whose memory is full
   starts over with the classes of the pictures at hand, as it always did
-  (`video_card_converter_resets_total`). Its kernels read and write across segments (a
+  (`video_card_converter_resets_total`). A converter that could not be made at start
+  (2026-12-08) sets `video_card_converter_missing` to 1, and `/healthz` is degraded ("the
+  picture converter could not be made at start: no live input's picture is shown"), which
+  the web UI's strip shows: until then the log alone said so, while every program showed
+  live. Its kernels read and write across segments (a
   source in a decoder's memory, tables in its extent, the destination in a batch's
   extent), which the adapters resolve buffer by buffer. Not built: a converter that takes
   less than an extent, or a second one when the first is full. Run on the AMD card (the

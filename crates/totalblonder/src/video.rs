@@ -3107,6 +3107,8 @@ pub fn run<D: SurfaceDevice>(
             })
     };
     if let Some(c) = card {
+        // (said by /healthz while it is set)
+        let missing = c.stats.missing.clone();
         let mode = match eng.settle() {
             Ok(()) => {
                 // (the converter's classes lie in an extent of their own, made here if
@@ -3117,6 +3119,7 @@ pub fn run<D: SurfaceDevice>(
                     tracing::error!("GPU memory for the picture converter: {e}");
                 }
                 dc = DevConv::new(&mut eng, c.conv_bytes, c.stage_bytes, c.stats);
+                missing.set(u64::from(dc.is_none()));
                 match dc.as_mut() {
                     Some(d) if c.keep => {
                         // Which decoders the card's free memory holds, by what decoders
@@ -3205,6 +3208,7 @@ pub fn run<D: SurfaceDevice>(
             }
             Err(e) => {
                 tracing::error!("settle: {e}: live inputs cannot be shown");
+                missing.set(1);
                 CardMode::Off
             }
         };

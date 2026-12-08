@@ -97,6 +97,9 @@ pub struct ConvStats {
     pub unstaged: Counter,
     /// Decoder surfaces mapped now (AMD).
     pub surfaces: Gauge,
+    /// 1: the converter could not be made at start, so no live input's picture is shown (its
+    /// programs carry the slate). `/healthz` says so.
+    pub missing: Gauge,
 }
 
 impl ConvStats {
@@ -124,6 +127,19 @@ impl ConvStats {
             vec![],
             C(self.unstaged.clone()),
         );
+        reg.add(
+            "video_card_converter_missing",
+            vec![],
+            G(self.missing.clone()),
+        );
+        let missing = self.missing.clone();
+        reg.add_health(std::sync::Arc::new(move || {
+            (missing.get() > 0).then(|| {
+                "the picture converter could not be made at start: no live input's picture is \
+                 shown, its programs carry the slate (the log says why)"
+                    .to_owned()
+            })
+        }));
     }
 }
 
