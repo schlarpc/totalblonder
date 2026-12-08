@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14" shape-rendering="crispEdges">
+<!-- SMPTE color bars at 75%: the seven bars, the reversed castellations, then -I, white, +Q, black. -->
+<rect width="2" height="9" x="0" fill="#c0c0c0"/>
+<rect width="2" height="9" x="2" fill="#c0c000"/>
+<rect width="2" height="9" x="4" fill="#00c0c0"/>
+<rect width="2" height="9" x="6" fill="#00c000"/>
+<rect width="2" height="9" x="8" fill="#c000c0"/>
+<rect width="2" height="9" x="10" fill="#c00000"/>
+<rect width="2" height="9" x="12" fill="#0000c0"/>
+<rect width="14" height="1" y="9" fill="#131313"/>
+<rect width="2" height="1" x="0" y="9" fill="#0000c0"/>
+<rect width="2" height="1" x="4" y="9" fill="#c000c0"/>
+<rect width="2" height="1" x="8" y="9" fill="#00c0c0"/>
+<rect width="2" height="1" x="12" y="9" fill="#c0c0c0"/>
+<rect width="14" height="4" y="10" fill="#131313"/>
+<rect width="2.5" height="4" x="0" y="10" fill="#00214c"/>
+<rect width="2.5" height="4" x="2.5" y="10" fill="#ffffff"/>
+<rect width="2.5" height="4" x="5" y="10" fill="#32006a"/>
+</svg>
