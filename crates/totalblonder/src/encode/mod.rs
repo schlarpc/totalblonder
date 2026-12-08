@@ -63,7 +63,8 @@ impl Codec {
 pub enum Frame {
     /// The frame before, again.
     Again,
-    /// Written on the host by [`ProgramEncoder::slate`] or [`ProgramEncoder::black`].
+    /// Written on the host by [`ProgramEncoder::slate`] or [`ProgramEncoder::black`]: a
+    /// picture of one instant (both fields, of an interlaced program).
     Written,
     /// Queued on the card by [`ProgramEncoder::convert`].
     Converted {

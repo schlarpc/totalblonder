@@ -31,6 +31,8 @@ pub struct Mpeg2 {
     want_key: bool,
     /// Pictures given up for a late start ([`Counters::late_start`]).
     late_start: u64,
+    /// The last frame submitted was of one instant: a repeat of it is too.
+    last_progressive: bool,
 }
 
 impl Mpeg2 {
@@ -42,6 +44,7 @@ impl Mpeg2 {
             afd: None,
             want_key: false,
             late_start: 0,
+            last_progressive: false,
         }
     }
 }
@@ -147,20 +150,27 @@ impl<D: SurfaceDevice> ProgramEncoder<D> for Mpeg2 {
         cc: &[u8],
         shown: Option<Shown>,
     ) -> Result<(), String> {
-        let src = match frame {
-            Frame::Again => FrameSource::Again,
-            Frame::Written => FrameSource::Host,
-            Frame::Converted { progressive } => FrameSource::Device { progressive },
+        // Whether the frame's fields are of one instant (H.262 §6.3.10, progressive_frame): a
+        // picture drawn whole on the host is (a still: the slate, black); a conversion says;
+        // a repeat is the frame before again.
+        let (src, progressive) = match frame {
+            Frame::Again => (FrameSource::Again, self.last_progressive),
+            Frame::Written => (FrameSource::Host, true),
+            Frame::Converted { progressive } => (FrameSource::Device { progressive }, progressive),
         };
         let enc = cx.eng.enc_mut();
         if std::mem::take(&mut self.want_key) {
             enc.force_keyframe(self.sid).map_err(|e| e.to_string())?;
         }
-        match shown {
-            Some(sh) => enc.submit_shown(self.sid, src, pts, cc, sh),
-            None => enc.submit(self.sid, src, pts, cc),
-        }
-        .map_err(|e| e.to_string())
+        let mut sh = match shown {
+            Some(sh) => sh,
+            None => enc.ordinary(self.sid).map_err(|e| e.to_string())?,
+        };
+        sh.progressive |= progressive;
+        enc.submit_shown(self.sid, src, pts, cc, sh)
+            .map_err(|e| e.to_string())?;
+        self.last_progressive = sh.progressive;
+        Ok(())
     }
 
     fn take(&mut self, cx: &mut Cx<'_, D>) -> Option<Coded> {
@@ -272,7 +282,6 @@ mod tests {
     /// player). A repeat shows the frame before again and has its flag; a conversion says
     /// itself whether its fields are of one instant, both ways.
     #[test]
-    #[ignore = "H.262 §6.3.10: the slate is coded with progressive_frame = 0"]
     fn a_still_is_coded_as_one_instant_and_a_repeat_keeps_the_flag() {
         let arenas = ArenaSizes {
             device: 8 << 20,
