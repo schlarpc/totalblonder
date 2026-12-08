@@ -74,6 +74,8 @@ const READ: &[&str] = &[
     "input_bytes_total",
     "decoded_pictures_total",
     "selfcheck_findings_total",
+    "skipped_datagrams_total",
+    "send_errors_total",
 ];
 
 type Labels = Vec<(&'static str, String)>;
@@ -283,6 +285,7 @@ impl Watch {
         let gpu = self.gpu(&plant, (settled, now), &mut standing);
         self.reload_events(src, op, &mut standing);
         self.selfcheck(&plant, now, &mut standing);
+        self.output(&plant, (settled, now), &mut standing);
         if let Some(r) = &src.ready
             && let Some(why) = r.health()
         {
@@ -799,6 +802,63 @@ impl Watch {
 
     /// The carriers' self-check findings: a severity whose count rose within
     /// [`SELFCHECK_HOLD`] is a condition (S1 and S2 major, S3 and S4 minor).
+    /// A carrier whose sender lost datagrams (skipped them, late, or could not send them) in
+    /// the last [`SELFCHECK_HOLD`] is a major condition: the stream on the cable has gaps,
+    /// which the self-check, reading the mux's output before it is sent, does not see. (The
+    /// end-to-end walkthrough of 2026-12-08: about 3,000 datagrams skipped per carrier, the
+    /// captures failing tb-ts-verify, and no alarm.)
+    /// Losses while the plant settles after the start are not counted.
+    fn output(
+        &mut self,
+        plant: &Plant,
+        (settled, now): (bool, Instant),
+        standing: &mut Vec<Condition>,
+    ) {
+        for c in &plant.carriers {
+            let cid = c.id.get().to_string();
+            let mut rose: Vec<(&str, u64)> = Vec::new();
+            for (series, word) in [
+                ("skipped_datagrams_total", "skipped late"),
+                ("send_errors_total", "not sent"),
+            ] {
+                let Some(n) = self.now(series, &[("carrier", cid.as_str())]) else {
+                    continue;
+                };
+                let e = self
+                    .findings
+                    .entry((cid.clone(), series.to_owned()))
+                    .or_insert((n, None));
+                if n > e.0 && settled {
+                    e.1 = Some(now);
+                }
+                e.0 = n;
+                if e.1
+                    .is_some_and(|t| now.saturating_duration_since(t) < SELFCHECK_HOLD)
+                {
+                    rose.push((word, n));
+                }
+            }
+            if !rose.is_empty() {
+                standing.push(Condition {
+                    key: format!("output:{cid}"),
+                    severity: Severity::Major,
+                    origin: "output",
+                    title: format!("Carrier {cid}: its stream has gaps"),
+                    detail: format!(
+                        "datagrams lost in the last {} s ({}, since the start); TVs on it see \
+                         broken pictures. Late datagrams mean the threads that keep the \
+                         stream's time wake late: the host's load, or no real-time scheduling",
+                        SELFCHECK_HOLD.as_secs(),
+                        rose.iter()
+                            .map(|(w, n)| format!("{n} {w}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
+            }
+        }
+    }
+
     fn selfcheck(&mut self, plant: &Plant, now: Instant, standing: &mut Vec<Condition>) {
         if !plant.output.self_check {
             return;
@@ -881,6 +941,7 @@ mod tests {
         reduced: Counter,
         shed: Counter,
         busy: Counter,
+        skipped: Gauge,
     }
 
     const PLAN: &str = r#"
@@ -920,6 +981,7 @@ video = { format = "720p", max_kbps = 12000 }
         let busy = reg.counter("video_tick_microseconds_total", vec![]);
         let shed = Counter::default();
         reg.add("encoder_shed_total", svc(), Value::Counter(shed.clone()));
+        let skipped = reg.gauge("skipped_datagrams_total", vec![("carrier", "1".into())]);
         Bench {
             src: Sources {
                 registry: Arc::new(reg),
@@ -938,6 +1000,7 @@ video = { format = "720p", max_kbps = 12000 }
             reduced,
             shed,
             busy,
+            skipped,
         }
     }
 
@@ -1180,5 +1243,43 @@ video = { format = "720p", max_kbps = 12000 }
             doc = look(&mut w, 0, 0);
         }
         assert_eq!(alarm(&doc, "gpu").unwrap()["state"], "cleared");
+    }
+
+    /// A carrier's sender that loses datagrams is a major alarm, which the self-check (before
+    /// the sender) does not raise: not while the plant settles, raised by a loss, cleared
+    /// [`SELFCHECK_HOLD`] after the last.
+    #[test]
+    fn a_carrier_whose_stream_has_gaps() {
+        let b = bench();
+        let op = Operator::default();
+        let t0 = Instant::now();
+        let mut w = Watch::new(t0);
+        let mut t = t0;
+        let mut look = |w: &mut Watch, skipped: u64| {
+            b.skipped.set(skipped);
+            t += PERIOD;
+            w.step(&b.src, &op, t, vec![])
+        };
+        // (settling: lost then, not raised)
+        let doc = look(&mut w, 8);
+        assert!(alarm(&doc, "output:1").is_none(), "{doc}");
+        w.settle = Duration::ZERO;
+        let doc = look(&mut w, 8);
+        assert!(alarm(&doc, "output:1").is_none(), "no new loss");
+        let doc = look(&mut w, 40);
+        let a = alarm(&doc, "output:1").unwrap();
+        assert_eq!(
+            (a["severity"].as_str(), a["origin"].as_str()),
+            (Some("major"), Some("output"))
+        );
+        assert!(
+            a["detail"].as_str().unwrap().contains("40 skipped late"),
+            "{a}"
+        );
+        let mut doc = doc;
+        for _ in 0..(SELFCHECK_HOLD.as_millis() / PERIOD.as_millis()) + 1 {
+            doc = look(&mut w, 40);
+        }
+        assert_eq!(alarm(&doc, "output:1").unwrap()["state"], "cleared");
     }
 }

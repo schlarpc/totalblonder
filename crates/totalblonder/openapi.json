@@ -9030,6 +9030,7 @@
        "decoder",
        "config",
        "selfcheck",
+       "output",
        "modulator"
       ]
      },

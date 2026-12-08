@@ -88,7 +88,7 @@ pub struct Condition {
     /// How bad it is now.
     pub severity: Severity,
     /// The part of the plant it comes from (`program`, `gpu`, `decoder`, `modulator`,
-    /// `config`, `selfcheck`).
+    /// `config`, `selfcheck`, `output`).
     pub origin: &'static str,
     /// One line, for a person.
     pub title: String,
