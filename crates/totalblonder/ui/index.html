@@ -270,6 +270,17 @@
           <div id="drift"></div>
         </section>
       </div>
+      <section class="box pad" id="dev-plan" hidden>
+        <h2>Plan</h2>
+        <p class="quiet" id="plan-note"></p>
+        <div class="row"><label for="plan-level">Output level</label><input id="plan-level" type="number" min="28" max="41" step="1"><span class="unit">dBmV</span></div>
+        <div class="row"><label for="plan-rf-1">First RF channel, module 1</label><input id="plan-rf-1" type="number" min="1" max="158" step="1"><span class="unit">slots 1–4</span></div>
+        <div class="row"><label for="plan-rf-2">Module 2</label><input id="plan-rf-2" type="number" min="1" max="158" step="1"><span class="unit">slots 5–8</span></div>
+        <div class="row"><label for="plan-rf-3">Module 3</label><input id="plan-rf-3" type="number" min="1" max="158" step="1"><span class="unit">slots 9–12</span></div>
+        <div class="row"><label for="plan-rf-4">Module 4</label><input id="plan-rf-4" type="number" min="1" max="158" step="1"><span class="unit">slots 13–16</span></div>
+        <div class="row" id="plan-mode-row"><label for="plan-mode">Mode</label><select id="plan-mode"><option value="apply">Apply: write the box to the plan</option><option value="report">Report: read and compare, write nothing</option></select></div>
+        <p class="note" id="plan-staged" hidden>Staged: check and apply it on the Line-up page.</p>
+      </section>
     </section>
   </main>
 </div>

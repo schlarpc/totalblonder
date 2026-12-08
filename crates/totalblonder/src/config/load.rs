@@ -923,7 +923,25 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
 
     // (an experiment comes from its own file, `load_experiment`)
     let experiment = None;
-    let device = if mod_on {
+    // (a lineup with no [modulator_plan] at all, a new install's: the box is not supervised
+    // until the plan is made, and a reload that adds it starts the supervisor. Until
+    // 2026-12-08 such a server did not start: "modulator_plan.level_dbmv: needed when the
+    // modulator is on", while the lineup is made through the web UI of the server that
+    // could not start)
+    let mp = &f.modulator_plan;
+    let no_plan = mp.mode.is_none() && mp.level_dbmv.is_none() && mp.rf_module.is_empty();
+    let device_waiting = (mod_on && no_plan).then(|| {
+        String::from(
+            "the modulator is on (modulator.enabled = true) and the lineup has no \
+             [modulator_plan] yet: the box is not supervised, nothing is written to it, until \
+             its output level and RF modules are set (the web UI's Modulator page)",
+        )
+    });
+    if let Some(w) = &device_waiting {
+        device_host(&lm, &f)?;
+        cx.warnings.push(w.clone());
+    }
+    let device = if mod_on && !no_plan {
         Some(device_plan(
             &mut cx,
             (&lm, &lmp),
@@ -933,7 +951,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             &carriers,
         )?)
     } else {
-        if f.modulator.url.is_some() {
+        if !mod_on && f.modulator.url.is_some() {
             cx.warnings.push(
                 "modulator.url is set and the modulator is off \
                  (modulator.enabled = false): no supervisor runs"
@@ -949,6 +967,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         &f,
     )?;
     Ok(Plant {
+        device_waiting,
         output,
         leap,
         dst,
@@ -1696,7 +1715,11 @@ fn program(
     let format = match fv {
         Some((s, _)) => format_of(&floc, s.get_ref())?,
         None => {
-            cx.derived(&floc, "480i", "none set: the format six programs fit a carrier in");
+            cx.derived(
+                &floc,
+                "480i",
+                "none set: the format six programs fit a carrier in",
+            );
             Format::F480i
         }
     };
@@ -1716,7 +1739,11 @@ fn program(
                 _ => 4_000,
             };
             let k = by_height.min(codec.max_bps(format) / 1000);
-            cx.derived(&mloc, k, format!("none set: the usual ceiling of {}", format.name()));
+            cx.derived(
+                &mloc,
+                k,
+                format!("none set: the usual ceiling of {}", format.name()),
+            );
             k
         }
     };
@@ -2886,6 +2913,31 @@ fn telemetry_plan(
     })
 }
 
+/// The host file's `[modulator]` keys a supervisor needs, its `url` and `credentials_file`,
+/// checked whether or not the lineup has a plan for the box yet.
+fn device_host<'f>(lm: &Loc, f: &'f File) -> Result<(&'f S<String>, &'f S<String>), ConfigError> {
+    let m = &f.modulator;
+    let need = |k: &str| {
+        lm.key(k)
+            .err("needed when the modulator is on (modulator.enabled = true)")
+    };
+    let url = m.url.as_ref().ok_or_else(|| need("url"))?;
+    let ul = lm.of("url", url);
+    match url::Url::parse(url.get_ref()) {
+        Ok(u)
+            if u.scheme() == "http"
+                && u.host().is_some()
+                && u.path() == "/"
+                && u.query().is_none() => {}
+        _ => return Err(ul.err("http://host or http://host:port, nothing after it")),
+    }
+    let creds = m
+        .credentials_file
+        .as_ref()
+        .ok_or_else(|| need("credentials_file"))?;
+    Ok((url, creds))
+}
+
 /// The modulator's supervisor (SPEC §10, `[modulator]` and `[modulator_plan]`).
 fn device_plan(
     cx: &mut Cx,
@@ -2903,20 +2955,7 @@ fn device_plan(
         at.key(k)
             .err("needed when the modulator is on (modulator.enabled = true)")
     };
-    let url = m.url.as_ref().ok_or_else(|| need(lm, "url"))?;
-    let ul = lm.of("url", url);
-    match url::Url::parse(url.get_ref()) {
-        Ok(u)
-            if u.scheme() == "http"
-                && u.host().is_some()
-                && u.path() == "/"
-                && u.query().is_none() => {}
-        _ => return Err(ul.err("http://host or http://host:port, nothing after it")),
-    }
-    let creds = m
-        .credentials_file
-        .as_ref()
-        .ok_or_else(|| need(lm, "credentials_file"))?;
+    let (url, creds) = device_host(lm, f)?;
     let mp = &f.modulator_plan;
     let (mode, l) = cx.or(&lp.key("mode"), &mp.mode, "apply".to_owned());
     let mode = match one_of(&l, &mode, &["apply", "report"])? {

@@ -1146,6 +1146,8 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
     // its address, mode, RF plan, credentials file; turned on
     // or off): the supervisor is replaced whole, beside the signal path, and starts as at a
     // start of the server (`crate::reload::beside`, `crate::device::Supervision`)
+    // (why the box is not supervised yet: said by `GET /api/config`, held by nothing)
+    m.device_waiting.clone_from(&new.device_waiting);
     if m.device != new.device {
         m.device.clone_from(&new.device);
         out.beside.supervisor = Some(new.device.clone());

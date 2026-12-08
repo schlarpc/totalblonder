@@ -275,6 +275,9 @@ export function pending() {
     ['@srt_buffer_ms', 'inputs', 'srt_buffer_ms', S.lineup?.input?.srt_buffer_ms != null ? String(S.lineup.input.srt_buffer_ms) : undefined],
     ['@mode', 'modulator', 'mode', S.lineup?.modulator_plan?.mode],
   ];
+  if (S.drafts.has('@plan')) {
+    push({ what: 'modulator', id: null, field: 'plan', from: planSummary(S.lineup?.modulator_plan), to: planSummary(JSON.parse(S.drafts.get('@plan'))) });
+  }
   for (const [key, what, field, from] of plant) {
     if (S.drafts.has(key)) push({ what, id: null, field, from: from ?? '', to: S.drafts.get(key) });
   }
@@ -415,7 +418,22 @@ export function patch() {
     if (stays) for (const x of gone) ops.push({ op: 'remove', path: `/input/${kind}/${seg(x.id)}` });
     else ops.push({ op: 'remove', path: `/input/${kind}` });
   }
+  // the modulator's plan: made whole where the lineup has none (a new install), else its
+  // level and each module's first channel
+  let planMade = false;
+  if (S.drafts.has('@plan')) {
+    const P = JSON.parse(S.drafts.get('@plan'));
+    if (L.modulator_plan?.level_dbmv == null) {
+      const value = { mode: S.drafts.get('@mode') ?? P.mode ?? 'apply', level_dbmv: P.level_dbmv, rf_module: P.rf.map((c) => ({ first_rf_channel: c })) };
+      ops.push({ op: 'add', path: '/modulator_plan', value });
+      planMade = true;
+    } else {
+      ops.push({ op: 'replace', path: '/modulator_plan/level_dbmv', value: P.level_dbmv });
+      P.rf.forEach((c, i) => ops.push({ op: 'replace', path: `/modulator_plan/rf_module/${i}/first_rf_channel`, value: c }));
+    }
+  }
   for (const x of of('modulator')) {
+    if (x.field !== 'mode' || planMade) continue;
     const has = L.modulator_plan?.mode != null;
     ops.push({ op: has ? 'replace' : 'add', path: '/modulator_plan/mode', value: x.to });
   }
@@ -794,7 +812,7 @@ const FIELD_NAME = {
   min_kbps: 'Floor rate', long_name: 'Long name', source_id: 'Source id', number: 'Program number',
   bind: 'Address', sender: 'Sender', app: 'Application', srt_buffer_ms: 'SRT latency', url: 'URL',
   max_variant_kbps: 'Max variant', path: 'Path', destination: 'Destination', interface_address: 'Interface',
-  tsid: 'TSID', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
+  tsid: 'TSID', plan: 'Plan', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
 };
 const FIELD_KEY = {
   virtual_channel: 'virtual_channel', short_name: 'short_name', carrier: '(moved)', format: 'video.format',
@@ -847,7 +865,7 @@ function subject(x) {
     case 'carrier': return [`Carrier ${x.id}`, `carrier.${x.id}${x.field.startsWith('@') ? '' : `.${VIDEO[x.field] ? 'video.' : ''}${x.field}`}`];
     case 'inputs': return ['Inputs', `input.${x.field}`];
     case 'defaults': return ['Defaults', `defaults.${VIDEO[x.field] ? 'video.' : ''}${x.field}`];
-    default: return ['Modulator', 'modulator_plan.mode'];
+    default: return ['Modulator', x.field === 'plan' ? 'modulator_plan' : 'modulator_plan.mode'];
   }
 }
 
@@ -1011,6 +1029,24 @@ export function stageMode(mode) {
   S.checked = null;
   drawPending();
 }
+/** The modulator's plan in a few words: "40 dBmV, RF 2, 10, 6, 140". */
+export function planSummary(p) {
+  if (!p || p.level_dbmv == null) return 'none';
+  const rf = p.rf ?? (p.rf_module ?? []).map((m) => m.first_rf_channel);
+  return `${p.level_dbmv} dBmV, RF ${rf.join(', ')}`;
+}
+
+/** Stages the modulator's plan (`{level_dbmv, rf: [4 first channels], mode}`); the lineup's
+ * own plan again takes the draft back. */
+export function stagePlan(p) {
+  const L = S.lineup?.modulator_plan;
+  const same = L && L.level_dbmv === p.level_dbmv && (L.rf_module ?? []).map((m) => m.first_rf_channel).join() === p.rf.join();
+  if (same) S.drafts.delete('@plan');
+  else S.drafts.set('@plan', JSON.stringify(p));
+  S.checked = null;
+  drawPending();
+}
+export const stagedPlan = () => (S.drafts.has('@plan') ? JSON.parse(S.drafts.get('@plan')) : null);
 export const stagedMode = () => (S.drafts.has('@mode') ? S.drafts.get('@mode') : null);
 
 /** Stages what is typed in the focused field before a redraw replaces it: its change fires

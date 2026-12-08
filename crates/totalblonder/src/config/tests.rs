@@ -2412,3 +2412,37 @@ fn audio_follows_the_input_when_none_is_set() {
     let q = &p.carriers[0].programs[0];
     assert!(!q.audio_follows && q.audio.is_empty());
 }
+
+/// The modulator on in the host file and no `[modulator_plan]` in the lineup (a new install,
+/// whose lineup is made through the web UI): the plan loads, the box is not supervised, and
+/// the plan says why; the host's own modulator keys are still checked. A plan given then
+/// supervises it. Until 2026-12-08 it was refused ("modulator_plan.level_dbmv: needed when
+/// the modulator is on"), so the NixOS module's build failed for a host with the modulator on
+/// and no seed lineup, the setup GUIDE §11 calls the essentials.
+#[test]
+fn the_modulator_on_with_no_plan_waits_for_one() {
+    let host =
+        "[modulator]\nenabled = true\nurl = \"http://10.0.0.1\"\ncredentials_file = \"/x\"\n";
+    let p = load(host).unwrap();
+    assert!(p.device.is_none());
+    let why = p.device_waiting.as_deref().unwrap();
+    assert!(why.contains("no [modulator_plan] yet"), "{why}");
+    // the host's keys: checked all the same
+    let e = load("[modulator]\nenabled = true\n")
+        .map(|_| ())
+        .unwrap_err();
+    assert!(e.to_string().contains("modulator.url"), "{e}");
+    // a plan given: supervised
+    let mut planned = host.to_owned();
+    planned += "[modulator_plan]\nlevel_dbmv = 40\n";
+    for ch in [2, 10, 6, 140] {
+        planned += &format!("[[modulator_plan.rf_module]]\nfirst_rf_channel = {ch}\n");
+    }
+    let p = load(&planned).unwrap();
+    assert!(p.device.is_some() && p.device_waiting.is_none());
+    // part of a plan is a plan, and is checked as one
+    let e = load(&format!("{host}[modulator_plan]\nmode = \"report\"\n"))
+        .map(|_| ())
+        .unwrap_err();
+    assert!(e.to_string().contains("level_dbmv"), "{e}");
+}

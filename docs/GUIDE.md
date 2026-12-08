@@ -1162,8 +1162,12 @@ level_dbmv = 40                          # the output level, 28 to 41
   first_rf_channel = 14
 ```
 
-With `enabled = true`, `url`, `credentials_file`, and in `[modulator_plan]` `level_dbmv` and
-the four RF modules, are required. Each RF module is a block of four carriers in a row: module 1 sends slots 1–4,
+With `enabled = true`, `url` and `credentials_file` are required. The `[modulator_plan]` is
+the lineup's: a new install has none, and until it has one the server reads nothing from the
+box and writes nothing to it (`--check` warns so; the Modulator page says so). Give it on the
+web UI's Modulator page (output level, the first RF channel of each module, the mode) and
+apply it on the Line-up page: the supervisor starts with it, without a restart. A plan needs
+`level_dbmv` and the four RF modules. Each RF module is a block of four carriers in a row: module 1 sends slots 1–4,
 module 2 slots 5–8, and so on. `carriers_on` turns a module's four carriers on or off. By
 default a carrier is on where the file configures a carrier sent to the network for its slot,
 and off everywhere else. A carrier's rate follows its module's `modulation` (§4).

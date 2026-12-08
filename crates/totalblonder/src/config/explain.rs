@@ -258,6 +258,7 @@ pub fn json(plant: &Plant) -> Value {
             "ring_packets": plant.tuner.ring_packets,
             "player_dir": plant.tuner.player_dir.as_ref().map(|d| d.display().to_string()),
         }),
+        "modulator_waiting": plant.device_waiting,
         "modulator": plant.device.as_ref().map(|d| json!({
             "url": d.base_url,
             "mode": snake(&format!("{:?}", d.supervisor.mode)),

@@ -5,7 +5,7 @@
 
 import { call, Polled } from './api.js';
 import { esc, mbps, duration, clock } from './fmt.js';
-import { stageMode, stagedMode } from './lineup.js';
+import { stageMode, stagedMode, stagePlan, stagedPlan, S, load } from './lineup.js';
 
 const $ = (id) => document.getElementById(id);
 const dev = new Polled('/api/modulator');
@@ -27,14 +27,69 @@ function said(d) {
   return { text, cls };
 }
 
+/** The plan box: the lineup's `[modulator_plan]` (or the staged one), its level and each
+ * module's first RF channel, staged as they change. A new install has none: the box is not
+ * supervised until it is made here (`GET /api/config`'s `modulator_waiting`). */
+let planDrawn = null;
+
+function drawPlan() {
+  const box = $('dev-plan');
+  const waiting = S.config?.modulator_waiting;
+  const lp = S.lineup?.modulator_plan;
+  // (shown where the server supervises a box, or waits for a plan to)
+  box.hidden = !S.lineup || (supervised === false && !waiting);
+  if (box.hidden) return;
+  const p = stagedPlan() ?? (lp?.level_dbmv != null
+    ? { level_dbmv: lp.level_dbmv, rf: (lp.rf_module ?? []).map((m) => m.first_rf_channel), mode: lp.mode }
+    : null);
+  // (the fields are set when the plan behind them changes, not at every poll: a plan being
+  // typed is not one yet, and would be emptied)
+  const sig = JSON.stringify(p);
+  if (sig !== planDrawn) {
+    planDrawn = sig;
+    const set = (id, v) => {
+      const el = $(id);
+      if (document.activeElement !== el) el.value = v == null ? '' : String(v);
+    };
+    set('plan-level', p?.level_dbmv);
+    for (let i = 1; i <= 4; i++) set(`plan-rf-${i}`, p?.rf?.[i - 1]);
+    if (lp?.level_dbmv == null) set('plan-mode', p?.mode ?? 'apply');
+  }
+  $('plan-mode-row').hidden = lp?.level_dbmv != null;
+  $('plan-note').textContent = lp?.level_dbmv != null
+    ? 'What the box should hold: its output level, and the RF channel of each module\'s first carrier (the next three follow it).'
+    : 'Its output level, and the RF channel of each module\'s first carrier (the next three follow it); then check and apply on the Line-up page.';
+  $('plan-staged').hidden = !stagedPlan();
+}
+
+/** Stages what the plan box says, once every field has a value. */
+function readPlan(redrawPending) {
+  const n = (id) => ($(id).value === '' ? null : Number($(id).value));
+  const level = n('plan-level');
+  const rf = [1, 2, 3, 4].map((i) => n(`plan-rf-${i}`));
+  if (level == null || rf.some((c) => c == null)) return;
+  stagePlan({ level_dbmv: level, rf, mode: $('plan-mode').value });
+  redrawPending();
+  drawPlan();
+}
+
+/** The lineup and the plan's configuration, read once for the plan box (opened here first,
+ * before any of the Line-up pages read them). */
+let reading = null;
+
 export async function poll() {
+  if (!S.lineup && !reading) reading = load().finally(() => { reading = null; });
+  if (reading) await reading;
   const a = await dev.poll();
   if (!a) return;
   if (a.status === 404) {
     supervised = false;
     $('dev-on').hidden = true;
     $('dev-off').hidden = false;
-    $('dev-off').textContent = 'The modulator is not supervised by this server.';
+    $('dev-off').textContent = S.config?.modulator_waiting
+      ? 'The modulator is on in this host\'s configuration and has no plan yet: nothing is read from it or written to it until the plan below is applied.'
+      : 'The modulator is not supervised by this server (modulator.enabled in the host file).';
+    drawPlan();
     return;
   }
   supervised = true;
@@ -43,6 +98,7 @@ export async function poll() {
   $('dev-off').hidden = true;
   if (a.status !== 304) showErr(null);
   draw(dev.body);
+  drawPlan();
 }
 
 function showErr(t) {
@@ -125,6 +181,9 @@ function drawHalt(h, asked) {
 }
 
 export function bind(redrawPending) {
+  for (const id of ['plan-level', 'plan-rf-1', 'plan-rf-2', 'plan-rf-3', 'plan-rf-4', 'plan-mode']) {
+    $(id).addEventListener('change', () => readPlan(redrawPending));
+  }
   $('btn-resume-writes').addEventListener('click', async () => {
     const b = $('btn-resume-writes');
     b.disabled = true;

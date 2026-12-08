@@ -1836,6 +1836,9 @@ pub struct Plant {
     pub state: Option<PathBuf>,
     /// The modulator's supervisor, if configured.
     pub device: Option<DevicePlan>,
+    /// Why the modulator is on in the host file (`modulator.enabled`) and not supervised: the
+    /// lineup has no `[modulator_plan]` yet (a new install; the Modulator page makes one).
+    pub device_waiting: Option<String>,
     /// The guide's schedule file.
     pub schedule: Option<PathBuf>,
     /// Statistical multiplexing, if enabled.
