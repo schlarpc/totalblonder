@@ -913,3 +913,35 @@ fn a_reload_keeps_the_tracks_a_program_s_input_gave_it() {
     super::carry_follow(&running, &mut moved);
     assert_eq!(moved.carriers[0].programs[0].audio.len(), 1);
 }
+
+/// The plan that runs after a reload shares each kept program's rung with the one before
+/// (SPEC §12.1: the video hub steps a program down and back on the cell its plan was given;
+/// the live document, the alarms and the decoder threads read the plan that runs). A reload
+/// of the files loads a new cell at the top rung. Until 2026-12-08 the plan that ran then had
+/// it: after any reload the UI showed a stepped-down program at its configured format while
+/// the wire stayed at 480i, a step down after it raised no alarm, and a reload said it
+/// "stepped back up" (the third walkthrough).
+#[test]
+#[ignore = "a reload gives the plan that runs a new rung cell at the top (SPEC §12.1)"]
+fn a_reload_keeps_each_program_s_rung() {
+    let mut s = Server::new(2);
+    let cell = s.running().carriers[0].programs[0].rung.clone();
+    // (the hub steps the program down on the cell it was given)
+    cell.set(1);
+    edit(
+        &mut s.files.lineup,
+        "short_name = \"S\"",
+        "short_name = \"S2\"",
+    );
+    let r = s.reload();
+    assert_eq!(r.result, Outcome::Applied, "{r:?}");
+    let now = s.running().carriers[0].programs[0].rung.clone();
+    assert_eq!(
+        now.get(),
+        1,
+        "the plan that runs reads the rung the hub has"
+    );
+    // (one cell: a step after the reload is seen too)
+    cell.set(0);
+    assert_eq!(now.get(), 0);
+}
