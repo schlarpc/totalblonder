@@ -97,7 +97,9 @@ export function defOwn(f) {
 export const defValue = (f) => (S.drafts.has(dk(f)) ? S.drafts.get(dk(f)) : defOwn(f));
 
 /** A program's audio tracks once the pending changes are made, and where they come from:
- * its own, its carrier's, the plant's defaults, or none (no sound). */
+ * its own, its carrier's, the plant's defaults, or, none set anywhere, the input (one track,
+ * the input's main audio in its layout: the loader's default). An empty list set at a level
+ * is a program without sound. */
 export function audioOf(c, p) {
   const mine = value(c, p, 'audio');
   if (mine !== '') return { list: JSON.parse(mine), from: 'program' };
@@ -105,7 +107,7 @@ export function audioOf(c, p) {
   if (k?.c?.audio) return { list: k.c.audio, from: `carrier ${k.id}` };
   const d = defValue('audio');
   if (d !== '') return { list: JSON.parse(d), from: 'defaults' };
-  return { list: [], from: 'none' };
+  return { list: [{ layout: 'auto' }], from: 'the input' };
 }
 export const liveProgram = (id) => S.live?.carriers.flatMap((c) => c.programs).find((p) => p.id === id);
 /** A program's Watch control, by where it is on the air now (not where a change puts it). */

@@ -737,7 +737,10 @@ which makes the start about a tenth of a second longer for each.
 ## 6. Audio
 
 A program has one to three audio tracks. Each is encoded to AC-3 (the default) or E-AC-3,
-with loudness normalized to −24 LKFS and true peaks limited to −2 dBTP.
+with loudness normalized to −24 LKFS and true peaks limited to −2 dBTP. With no `audio` set
+for the program, its carrier or `[defaults]`, a program has one track that takes its input's
+main audio in its input's layout (`layout = "auto"`); `audio = []` makes a program without
+sound. Set `audio` to announce more languages or a fixed layout or codec.
 
 ```toml
 audio = [

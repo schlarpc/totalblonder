@@ -1833,6 +1833,16 @@ MPEG-2 allows 1080p at 29.97 or 30 fps, so no interlacing is needed for it (stan
 
 ### 8.3 Audio **[decided]**
 
+- **None set: the input's audio [built 2026-12-08].** A program whose `audio` no level sets
+  (program, carrier, `[defaults]`) has one track, `layout = "auto"` (§second audio: the
+  input's main stream, the coding mode following its channels), in English by default; a
+  list set empty (`audio = []`) is a program without sound. Until then a program none set
+  went out with video only and nothing said so (the end-to-end walkthrough of 2026-12-08:
+  six programs made without audio, all silent). `--check --explain` lists the default with
+  why. On bagel: a program with no audio, fed 5.1 AAC over RTMP, sends 5.1 AC-3. Not yet: the
+  tracks following the input's set of streams (how many, their languages) as captions follow
+  theirs (`captions.from = "auto"`, §7.10): planned.
+
 - Codec: AC-3, 48 kHz, 192 kbit/s stereo or 384 kbit/s 5.1 for main tracks, at most
   448 kbit/s (software-survey §3.2; standards-digest §5.3). **[changed 2026-11-26]** The
   encoder is our own pure-Rust `tb-ac3`, not libav's (the owner does not trust FFmpeg's).

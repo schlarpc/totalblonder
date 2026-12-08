@@ -1722,7 +1722,24 @@ fn program(
     let vbv_bits = codec.vbv_bits(format, max_bps);
     // audio
     let audio_v = lv.get(|i| i.audio.as_ref());
-    let tracks: &[S<AudioKeys>] = audio_v.map_or(&[], |(a, _)| a.as_slice());
+    // (no level sets `audio`: one track that takes the input's main audio in its layout,
+    // `layout = "auto"`; `audio = []` set somewhere is a program without sound. Until
+    // 2026-12-08 a program none set was silent, unsaid)
+    let follow: Vec<S<AudioKeys>> = vec![toml::Spanned::new(
+        0..0,
+        AudioKeys {
+            layout: Some(toml::Spanned::new(0..0, "auto".to_owned())),
+            ..AudioKeys::default()
+        },
+    )];
+    if audio_v.is_none() {
+        cx.derived(
+            &ploc.key("audio"),
+            "one track, layout auto",
+            "none set: the input's main audio, in its layout",
+        );
+    }
+    let tracks: &[S<AudioKeys>] = audio_v.map_or(follow.as_slice(), |(a, _)| a.as_slice());
     let aorigin = audio_v.map_or("", |(_, o)| o);
     if tracks.len() > 3 {
         return Err(ploc
