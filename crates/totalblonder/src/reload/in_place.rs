@@ -422,9 +422,7 @@ fn file_dirs(s: &Server, _: &Report, _: &[HubReload]) {
 
 fn listen(s: &Server, _: &Report, _: &[HubReload]) {
     let l = s.running().lineup;
-    assert!(
-        (l.rtmp.port(), l.srt.port(), l.udp_ports) != (47101, 47103, Some(vec![47102]))
-    );
+    assert!((l.rtmp.port(), l.srt.port(), l.udp_ports) != (47101, 47103, Some(vec![47102])));
 }
 
 macro_rules! at_levels {
@@ -606,7 +604,13 @@ fn cases() -> Vec<Case> {
         Case {
             level: 2,
             key: "tuning.decode.spare_cpu_cores",
-            change: |f| edit(&mut f.host, "spare_cpu_cores = 2.0", "spare_cpu_cores = 3.0"),
+            change: |f| {
+                edit(
+                    &mut f.host,
+                    "spare_cpu_cores = 2.0",
+                    "spare_cpu_cores = 3.0",
+                )
+            },
             taken: spare_cpu_cores,
         },
         Case {

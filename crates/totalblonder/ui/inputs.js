@@ -4,6 +4,7 @@
 // program, carrier or default names it, and the settings of all inputs. The changes are the
 // line-up's pending changes (lineup.js): one Check, one Apply, one reload.
 
+import { call } from './api.js';
 import { esc } from './fmt.js';
 import * as L from './lineup.js';
 
@@ -46,12 +47,45 @@ function allowed(kind) {
 /** The port of the host's RTMP or SRT listener (`[listen]`). */
 const listenPort = (kind) => (L.S.config?.listen?.[kind] ?? '').split(':').pop();
 
-/** Where a producer sends an RTMP or SRT input's stream, on this server (the key aside). */
-export function publishUrl(x) {
+/** Where a producer sends an RTMP or SRT input's stream, on this server; with `key`, the
+ * key in its place (else the URL stops where the key goes). */
+export function publishUrl(x, key = null) {
   const host = location.hostname.includes(':') ? `[${location.hostname}]` : location.hostname;
-  if (x.kind === 'rtmp') return `rtmp://${host}:${listenPort('rtmp')}/${L.inValue(x, 'app') || 'live'}/`;
-  if (x.kind === 'srt') return `srt://${host}:${listenPort('srt')}?streamid=${encodeURIComponent(x.id)}`;
+  const port = published.get(x.id)?.port ?? listenPort(x.kind);
+  if (x.kind === 'rtmp') return `rtmp://${host}:${port}/${L.inValue(x, 'app') || 'live'}/${key ?? ''}`;
+  if (x.kind === 'srt') {
+    const pass = key ? `&passphrase=${encodeURIComponent(key)}&pbkeylen=16` : '';
+    return `srt://${host}:${port}?streamid=${encodeURIComponent(x.id)}${pass}`;
+  }
   return '';
+}
+
+/** GET /api/inputs/{id}/publish by input (null: being read; absent: not read yet). */
+const published = new Map();
+
+/** Forgets what was read of the inputs' keys (the line-up was read again). */
+export function forget() { published.clear(); }
+
+async function readPublished(id) {
+  published.set(id, null);
+  const a = await call('GET', `/api/inputs/${encodeURIComponent(id)}/publish`);
+  published.set(id, a.ok ? a.body : { error: a.error });
+  L.draw();
+}
+
+/** An RTMP or SRT input's "Send to" and key rows, from what the server says of it. */
+function sendRows(x) {
+  if (x.isNew) return '<div class="row"><span class="lbl">Send to</span><span class="dim">Apply first: the server makes its key then.</span></div>';
+  if (!published.has(x.id)) readPublished(x.id);
+  const p = published.get(x.id);
+  if (!p) return '<div class="row"><span class="lbl">Send to</span><span class="dim">Reading…</span></div>';
+  if (p.error) return `<div class="row"><span class="lbl">Send to</span><span class="err">${esc(p.error)}</span></div>`;
+  const what = x.kind === 'rtmp' ? 'Stream key' : 'Passphrase';
+  const key = p.key_from === 'server'
+    ? `<code>${esc(p.key)}</code> <button type="button" class="btn" id="new-key" data-new-key="${esc(x.id)}">New key</button>`
+    : p.key_from === 'host' ? 'Set in the host\u2019s configuration' : 'None';
+  return `<div class="row"><span class="lbl">Send to</span><code class="url">${esc(publishUrl(x, p.key_from === 'server' ? p.key : null))}</code></div>
+    <div class="row"><span class="lbl">${what}</span><span>${key}</span></div>`;
 }
 
 /** A UDP port of the host's `[listen] udp_ports` that no UDP input has (now or pending). */
@@ -155,8 +189,8 @@ export function drawForm(x) {
   }).join('');
   const help = {
     udp: '<h4>Address</h4><p>The address and port it listens on, as <code>0.0.0.0:5004</code>; a multicast group joins it. Each UDP input has a port of its own.</p><h4>Sender</h4><p>Takes datagrams from this address only. Empty: from any.</p>',
-    srt: '<h4>Where to send</h4><p>The server\u2019s one SRT listener, with this input\u2019s id as the stream id. One caller at a time; a new one replaces it.</p><h4>Passphrase</h4><p>Set in the host\u2019s configuration (<code>[input_secrets]</code>), never here. The SRT latency of every SRT input is under All inputs.</p>',
-    rtmp: '<h4>Where to publish</h4><p>The server\u2019s one RTMP listener: <code>rtmp://HOST:PORT/APP/KEY</code>. Inputs are told apart by application and key.</p><h4>Stream key</h4><p>Set in the host\u2019s configuration (<code>[input_secrets]</code>), never here.</p>',
+    srt: '<h4>Send to</h4><p>The server\u2019s one SRT listener, with this input\u2019s id as the stream id. One caller at a time; a new one replaces it.</p><h4>Passphrase</h4><p>Made by the server when the input is added. New key makes another: the caller with the old one is cut off. A passphrase in the host\u2019s configuration (<code>[input_secrets]</code>) wins. The SRT latency of every SRT input is under All inputs.</p>',
+    rtmp: '<h4>Send to</h4><p>The server\u2019s one RTMP listener: <code>rtmp://HOST:PORT/APP/KEY</code>. In OBS: the server is the URL up to the application, the stream key the rest.</p><h4>Stream key</h4><p>Made by the server when the input is added. New key makes another: the publisher with the old one is cut off. A key in the host\u2019s configuration (<code>[input_secrets]</code>) wins.</p>',
     hls: '<h4>URL</h4><p>A multivariant or media playlist. The server fetches it from this host.</p><h4>Max variant</h4><p>The highest variant taken. Empty: the highest there is.</p>',
     file: '<h4>Path</h4><p>An MPEG-TS file, played in a loop at its own pace.</p>',
   }[x.kind];
@@ -171,7 +205,7 @@ export function drawForm(x) {
           <div class="row"><span class="lbl">Kind</span><span>${esc(L.KIND_NAME[x.kind])}</span></div>
           ${st ? `<div class="row"><span class="lbl">State</span><span class="is-warn">${st}</span></div>` : ''}
         </div></div>
-        <div class="sec"><h3>Source</h3><div class="rows">${L.MAIN_FIELD[x.kind] ? '' : `<div class="row"><span class="lbl">Send to</span><code>${esc(publishUrl(x))}</code></div>`}${fields}</div></div>
+        <div class="sec"><h3>Source</h3><div class="rows">${L.MAIN_FIELD[x.kind] ? '' : sendRows(x)}${fields}</div></div>
         <div class="sec"><h3>Used by</h3><div class="rows"><div class="row">${used.length ? usedHtml(used) : '<span class="dim">No program uses it.</span>'}</div></div></div>
       </div>
       <aside class="help" aria-label="Help">
@@ -195,7 +229,22 @@ export function updateNow() {
   });
 }
 
+/** Makes a new key for an input (POST /api/inputs/{id}/key: a reload), after asking. */
+async function newKey(id) {
+  if (!confirm(`Make a new key for ${id}? Whoever sends with the old one is cut off.`)) return;
+  const a = await call('POST', `/api/inputs/${encodeURIComponent(id)}/key`);
+  // (its answer is a reload's, as POST /api/reload gives it: the report itself, or an error)
+  const rep = a.body?.result ? { status: a.status, body: { report: a.body }, error: a.error } : a;
+  L.report(rep, 'New key');
+  published.delete(id);
+  L.draw();
+}
+
 export function bind() {
+  $('lineup-form').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-new-key]');
+    if (b) newKey(b.dataset.newKey);
+  });
   const kind = $('ai-kind');
   kind.innerHTML = L.KINDS.map((k) => L.opt(k, 'udp', L.KIND_NAME[k])).join('');
   $('ai-form').addEventListener('submit', (e) => {

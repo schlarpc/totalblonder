@@ -416,6 +416,10 @@ pub const ROUTES: &[Route] = &[
     // where the token is (SPEC §13.1): the web UI asks it to say so when it signs in
     route(OPEN, "GET", "/api/auth"),
     route_q(TOKEN, "POST", "/api/reload", WRITE),
+    // an RTMP or SRT input: where a producer sends, with the key the server made
+    // (`crate::secrets`), and a new key
+    route(TOKEN, "GET", "/api/inputs/{id}/publish"),
+    route(TOKEN, "POST", "/api/inputs/{id}/key"),
     route(TOKEN, "GET", "/api/reloads"),
     route(TOKEN, "GET", "/api/reloads/{id}"),
     route_q(
@@ -979,6 +983,121 @@ impl Registry {
         }
     }
 
+    /// The joined configuration the server runs (`config::source::join`), and the store of the
+    /// keys it made for it (`crate::secrets`), or why there is none.
+    fn running_keys(&self) -> Result<(String, std::path::PathBuf), HttpAnswer> {
+        let now = self
+            .lineup
+            .as_ref()
+            .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .unwrap_or_default();
+        let joined = match &now.file {
+            Some(f) => {
+                crate::config::source::join(&now.host, Some((f, &now.text))).map_err(|e| {
+                    json_error(
+                        "500 Internal Server Error",
+                        "lineup_unreadable",
+                        &e.to_string(),
+                    )
+                })?
+            }
+            None => now.host.clone(),
+        };
+        match crate::secrets::store_of(&joined) {
+            Some(p) => Ok((joined, p)),
+            None => Err(json_error(
+                "409 Conflict",
+                "no_lineup_file",
+                "the single-file mode: the server keeps no keys, every key is the host file's \
+                 [input_secrets]",
+            )),
+        }
+    }
+
+    /// `GET /api/inputs/{id}/publish`: where a producer sends RTMP or SRT input `id`'s stream,
+    /// and its key when the server made it (one the host file gives is not said).
+    fn publish_of(&self, id: &str) -> HttpAnswer {
+        let Some(cfg) = self.config.as_ref().map(|d| d()) else {
+            return json_error("404 Not Found", "not_found", "this server runs no plan");
+        };
+        let input = cfg["inputs"]
+            .as_array()
+            .and_then(|l| l.iter().find(|i| i["id"] == id))
+            .cloned();
+        let Some(i) = input.filter(|i| matches!(i["kind"].as_str(), Some("rtmp" | "srt"))) else {
+            return json_error(
+                "404 Not Found",
+                "not_found",
+                &format!("no RTMP or SRT input {id:?} runs (others are not sent to)"),
+            );
+        };
+        let kind = i["kind"].as_str().unwrap_or_default();
+        let port = i["bind"]
+            .as_str()
+            .and_then(|b| b.parse::<std::net::SocketAddr>().ok())
+            .map(|a| a.port());
+        let made = self
+            .running_keys()
+            .ok()
+            .and_then(|(_, p)| crate::secrets::read(&p).ok())
+            .and_then(|k| k.get(id).cloned());
+        let key_from = match (&made, kind, i["passphrase"].as_bool()) {
+            (Some(_), _, _) => "server",
+            (None, "srt", Some(false)) => "none",
+            _ => "host",
+        };
+        answer(
+            "200 OK",
+            "application/json",
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "id": id,
+                    "kind": kind,
+                    "port": port,
+                    "app": i["app"],
+                    "stream_id": if kind == "srt" { serde_json::json!(id) } else { serde_json::Value::Null },
+                    "key": made,
+                    "key_from": key_from,
+                })
+            ),
+        )
+    }
+
+    /// `POST /api/inputs/{id}/key`: a new key for input `id` in the server's store (the old one
+    /// is refused once the reload that follows has run). The store's path and its keys before.
+    fn new_key(
+        &self,
+        id: &str,
+    ) -> Result<
+        (
+            std::path::PathBuf,
+            std::collections::BTreeMap<String, String>,
+        ),
+        HttpAnswer,
+    > {
+        let (_, path) = self.running_keys()?;
+        let mut keys = crate::secrets::read(&path)
+            .map_err(|e| json_error("500 Internal Server Error", "lineup_not_written", &e))?;
+        let old = keys.clone();
+        if !keys.contains_key(id) {
+            return Err(json_error(
+                "409 Conflict",
+                "host_key",
+                &format!(
+                    "input {id:?} has no key the server made: its key is the host file's \
+                     [input_secrets] (change it there), or it is no RTMP or SRT input"
+                ),
+            ));
+        }
+        let k = crate::secrets::new_key()
+            .map_err(|e| json_error("500 Internal Server Error", "lineup_not_written", &e))?;
+        keys.insert(id.to_owned(), k);
+        crate::secrets::write(&path, &keys)
+            .map_err(|e| json_error("500 Internal Server Error", "lineup_not_written", &e))?;
+        Ok((path, old))
+    }
+
     /// Adds a document to `/api/state` under `name`, made when it is asked for.
     pub fn add_doc(&mut self, name: &'static str, doc: Doc) {
         self.docs.push((name, doc));
@@ -1341,6 +1460,30 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
             let (status, body) = reg.reload(q.dry_run());
             let mut a = answer(status, "application/json", body);
             // (a reload that started: where it is followed)
+            if status == "202 Accepted"
+                && let Some(id) = serde_json::from_str::<serde_json::Value>(&a.body)
+                    .ok()
+                    .and_then(|j| j["id"].as_u64())
+            {
+                a.headers.push(("Location", format!("/api/reloads/{id}")));
+            }
+            a
+        }
+        ("GET", "/api/inputs/{id}/publish") => {
+            reg.publish_of(segs.first().map_or("", String::as_str))
+        }
+        ("POST", "/api/inputs/{id}/key") => {
+            let (path, old) = match reg.new_key(segs.first().map_or("", String::as_str)) {
+                Ok(x) => x,
+                Err(a) => return a,
+            };
+            // (the new key is taken by a reload of the files, as POST /api/reload; one that
+            // is not accepted leaves the old key in force, and in the store)
+            let (status, body) = reg.reload(false);
+            if !matches!(status, "200 OK" | "202 Accepted") {
+                let _ = crate::secrets::write(&path, &old);
+            }
+            let mut a = answer(status, "application/json", body);
             if status == "202 Accepted"
                 && let Some(id) = serde_json::from_str::<serde_json::Value>(&a.body)
                     .ok()

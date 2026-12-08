@@ -419,6 +419,196 @@
     ]
    }
   },
+  "/api/inputs/{id}/publish": {
+   "get": {
+    "operationId": "inputPublish",
+    "summary": "Where a producer sends an RTMP or SRT input",
+    "description": "The server's RTMP or SRT listener's port (the host is the server's), the RTMP application, the SRT stream id (the input's id), and the key: a stream key or passphrase the server made for the input (SPEC \u00a713.5.1, crate::secrets), said only to whoever holds the token. A key the host file's [input_secrets] gives is not said (`key_from` `host`); an SRT input with neither has `none`.",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "The input's id."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The input's publish settings.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Publish"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "404": {
+      "description": "`not_found`: no RTMP or SRT input of that id runs.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     }
+    },
+    "tags": [
+     "config"
+    ],
+    "security": [
+     {
+      "bearer": []
+     }
+    ]
+   }
+  },
+  "/api/inputs/{id}/key": {
+   "post": {
+    "operationId": "inputNewKey",
+    "summary": "Make a new key for an RTMP or SRT input",
+    "description": "Replaces the stream key or passphrase the server made for input `id` (SPEC \u00a713.5.1, crate::secrets), then reloads the files, as POST /api/reload: the input is restarted with the new key, and a producer with the old one is refused. A key the host file gives is changed there, not here.",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "The input's id."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Applied, unchanged, or planned (dry run).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Report"
+        }
+       }
+      }
+     },
+     "202": {
+      "description": "Started: in steps: Location is /api/reloads/{id}, where it is followed.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Report"
+        }
+       }
+      },
+      "headers": {
+       "Location": {
+        "description": "Where the reload is followed: /api/reloads/{id}.",
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "404": {
+      "description": "No reload in this server.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Refused: the reload's report; or the input has no key the server made (`host_key`: the host file gives it, or it is no RTMP or SRT input), or the single-file mode (`no_lineup_file`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/Report"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Invalid.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Report"
+        }
+       }
+      }
+     },
+     "431": {
+      "$ref": "#/components/responses/TooLarge"
+     },
+     "500": {
+      "description": "Failed: the reload's report, or the store could not be written (`lineup_not_written`).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/Report"
+          },
+          {
+           "$ref": "#/components/schemas/Error"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "The main thread did not take it.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "`cross_origin`: a browser marks the request as from another site (Sec-Fetch-Site cross-site or same-site, or an Origin that is not this server's): refused, nothing changed (SPEC \u00a713.1).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "tags": [
+     "config"
+    ],
+    "security": [
+     {
+      "bearer": []
+     }
+    ]
+   }
+  },
   "/api/reloads": {
    "get": {
     "operationId": "reloads",
@@ -7295,7 +7485,8 @@
          "busy",
          "changed",
          "cross_origin",
-         "unauthorized"
+         "unauthorized",
+         "host_key"
         ]
        },
        "message": {
@@ -9848,6 +10039,69 @@
       "description": "The token file (`[control] token_file`) as the server names it; null: the server has none (it then takes no token)."
      }
     }
+   },
+   "Publish": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "id",
+     "kind",
+     "port",
+     "app",
+     "stream_id",
+     "key",
+     "key_from"
+    ],
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "rtmp",
+       "srt"
+      ]
+     },
+     "port": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "The listener's port: rtmp://HOST:PORT/APP/KEY, srt://HOST:PORT?streamid=ID&passphrase=KEY."
+     },
+     "app": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "RTMP: the application."
+     },
+     "stream_id": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "SRT: the stream id, the input's id."
+     },
+     "key": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "The key the server made (`key_from` `server`), else null."
+     },
+     "key_from": {
+      "type": "string",
+      "enum": [
+       "server",
+       "host",
+       "none"
+      ],
+      "description": "`server`: made by the server (a new one: POST /api/inputs/{id}/key); `host`: the host file's [input_secrets]; `none`: an SRT input with no passphrase."
+     }
+    },
+    "description": "Where a producer sends an RTMP or SRT input's stream (GET /api/inputs/{id}/publish)."
    }
   },
   "responses": {

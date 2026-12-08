@@ -66,6 +66,9 @@ pub struct Host {
     pub gpu: Option<GpuKind>,
     /// The host's cores (the default of `[tuning.decode] spare_cpu_cores`).
     pub cpus: usize,
+    /// The keys the server made for RTMP and SRT inputs the host file gives none
+    /// (`crate::secrets::fill`), by input id: an input's key when `[input_secrets]` has none.
+    pub made_secrets: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Host {
@@ -75,6 +78,7 @@ impl Default for Host {
             config_home: None,
             gpu: None,
             cpus: 8,
+            made_secrets: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -116,6 +120,7 @@ impl Host {
                 }),
             gpu,
             cpus: std::thread::available_parallelism().map_or(8, |n| n.get()),
+            made_secrets: std::collections::BTreeMap::new(),
         }
     }
 }

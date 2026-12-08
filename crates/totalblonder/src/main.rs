@@ -402,8 +402,20 @@ fn real_main() -> anyhow::Result<()> {
     if !reload_at.is_empty() && offline.is_none() {
         bail!("--reload-at goes with --offline (in real time: SIGHUP, or --reload)\n{USAGE}");
     }
-    let mut plant = config::load_with(&text, &config::Host::from_env())
-        .with_context(|| path.display().to_string())?;
+    // (the keys the server keeps for RTMP and SRT inputs, made for those that have none; a
+    // check makes none)
+    let make = if check {
+        totalblonder::secrets::Make::StandIn
+    } else {
+        totalblonder::secrets::Make::Keep
+    };
+    let host = config::Host {
+        made_secrets: totalblonder::secrets::fill(&text, make)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("{}: the inputs' keys", path.display()))?,
+        ..config::Host::from_env()
+    };
+    let mut plant = config::load_with(&text, &host).with_context(|| path.display().to_string())?;
     for n in &read.notes {
         plant.warnings.push(n.clone());
     }

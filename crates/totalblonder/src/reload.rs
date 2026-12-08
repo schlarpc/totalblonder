@@ -1036,6 +1036,21 @@ impl Reloader {
         })
     }
 
+    /// The host a plan of `text` is loaded for: with the keys the server keeps for its RTMP
+    /// and SRT inputs (`crate::secrets`), made for those that have none; a dry run makes
+    /// none, and has a stand-in for each.
+    fn host_for(&self, text: &str) -> Result<Host, Fail> {
+        let mut host = self.host_now();
+        let make = if self.current_id.is_some() {
+            crate::secrets::Make::Keep
+        } else {
+            crate::secrets::Make::StandIn
+        };
+        host.made_secrets = crate::secrets::fill(text, make)
+            .map_err(|e| Fail::from(format!("the inputs' keys: {e}")))?;
+        Ok(host)
+    }
+
     /// The plan that runs.
     pub fn plant(&self) -> &Plant {
         &self.plant
@@ -1260,7 +1275,7 @@ impl Reloader {
         ids: &mut crate::ids::IdAlloc,
         held: &[&Plant],
     ) -> Result<Studied, Fail> {
-        let host = self.host_now();
+        let host = self.host_for(text)?;
         let mut new = crate::config::load_with(text, &host).map_err(|e| Fail {
             text: e.to_string(),
             config: Some(Box::new(e)),
@@ -1484,7 +1499,13 @@ impl Reloader {
         };
         r.keys.clone_from(&direct.keys);
         r.changes.clone_from(&direct.changes);
-        let host = self.host_now();
+        let host = match self.host_for(&text) {
+            Ok(h) => h,
+            Err(e) => {
+                r.error = Some(format!("{label}: {}", e.text));
+                return r;
+            }
+        };
         let load = |t: &str| crate::config::load_with(t, &host).map_err(|e| e.to_string());
         let between = match (
             toml::from_str::<toml::Table>(&self.text),

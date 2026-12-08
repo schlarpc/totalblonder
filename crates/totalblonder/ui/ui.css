@@ -143,6 +143,7 @@ tr.is-removed td.c-act { text-decoration: none; }
 .addrow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 6px 8px; border-top: 1px solid var(--rule); }
 .addrow input { width: 14em; }
 .addrow .err { padding: 0; }
+.row code.url { word-break: break-all; }
 .form { display: flex; flex-wrap: wrap; align-items: stretch; }
 .fields { flex: 999 1 400px; min-width: 0; }
 .help { flex: 1 1 200px; background: #f3f5f8; border-left: 1px solid #d2d9e2; padding: 8px 12px; font-size: 11px; color: #2a3440; }

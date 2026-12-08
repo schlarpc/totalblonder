@@ -6180,10 +6180,27 @@ allows breaking the format; no aliases):
   key of the RTMP input `studio`, or the passphrase of the SRT input `studio`. An RTMP input
   with no entry there is refused ("credentials are never set through the API: add
   `[input_secrets] studio` to the host file"); an SRT input with none takes callers without
-  a passphrase, as before. A secret whose id names no RTMP or SRT input is a warning. So an
-  input that needs a credential can be added through the API only once the host file holds
-  its secret: the credential comes from where credentials are kept (agenix, the module),
-  never over the API.
+  a passphrase, as before. A secret whose id names no RTMP or SRT input is a warning.
+- **Keys the server makes [built 2026-12-08]** (`crate::secrets`). Until then an input that
+  needs a credential could be added through the API only once the host file held its secret,
+  so the web UI could not add a working RTMP input. Now, beside a lineup file, the server
+  makes a key for each RTMP and SRT input the host file gives none: 24 random bytes as
+  base64url (32 characters, within SRT's 10 to 79), kept in `input-secrets.toml` in the
+  lineup file's directory (mode 0600, written atomically), made before each load of the plan
+  (a start, a reload: `Host::made_secrets`), and dropped when the input goes or the host file
+  gives one (whose key wins). A dry run and `--check` make none: each input that would need
+  one has a stand-in that names it, never written. In the single-file mode there is no store,
+  and every key is the host file's, as before. The key is said to whoever holds the API's
+  token (one token has every right, §13.5.7): `GET /api/inputs/{id}/publish` answers the
+  listener's port, the RTMP application or the SRT stream id, and the key when the server
+  made it (`key_from`: `server`, `host`, which is not said, or `none`). `POST
+  /api/inputs/{id}/key` makes a new one and reloads the files, so the input is made anew with
+  it and a producer with the old key is refused; when that reload is not accepted the old
+  key is put back, still in force; a key the host file gives is changed there (409
+  `host_key`). Note the change for an SRT input that ran open: from this version it has a
+  passphrase of the server's unless the host file gives one. Tested by
+  `secrets::tests::the_server_makes_a_key_for_each_input_without_one` and
+  `lineup::tests::the_api_says_an_input_s_key_and_makes_a_new_one`.
 
 Nothing else moves. The API's shapes are the file's (§13.5.2), so there is no second schema
 to converge: the JSON of a resource is the TOML table it is, in another encoding.
@@ -6739,8 +6756,8 @@ make, which is not on disk when the write is refused.
 first document missing (415, and the dispatch's own 405 for a method a route does not take,
 now described in the document's introduction). A mutation of each binding was caught: a
 route dropped from `ROUTES`, a key dropped from the document's `Lineup` schema. An RTMP input
-added through the API with no `[input_secrets]` entry is refused with that reason before its
-port is checked (the loader's order).
+added through the API with no `[input_secrets]` entry was refused with that reason before its
+port was checked (the loader's order); since 2026-12-08 the server makes its key (above).
 
 ### 13.6 The virtual tuner **[built 2026-12-06]**
 
@@ -7416,8 +7433,13 @@ on the left; the page in white boxes with gray title bars. The pages, on the URL
   program is on the carrier, after the pending changes; a removed row is struck through
   until Apply, with Keep. The patch's order: the inputs' settings and new inputs, new
   carriers, edits, the programs' changes and moves, then removals, so nothing named is gone
-  before what names it changes. Neither page shows a credential (`[input_secrets]`) or sets
-  a port: a port the host does not open is the loader's refusal, which Check shows.
+  before what names it changes. An RTMP or SRT input's form says where to send (2026-12-08:
+  `rtmp://HOST:PORT/APP/KEY`, `srt://HOST:PORT?streamid=ID&passphrase=KEY`, the host the
+  page's own) with the key the server made, from `GET /api/inputs/{id}/publish`, and New
+  key (`POST /api/inputs/{id}/key`, after a confirmation: the producer with the old key is
+  cut off; its report in Result); a key of the host file's is not shown. A new input's key is
+  made at Apply. Neither page sets a port: a UDP input takes the first free one of
+  `udp_ports`, and a port the host does not open is the loader's refusal, which Check shows.
 - *Modulator* (`#modulator`): its mode (or paused, or unreachable), the drift count while
   there is drift, the last read's age when it is late; its 16 slots in one table by RF
   module, the plan against the box, each marked only when it drifts (being corrected, or

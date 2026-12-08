@@ -1795,10 +1795,20 @@ mod tests {
         }
         std::fs::write(&host, &host_text).unwrap();
         let read = source::read(&host).unwrap();
+        // (as a start: the keys the server keeps for RTMP and SRT inputs, made)
+        let made = crate::secrets::fill(&read.text, crate::secrets::Make::Keep).unwrap();
         let plant = if o.host_env {
-            crate::config::load_with(&read.text, &crate::config::Host::from_env()).unwrap()
+            let h = crate::config::Host {
+                made_secrets: made,
+                ..crate::config::Host::from_env()
+            };
+            crate::config::load_with(&read.text, &h).unwrap()
         } else {
-            crate::config::load(&read.text).unwrap()
+            let h = crate::config::Host {
+                made_secrets: made,
+                ..crate::config::Host::default()
+            };
+            crate::config::load_with(&read.text, &h).unwrap()
         };
         // (the hub's and the audio thread's mailboxes, read by nobody: what they would apply
         // is not this test's)
@@ -2299,6 +2309,67 @@ mod tests {
             Json::Array(a) => &mut a[s.parse::<usize>().unwrap()],
             j => &mut j[s.as_str()],
         })
+    }
+
+    /// The keys the server makes (SPEC §13.5.1, `crate::secrets`), through the API: an SRT
+    /// input with no key in the host file has one of the server's, said with where to send;
+    /// an RTMP input's key from the host file is not said and cannot be renewed here; a new
+    /// key is taken by the reload that follows, and one whose reload is not accepted leaves
+    /// the old one in the store, in force.
+    #[test]
+    fn the_api_says_an_input_s_key_and_makes_a_new_one() {
+        let lineup: &'static str =
+            Box::leak(format!("{LINEUP}[[input.srt]]\nid = \"cam\"\n").into_boxed_str());
+        let s = server_with(Opts { lineup, ..OPTS });
+        let store = s.dir.path().join(crate::secrets::FILE_NAME);
+        let kept = crate::secrets::read(&store).unwrap();
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["cam"]);
+        let p = s.ask("GET", "/api/inputs/cam/publish", &[], "");
+        assert_eq!(p.code, 200, "{}", p.body);
+        let j = p.json();
+        assert_eq!(
+            (
+                j["kind"].as_str(),
+                j["port"].as_u64(),
+                j["stream_id"].as_str()
+            ),
+            (Some("srt"), Some(9000), Some("cam"))
+        );
+        assert_eq!(
+            (j["key"].as_str(), j["key_from"].as_str()),
+            (Some(kept["cam"].as_str()), Some("server"))
+        );
+        let p = s.ask("GET", "/api/inputs/studio/publish", &[], "");
+        let j = p.json();
+        assert_eq!(
+            (j["app"].as_str(), j["key"].clone(), j["key_from"].as_str()),
+            (Some("live"), Json::Null, Some("host"))
+        );
+        assert!(!p.body.contains("sekrit"), "{}", p.body);
+        assert_eq!(
+            code_of(&s.ask("GET", "/api/inputs/nope/publish", &[], "")),
+            (404, Some("not_found".into()))
+        );
+        let g = s.ask("POST", "/api/inputs/studio/key", &[], "");
+        assert_eq!(code_of(&g), (409, Some("host_key".into())), "{}", g.body);
+        // a new key: made, and taken by the reload that follows (the input made anew)
+        let g = s.ask("POST", "/api/inputs/cam/key", &[], "");
+        assert_eq!(g.code, 200, "{}", g.body);
+        assert_eq!(g.json()["result"], "applied", "{}", g.body);
+        let renewed = crate::secrets::read(&store).unwrap();
+        assert_ne!(renewed["cam"], kept["cam"]);
+        assert_eq!(renewed["cam"].len(), 32);
+        // one whose reload is not accepted (the lineup file broken by hand) is undone
+        let text = std::fs::read_to_string(&s.file).unwrap();
+        std::fs::write(&s.file, format!("{text}[[input.srt]]\nid = \"cam\"\n")).unwrap();
+        let g = s.ask("POST", "/api/inputs/cam/key", &[], "");
+        assert_eq!(g.code, 422, "{}", g.body);
+        assert_eq!(
+            crate::secrets::read(&store).unwrap(),
+            renewed,
+            "a new key whose reload was not accepted is undone"
+        );
+        std::fs::write(&s.file, text).unwrap();
     }
 
     /// A new element's tables as a person writes them (SPEC §13.5.5): a carrier added with

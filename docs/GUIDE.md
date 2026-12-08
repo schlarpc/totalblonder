@@ -258,8 +258,11 @@ bounds what the lineup can make the server do. A path in the lineup file (a file
 captions file, the schedule file, a carrier's `file:` destination) must be inside a directory
 of `file_dirs`; with none given, the lineup file names no path. With `[listen]`, an input may
 listen only on a port listed there (on NixOS, the ports the firewall opens). Credentials are
-never in the lineup: an input's stream key or passphrase is in the host file's
-`[input_secrets]`, so the API can neither read nor set one.
+never in the lineup: an input's stream key or passphrase is the server's own (it makes one
+when the input is added, and keeps it in `input-secrets.toml` beside the lineup file), or
+the host file's `[input_secrets]`, which wins. The API says the server's (`GET
+/api/inputs/ID/publish`) and makes a new one (`POST /api/inputs/ID/key`); it never says or
+sets the host file's.
 
 **The seed.** When the lineup file does not exist, the server uses the seed, and copies it to
 the file at a start or at a reload that is accepted; a reload that is refused or invalid
@@ -503,10 +506,13 @@ app = "live"
 studio = "wall"   # the stream key, by the input's id
 ```
 
-The stream key is a credential, so it is kept apart from the input, in `[input_secrets]` under
-the input's id: in the host file when the lineup has its own file (§15.1), where the control API
-can neither read nor set it. An RTMP input with no key there is refused, and two RTMP inputs
-may not have the same application and key. The producer publishes to `rtmp://HOST:1935/live/wall`. In OBS, set the server to
+The stream key is a credential, so it is kept apart from the input. When the lineup has its
+own file (§15.1), the server makes a key for an RTMP input that has none and keeps it beside
+the lineup file; the web UI's Inputs page shows it in the address to publish to, with New
+key. To choose the key yourself, put it in the host file's `[input_secrets]` under the input's
+id, as above: it wins, and the API neither says nor sets it. In the single-file mode an RTMP
+input with no key there is refused. Two RTMP inputs may not have the same application and
+key. The producer publishes to `rtmp://HOST:1935/live/wall`. In OBS, set the server to
 `rtmp://HOST/live` and the stream key to `wall`. With ffmpeg:
 
 ```sh
@@ -1480,9 +1486,10 @@ and id, change where it listens or what it reads, and remove it once nothing use
 *Used by* column says what does); add a carrier on a free slot, change its destination,
 interface, TSID and what its programs inherit, and remove it once no program is on it. So an
 input added, a program pointed at it and the old input removed are one Check and one Apply.
-A port the host's `[listen]` does not open is refused by Check: open it in the host's
-configuration. An RTMP stream key and an SRT passphrase are never on these pages (they are
-in the host file's `[input_secrets]`). *Modulator* shows the box's
+An RTMP or SRT input's page says where to send its stream, with the key the server made for
+it, and New key makes another (the producer with the old one is cut off). A new UDP input
+takes the first free port of the host's `[listen] udp_ports`; a port the host does not open
+is refused by Check. *Modulator* shows the box's
 16 slots, desired against observed, with pause and resume, and, when the box did not take a
 write, why the writes halted and a Resume writes button (§9.3). **Watch** beside a program
 (on *Status* and in the line-up table) opens the *Watch* page, which plays that channel live,
@@ -1648,9 +1655,10 @@ The flake then holds what runs, and the next switch is a reload that changes not
   their kind; `inputPorts.udp` is the ports UDP inputs may take, one each. They are written to
   the host file's `[listen]`, so the server refuses a UDP input on any other port, and
   `openFirewall` opens exactly these. Adding an RTMP or SRT input is never a firewall change;
-  a UDP input takes a port of the list. An RTMP input's stream key (an SRT input's passphrase) goes in
-  `settings.input_secrets`, by the input's id; put it there from a secret file if the store
-  must not hold it.
+  a UDP input takes a port of the list. The server makes an RTMP input's stream key (an SRT
+  input's passphrase) and keeps it in its state directory; to choose one, put it in
+  `settings.input_secrets` by the input's id (from a secret file if the store must not hold
+  it), where it wins.
 - **Paths.** `lineup.fileDirs` lists the only directories a path of the lineup may name
   (file inputs, captions files, the schedule file); none by default.
 - **The state file.** The unit has a state directory (systemd's `StateDirectory=`), so the
@@ -2484,10 +2492,10 @@ does the same. Separate requests would take the program off the air in between.
 
 **What the API cannot change.** The host file's keys: interfaces and addresses, the control
 API's own address, the virtual tuner, telemetry, the state file, the GPU, `[tuning]`, the modulator's address
-and credentials. `GET /api/config` shows them. The inputs' credentials are never readable or
-writable here: an RTMP input added through the API needs its stream key in the host file's
-`[input_secrets]` first, and an input may listen only on a port of `[listen]`. On NixOS both
-are module options (§11).
+and credentials. `GET /api/config` shows them. The host file's `[input_secrets]` is never
+readable or writable here; the keys the server made are (`/api/inputs/ID/publish`,
+`/api/inputs/ID/key`). A UDP input may listen only on a port of `[listen] udp_ports`. On NixOS
+both are module options (§11).
 
 **Back into the flake.** `totalblonder --config /etc/totalblonder/config.toml --lineup` (or
 `curl -H "$AUTH" $API/api/lineup.toml`) prints the lineup file the server runs. Save it in your

@@ -551,7 +551,10 @@ pub fn run(mut targets: Vec<TableTarget>, setup: TablesSetup, clock: &dyn Clock)
 /// One rebuild of every carrier's tables at Unix time `unix` (seconds), each set sent to its
 /// carrier with the STT's daylight-saving rule `dst`, and the versions saved to `file` when
 /// one changed.
-#[allow(clippy::too_many_arguments, reason = "the table thread's state, passed as it is")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the table thread's state, passed as it is"
+)]
 pub fn rebuild(
     targets: &mut Vec<TableTarget>,
     guide: &GuideConfig,

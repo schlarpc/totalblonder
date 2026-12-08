@@ -499,16 +499,17 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                 key: tb_rtmp::StreamKey::from(
                     f.input_secrets
                         .get(x.id.get_ref())
+                        .map(|k| k.get_ref().clone())
+                        .or_else(|| host.made_secrets.get(x.id.get_ref()).cloned())
                         .ok_or_else(|| {
                             loc.err(format!(
                                 "no stream key: add [input_secrets] {:?} = \"…\" to the host \
                                  file (credentials are kept there, never in the lineup, SPEC \
-                                 §13.5.1)",
+                                 §13.5.1), or keep the lineup in a file of its own ([lineup] \
+                                 file), beside which the server makes one",
                                 x.id.get_ref()
                             ))
-                        })?
-                        .get_ref()
-                        .clone(),
+                        })?,
                 ),
             });
         }
@@ -544,7 +545,10 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             add(li.key("srt"), &x.get_ref().id, "srt")?;
             let x = x.get_ref();
             let passphrase = match f.input_secrets.get(x.id.get_ref()) {
-                None => None,
+                None => host
+                    .made_secrets
+                    .get(x.id.get_ref())
+                    .and_then(|p| SrtPassphrase::new(p.clone())),
                 Some(p) => Some(SrtPassphrase::new(p.get_ref().clone()).ok_or_else(|| {
                     root.key("input_secrets")
                         .of(x.id.get_ref(), p)

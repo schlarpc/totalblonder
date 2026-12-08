@@ -81,6 +81,7 @@ pub mod reload;
 pub mod runtime;
 pub mod schedule;
 mod schema_keys;
+pub mod secrets;
 pub mod slate;
 pub mod source;
 pub mod subtitles;

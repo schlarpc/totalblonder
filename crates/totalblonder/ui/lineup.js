@@ -328,6 +328,7 @@ export function addCarrier(id, destination) {
 export async function load() {
   const [a, cfg] = await Promise.all([call('GET', '/api/lineup'), call('GET', '/api/config')]);
   if (cfg.ok) S.config = cfg.body;
+  inputsView.forget();
   if (!a.ok) { showErr(`GET /api/lineup: ${a.error}`); return; }
   S.lineup = a.body;
   S.etag = a.headers.get('ETag');
@@ -622,7 +623,7 @@ function list(title, items) {
 }
 
 /** Shows an answer of a write: its reload report as the API gives it, or its error. */
-function report(a, what) {
+export function report(a, what) {
   const host = $('report');
   const r = a.body?.report;
   if (!r) {

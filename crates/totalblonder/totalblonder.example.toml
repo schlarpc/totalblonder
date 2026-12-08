@@ -139,7 +139,8 @@ path = "/srv/totalblonder/standby.ts"
 [[input.rtmp]]
 id = "studio"                 # an RTMP publisher, on the host's one RTMP listener ([listen] rtmp):
 app = "live"                  # rtmp://HOST:1935/APP/KEY. app: "live" by default; the key is in
-                              # [input_secrets], below
+                              # [input_secrets], below, or, with a lineup file, the server makes
+                              # one (GET /api/inputs/studio/publish)
 
 # [[input.udp]]
 # id = "encoder"              # MPEG-TS over UDP or RTP
