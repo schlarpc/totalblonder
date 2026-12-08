@@ -552,10 +552,18 @@ impl Watch {
                             source_name(forced)
                         )
                     } else {
-                        let live = p
-                            .live
-                            .as_ref()
-                            .map(|i| format!("live input {i} {}", presence(&p.live)));
+                        // (the program leaves a live input that stalls within about 1 s, the
+                        // watcher calls it away after 2 s of nothing, and the program takes it
+                        // again once it has delivered cleanly for a while: until 2026-12-08
+                        // the event log said "on standby: live input delivering" as it went)
+                        let live = p.live.as_ref().map(|i| match presence(&p.live) {
+                            "delivering" => format!(
+                                "live input {i}: no usable pictures now (it is taken again \
+                                 once it has delivered cleanly for {} s)",
+                                crate::source::FallbackTimes::default().promote_after / 27_000_000
+                            ),
+                            x => format!("live input {i} {x}"),
+                        });
                         let standby = p
                             .standby
                             .as_ref()
