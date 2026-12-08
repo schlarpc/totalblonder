@@ -52,7 +52,7 @@ impl Files {
         let p = d.display();
         let host = format!(
             "[tuning.gpu]\nkind = \"ref\"\n\
-             [tuning.decode]\nready_workers = 4\n\
+             [tuning.decode]\nready_workers = 4\nspare_cpu_cores = 2.0\n\
              [tuning.statmux]\nalpha = 0.85\nmax_step_share = 0.15\nmin_change_share = 0.03\n\
              [tuning.overload]\nwindow_s = 10.0\nthreshold_share = 0.05\nheadroom_share = 0.1\n\
              [tuner]\nmax_viewers = 8\nring_packets = 8192\nplayer_dir = \"{p}/player\"\n\
@@ -365,6 +365,15 @@ fn ready_workers(s: &Server, r: &Report, _: &[HubReload]) {
     );
 }
 
+fn spare_cpu_cores(s: &Server, r: &Report, _: &[HubReload]) {
+    assert!((s.running().spare_cpu_cores - 3.0).abs() < 1e-9);
+    assert!(
+        r.actions.iter().any(|a| a.contains("3 cores kept idle")),
+        "{:?}",
+        r.actions
+    );
+}
+
 fn lineup_file(s: &Server, _: &Report, _: &[HubReload]) {
     let want = s.files.path("lineup2.toml");
     assert_eq!(s.running().lineup.file.as_deref(), Some(want.as_path()));
@@ -565,6 +574,12 @@ fn cases() -> Vec<Case> {
             key: "tuning.decode.ready_workers",
             change: |f| edit(&mut f.host, "ready_workers = 4", "ready_workers = 2"),
             taken: ready_workers,
+        },
+        Case {
+            level: 2,
+            key: "tuning.decode.spare_cpu_cores",
+            change: |f| edit(&mut f.host, "spare_cpu_cores = 2.0", "spare_cpu_cores = 3.0"),
+            taken: spare_cpu_cores,
         },
         Case {
             level: 2,

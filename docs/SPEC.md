@@ -4344,8 +4344,8 @@ reloads at a stream time, for tests.
    host as `--check --env` does, the ports this server already holds counted as its own, and
    the state file's source ids. Any failure: *invalid*, with the located error. The host is
    read again (its GPU, `$STATE_DIRECTORY`), but for its count of cores: what is derived from
-   it (the default of `[tuning.decode] spare_cpu_cores`) is set up at start, so a reload
-   counts the cores the server started with (`Reloader::start_cpus`). (Until 2026-12-06 it
+   it (the default of `[tuning.decode] spare_cpu_cores`) would move with every change of the
+   count, so a reload counts the cores the server started with (`Reloader::start_cpus`). (Until 2026-12-06 it
    counted them again, and the count a process sees changes under it: on bagel a control
    group whose `AllowedCPUs` systemd sets and clears at run time refused every reload while
    it was narrowed, "spare CPU cores: the decoder placement is set up at start".)
@@ -5861,7 +5861,8 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   `[tuning.decode] keep_decoded_on_gpu` (on); `[tuning.guide] gps_leap_seconds` (18: none
   announced since 2017, and none after 2035, CGPM 2022 Resolution 4). Nothing set them but
   their tests. Changed by a reload since that day: `[guide] daylight_saving` (class
-  *tables*), `[control] ui_dir` and `token_file` (class *beside*).
+  *tables*), `[control] ui_dir` and `token_file` (class *beside*), `[tuning.decode]
+  spare_cpu_cores` (*in place*).
 - **The restart-only keys, reviewed (2026-12-01; again 2026-12-03).** Moved: `[input]
   clock` (above); telemetry (2026-12-03, "Beside the signal path" above: the reasons given
   for it in 2026-12-01 were the work to do, a load without a lock in the event's path and
@@ -6071,6 +6072,7 @@ inherited keys are named under `defaults`.
 | `tuning.output.pcr_interval_ms` | carrier |  |
 | `tuning.gpu.*` | restart | the GPU and its arenas are set up at start |
 | `tuning.decode.ready_workers` | in place |  |
+| `tuning.decode.spare_cpu_cores` | in place | the decoders' placement compares the idle cores with it at its next decision (`placement::Governor::set_spare_cores`); restart-only until 2026-12-08 |
 | `tuning.decode.*` | restart | the decoder pool and its placement are set up at start |
 | `tuning.statmux.*` | in place |  |
 | `tuning.overload.*` | in place |  |

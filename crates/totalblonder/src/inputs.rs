@@ -407,6 +407,7 @@ impl InputSet {
         self.reap();
         if let Backend::Real(rb) = &self.backend {
             rb.ready.set_configured(ready_workers(plant));
+            rb.admission.set_spare_cores(plant.spare_cpu_cores);
         }
         // (told again when this call returns: the gate's rule counts the decoders)
         let ready = self.ready().cloned();

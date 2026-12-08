@@ -271,6 +271,13 @@ impl Governor {
         }
     }
 
+    /// The cores kept idle from now on ([`Policy::spare_cores`]; a reload's `[tuning.decode]
+    /// spare_cpu_cores`): the next decision compares the idle cores with it. No input is
+    /// moved by the change itself.
+    pub fn set_spare_cores(&mut self, cores: f64) {
+        self.policy.spare_cores = cores;
+    }
+
     /// How many cores of the machine were idle over the last second.
     pub fn set_idle(&mut self, cores: f64) {
         self.idle_cores = cores;
@@ -682,6 +689,31 @@ mod tests {
         let m = g.take_moves();
         assert_eq!(m.len(), 1, "{m:?}");
         assert!(m[0].input.starts_with("hd") && m[0].to == Level::Software);
+    }
+
+    /// The cores kept idle as a reload sets them while the governor runs: the next move
+    /// follows the new count. With 8 cores idle, 2 kept idle leaves room in software for an
+    /// input the card cannot keep; 8 kept idle leaves none, and the same input goes to key
+    /// frames instead.
+    #[test]
+    fn the_spare_cores_a_reload_sets_decide_the_next_move() {
+        for (spare, to) in [(2.0, Level::Software), (8.0, Level::KeyFrames)] {
+            let t0 = Instant::now();
+            let mut g = Governor::new(Policy::new(2.0), t0);
+            g.set_idle(8.0);
+            g.set_spare_cores(spare);
+            let ids: Vec<usize> = [("hd0", 0.9), ("hd1", 0.9), ("sd0", 0.2), ("sd1", 0.2)]
+                .iter()
+                .map(|(n, c)| g.enter(n, 0, Level::Card, Level::Card, *c, t0))
+                .collect();
+            let on_card = |g: &Governor| g.counts().0[Level::Card as usize];
+            run(&mut g, &ids, t0, 0, 30, |g, id| {
+                g.level(id) == Some(Level::Card) && on_card(g) > 3
+            });
+            let m = g.take_moves();
+            assert_eq!(m.len(), 1, "{spare} cores kept idle: {m:?}");
+            assert_eq!(m[0].to, to, "{spare} cores kept idle: {m:?}");
+        }
     }
 
     #[test]

@@ -6934,7 +6934,8 @@
       "required": [
        "where",
        "hardware",
-       "ready_workers"
+       "ready_workers",
+       "spare_cpu_cores"
       ],
       "properties": {
        "where": {
@@ -6962,6 +6963,11 @@
         "minimum": 0,
         "maximum": 64,
         "description": "`[tuning.decode] ready_workers`: decoder workers kept ready ahead (a reload changes it in place, SPEC \u00a713.4)."
+       },
+       "spare_cpu_cores": {
+        "type": "number",
+        "minimum": 0.1,
+        "description": "`[tuning.decode] spare_cpu_cores`: the cores the decoders' placement keeps idle; an input moves to software only while more are idle (a reload changes it in place, SPEC \u00a713.4)."
        }
       }
      },

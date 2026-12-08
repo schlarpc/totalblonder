@@ -956,9 +956,9 @@ pub struct Reloader {
     /// The host's cores as counted when the server started (`Host::from_env`): what a reload
     /// with no host given counts. The count a process sees changes under it (a control
     /// group's `AllowedCPUs` set and cleared by systemd, an affinity), and what is derived
-    /// from it (`[tuning.decode] spare_cpu_cores`) is set up at start: read again at each
-    /// reload, a passing change of the count refused every reload ("spare CPU cores: the
-    /// decoder placement is set up at start"; the review of 2026-12-06).
+    /// from it (`[tuning.decode] spare_cpu_cores` by default) would move with every passing
+    /// change of the count: read again at each reload, it refused every reload until
+    /// 2026-12-06 (and is a change in place since 2026-12-08).
     start_cpus: usize,
     /// The experiment's file (`--experiment FILE`, GUIDE §13), read again at each reload.
     pub experiment: Option<std::path::PathBuf>,
@@ -2363,6 +2363,7 @@ impl Reloader {
         if (p.inputs
             || p.gates
             || p.ready_workers.is_some()
+            || p.spare_cores.is_some()
             || !made.is_empty()
             || !pass.is_empty()
             || p.programs.iter().any(|c| c.gates))

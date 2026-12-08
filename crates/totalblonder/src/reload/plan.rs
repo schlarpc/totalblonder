@@ -183,6 +183,9 @@ pub struct Plan {
     /// `[tuning.decode] ready_workers`, when it changes: the decoder pool keeps that many
     /// workers ready from now (`crate::ready`); no input is touched.
     pub ready_workers: Option<u8>,
+    /// `[tuning.decode] spare_cpu_cores`, when it changes: the cores the decoders' placement
+    /// keeps idle from now (`placement::Policy::spare_cores`); no input is moved by it.
+    pub spare_cores: Option<f64>,
     /// The modulator supervisor's desired state, when it changes: the programs each stream
     /// carries (compared, never written), and the slots and the RF plan's `carriers_on` as the
     /// carriers added and taken off make them (written only in `apply` mode,
@@ -226,6 +229,7 @@ impl Plan {
             && !self.inputs
             && !self.gates
             && self.ready_workers.is_none()
+            && self.spare_cores.is_none()
             && self.modulator.is_none()
             && self.program_table.is_none()
             && self.carriers_added.is_empty()
@@ -250,6 +254,12 @@ impl Plan {
             v.push(format!(
                 "decoder workers kept ready ahead: {n} (more are made one at a time, when \
                  the card has room; with fewer the newest go)"
+            ));
+        }
+        if let Some(c) = self.spare_cores {
+            v.push(format!(
+                "decoders: {c} cores kept idle from now (an input moves to software only while \
+                 more are idle; none is moved by this)"
             ));
         }
         if let Some(ms) = self.output {
@@ -967,6 +977,10 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
         out.inputs = true;
         out.clock = true;
     }
+    if old.spare_cpu_cores != new.spare_cpu_cores {
+        m.spare_cpu_cores = new.spare_cpu_cores;
+        out.spare_cores = Some(new.spare_cpu_cores);
+    }
     if old.ready_workers != new.ready_workers {
         m.ready_workers = new.ready_workers;
         out.ready_workers = Some(new.ready_workers);
@@ -1241,11 +1255,6 @@ pub fn differences(a: &Plant, b: &Plant) -> Vec<Refusal> {
         inputs_per_worker,
         "inputs per worker",
         "the decoder pool is set up at start"
-    );
-    field!(
-        spare_cpu_cores,
-        "spare CPU cores",
-        "the decoder placement is set up at start"
     );
     field!(schedule, "the schedule file", "the guide's settings");
     field!(
@@ -2059,6 +2068,12 @@ mod tests {
                 .is_empty()
         );
         assert!(crate::config::load(&with("ready_workers = 65")).is_err());
+        // the cores the decoders' placement keeps idle: in place too (refused until
+        // 2026-12-08)
+        let p = run(&base("", ""), &with("spare_cpu_cores = 3")).unwrap();
+        assert_eq!(p.spare_cores, Some(3.0));
+        assert!(!p.inputs && p.programs.is_empty() && p.ready_workers.is_none());
+        assert!(p.describe().iter().any(|l| l.contains("3 cores kept idle")));
         assert!(
             refused(&base("", ""), &with("inputs_per_worker = 2")).contains("inputs per worker")
         );

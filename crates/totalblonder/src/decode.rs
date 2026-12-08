@@ -138,6 +138,15 @@ impl Admission {
         })
     }
 
+    /// The cores kept idle from now on (a reload's `[tuning.decode] spare_cpu_cores`): an
+    /// input moves to software only while more are idle.
+    pub fn set_spare_cores(&self, cores: f64) {
+        self.governor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_spare_cores(cores);
+    }
+
     /// The hardware decoder the workers open.
     pub fn hw(&self) -> HwDecode {
         self.hw

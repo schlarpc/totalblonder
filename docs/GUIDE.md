@@ -697,7 +697,8 @@ Pictures decoded on the card stay on the card and are scaled there.
   has no effect with `inputs_per_worker` above 1.
 - `spare_cpu_cores` (a quarter of the host's cores as the server counted them at its start, 2
   at least): the cores kept idle. An input
-  moves to software decoding only while more cores than this are idle.
+  moves to software decoding only while more cores than this are idle. A reload changes it;
+  no input moves because of the change itself.
 
 **When the pool of ready workers is low.** The server makes ready workers one at a time, and
 only while the running programs have room for it: every tick of the last four seconds must

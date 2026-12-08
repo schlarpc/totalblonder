@@ -290,6 +290,7 @@ pub const KEYS: &[KeyRule] = &[
     r("tuning.output.pcr_interval_ms", Carrier),
     r("tuning.gpu.*", HARDWARE),
     r("tuning.decode.ready_workers", InPlace),
+    r("tuning.decode.spare_cpu_cores", InPlace),
     r("tuning.decode.*", DECODE),
     r("tuning.statmux.*", InPlace),
     r("tuning.overload.*", InPlace),

@@ -214,6 +214,7 @@ pub fn json(plant: &Plant) -> Value {
             },
             // (a reload changes it in place, SPEC §13.4)
             "ready_workers": plant.ready_workers,
+            "spare_cpu_cores": plant.spare_cpu_cores,
         },
         "statmux": plant.statmux.map(|s| json!({
             "alpha": s.alpha,
