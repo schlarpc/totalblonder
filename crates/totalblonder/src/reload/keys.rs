@@ -421,9 +421,23 @@ impl KeyChange {
         }
     }
 
-    /// What viewers see, in a few words (GUIDE §15's table).
+    /// What viewers see, in a few words (GUIDE §15's table). A key set or taken out of an
+    /// element that stays (a carrier's `tsid` given) is a change of that element, not an
+    /// element added or removed (the second walkthrough read "a carrier added" for a TSID).
+    /// An input added or taken off that no program uses touches nothing on air.
     pub fn impact(&self) -> &'static str {
-        self.effect.impact(self.change)
+        let element = self.at.ends_with(']');
+        if self.effect == Effect::Input && element && self.change != Change::Changed {
+            return "the programs that use it, if any: a freeze of about 1 s, their standby or \
+                    the slate, then the input once it has run cleanly for 3 s; an input no \
+                    program uses touches nothing on air";
+        }
+        let change = if element {
+            self.change
+        } else {
+            Change::Changed
+        };
+        self.effect.impact(change)
     }
 }
 

@@ -1675,12 +1675,28 @@ impl Reloader {
             let set = set.lock().unwrap_or_else(|e| e.into_inner());
             set.ready()?.clone()
         };
+        // (the decoders a plan runs, as the input set makes them: one per network input
+        // whatever the programs it feeds, one per program and role of a file input; until
+        // 2026-12-08 every program's role was counted, "starts 11 inputs" for 6)
         let users = |p: &Plant| -> usize {
-            p.carriers
-                .iter()
-                .flat_map(|c| &c.programs)
-                .map(|q| usize::from(q.live.is_some()) + usize::from(q.standby.is_some()))
-                .sum()
+            let file = |id: &str| {
+                p.inputs
+                    .iter()
+                    .any(|i| i.id() == id && matches!(i, crate::config::InputPlan::File { .. }))
+            };
+            let mut runners = std::collections::HashSet::new();
+            for q in p.carriers.iter().flat_map(|c| &c.programs) {
+                for (role, id) in [(0, &q.live), (1, &q.standby)] {
+                    if let Some(id) = id {
+                        runners.insert(if file(id) {
+                            format!("{id}|{}|{role}", q.id.get())
+                        } else {
+                            id.clone()
+                        });
+                    }
+                }
+            }
+            runners.len()
         };
         let starts = users(new).saturating_sub(users(&self.plant));
         let kept = ready.configured() > 0 || crate::inputs::ready_workers(new) > 0;
