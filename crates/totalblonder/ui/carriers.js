@@ -36,7 +36,7 @@ export function drawTable(add = null) {
     else {
       act = `<a class="btn" href="#carriers/${id}">Edit</a>`
         + ` <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove carrier ${esc(id)}"${held ? ' disabled title="Move its programs to another carrier first"' : ''}>Remove</button>`
-        + (dirty ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert carrier ${esc(id)}">Revert</button>` : '');
+        + ` ${L.revertBtn(id, `carrier ${id}`, dirty)}`;
     }
     const gone = k.removed;
     return `<tr data-what="carrier" data-id="${esc(id)}"${gone ? ' class="is-removed"' : ''}>

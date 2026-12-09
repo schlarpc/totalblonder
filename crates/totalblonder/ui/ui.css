@@ -143,6 +143,8 @@ table.car { table-layout: fixed; min-width: 600px; }
 .btn.pri { font-weight: bold; }
 /* a row's actions are buttons alike, whether one goes to a page (Edit, Watch) or acts here */
 a.btn { display: inline-block; text-decoration: none; line-height: normal; }
+/* a button's place kept where it is not offered (a row's Revert before an edit) */
+.btn.slot { visibility: hidden; }
 a.btn:hover { color: var(--ink); }
 .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; padding: 7px 8px; background: #f3f5f8; border-top: 1px solid var(--line); }
 .actions.left { justify-content: flex-start; }

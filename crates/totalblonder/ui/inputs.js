@@ -181,7 +181,7 @@ export function drawTable() {
       const blocked = used.length > 0;
       act = `<a class="btn" href="#inputs/${encodeURIComponent(x.id)}">Edit</a>`
         + ` <button type="button" class="btn" data-remove="${esc(x.id)}" aria-label="Remove ${esc(x.id)}"${blocked ? ' disabled title="Used by a program: move its programs to another input first"' : ''}>Remove</button>`
-        + (dirty ? ` <button type="button" class="btn" data-revert="${esc(x.id)}" aria-label="Revert ${esc(x.id)}">Revert</button>` : '');
+        + ` ${L.revertBtn(x.id, x.id, dirty)}`;
     }
     // (a push input: the whole address a sender takes, its key in it; owner, 2026-12-08:
     // "just show the key! this is an admin interface")

@@ -698,6 +698,12 @@ const typed = (f, v) => {
   return String(Math.round(Number(t) * 1000));
 };
 
+/** A row's Revert: there on every row, so staging an edit never widens the actions column and
+ * moves the table (owner, 2026-12-08); shown on a row with edits only. */
+export const revertBtn = (id, label, on) => (on
+  ? `<button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert ${esc(label)}">Revert</button>`
+  : '<button type="button" class="btn slot" disabled aria-hidden="true" tabindex="-1">Revert</button>');
+
 export function cell(changed, html, cls = '') {
   return `<td class="${[changed ? 'is-changed' : '', cls].filter(Boolean).join(' ')}">${html}</td>`;
 }
@@ -807,7 +813,7 @@ function drawTable() {
       ${cell(isChangedHere('live_input'), `<select id="${fid('li')}" aria-label="${esc(id)} live input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
       ${cell(isChangedHere('standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOptions(v('standby_input'), `${standbyName(inh('standby_input'))} (${inheritedFrom(id, 'standby_input')})`)}</select>`)}
       <td class="c-now"><span class="src">${isNew ? 'new' : nowHtml(lp)}</span>${quiet ? ` ${stateWord('no sound', 'warn')}` : ''}</td>
-      <td class="c-act"><a class="btn" href="#lineup/${encodeURIComponent(id)}">Edit</a> ${isNew ? '' : watchOf(id)} <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove ${esc(id)}">Remove</button>${dirty && !isNew ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
+      <td class="c-act"><a class="btn" href="#lineup/${encodeURIComponent(id)}">Edit</a> ${isNew ? '' : watchOf(id)} <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove ${esc(id)}">Remove</button> ${revertBtn(id, id, dirty && !isNew)}</td>
     </tr>`;
   }).join('');
   keepFocus(host, () => {
