@@ -148,10 +148,10 @@ export function draw(live) {
       const cw = captionsWord(p);
       if (cc.textContent !== cw) cc.textContent = cw;
       const rate = p.produced_bps ?? p.granted_bps;
-      const rc = r.tr.querySelector('.r');
+      const rc = r.tr.querySelector('td.r');
       rc.textContent = mbps(rate);
       rc.title = p.complexity != null ? `statmux complexity ${(p.complexity / 1e6).toFixed(1)} M` : '';
-      r.tr.querySelector('.g').textContent = mbps(p.granted_bps);
+      r.tr.querySelector('td.g').textContent = mbps(p.granted_bps);
     }
   }
   $('ro-out').textContent = `${(out / 1e6).toFixed(1)} Mb/s`;
