@@ -37,7 +37,7 @@ function build(carriers) {
       <div class="bar" role="img"></div>
       <div class="legend">${key}<span><span class="sq kx" aria-hidden="true"></span>audio + tables <b class="f-aux">—</b></span><span><span class="sq k0" aria-hidden="true"></span>null <b class="f-null">—</b></span><span class="f-pool"></span></div>
       <div class="scroll"><table class="t car">
-        <colgroup><col class="c-ch"><col class="c-nm"><col class="c-fm"><col class="c-src"><col class="c-cc"><col class="c-r"><col class="c-g"><col class="c-mx"><col></colgroup>
+        <colgroup><col class="c-ch"><col class="c-nm"><col class="c-fm"><col class="c-src"><col class="c-cc"><col class="c-r"><col class="c-g"><col class="c-mx"><col class="c-w"></colgroup>
         <thead><tr><th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Format</th><th scope="col">Source</th><th scope="col">Captions</th><th scope="col" class="n">Rate Mb/s</th><th scope="col" class="n">Granted</th><th scope="col" class="n">Max</th><th scope="col"><span class="vh">Watch</span></th></tr></thead>
         <tbody></tbody></table></div>`;
     const bar = u.querySelector('.bar');

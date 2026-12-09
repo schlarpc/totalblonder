@@ -73,7 +73,7 @@
         <h2>Alarms<span class="h2-tools"><span id="alarms-sum"></span><button type="button" class="btn" id="ack-all" hidden>Acknowledge all</button></span></h2>
         <div class="scroll">
           <table class="t" id="alarms-t" hidden>
-            <thead><tr><th scope="col">Severity</th><th scope="col">Alarm</th><th scope="col">Detail</th><th scope="col">Raised</th><th scope="col">State</th><th scope="col"><span class="vh">Action</span></th></tr></thead>
+            <thead><tr><th scope="col">Severity</th><th scope="col">Alarm</th><th scope="col">Detail</th><th scope="col" class="n">Raised</th><th scope="col">State</th><th scope="col"><span class="vh">Action</span></th></tr></thead>
             <tbody id="alarms" aria-live="polite"></tbody>
           </table>
         </div>
@@ -228,7 +228,8 @@
       <section class="box" id="w-car-box" hidden>
         <h2 id="w-car-h">Carrier</h2>
         <div class="scroll">
-          <table class="t">
+          <table class="t car watch-car">
+            <colgroup><col class="c-ch"><col class="c-nm"><col class="c-fm"><col class="c-src"><col class="c-r"><col class="c-w"></colgroup>
             <thead><tr><th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Format</th><th scope="col">Source</th><th scope="col" class="n">Rate Mb/s</th><th scope="col"><span class="vh">Watch</span></th></tr></thead>
             <tbody id="w-car"></tbody>
           </table>

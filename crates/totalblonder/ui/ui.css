@@ -79,14 +79,21 @@ table.t { width: 100%; border-collapse: collapse; }
 .t .n, .kv .n { text-align: right; font: 11px var(--f-num); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .t th.n { font: bold 11px var(--f-ui); }
 table.kv { width: 100%; border-collapse: collapse; }
-.kv th { text-align: left; font-weight: normal; color: var(--ink-2); padding: 2px 8px; width: 46%; border-bottom: 1px solid var(--rule); vertical-align: top; }
+.kv th { text-align: left; font-weight: normal; color: var(--ink-2); padding: 2px 8px; width: 11em; border-bottom: 1px solid var(--rule); vertical-align: top; }
 .kv td { padding: 2px 8px; border-bottom: 1px solid var(--rule); }
+.side .kv th { width: 9.5em; }
+.log td { vertical-align: baseline; }
 .log td:first-child { width: 6em; font: 11px var(--f-num); white-space: nowrap; }
 .dim, .sub { color: var(--dim); }
 .sub { display: block; font-size: 11px; }
 .is-warn, .sev-minor, .sev-warn { color: var(--warn); font-weight: bold; }
 .is-bad, .sev-major { color: var(--bad); font-weight: bold; }
 .sev-ok { color: var(--ok); }
+/* the alarms: the title a fair share of the width beside its detail (which wraps, a long word
+   too), the severity on one line */
+#alarms-t td.tt { width: 28%; }
+#alarms-t td.d { overflow-wrap: break-word; }
+#alarms-t td.sev { white-space: nowrap; }
 
 /* ---- lamps: a small square, only where state is not normal */
 .sq { display: inline-block; width: 8px; height: 8px; margin-right: 5px; border: 1px solid #4a5560; vertical-align: 0; background: var(--lamp-off); flex: none; }
@@ -106,10 +113,15 @@ table.kv { width: 100%; border-collapse: collapse; }
 .k1 { background: var(--k1); } .k2 { background: var(--k2); } .k3 { background: var(--k3); } .k4 { background: var(--k4); }
 .k5 { background: var(--k5); } .k6 { background: var(--k6); } .kx { background: var(--kx); } .k0 { background: var(--lamp-off); }
 
-/* ---- a carrier's programs: the same columns on every carrier */
-table.car { table-layout: fixed; min-width: 700px; }
-.car col.c-ch { width: 80px; } .car col.c-nm { width: 110px; } .car col.c-fm { width: 130px; } .car col.c-src { width: 130px; } .car col.c-cc { width: 110px; }
-.car col.c-r { width: 100px; } .car col.c-g { width: 90px; } .car col.c-mx { width: 80px; }
+/* ---- a carrier's programs: the same columns on every carrier (shares of one width, so they
+   line up from box to box and fit beside the tree on a narrow screen; the Watch page's carrier
+   has the same first columns) */
+table.car { table-layout: fixed; min-width: 600px; }
+.car th, .car td { padding-left: 6px; padding-right: 6px; }
+.car th, .car th.n { white-space: normal; vertical-align: bottom; }
+.car col.c-ch { width: 9%; } .car col.c-nm { width: 12%; } .car col.c-fm { width: 15%; } .car col.c-src { width: 13%; } .car col.c-cc { width: 13%; }
+.car col.c-r { width: 10%; } .car col.c-g { width: 10%; } .car col.c-mx { width: 9%; } .car col.c-w { width: 9%; }
+.car.watch-car col.c-w { width: 41%; }
 
 /* ---- buttons */
 .btn { font: 11px var(--f-ui); padding: 1px 10px; border: 1px solid var(--bar-edge); background: #e9ecf0; color: var(--ink); border-radius: 0;
