@@ -67,7 +67,7 @@ TB_AVWORKER=/path/to/tb-avworker totalblonder --config my.toml
 `TB_AVWORKER` is needed when any program has an input, a file (`[[input.file]]`) as much as a
 stream: every input is decoded by that worker. It is the `tb-avworker` the build above made:
 `$(nix build --print-out-paths .#tb-avworker)/bin/tb-avworker`, or `./result*/bin/tb-avworker`
-after the `nix build` above (each output gets its own `result` link); without
+after the `nix build` above; without
 `TB_AVWORKER` the server looks for `tb-avworker` beside its own binary. If neither is there,
 `--check --env` fails ("decoder worker: no decoder worker: set TB_AVWORKER …") and so does
 the start. The NixOS module sets it for you.
@@ -229,13 +229,13 @@ additions go with it:
   in it, interface addresses and their queueing discipline, free ports, the GPU's device
   node, the worker binaries.
 - `--check --device` logs in to the modulator, reads its status and RF pages, logs out, and
-  prints what `mode = "apply"` would write there now (§9.3). With the program-table patch on
+  prints what `mode = "apply"` would write there (§9.3). With the program-table patch on
   it also looks at the patch, over telnet and FTP, and says whether the server would write it
   (§9.4). It writes nothing.
 
 ### 3.1 One file, or a host file and a lineup file
 
-The configuration can be one file, as above, or two (SPEC §13.5):
+The configuration can be one file, as above, or two:
 
 - **The host file** (the one `--config` names) says what the machine is and how it is reached:
   `[output]`, `[control]`, `[tuner]`, `[state]`, `[telemetry]`, `[gpu]`, `[tuning.*]`,
@@ -369,8 +369,7 @@ live input comes back, the program switches back to it. A plant often sets `stan
 once, in `[defaults]`.
 
 **The raster follows the live input.** A program codes its live input's own picture size
-when cable allows that size for the program's format, so the picture is not scaled
-(SPEC §9.4.3). At 480i: 720, 704, 640, 544, 528 or 352 × 480; at 1080i and 1080p: 1920 or
+when cable allows that size for the program's format, so the picture is not scaled. At 480i: 720, 704, 640, 544, 528 or 352 × 480; at 1080i and 1080p: 1920 or
 1440 × 1080; 720p is always 1280 × 720. A DVD source (720 × 480) goes out at 720 × 480,
 passed or transcoded. Any other size is scaled to the format's own raster (704 × 480 at
 480i). A change of the input's size is a stream switch (a short freeze); the standby input
@@ -386,8 +385,7 @@ the above. The metrics `video_raster_width` and `video_raster_height` say the si
 
 **A 480-line picture is 4:3 or 16:9, as the live input is.** A 480i program codes its frames
 at its live input's display aspect: a 16:9 input (a widescreen DVD, an HD source on a 480i
-program) makes a 16:9 frame that uses all 480 lines; a 4:3 input makes a 4:3 frame
-(SPEC §9.4.3). The same holds for the 480i rung an HD program steps down to. When the input's
+program) makes a 16:9 frame that uses all 480 lines; a 4:3 input makes a 4:3 frame. The same holds for the 480i rung an HD program steps down to. When the input's
 aspect changes, the program switches streams (a short freeze), as for a change of size. The
 standby input and the slate are shown in the frame on air, with bars where their shape
 differs. Without a live input the frame is 4:3. To fix the aspect:
@@ -438,8 +436,8 @@ CEA-708 windows deleted). Then the program's tables say the new caption services
 and the guide). Then the new source starts. A TV that shows captions shows the new ones with
 no action by the viewer, as it does when a channel's captions begin; a few TVs pick up a new
 caption service only when the viewer selects captions again. The Status page and the Watch
-page say the caption source a program sends now; "none" means captions are set and the
-input has none to give now (not an alarm).
+page say the caption source a program sends; "none" means captions are set and the input
+has none to give (not an alarm).
 - `from = "input_subtitles"`: a text subtitle track of the live input, sent as CEA-608 (CC1)
   and CEA-708 (service 1) captions. The track is the input's first text subtitle track in
   `language`; `input_track = N` takes its *N*-th text subtitle track instead, whatever its
@@ -698,10 +696,8 @@ clock = "follow"    # or "lock"
   at a time when the producer's clock has drifted that far. `"lock"` is new: try it before
   you rely on it.
 
-`[tuning.decode]` has the finer settings. Their defaults are what the server was measured
-with:
-
-Pictures decoded on the card stay on the card and are scaled there.
+`[tuning.decode]` has the finer settings. Pictures decoded on the card stay on the card and
+are scaled there.
 
 - `decode_pool_mib` (256): the most card memory each input gets for its pictures. The server
   gives each what the inputs' pictures needed in the last run (64 MiB the first time), and
@@ -722,8 +718,7 @@ Pictures decoded on the card stay on the card and are scaled there.
   card (none with VA-API) and about 95 MiB of host memory; if the card runs short of memory,
   ready workers are given up before any input leaves the card. It changes by a reload. It
   has no effect with `inputs_per_worker` above 1.
-- `spare_cpu_cores` (a quarter of the host's cores as the server counted them at its start, 2
-  at least): the cores kept idle. An input
+- `spare_cpu_cores` (a quarter of the host's cores, 2 at least): the cores kept idle. An input
   moves to software decoding only while more cores than this are idle. A reload changes it;
   no input moves because of the change itself.
 
@@ -735,11 +730,9 @@ plant without one has it up to about twenty inputs. A larger plant fills its poo
 and does not refill it while it is on air. You then see `decoder_ready_workers` below
 `decoder_ready_workers_wanted`, `decoder_ready_refill_waiting` at 1, and every 30 s the log
 line "decoder workers: the pool is low and its refill waits". Nothing is wrong on air. While
-the refill waits, an input that finds no ready worker starts one itself, as before there was
-a pool: that start can make a running program's picture late. (While the pool can refill, an
-input that finds none waits for the next ready worker instead, a third of a second for
-each.) `totalblonder --reload --dry-run` says how many
-of a reload's inputs take a ready worker now. To add more inputs than the pool holds
+the refill waits, an input that finds no ready worker starts one itself: that start can make
+a running program's picture late. `totalblonder --reload --dry-run` says how many of a
+reload's inputs take a ready worker. To add more inputs than the pool holds
 without that cost, add them in several reloads, each no larger than
 `decoder_ready_workers`, or start the server again with a larger `ready_workers`: at a
 start the server makes a worker for every input and for the pool before it goes on air,
@@ -793,11 +786,9 @@ server refuses the file and says so. To send E-AC-3 only, set
 `service_type = "parameterized"` on the program ("7.1 sound" below says how); then TVs that
 cannot decode E-AC-3 play no sound, and many TVs do not show the channel at all.
 
-It is not yet known what the EQAM-420B does with E-AC-3: its hardware reads the audio of
-every stream.
-Try one channel first. The supervisor's Stream Info check expects the box to list an E-AC-3
-stream as "Unknown"; if it lists something else, the alarm says what, and the expectation is
-to be corrected.
+It is not known what the EQAM-420B does with E-AC-3: its hardware reads the audio of every
+stream. Try one channel first. The supervisor's Stream Info check expects the box to list an
+E-AC-3 stream as "Unknown"; if it lists something else, the alarm says what.
 
 The server refuses a rate the encoder cannot code for the layout. 640 kbit/s is the most an
 E-AC-3 track may use: more costs video rate and adds nothing you would hear.
@@ -817,8 +808,8 @@ With the statmux on (§8), what an `auto` track does not use goes to video. An E
 track works the same way, mono, stereo and 5.1 included. One difference: E-AC-3 cannot say
 "up to 5.1" in the channel's tables, as AC-3 can, so when an E-AC-3 track changes its layout
 the server sends a new version of the program's PMT, timed to the first frame in the new
-layout. Some TVs may restart their sound for a moment when the PMT changes (not yet tried on
-a TV here). The guide (EIT) always lists such a track as 5.1 (as 7.1 on a `parameterized`
+layout. Some TVs may restart their sound for a moment when the PMT changes (untested). The
+guide (EIT) always lists such a track as 5.1 (as 7.1 on a `parameterized`
 program).
 
 **7.1 sound.** The ATSC rules allow more than 5.1 channels only on a channel of service type
@@ -870,7 +861,7 @@ program).
   Neither program may pass the input through (§12) while they share it. An
   AC-3 track of the same language on the 7.1 channel (as above) also lets a TV that knows
   service type 0x07 but not E-AC-3 show the channel: the server then lists AC-3 as a second,
-  "alternate" set in the channel map. None of this has been tried on a TV here yet.
+  "alternate" set in the channel map. None of this has been tried on a TV.
 - On a channel of service type 0x02 a 7.1 input cannot be passed through (§12): it is refused
   with rule `PT-A-BROADCAST`, and the reason says that a `parameterized` program would allow
   it.
@@ -1200,14 +1191,13 @@ and off everywhere else. A carrier's rate follows its module's `modulation` (§4
   carrier's, a slot no carrier names) is cleared: no URL, no name, whatever it held. Pro:Idiom
   is off in every slot.
 - **The RF plan**, in every module: the first channel, the QAM mode, the channel plan, each
-  carrier on or off, the output level, and the CW test carrier off. It is written as the
-  four-module save of SPEC §10.3.
+  carrier on or off, the output level, and the CW test carrier off.
 
 **What it never writes.** The box's own network addresses (the control port and both GigE
 ports), its gateway and masks, the Administrator and Guest passwords, the configuration mode,
 the TS mode (MPTS), the clock, syslog and IGMP settings, the EAS settings, and the actions
 (reboot, flush, delete). These are set by hand, once; a mistake in them could lock the server
-out of the box. SPEC §10.1 lists every setting the box exposes and which kind it is.
+out of the box.
 
 **Guards.** A write is checked before and after:
 
@@ -1245,7 +1235,7 @@ day), and halts again if the box still does not take the write. The pause's
 
 Run `totalblonder --config my.toml --check --device` before you point a server in apply
 mode at a box. It reads the box (with the read-only account when there is one, and logs out),
-prints what apply would write there now, value by value, and writes nothing.
+prints what apply would write there, value by value, and writes nothing.
 
 - **Alarms:** unreachable, not in MPTS mode, not in Manual mode, drift, writes halted, a
   write aborted, reboot, an input absent, an RF module not locked, oversubscription, rising TS
@@ -1327,7 +1317,7 @@ alarm_after_h = 24        # alarm when the table was not known cleared for this 
   with no other hosts on it. The server does not log the password, print it or put it in a
   metric.
 - **What the server can send.** A fixed list: ten telnet command lines and three file
-  transfers (SPEC §10.4 has the list). It cannot stop or start a program on the box, reboot
+  transfers. It cannot stop or start a program on the box, reboot
   it, or write a file other than its own small tool in `/tmp`, which it removes after each
   check.
 - **To turn it off:** `patch = false`, by a reload (§15). The server then does not use telnet
@@ -1364,7 +1354,7 @@ reaches the listener. The API needs a token (below). The read-only routes:
 | `/api/metrics` | Prometheus text: per carrier, program, input, audio track and the modulator |
 | `/api/state` | JSON: `series`, the same values as the metrics; `passthrough`, each opted-in stream's mode and reasons (§12) |
 | `/api/config` | JSON: the plan the server runs, as `--check --explain` prints it (§3) |
-| `/api/live` | JSON: the plant now, made twice a second: per carrier its rates, statmux pool and null share; per program its rates, source (`live`, `standby`, `slate`), force and format; per input whether it delivers; the GPU's ticks; `/healthz`'s reasons; the alarms (SPEC §13.7) |
+| `/api/live` | JSON: the plant now, made twice a second: per carrier its rates, statmux pool and null share; per program its rates, source (`live`, `standby`, `slate`), force and format; per input whether it delivers; the GPU's ticks; `/healthz`'s reasons; the alarms |
 | `/api/alarms`, `/api/events?since=N` | JSON: the alarms, and the last 512 events (below) |
 | `/api/modulator` | JSON: the modulator's 16 slots as the plan wants them and as the box showed them, the drift, the mode, a pause and its time left, why a write is held back (§9.3) |
 
@@ -1445,16 +1435,16 @@ frozen frame: the picture is there, at about 3 % more bits or as much less quali
 `video_ticks_reduced_total` counts the ticks coded so. The encoder sheds effort first and
 pictures only for what that does not cover. A steady gain of `video_ticks_reduced_total`
 (half of the ticks and more) means the card is at its limit; the overload governor then
-steps the programs whose step costs no picture (SPEC §12.1). For
+steps the programs whose step costs no picture. For
 H.264 programs watch `encoder_shed_total` and `encoder_late_total` (the CPU does not keep
 up), `encoder_delay_ms` (from a picture to its coded picture; it must stay well under
 `delay_ms` − 600), `encoder_worker_restarts_total` and `encoder_circuit_open` (1: the worker
 keeps failing and is paused).
 
 **A video PID never runs dry.** The modulator drops a whole carrier for about half a second
-when a video PID runs dry by its reckoning (SPEC §10.5). The server keeps every video PES at
+when a video PID runs dry by its reckoning. The server keeps every video PES at
 least 66.7 ms clear of that: when no picture of a program is ready in time it sends a repeat
-of the last picture, and the program goes on at its next key frame (SPEC §6.6). Watch, per
+of the last picture, and the program goes on at its next key frame. Watch, per
 program (`carrier`, `program` labels):
 
 | Metric | What |
@@ -1508,7 +1498,7 @@ instance_name = "plant1"    # default: the host's name
 Set `logs_url`, `metrics_url` or both. `[tuning.telemetry]` sets `metrics_interval_s` (10),
 `summary_interval_s` (10 when logs are exported, else never) and `timeout_s` (5).
 
-**The operator's web UI** (SPEC §13.8) is on the server's one listener:
+**The operator's web UI** is on the server's one listener:
 `http://<server>:8090/` (it sends you to `/ui/`; signing in is below). The tree on the left picks the page.
 *Status* shows the plant, the encoder's load, the alarms (Acknowledge, or Reset for one that
 cleared), each carrier's fill and programs, the inputs and the last events, live; the strip
@@ -1570,8 +1560,7 @@ the browser never sends the token by itself, and the API refuses a change that a
 marks as from another site (403 `cross_origin`). Such a page can reach only what is open to
 anyone: the UI's files, the guide, `/healthz` and viewing.
 
-An SSH tunnel still works (`ssh -N -L 8090:127.0.0.1:8090 nixark`, then
-`http://127.0.0.1:8090/`); it is no longer needed for the API, but Watch needs it from another machine (above).
+
 
 The page's files come with the package; `[control] ui_dir` serves another directory
 (a reload takes it).
@@ -1605,7 +1594,7 @@ the program moves ends ("The stream ended." in the player), and opening the URL 
 it from its new carrier. A reload takes every change of `[tuner]`: each key counts from the
 next request. The metrics are
 `tuner_viewers`, `tuner_refused_total`, and per program `tuner_packets_sent_total` and
-`tuner_packets_dropped_total`. SPEC §13.6 has the details.
+`tuner_packets_dropped_total`.
 
 **Checking a viewer's stream.** Each packet is the cable's, but the stream as a whole is not
 a carrier: the other programs and the null packets are taken out from between the PCRs, and
@@ -1686,7 +1675,7 @@ when the system is evaluated and then treated exactly as `settings`. The lineup'
   (which the switch prints) says that the seed differs from the lineup in use. To take the
   seed anyway: `curl -H "$AUTH" -X PUT -H 'Content-Type: application/toml' --data-binary
   @/etc/totalblonder/lineup-seed.toml http://127.0.0.1:8090/api/lineup` (`$AUTH`: §10).
-- **`"nix"`**. The lineup is joined into the one file in `/etc`, as before: the flake owns
+- **`"nix"`**. The lineup is joined into the one file in `/etc`: the flake owns
   it, every switch reloads it, and the control API reads it and changes nothing.
 
 **Getting the API's changes into the flake.** On the host, `totalblonder --config
@@ -1732,7 +1721,7 @@ The flake then holds what runs, and the next switch is a reload that changes not
   needs a restart) or finds it invalid, the reload fails, the switch says `Failed to reload
   totalblonder.service`, and the server goes on with what it had. Then restart it yourself
   when the restart may happen: `systemctl restart totalblonder`. A change that also changes
-  the unit (the package) restarts it as before. The unit's reload command is the same
+  the unit (the package) restarts it. The unit's reload command is the same
   whatever `[control]` says (`--reload` finds the server by the file's path), so moving the
   control API or turning it off is a reload too.
 
@@ -1818,8 +1807,7 @@ other is refused with `PT-FORMAT-ASPECT` and transcoded into the program's frame
 A program whose encoder follows its input's raster (the default, §4)
 codes a 720×480 input at 720×480 too, so a switch does not change the size. With
 `raster = "format"` the encoder makes 704×480; at a switch between that and a passed 720×480
-the TV starts a new sequence, and some TVs show the passed picture about 2 % wider
-(SPEC §9.4.1).
+the TV starts a new sequence, and some TVs show the passed picture about 2 % wider.
 
 DVD video (from a DVD, stream-copied) passes when it is otherwise compliant: film (3:2
 pulldown flags), video, open GOPs, a sequence header per GOP, chapter breaks that end and
@@ -1992,8 +1980,8 @@ and `docs/notes/h264-conformance-rules.md` (the verifiers').
 
 An experiment changes how video switches are made and makes switches happen on a schedule.
 It is for an investigation on the real plant: which property of a video switch the modulator
-objects to (SPEC §10.5: it drops about half a second of a whole carrier when a stream reaches
-it late by its own reckoning). It is never part of the configuration: a configuration file
+objects to (it drops about half a second of a whole carrier when a stream reaches it late by
+its own reckoning). It is never part of the configuration: a configuration file
 with an experiment table is refused, and says where it goes. An experiment is a file of
 its own, whose keys are at its top (`crates/totalblonder/experiment.example.toml` lists them
 all), given at start:
@@ -2016,7 +2004,7 @@ with each change; the gauge `experiment_active` is 1 and `/healthz` answers `deg
 services = ["dvd"]            # the program ids it applies to (required: an empty or absent
                               # list is refused, so the table never applies to every program)
 switch_every_s = 20           # every 20 s the program's encoder is switched to a new session
-                              # of the format it is on (the step-down machinery, SPEC §12.1):
+                              # of the format it is on (as a step down makes one):
                               # a plain switch, with no passthrough and no raster change
 pass_block_every_s = 30       # video passthrough is held off (PT-EXPERIMENT) ...
 pass_block_for_s = 10         # ... for the first 10 s of every 30 s of process time
@@ -2048,11 +2036,10 @@ start_lead_ms = 800           # ... and the other stream this long after the fir
 **`start_order`, `start_lead_ms`**: the order of a start's streams, for the whole plant, at
 its start, for a carrier a reload adds and within a program a reload adds (a reload of a
 running carrier does not change it). Production is the video first, the audio as soon as
-every program's video on the carrier has sent its first packet (SPEC §5.6: the box
-re-buffers about 150 ms after the first audio packet, and video that begins after that
-re-buffer makes a second one). The lead counts from the first packet actually sent, not from
-a timer (the earlier `start_video_lead_ms` ran its timer before the video's key frame, so at
-300 ms the audio still went first). With the audio first, frame 0 moves on by the lead.
+every program's video on the carrier has sent its first packet (the box re-buffers about
+150 ms after the first audio packet, and video that begins after that re-buffer makes a
+second one). The lead counts from the first packet actually sent, not from a timer. With the
+audio first, frame 0 moves on by the lead.
 
 The switch settings apply to every video switch of the programs named: into and out of
 passthrough, a step of the overload governor, and the switches of `switch_every_s`. What the
@@ -2069,8 +2056,7 @@ gap settings do to each kind of switch:
 buffer: the new stream's buffer model is then not the one its encoder counted on, and the
 checkers may say so. It is there to tell the change of D apart from everything else.
 
-**The fill and the guarantee.** Since 2026-11-30 the server never lets a video PID run dry
-(SPEC §6.6): at an MPEG-2 switch the outgoing stream's cadence goes on with repeats (below),
+**The fill and the guarantee.** The server never lets a video PID run dry: at an MPEG-2 switch the outgoing stream's cadence goes on with repeats (below),
 and whatever does not come in time the mux fills with repeats of its own. Three settings take
 that away for one program, to show the modulator the old hole for comparison:
 `switch_fill = "none"`, `video_pause_fill = "none"` and `switch_overlap_ms`. With any of
@@ -2088,21 +2074,15 @@ hundred bytes.
 - Between two encoder sessions (a step, `switch_every_s`, a raster change), the outgoing
   session codes the repeats: it holds from the switch on, so every picture it codes after it is
   one (the frames it was given and had not coded yet among them: the picture freezes up to a
-  few hundred milliseconds earlier than the switch). The gap before the new stream is what it
-  was (about D), now filled. Until 2026-12-01 the outgoing session coded its last frame again
-  instead: after a B picture that is a P picture against the anchor before it, full size at its
-  cap, and the new stream's first group, queued behind those pictures, was dropped as late (14
-  pictures on the plant after the 704-to-720 raster switch at a start). Into
-  passthrough the mux makes them (since 2026-12-01): the outgoing encoder's own were its last
-  frame coded again, full size at its cap, and the passed stream queued behind them began late
-  (SPEC §9.4).
+  few hundred milliseconds earlier than the switch). The gap before the new stream, about D,
+  is filled. Into passthrough the mux makes them.
 - Out of passthrough, repeats are appended to the passed stream in its own sequence and GOP
   (`tb_m2v_syntax::tail`): temporal_reference counts on, the field parity goes on, vbv_delay
   0xFFFF. A stream that ends half a frame period off the program's grid (soft telecine) gets a
   first repeat of three fields, which brings it back to the grid and to the top field the
   encoder starts with. Where that is not possible (the stream codes vbv_delay, has field
   pictures, or its parity does not meet the grid; `switch fill: the passed stream cannot go
-  on with repeats here` at `info`), the mux's repeats fill instead (SPEC §6.6), with a
+  on with repeats here` at `info`), the mux's repeats fill instead, with a
   vbv_delay of their own.
 - The new encoder's first bytes enter the mux D before its first DTS, as always, plus the time
   the repeats still in the decoder's buffer take at its rate, so the two streams together
@@ -2111,17 +2091,12 @@ hundred bytes.
 **`switch_overlap_ms = N`** (MPEG-2 session switches: a step, `switch_every_s`, a raster
 change): no fill; the new session's first access unit enters N ms before the old stream's
 last DTS. To learn whether the box minds two streams overlapping in its buffer model. With
-N = 0 the new stream's first PES begins at the old stream's last DTS (`dry` 0, the H.264
-splice's case before 2026-11-30). The mux counts N from the old stream's last DTS as it was
+N = 0 the new stream's first PES begins at the old stream's last DTS (`dry` 0). The mux counts N from the old stream's last DTS as it was
 sent; the new session's first picture is the one on the frame grid whose DTS less D is at
 or before that time, so the first picture has up to a frame period less than D (8 to 25 ms
 measured). An N above about D less two frame periods (400 ms at 480i) enters as early as the
 new session can. Measured offline (the switch line's `new_first_pcr_ms` less
-`old_last_dts_ms`): N = 0, 50, 200 and 400 gave 0.0, −50.0, −200.0 and −400.0 ms. Until
-2026-12-01 N was off by about 108 ms (N = 0 gave +108.5 ms, N = 50 gave +75 ms): the old
-stream's last DTS was taken as the last frame given (it is a frame period before it), the
-new stream's first DTS as two frame periods before its first picture (it is one), and the
-time was rounded up to the grid.
+`old_last_dts_ms`): N = 0, 50, 200 and 400 gave 0.0, −50.0, −200.0 and −400.0 ms.
 
 **`switch_gop_timecode = "continue"`**: a new MPEG-2 session's GOP time codes count the
 program's frame periods from its start, as the first session's do, so successive sessions
@@ -2134,7 +2109,7 @@ after a point two frame periods ahead, for M ms, and goes on with a key frame, a
 late-drop rule would. One line per pause: `experiment: video pause`, with the pictures
 dropped and the DTS gap. With `video_pause_fill = "repeats"` (the default) the mux fills the
 hole with repeats and the key frame follows them. With `"none"` the hole is left: the key
-frame's PES begins at its DTS less D, so its `dry` (SPEC §10.5) is the DTS gap less D. The
+frame's PES begins at its DTS less D, so its `dry` is the DTS gap less D. The
 gap is about the pause, two frame periods and `video_pause_key_ms`; so with `video_pause_ms`
 about D less three frame periods, `video_pause_key_ms` from 0 to 70 sets `dry` from about
 −30 to +40 ms, to find the box's edge for a stream (the log line gives the gap).
@@ -2188,7 +2163,7 @@ pictures, each program at a key frame, and its sound once every program's pictur
 begun, the sound starting with the first picture. The modulator re-buffers about 0.15 s after
 it first sees sound (its output stops for 0.4 s): with the pictures first that is the only
 stall, about 0.4 s of frozen picture; with the sound first a second stall followed and lost
-pictures and sound (measured on the plant, SPEC §5.6). The time with no picture at a
+pictures and sound (measured on the plant). The time with no picture at a
 takeover was 0.96 to 1.28 s with the pictures first on the plant. The log says it for each carrier (`start: from the process's start to the carrier's
 first datagram and first picture`), and so do the metrics
 `start_first_datagram_milliseconds` and `start_first_picture_milliseconds`.
@@ -2221,12 +2196,11 @@ in its answer. Use it only when a restart is worse.
 
 **The motion search's neighbors.** After its own motion search, every macroblock of an MPEG-2
 program also tries the motion its neighbors found, and takes the cheapest in prediction error
-and in the bits its vectors cost. It tries one: the left one (2 would add the one above, 3
-the right one, 4 the one below; 0 none: the encoder's `SessionConfig::smooth`, no longer a
-setting since 2026-12-08). One because on the RTX 2000 Ada it costs no more than the search took
+and in the bits its vectors cost. It tries one, the left one; this is not a setting. One
+because on the RTX 2000 Ada it costs no more than the search took
 before it had this pass (0.3 to 1.6 % of a tick over six line-ups) where two cost 4 to 10 %,
-and with the f_codes and the rounding it has 5.9 % of the bit rate where two have 6.4 %
-(STATUS §1.6p). Each one more gives the same picture in fewer bits and costs GPU time. Measured on
+and with the f_codes and the rounding it has 5.9 % of the bit rate where two have 6.4 %.
+Each one more gives the same picture in fewer bits and costs GPU time. Measured on
 an RX 7900 XTX on 13 clips (crowd_run, park_joy, pedestrian_area and FourPeople as 1080i, 720p
 and 480i, football as 480i; four rates each; 2026-12-02), against the search before it tried
 any neighbor but the left one:
@@ -2243,8 +2217,8 @@ against the server before it had this pass, whose own second pass had been made 
 the meantime: 0.550 ms for one program, 4.14 to 4.18 ms for the line-up. The rounds of one
 build spread by 1 to 3 %. With 0 the tick of one program is 2.9 % shorter. With the
 quantizer's rounding and the f_codes of each picture, which the server also has since then,
-2 saves 6.4 to 6.6 % of the bit rate in all: SPEC section 14.) The times are the AMD card's:
-on an NVIDIA card they are not measured yet.
+2 saves 6.4 to 6.6 % of the bit rate in all.) The times are the AMD card's: on an NVIDIA
+card they are not measured.
 
 On an NVIDIA card the first start after a new server build or driver also takes about 2 s
 longer: the driver compiles the kernels for the card and keeps the result (the NixOS module
@@ -2296,10 +2270,10 @@ totalblonder --config FILE --reload --dry-run   # what a reload would do; nothin
 `--dry-run` makes every check and plan a reload makes and prints what it would apply
 (result `planned`), or why it would be refused, and the modulator writes it implies, one line
 each. With the supervisor in `report` mode nothing is ever written (`modulator (report
-mode): no write; …: reported as drift`). In `apply` mode a carrier added fills its slot and a
+mode): no write; …: drift`). In `apply` mode a carrier added fills its slot and a
 carrier taken off empties it, and the line says exactly what is written (`stream table
 write: slot 3: stream UDP://239.1.1.3:5000, name TB3`, `slot 3: cleared`), with the RF plan's
-`carriers_on`, which follow the carriers (`RF plan write: carriers_on …`): each only once the
+`carriers_on`, which follow the carriers (`RF plan write: carriers on …`): each only once the
 box has shown the drift on `confirm_polls` polls, and within the write limits. Read these
 lines before you reload a plant whose supervisor is in `apply` mode.
 
@@ -2310,12 +2284,11 @@ slot of a carrier (`stream table write, where the box differs: slot 3: …`), on
 cleared, and one for the RF plan. What the box already holds is not written; `totalblonder
 --config FILE --check --device` reads the box and shows the values.
 
-`--reload` asks the server that runs FILE. It finds it by the file's path (a Unix socket
-the server names after the path it was started with), not by what the file says, so it also
-works when your edit moves the control API or turns it off. Give it the path the server was
-started with. Who may run it: root and the server's own user (those who can read the API's
-token file), so on NixOS use `sudo`. Another user is told `the server that runs this file
-refused this user` and nothing is applied. `sudo totalblonder --config FILE --reload` always
+`--reload` asks the server that runs FILE. It finds it by the file's path, not by what the
+file says, so it also works when your edit moves the control API or turns it off. Give it
+the path the server was started with. Who may run it: root and the server's own user, so on
+NixOS use `sudo`. Another user is told `the server's reload socket refused this user` and
+nothing is applied. `sudo totalblonder --config FILE --reload` always
 works. If no server answers for that path at all, `--reload` sends `POST /api/reload` to the
 control address the file names (`[control] bind`), with the token from the file
 `[control] token_file` names when it can read it. The server reads the
@@ -2414,7 +2387,7 @@ error on air, and names it:
 - the output (`[output]`, and `[tuning.output]` but the carrier rate, the PCR interval and
   the null floor), the GPU, the decoders, turning the statmux on or off.
 
-No longer refused (the server waits, above): a change of a program's tracks while its last
+Not refused (the server waits, above): a change of a program's tracks while its last
 change is still going on air; a new track on a PID taken off less than 5 seconds ago (the
 old stream must be gone from every TV first); a program added on a carrier and number whose
 program was taken off less than 5 seconds ago (a program's PIDs follow its number); a
@@ -2424,7 +2397,7 @@ PCR interval and the null floor (the server takes the carrier off and adds it ag
 program's video and its audio may change in one reload: they go on air one after
 the other.
 
-`docs/SPEC.md` §13.4 has the class of every key. A refused reload needs a restart:
+A refused reload needs a restart:
 `systemctl restart totalblonder`. TVs see the restart as all carriers going away for a few
 seconds.
 
@@ -2466,7 +2439,7 @@ lineup file and run `--reload`: the same checks, the same report, the same refus
 server writes the lineup file only when the reload is accepted. Without a lineup file the
 API reads the lineup and refuses every change (`no_lineup_file`).
 
-The full reference is the OpenAPI document, `GET /api/openapi.json`, and SPEC §13.5.8.
+The full reference is the OpenAPI document, `GET /api/openapi.json`.
 
 **Addresses are key paths.** A part of the lineup is addressed by its keys, as in the file,
 `/`-separated. After a list of tables, the next segment picks one element: a carrier by its
@@ -2519,12 +2492,11 @@ id that is taken), 422 `id_mismatch` (the body's id is not the path's).
 **Two people at once.** Every `GET` under `/api/lineup` has an `ETag` (a write's answer has
 it too, as `etag`, without the quotes; either form works). Send it back as `If-Match`; if
 someone changed the lineup in between, the answer is 412, nothing is changed, and the answer's
-`ETag` is the lineup's now: read it again. `If-None-Match` with the tag you have answers 304
+`ETag` is the lineup's: read it again. `If-None-Match` with the tag you have answers 304
 while nothing changed, and `HEAD` gives the head of any `GET`. To retry a write safely (a
 timeout, a lost answer), send it with `If-Match`: if the first attempt went through, the
 retry is 412 and changes nothing; `GET` the lineup to see that it holds your change. If you edit the lineup file by hand, reload it before you use the
-API: until then every write is refused with 409 `lineup_edited`, so the API never carries
-your unreloaded edit along unseen. To throw the edit away instead, `PUT` the whole lineup
+API: until then every write is refused with 409 `lineup_edited`. To throw the edit away instead, `PUT` the whole lineup
 with `If-Match` set to the ETag of the lineup that runs (the 409's message gives it): that
 write replaces both. The ETag is always the running lineup's.
 
