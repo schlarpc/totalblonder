@@ -256,54 +256,38 @@ impl Plan {
         let mut v = Vec::new();
         match &self.experiment {
             Some(Some(e)) => v.push(format!(
-                "experiment: now for {} (GUIDE §13; not for production)",
+                "experiment: now for {} (not for production)",
                 e.services.join(", ")
             )),
             Some(None) => v.push("experiment: ended".to_owned()),
             None => {}
         }
         if let Some(n) = self.ready_workers {
-            v.push(format!(
-                "decoder workers kept ready ahead: {n} (more are made one at a time, when \
-                 the card has room; with fewer the newest go)"
-            ));
+            v.push(format!("decoder workers kept ready ahead: {n}"));
         }
         if let Some(t) = &self.multicast_ttl {
             v.push(format!(
-                "the output interfaces' multicast TTL: {t:?}, set on their carriers' sockets \
-                 (the datagrams sent from now on; no carrier stops)"
+                "multicast TTL: {}",
+                t.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
             ));
         }
         if let Some(c) = self.spare_cores {
-            v.push(format!(
-                "decoders: {c} cores kept idle from now (an input moves to software only while \
-                 more are idle; none is moved by this)"
-            ));
+            v.push(format!("decoders: {c} cores kept idle"));
         }
         if let Some(ms) = self.output {
             v.push(format!(
-                "the muxes' settings (no carrier runs): a PCR interval of {ms} ms and the \
-                 null floor, for the carriers added"
+                "mux settings for the carriers added: PCR interval {ms} ms, null floor"
             ));
         }
         for c in &self.carriers_removed {
-            v.push(format!(
-                "carrier {}: taken off: its programs end, then its last tables, then its \
-                 stream stops (its socket closed)",
-                c.id
-            ));
+            v.push(format!("carrier {}: taken off", c.id));
         }
         for c in &self.carriers_added {
-            v.push(format!(
-                "carrier {} (tsid {}): added: its mux, its output and its tables start; its \
-                 programs join it",
-                c.id,
-                c.lineup.tsid()
-            ));
+            v.push(format!("carrier {}: added, TSID {}", c.id, c.lineup.tsid()));
         }
         for m in &self.removed {
             v.push(format!(
-                "{}: taken off carrier {} (program {}): its streams end, then its tables go",
+                "{}: taken off carrier {}, program {}",
                 m.plan.service,
                 m.carrier,
                 m.plan.psip.number.get()
@@ -311,8 +295,7 @@ impl Plan {
         }
         for m in &self.added {
             v.push(format!(
-                "{}: added to carrier {} (program {}, channel {}): its tables go with its \
-                 first picture",
+                "{}: added to carrier {}, program {}, channel {}",
                 m.plan.service,
                 m.carrier,
                 m.plan.psip.number.get(),
@@ -322,7 +305,7 @@ impl Plan {
         for p in &self.programs {
             let mut what = Vec::new();
             if p.video {
-                what.push("video (encoder switch)");
+                what.push("video");
             }
             if p.limits {
                 what.push("statmux floor or weight");
@@ -331,34 +314,28 @@ impl Plan {
                 what.push("importance");
             }
             if p.identity {
-                what.push(
-                    "its channel number, source_id or service type (in the tables; its \
-                     streams are not touched)",
-                );
+                what.push("channel number, source id or service type");
             }
             if p.captions {
                 what.push("captions");
             }
             if p.pmt_video {
-                what.push("the PMT's video entry at the new stream's first access unit");
+                what.push("video entry in the tables");
             }
             if p.audio.is_some() {
-                what.push("audio tracks (one at a time, each at its frame)");
+                what.push("audio tracks");
             }
             if p.inputs {
-                what.push("its inputs (down the fallback chain, back up on the new input)");
+                what.push("inputs");
             }
             if p.gates {
-                what.push(
-                    "its passthrough made anew: what it opts in, its gates (a passing stream \
-                     leaves through its switch, then down the chain and back up)",
-                );
+                what.push("passthrough");
             }
             if p.follows {
                 what.push(if p.plan.audio_follows {
-                    "its audio tracks follow its input's audio streams from now"
+                    "audio tracks follow the input"
                 } else {
-                    "its audio tracks no longer follow its input"
+                    "audio tracks no longer follow the input"
                 });
             }
             if what.is_empty() {
@@ -373,11 +350,7 @@ impl Plan {
             v.push("overload settings".into());
         }
         if self.viewing.is_some() {
-            v.push(
-                "viewing settings (the next request takes them; streams that run keep their \
-                 rings)"
-                    .into(),
-            );
+            v.push("viewing settings".into());
         }
         if let Some(l) = &self.lineup {
             let paths = |v: &[std::path::PathBuf]| {
@@ -396,12 +369,10 @@ impl Plan {
                 Some(v) => v.iter().map(u16::to_string).collect::<Vec<_>>().join(", "),
             };
             v.push(format!(
-                "where the lineup is kept and what the host allows it: the lineup file {}, the \
-                 seed {}; paths in {}; RTMP on {}, SRT on {}, UDP inputs on {} (this reload's lineup was \
-                 read and checked so; the API's writes from now on)",
+                "lineup file {}, seed {}; files in {}; RTMP on {}, SRT on {}, UDP inputs on {}",
                 l.file
                     .as_ref()
-                    .map_or("none (the single-file mode)".to_owned(), |p| p
+                    .map_or("none".to_owned(), |p| p
                         .display()
                         .to_string()),
                 l.seed
@@ -417,25 +388,20 @@ impl Plan {
             v.push("tables (names, guide, ratings)".into());
         }
         if self.inputs {
-            v.push("inputs (made, ended, attached to and detached from programs)".into());
+            v.push("inputs".into());
         }
         if self.gates {
-            v.push("passthrough's gate settings (every passing program's gates made anew)".into());
+            v.push("passthrough gate settings".into());
         }
         if self.clock {
-            v.push(
-                "[input] clock: every input started again (each program with an input down its \
-                 fallback chain and back up)"
-                    .into(),
-            );
+            v.push("input clock: every input restarts".into());
         }
         if self.modulator.is_some() {
-            v.push("the modulator supervisor's desired state (the writes it implies below)".into());
+            v.push("modulator plan".into());
         }
         if let Some(t) = &self.program_table {
             v.push(format!(
-                "the modulator's program-table patch: {}, checked every {} min; the table's \
-                 alarm {}",
+                "modulator program-table patch: {}, checked every {} min; alarm {}",
                 if t.patch.enabled { "on" } else { "off" },
                 t.patch.check_interval.as_secs() / 60,
                 match t.uncleared_limit {
@@ -861,9 +827,7 @@ fn audio_steps(
         }
     }
     Err(
-        "no order of the tracks' changes keeps every state on the way legal (one primary \
-         track, a complete main track, AC-3 on an ordinary service) within the audio rate \
-         of the old or the new tracks: make the change in two reloads"
+        "these audio tracks cannot change in one reload: make the change in two"
             .into(),
     )
 }
@@ -1366,7 +1330,7 @@ pub fn differences(a: &Plant, b: &Plant) -> Vec<Refusal> {
 
 fn carrier(a: &CarrierPlan, b: &CarrierPlan, v: &mut Vec<Refusal>) {
     let at = |s: &str| format!("carrier {}: {s}", a.id);
-    let why = "carriers are changed only at start (mux, pacer, sockets, the modulator)";
+    let why = "carriers are changed only at start";
     if a.destination != b.destination {
         v.push(refuse(at("destination"), why));
     }
@@ -1379,7 +1343,7 @@ fn carrier(a: &CarrierPlan, b: &CarrierPlan, v: &mut Vec<Refusal>) {
     if a.video_pool_ts != b.video_pool_ts {
         v.push(refuse(
             at("video pool"),
-            "the statmux's pool changes (audio, tables or the rate changed)",
+            "the statmux's pool changes",
         ));
     }
     if a.lineup.tsid() != b.lineup.tsid() {
@@ -1710,7 +1674,7 @@ mod tests {
                 .any(|(id, l)| id.get() == 2 && l.programs().len() == 1)
         );
         assert!(
-            p.describe().iter().any(|l| l.contains("carrier 2 (tsid")),
+            p.describe().iter().any(|l| l.contains("carrier 2: added, TSID")),
             "{p:?}"
         );
         // taken off: its programs, an empty lineup for it
@@ -1743,7 +1707,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .all(|l| l.contains("no write") || l.contains("never written")),
+                .all(|l| l.contains("no write") || l.contains("Stream Info checked")),
             "{lines:?}"
         );
         assert!(
@@ -1766,7 +1730,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("RF plan write: carriers_on")),
+                .any(|l| l.contains("RF plan write: carriers on slots 1, 2")),
             "{lines:?}"
         );
         // taken off in apply mode: the slot cleared
@@ -1935,21 +1899,19 @@ mod tests {
         assert!(
             l.iter().any(|x| x.contains(
                 "stream table write, where the box differs: slot 1: stream \
-                 UDP://239.1.1.1:5000, name TB1 (after 2 polls"
+                 UDP://239.1.1.1:5000, name TB1"
             )),
             "{l:?}"
         );
         assert!(
             l.iter().any(|x| x.contains(
-                "slots 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16: cleared, whatever \
-                 they hold"
+                "slots 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16: cleared"
             )),
             "{l:?}"
         );
         assert!(
             l.iter().any(|x| x.contains(
-                "RF plan write, where the box differs: level 40 dBmV, carriers_on \
-                 [[true, false, false, false]"
+                "RF plan write, where the box differs: level 40 dBmV, carriers on slots 1,"
             )),
             "{l:?}"
         );

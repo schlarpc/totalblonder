@@ -2426,7 +2426,7 @@ fn the_modulator_on_with_no_plan_waits_for_one() {
     let p = load(host).unwrap();
     assert!(p.device.is_none());
     let why = p.device_waiting.as_deref().unwrap();
-    assert!(why.contains("no [modulator_plan] yet"), "{why}");
+    assert!(why.contains("no plan yet"), "{why}");
     // the host's keys: checked all the same
     let e = load("[modulator]\nenabled = true\n")
         .map(|_| ())

@@ -135,8 +135,7 @@ impl ConvStats {
         let missing = self.missing.clone();
         reg.add_health(std::sync::Arc::new(move || {
             (missing.get() > 0).then(|| {
-                "the picture converter could not be made at start: no live input's picture is \
-                 shown, its programs carry the slate (the log says why)"
+                "no picture converter: every program shows the slate; see the server log"
                     .to_owned()
             })
         }));

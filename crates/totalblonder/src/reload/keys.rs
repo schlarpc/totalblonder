@@ -88,47 +88,31 @@ impl Effect {
     /// (GUIDE §15's table "What each change does to viewers" has the whole of it).
     pub fn impact(self, change: Change) -> &'static str {
         match (self, change) {
-            (Effect::Tables, _) => "nothing on air: the tables change at the next second",
-            (Effect::InPlace, _) => "nothing on air: taken in place",
-            (Effect::Switch, _) => {
-                "that program's picture freezes or goes black for about 1 s (a new stream)"
-            }
-            (Effect::Track, _) => {
-                "that track: a short gap at one audio frame; the picture is not touched"
-            }
+            (Effect::Tables, _) => "nothing on air; the tables change within a second",
+            (Effect::InPlace, _) => "nothing on air",
+            (Effect::Switch, _) => "that program freezes or goes black for about 1 s",
+            (Effect::Track, _) => "that track: a short audio gap",
             (Effect::Input, _) => {
-                "the programs of that input: a freeze of about 1 s, their standby or the slate, \
-                 then the input once it has run cleanly for 3 s"
+                "that input's programs freeze for about 1 s, then show standby or the slate \
+                 for at least 3 s"
             }
             (Effect::Gates, _) => {
-                "that program: a freeze of about 1 s, a few seconds of standby or slate, then \
-                 its input transcoded until the gates pass it"
+                "that program freezes for about 1 s, then shows standby or the slate for a few \
+                 seconds"
             }
-            (Effect::Member, Change::Added) => {
-                "a channel added: on the air with its first picture; most TVs list it after a scan"
-            }
-            (Effect::Member, Change::Removed) => {
-                "a channel goes off the air: its last picture holds, then it leaves the tables"
-            }
+            (Effect::Member, Change::Added) => "a new channel; TVs list it after a scan",
+            (Effect::Member, Change::Removed) => "that channel goes off the air",
             (Effect::Member, Change::Changed) => {
-                "that program is taken off and added again (a TV on it loses it; a scan may be \
-                 needed)"
+                "that channel goes off the air and comes back; TVs may need a scan"
             }
-            (Effect::Carrier, Change::Added) => {
-                "a carrier added: its channels on the air; TVs list them after a scan"
-            }
-            (Effect::Carrier, Change::Removed) => {
-                "every channel of that carrier goes off the air, then its stream stops"
-            }
+            (Effect::Carrier, Change::Added) => "a new carrier; TVs list its channels after a scan",
+            (Effect::Carrier, Change::Removed) => "every channel on that carrier goes off the air",
             (Effect::Carrier, Change::Changed) => {
-                "that carrier's channels are off the air for about 5 s, then come back"
+                "that carrier's channels are off the air for about 5 s"
             }
-            (Effect::Modulator, _) => {
-                "nothing on air from the server; the modulator's supervisor starts again (read \
-                 the dry run in apply mode)"
-            }
+            (Effect::Modulator, _) => "nothing on air; the modulator supervisor restarts",
             (Effect::Beside, _) => "nothing on air",
-            (Effect::Restart(_), _) => "needs a restart: the reload is refused",
+            (Effect::Restart(_), _) => "needs a restart",
         }
     }
 
@@ -167,7 +151,7 @@ use Effect::{
     Beside, Carrier, Gates, InPlace, Input, Member, Modulator, Restart, Switch, Tables, Track,
 };
 
-const TIME_BASE: Effect = Restart("it moves the output time base (every program's Δ)");
+const TIME_BASE: Effect = Restart("it moves the output time base");
 const SOCKETS: Effect = Restart("the output's sockets and pacers are made at start");
 const HARDWARE: Effect = Restart("the GPU and its arenas are set up at start");
 const STATMUX: Effect = Restart("turning the statmux on or off changes every carrier's rate model");
@@ -421,6 +405,46 @@ impl KeyChange {
         }
     }
 
+    /// A person's line for the event log: where, in words (`added carrier 5, program
+    /// spirited, audio 1`), with no key path or class.
+    pub fn words(&self) -> String {
+        let name = |k: &str| match k {
+            "rf_module" => "RF module".to_owned(),
+            k => k.replace('_', " "),
+        };
+        let p = self.path();
+        let mut parts = Vec::new();
+        let mut i = 0;
+        while i < p.len() {
+            let k = p[i].as_str();
+            let next = p.get(i + 1);
+            if k == "input"
+                && p.len() > i + 2
+                && matches!(
+                    next.map(String::as_str),
+                    Some("udp" | "srt" | "rtmp" | "hls" | "file")
+                )
+            {
+                parts.push(format!("input {}", p[i + 2]));
+                i += 3;
+            } else if matches!(k, "carrier" | "program" | "audio" | "rf_module")
+                && let Some(id) = next
+            {
+                parts.push(format!("{} {id}", name(k)));
+                i += 2;
+            } else {
+                parts.push(name(k));
+                i += 1;
+            }
+        }
+        let place = parts.join(", ");
+        match (self.change, self.at.ends_with(']')) {
+            (Change::Removed, true) => format!("removed {place}"),
+            (Change::Added, true) => format!("added {place}"),
+            _ => place,
+        }
+    }
+
     /// What viewers see, in a few words (GUIDE §15's table). A key set or taken out of an
     /// element that stays (a carrier's `tsid` given) is a change of that element, not an
     /// element added or removed (the second walkthrough read "a carrier added" for a TSID).
@@ -428,9 +452,8 @@ impl KeyChange {
     pub fn impact(&self) -> &'static str {
         let element = self.at.ends_with(']');
         if self.effect == Effect::Input && element && self.change != Change::Changed {
-            return "the programs that use it, if any: a freeze of about 1 s, their standby or \
-                    the slate, then the input once it has run cleanly for 3 s; an input no \
-                    program uses touches nothing on air";
+            return "the programs that use it freeze for about 1 s, then show standby or the \
+                    slate for at least 3 s";
         }
         let change = if element {
             self.change

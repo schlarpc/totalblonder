@@ -331,7 +331,7 @@ impl Watch {
                 key: "config:files".into(),
                 severity: Severity::Minor,
                 origin: "config",
-                title: "The files on disk are not what runs".into(),
+                title: "Files on disk differ from what runs".into(),
                 detail: why,
             });
         }
@@ -356,7 +356,7 @@ impl Watch {
                 severity: Severity::Minor,
                 origin: "program",
                 title: format!(
-                    "{} {}: audio of its input left out",
+                    "{} {}: input audio left out",
                     p.psip.channel.short_name.text(),
                     format_args!(
                         "{}.{}",
@@ -454,10 +454,7 @@ impl Watch {
                         op.event(
                             Kind::Input,
                             Level::Minor,
-                            format!(
-                                "input {id}: away (nothing for {} s)",
-                                PRESENT_WITHIN.as_secs()
-                            ),
+                            format!("input {id}: away"),
                             Some(id.clone()),
                         );
                     }
@@ -485,7 +482,7 @@ impl Watch {
                 Some(id) => match inputs.iter().find(|(i, _, _)| i == id).and_then(|x| x.2) {
                     Some(Presence::Present) => "delivering",
                     Some(Presence::Away) => "away",
-                    _ => "not known yet",
+                    _ => "not known",
                 },
             }
         };
@@ -547,21 +544,14 @@ impl Watch {
                 let settled = now.saturating_duration_since(seen) >= self.settle;
                 if code > best && code <= 3 && settled {
                     let why = if forced != 0 {
-                        format!(
-                            "forced to {} by the operator (until it is set back to auto)",
-                            source_name(forced)
-                        )
+                        format!("forced to {} by the operator", source_name(forced))
                     } else {
                         // (the program leaves a live input that stalls within about 1 s, the
                         // watcher calls it away after 2 s of nothing, and the program takes it
                         // again once it has delivered cleanly for a while: until 2026-12-08
                         // the event log said "on standby: live input delivering" as it went)
                         let live = p.live.as_ref().map(|i| match presence(&p.live) {
-                            "delivering" => format!(
-                                "live input {i}: no usable pictures now (it is taken again \
-                                 once it has delivered cleanly for {} s)",
-                                crate::source::FallbackTimes::default().promote_after / 27_000_000
-                            ),
+                            "delivering" => format!("live input {i}: no usable pictures"),
                             x => format!("live input {i} {x}"),
                         });
                         let standby = p
@@ -595,12 +585,7 @@ impl Watch {
                         severity: Severity::Minor,
                         origin: "program",
                         title: format!("{name} {vc} stepped down"),
-                        detail: format!(
-                            "{} → {} for the GPU's load; it steps back up once the GPU has had \
-                             room for a while",
-                            fmt(0),
-                            fmt(rung)
-                        ),
+                        detail: format!("{} → {}, GPU load", fmt(0), fmt(rung)),
                     });
                 }
                 programs.push(json!({
@@ -704,14 +689,10 @@ impl Watch {
                 Kind::Format,
                 if down { Level::Minor } else { Level::Ok },
                 format!(
-                    "{name} {vc}: {} → {} ({})",
+                    "{name} {vc}: {} → {}{}",
                     fmt(rung as usize),
                     fmt(now.2 as usize),
-                    if down {
-                        "stepped down for the GPU's load"
-                    } else {
-                        "stepped back up"
-                    }
+                    if down { ", GPU load" } else { "" }
                 ),
                 key,
             );
@@ -760,8 +741,7 @@ impl Watch {
                 _ => severity,
             };
             let detail = format!(
-                "in the last {} s: {:.0} % of the ticks coded with reduced effort, {shed_w} \
-                 pictures given up",
+                "last {} s: {:.0} % of ticks at reduced effort, {shed_w} pictures given up",
                 GPU_WINDOW.as_secs(),
                 reduced_w.unwrap_or(0.0) * 100.0
             );
@@ -777,13 +757,10 @@ impl Watch {
                     // the host's, whose CPU and scheduling wake the hub; until 2026-12-08 "GPU
                     // at its limit", which the walkthrough saw with the card a fifth busy and
                     // the CPU the limit)
-                    title: "The encoder is at its limit".into(),
+                    title: "Encoder at its limit".into(),
                     detail: format!(
-                        "{detail}: the GPU's load, or the host's (its CPU, and the scheduling of \
-                         the threads that keep the stream's time) (as last seen, {} s ago; it \
-                         clears after {} s without)",
-                        now.saturating_duration_since(*t).as_secs(),
-                        GPU_HOLD.as_secs()
+                        "{detail} (seen {} s ago)",
+                        now.saturating_duration_since(*t).as_secs()
                     ),
                 });
             } else {
@@ -831,9 +808,10 @@ impl Watch {
                 O::Started | O::Planned => Level::Info,
                 O::Refused | O::Invalid | O::Failed => Level::Minor,
             };
-            let mut text = format!("reload {id} {name} (generation {})", r.generation);
-            if !r.keys.is_empty() {
-                text += &format!(": {}", r.keys.join(", "));
+            let mut text = format!("reload {id} {name}");
+            if !r.changes.is_empty() {
+                let words: Vec<String> = r.changes.iter().map(|c| c.words()).collect();
+                text += &format!(": {}", words.join("; "));
             }
             if let Some(e) = &r.error {
                 text += &format!(": {e}");
@@ -859,7 +837,7 @@ impl Watch {
                 key: "reload".into(),
                 severity: Severity::Minor,
                 origin: "config",
-                title: format!("The last reload of the files was {}", f.result.name()),
+                title: format!("File reload {}", f.result.name()),
                 detail: f.error.clone().unwrap_or_else(|| f.refused.join("; ")),
             });
         }
@@ -908,23 +886,18 @@ impl Watch {
                     key: format!("output:{cid}"),
                     severity: Severity::Major,
                     origin: "output",
-                    title: format!("Carrier {cid}: its stream has gaps"),
+                    title: format!("Carrier {cid}: stream has gaps"),
                     detail: format!(
-                        "datagrams lost in the last {} s ({}, since the start); TVs on it see \
-                         broken pictures. Late datagrams mean the threads that keep the \
-                         stream's time wake late: {}",
+                        "datagrams lost in the last {} s; since the start: {}{}",
                         SELFCHECK_HOLD.as_secs(),
                         rose.iter()
                             .map(|(w, n)| format!("{n} {w}"))
                             .collect::<Vec<_>>()
                             .join(", "),
                         if crate::crew::NOT_REALTIME.load(std::sync::atomic::Ordering::Relaxed) {
-                            "this server has no real-time scheduling, so any load on the host \
-                             (decoding, a browser playing Watch, other programs) delays them \
-                             (systemd: LimitRTPRIO=50; GUIDE §2; --check --env)"
+                            "; the server has no real-time scheduling"
                         } else {
-                            "they have real-time scheduling, so the host is overloaded (the \
-                             CPU cores, or interrupts)"
+                            "; the host is overloaded"
                         }
                     ),
                 });
@@ -978,9 +951,9 @@ impl Watch {
                         Severity::Minor
                     },
                     origin: "selfcheck",
-                    title: format!("Carrier {cid}: the self-check finds faults"),
+                    title: format!("Carrier {cid}: self-check faults"),
                     detail: format!(
-                        "findings in the last {} s; counts since the start: {}",
+                        "findings in the last {} s; since the start: {}",
                         SELFCHECK_HOLD.as_secs(),
                         rose.iter()
                             .map(|(s, n)| format!("{s} {n}"))

@@ -359,7 +359,7 @@ fn the_control_api_moves() {
     // (the file on disk is not what runs until it is reloaded: /healthz says so)
     let (_, health) = http(a, "GET", "/healthz").unwrap();
     assert!(
-        health.starts_with("degraded") && health.contains("is not the configuration that runs"),
+        health.starts_with("degraded") && health.contains("differs from what runs"),
         "{health}"
     );
     assert!(http(b, "GET", "/healthz").is_err());
@@ -935,8 +935,7 @@ fn the_modulators_supervisor_follows_its_settings() {
     assert!(
         r.text.contains(
             "would apply: modulator (apply mode): stream table write, where the box differs: \
-             slots 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16: cleared, whatever \
-             they hold (after 2 polls"
+             slots 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16: cleared"
         ) && r
             .text
             .contains("modulator (apply mode): RF plan write, where the box differs"),

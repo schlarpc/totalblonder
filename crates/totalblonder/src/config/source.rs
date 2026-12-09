@@ -478,7 +478,7 @@ mod tests {
         let file = "[[input.file]]\nid = \"f\"\npath = \"/srv/media/x.ts\"\n";
         let e = load("", file).unwrap_err().to_string();
         assert!(
-            e.contains("not inside a directory of [lineup] file_dirs (none given)"),
+            e.contains("not inside an allowed directory (none given)"),
             "{e}"
         );
         assert!(e.contains("input.file.f.path"), "{e}");

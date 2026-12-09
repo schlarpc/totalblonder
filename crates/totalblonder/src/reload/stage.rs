@@ -464,8 +464,7 @@ pub fn stages(
             }
             why.push(format!(
                 "service {service:?}: its service type and its tracks cannot change one \
-                 after the other (neither order is a legal lineup): it is taken off and \
-                 joins again in a later step"
+                 after the other: it is taken off and joins again in a later step"
             ));
             holds.push(Hold::Program(c, service.clone(), number));
         }
@@ -484,15 +483,15 @@ pub fn stages(
                 op.opted_in(),
                 &mut first,
                 &mut first_why,
-                "its passthrough is turned off first (it goes down its fallback chain and \
-                 comes back transcoded); its video and tracks change in the next step",
+                "its passthrough is turned off first; its video and tracks change in the \
+                 next step",
             ),
             (
                 np.opted_in(),
                 &mut second,
                 &mut why,
                 "its video and tracks change with its passthrough off; it opts in again in \
-                 the last step (down its fallback chain and back once more)",
+                 the last step",
             ),
         ] {
             if !opted {

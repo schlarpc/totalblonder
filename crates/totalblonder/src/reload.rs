@@ -139,6 +139,28 @@ fn url(path: &[String]) -> String {
         .join("/")
 }
 
+/// The slots whose RF carrier the plan `rf` turns on, as a person reads them (`slots 1, 2,
+/// 5`; `none`).
+pub(crate) fn carriers_on(rf: &tb_eqam::plan::RfPlan) -> String {
+    let on: Vec<String> = rf
+        .modules()
+        .iter()
+        .enumerate()
+        .flat_map(|(m, p)| {
+            p.carriers_on
+                .iter()
+                .enumerate()
+                .filter(|(_, on)| **on)
+                .map(move |(c, _)| (m * 4 + c + 1).to_string())
+        })
+        .collect();
+    if on.is_empty() {
+        "none".to_owned()
+    } else {
+        format!("slots {}", on.join(", "))
+    }
+}
+
 /// The modulator writes a reload implies (SPEC §10.2, §13.4), one line each, for every report
 /// of a plant with a supervisor, so an operator sees them before applying (`--reload
 /// --dry-run`). `device` is the running plan's supervisor; `new` the desired state the
@@ -174,27 +196,21 @@ pub fn modulator_lines(
                 s.get(),
                 n.streams.name_text(s)
             ),
-            SlotConfig::Empty => format!("slot {}: cleared (no carrier sent there)", s.get()),
+            SlotConfig::Empty => format!("slot {}: cleared", s.get()),
         });
     }
     let rf = old.rf != n.rf;
     let mut v = Vec::new();
     if old.programs != n.programs {
-        v.push("modulator: Stream Info compared with the new programs (never written)".into());
+        v.push("modulator: Stream Info checked against the new programs".into());
     }
     match d.supervisor.mode {
         ReconcileMode::Report => {
             for s in &slots {
-                v.push(format!(
-                    "modulator (report mode): no write; {s}: reported as drift"
-                ));
+                v.push(format!("modulator (report mode): no write; {s}: drift"));
             }
             if rf {
-                v.push(
-                    "modulator (report mode): no write; the RF plan's carriers_on: reported \
-                     as drift"
-                        .into(),
-                );
+                v.push("modulator (report mode): no write; RF carriers on or off: drift".into());
             }
             if slots.is_empty() && !rf {
                 v.push("modulator: no write".into());
@@ -203,18 +219,12 @@ pub fn modulator_lines(
         ReconcileMode::Apply => {
             if rf {
                 v.push(format!(
-                    "modulator (apply mode): RF plan write: carriers_on {:?} (after {} polls \
-                     show the drift, within the write limits)",
-                    n.rf.modules().map(|m| m.carriers_on),
-                    d.supervisor.confirm_polls,
+                    "modulator (apply mode): RF plan write: carriers on {}",
+                    carriers_on(&n.rf)
                 ));
             }
             for s in slots {
-                v.push(format!(
-                    "modulator (apply mode): stream table write: {s} (after {} polls show the \
-                     drift, within the write limits)",
-                    d.supervisor.confirm_polls,
-                ));
+                v.push(format!("modulator (apply mode): stream table write: {s}"));
             }
             if v.is_empty() {
                 v.push("modulator: no write".into());
@@ -454,9 +464,8 @@ impl Status {
         match last.result {
             Outcome::Applied | Outcome::Unchanged | Outcome::Planned | Outcome::Started => None,
             r => Some(format!(
-                "the configuration file's last reload was {} (the server runs generation {}){}",
+                "the files' last reload was {}{}",
                 r.name(),
-                self.generation,
                 match (last.refused.first(), &last.error) {
                     (Some(x), _) => format!(": needs a restart: {x}"),
                     (None, Some(e)) => format!(": {}", e.lines().next().unwrap_or("")),
@@ -1349,7 +1358,7 @@ impl Reloader {
                         )
                     };
                     format!(
-                        "its input has {} audio streams ({}); it carries {} ({}): {}",
+                        "input has {} audio streams ({}); {} carried ({}): {}",
                         langs.len(),
                         langs.iter().map(name).collect::<Vec<_>>().join(", "),
                         k,
@@ -1900,8 +1909,7 @@ impl Reloader {
                 f.done() + 1,
                 f.total,
                 if dry {
-                    "this plan is from the plan that runs now, and applying it would replace \
-                     that reload"
+                    "applying this plan replaces it"
                 } else {
                     "it goes on unless this one is accepted"
                 }
@@ -2095,7 +2103,7 @@ impl Reloader {
                 ),
                 n => format!(
                     "this reload replaced one in flight (reload {}), whose steps 1 to {n} of \
-                     {} stay applied (this one was planned from the plan they left)",
+                     {} stay applied",
                     old.id.unwrap_or(0),
                     old.total
                 ),
@@ -2143,14 +2151,11 @@ impl Reloader {
                         this.give_device(runs);
                     }
                     format!(
-                        "{}; steps 1 to {} are applied and stay: the server runs the plan \
-                         they left, which is a whole configuration{}. Reload again to go on \
-                         from it",
+                        "{}; steps 1 to {} stay applied{}. Reload again to go on",
                         f.at(k, &why),
                         f.done(),
                         if behind {
-                            ", but for the modulator's supervisor, which runs on with the \
-                             settings it had (it is replaced at a reload's last step)"
+                            "; the modulator supervisor keeps its old settings"
                         } else {
                             ""
                         }
@@ -2174,8 +2179,7 @@ impl Reloader {
             }
             if f.done() > 0 && !self.hub_quiet() {
                 waits.push(
-                    "the step before is still going on air (the video hub's switches, \
-                     programs joining and leaving)"
+                    "the step before is still going on air"
                         .into(),
                 );
             }
@@ -2319,11 +2323,7 @@ impl Reloader {
         }
         // (the muxes' settings are every carrier's: not while one taken off is still ending)
         if p.output.is_some() && (!self.ending.is_empty() || !self.hub_quiet()) {
-            w.push(
-                "the muxes' settings: until every carrier taken off has ended (its programs \
-                 gone from the video hub, its stream stopped)"
-                    .into(),
-            );
+            w.push("mux settings: until every carrier taken off has ended".into());
         }
         for c in &p.carriers_added {
             for (e, _) in &self.ending {
@@ -2332,8 +2332,7 @@ impl Reloader {
                     || e.destination == c.destination
                 {
                     w.push(format!(
-                        "carrier {}: until the stream of carrier {} (taken off, with the \
-                         same id, transport stream id or destination) has ended",
+                        "carrier {}: until carrier {}, taken off, has ended",
                         c.id, e.id
                     ));
                 }
@@ -2384,7 +2383,7 @@ impl Reloader {
             {
                 w.push(format!(
                     "{}: until program {n} on carrier {}, taken off {} s ago, has rested \
-                     {PID_GUARD_S} s (receivers must have let its PIDs' old streams go)",
+                     {PID_GUARD_S} s",
                     what(m, "added"),
                     m.carrier,
                     now - at
@@ -2445,8 +2444,7 @@ impl Reloader {
             || self.targets.audio.is_none()
         {
             v.push(
-                "passthrough made anew: this server makes it only at start (no program \
-                 factory, video hub or audio thread takes reloads)"
+                "passthrough made anew: this server makes it only at start"
                     .into(),
             );
         }
@@ -2487,8 +2485,7 @@ impl Reloader {
             };
             if self.tracks_busy(c.plan.id) {
                 w.push(format!(
-                    "{what}: until the last change of the program's tracks is on air (one \
-                     track at a time)"
+                    "{what}: until the last change of the program's tracks is on air"
                 ));
             }
             if t.pass_busy
@@ -2510,7 +2507,7 @@ impl Reloader {
                 {
                     w.push(format!(
                         "{what}: until PID 0x{:04X}, taken off {} s ago, has rested \
-                         {PID_GUARD_S} s (receivers must have let the old stream go)",
+                         {PID_GUARD_S} s",
                         st.pid,
                         now - at
                     ));

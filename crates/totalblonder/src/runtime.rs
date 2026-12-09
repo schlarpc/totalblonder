@@ -1062,11 +1062,9 @@ fn register_source_control(plant: &Plant, live: &LiveMap, reg: &mut Registry) ->
             ev.level(tracing::Level::WARN);
             ev.emit();
             let note = if has_input {
-                "the program moves at its next GOP once its sources above are given up \
-                 (about a second); back to auto, its live input returns once it has \
-                 delivered for 3 s"
+                "takes effect at the next GOP"
             } else {
-                "the program has no input: it shows the slate whatever the force"
+                "the program has no input: it shows the slate"
             };
             (
                 "200 OK",
@@ -2536,8 +2534,7 @@ fn register_device_pause(
     reg.add_health(Arc::new(move || {
         p.until().filter(|_| sup.is_on()).map(|u| {
             format!(
-                "the modulator's supervisor is paused for {} more seconds (POST \
-                 /api/modulator/resume)",
+                "the modulator's supervisor is paused for {} s more",
                 u.saturating_duration_since(Instant::now()).as_secs()
             )
         })
@@ -3083,8 +3080,7 @@ pub fn run_with(
                 Arc::new(move || {
                     locked(&p).experiment.as_ref().map(|e| {
                         format!(
-                            "an experiment is set for {} (--experiment, GUIDE §13; not for \
-                             production)",
+                            "an experiment is set for {} (not for production)",
                             e.services.join(", ")
                         )
                     })

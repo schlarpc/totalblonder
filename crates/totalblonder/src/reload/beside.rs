@@ -57,8 +57,7 @@ impl BesideChange {
             let x = t.exporter();
             let to = |u: &Option<String>| u.clone().unwrap_or_else(|| "off".to_owned());
             v.push(format!(
-                "telemetry: new exporters (logs: {}; metrics: {}, every {} s; summaries: {}); \
-                 the old ones are flushed and stopped beside the server; no carrier is touched",
+                "telemetry: new exporters (logs: {}; metrics: {}, every {} s; summaries: {})",
                 to(&x.logs),
                 to(&x.metrics),
                 x.metrics_interval.as_secs(),
@@ -69,58 +68,32 @@ impl BesideChange {
             ));
         }
         match self.control {
-            Some(Some(a)) => v.push(format!(
-                "control API: a listener on {a} is made and served, then the old one is \
-                 closed (a request it is answering is answered first); no carrier is touched"
-            )),
-            Some(None) => v.push(
-                "control API: turned off: its listener is closed (a request it is answering \
-                 is answered first); `totalblonder --reload` and SIGHUP still reload; no \
-                 carrier is touched"
-                    .to_owned(),
-            ),
+            Some(Some(a)) => v.push(format!("control API: moves to {a}")),
+            Some(None) => v.push("control API: turned off".to_owned()),
             None => {}
         }
         match &self.ui {
-            Some(Some(d)) => v.push(format!(
-                "control API: the web UI is served from {}; no carrier is touched",
-                d.display()
-            )),
-            Some(None) => v.push(
-                "control API: no web UI any more (/ui/ answers 404); no carrier is touched"
-                    .to_owned(),
-            ),
+            Some(Some(d)) => v.push(format!("web UI: served from {}", d.display())),
+            Some(None) => v.push("web UI: turned off".to_owned()),
             None => {}
         }
         if let Some(f) = &self.token {
             v.push(format!(
-                "control API: the token is read from {} (made there if it is not there), and \
-                 the old token is refused from then on; no carrier is touched",
+                "control API: token from {}; the old token is refused",
                 f.display()
             ));
         }
         match &self.state {
-            Some(Some(p)) => v.push(format!(
-                "state file: {}: written with everything the running state holds (table \
-                 versions, source ids, the card's measurements; what the file already holds \
-                 is kept), then every write goes there; the old file is left as it is; no \
-                 carrier is touched",
-                p.display()
-            )),
+            Some(Some(p)) => v.push(format!("state file: moves to {}", p.display())),
             Some(None) => v.push(
-                "state file: none any more: table versions and source ids are not kept \
-                 across restarts (the old file is left as it is); no carrier is touched"
+                "state file: none any more; table versions and source ids are not kept across \
+                 restarts"
                     .to_owned(),
             ),
             None => {}
         }
         if self.supervisor.is_some() {
-            v.push(
-                "the modulator's supervisor: its settings change: it is ended (its session \
-                 logged out) and started again with them, as at a start, when the reload's \
-                 last step is applied (what it may write: below); no carrier is touched"
-                    .to_owned(),
-            );
+            v.push("modulator supervisor: restarts with the new settings".to_owned());
         }
         v
     }
@@ -139,34 +112,25 @@ pub fn supervisor_lines(new: Option<&DevicePlan>) -> Vec<String> {
     use tb_eqam::supervisor::ReconcileMode;
     let Some(d) = new else {
         return vec![
-            "modulator: the supervisor stops; no write; the box is left as it is".to_owned(),
+            "modulator: the supervisor stops; no write".to_owned(),
         ];
     };
     let apply = d.supervisor.mode == ReconcileMode::Apply;
     let mut v = vec![format!(
-        "modulator: the supervisor at {} in {} mode: it logs in, reads the box and compares, \
-         as at a start; Stream Info is compared, never written",
+        "modulator: the supervisor at {} in {} mode",
         d.base_url,
         if apply { "apply" } else { "report" },
     )];
     if !apply {
-        v.push(
-            "modulator (report mode): no write; what differs on the box is reported as drift \
-             (the whole stream table, the RF plan)"
-                .to_owned(),
-        );
+        v.push("modulator (report mode): no write; differences are reported as drift".to_owned());
         return v;
     }
-    let guard = format!(
-        "(after {} polls show the drift, within the write limits)",
-        d.supervisor.confirm_polls
-    );
     let mut empty = Vec::new();
     for (s, c) in d.desired.streams.slots() {
         match c {
             SlotConfig::Assigned { url } => v.push(format!(
                 "modulator (apply mode): stream table write, where the box differs: slot {}: \
-                 stream {url}, name {} {guard}",
+                 stream {url}, name {}",
                 s.get(),
                 d.desired.streams.name_text(s)
             )),
@@ -176,15 +140,15 @@ pub fn supervisor_lines(new: Option<&DevicePlan>) -> Vec<String> {
     if !empty.is_empty() {
         v.push(format!(
             "modulator (apply mode): stream table write, where the box differs: slots {}: \
-             cleared, whatever they hold {guard}",
+             cleared",
             empty.join(", ")
         ));
     }
     v.push(format!(
         "modulator (apply mode): RF plan write, where the box differs: level {} dBmV, \
-         carriers_on {:?} and each module's channel, QAM mode and map, CW off {guard}",
+         carriers on {}, each module's channel, modulation and channel plan",
         d.desired.rf.level().get(),
-        d.desired.rf.modules().map(|m| m.carriers_on)
+        crate::reload::carriers_on(&d.desired.rf)
     ));
     v
 }

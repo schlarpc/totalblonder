@@ -1705,10 +1705,7 @@ fn operator(op: &crate::alarms::Operator, path: &str, key: Option<&str>, q: &Que
                 Err(crate::alarms::AckError::Changed(now)) => json_error(
                     "409 Conflict",
                     "changed",
-                    &format!(
-                        "the alarm {key:?} was raised again since the raise acknowledged: its seq \
-                         is {now} (read it again, then acknowledge what you saw)"
-                    ),
+                    &format!("the alarm was raised again (seq {now}); read it, then acknowledge it"),
                 ),
             }
         }

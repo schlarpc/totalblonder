@@ -403,7 +403,7 @@ fn multicast_ttl(s: &Server, r: &Report, _: &[HubReload]) {
     // (the socket the carrier sends on has it)
     assert_eq!(s.sink.ttl_handle().unwrap().get().unwrap().unwrap(), 8);
     assert!(
-        r.actions.iter().any(|a| a.contains("multicast TTL: [8]")),
+        r.actions.iter().any(|a| a.contains("multicast TTL: 8")),
         "{:?}",
         r.actions
     );
@@ -995,7 +995,7 @@ fn a_following_program_carries_what_fits_and_says_what_it_leaves_out() {
     let note = s.status.lock().unwrap().audio_left_out.get("s").cloned();
     let note = note.expect("what it leaves out is said");
     assert!(
-        note.contains("3 audio streams (eng, spa, fra); it carries 2 (eng, spa)"),
+        note.contains("3 audio streams (eng, spa, fra); 2 carried (eng, spa)"),
         "{note}"
     );
     // the input gives two: nothing left out

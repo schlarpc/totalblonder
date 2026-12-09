@@ -504,8 +504,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                         .ok_or_else(|| {
                             loc.err(format!(
                                 "no stream key: add [input_secrets] {:?} = \"…\" to the host \
-                                 file (credentials are kept there, never in the lineup, SPEC \
-                                 §13.5.1), or keep the lineup in a file of its own ([lineup] \
+                                 file, or keep the lineup in a file of its own ([lineup] \
                                  file), beside which the server makes one",
                                 x.id.get_ref()
                             ))
@@ -880,9 +879,8 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             return Err(cloc.err(format!(
                 "carrier {}: its PAT, PMTs, MGT, CVCT, STT and RRTs need {} bit/s at their \
                  intervals, and with the burst and the guide's share {} bit/s; the carrier's \
-                 budget gives all tables {} (SPEC §6.5). Fewer programs on the carrier, \
-                 fewer or shorter audio labels, a shorter guide.length_h, or fewer rating \
-                 systems",
+                 budget gives all tables {}. Fewer programs on the carrier, fewer or \
+                 shorter audio labels, a shorter guide, or fewer rating systems",
                 c.id,
                 t.base_demand_bps,
                 t.budget_bps,
@@ -936,9 +934,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     let no_plan = mp.mode.is_none() && mp.level_dbmv.is_none() && mp.rf_module.is_empty();
     let device_waiting = (mod_on && no_plan).then(|| {
         String::from(
-            "the modulator is on (modulator.enabled = true) and the lineup has no \
-             [modulator_plan] yet: the box is not supervised, nothing is written to it, until \
-             its output level and RF modules are set (the web UI's Modulator page)",
+            "the modulator has no plan yet: it is not supervised until one is applied",
         )
     });
     if let Some(w) = &device_waiting {
@@ -1061,9 +1057,7 @@ fn lineup_plan(root: &Loc, f: &File, inputs: &[InputPlan]) -> Result<LineupPlan,
                 return Ok(());
             }
             Err(loc.at(v.span()).err(format!(
-                "{p:?} is not inside a directory of [lineup] file_dirs ({}): a lineup file names \
-                 files only there, as an absolute path without \"..\" (SPEC §13.5.1); the host \
-                 file says which directories",
+                "{p:?} is not inside an allowed directory ({})",
                 if file_dirs.is_empty() {
                     "none given".to_owned()
                 } else {
@@ -1132,7 +1126,7 @@ fn lineup_plan(root: &Loc, f: &File, inputs: &[InputPlan]) -> Result<LineupPlan,
         }
         if srt_runs && bind.port() == srt.port() {
             return Err(at().err(format!(
-                "port {} is the SRT listener's ([listen] srt)",
+                "port {} is the SRT listener's",
                 bind.port()
             )));
         }
@@ -1140,10 +1134,9 @@ fn lineup_plan(root: &Loc, f: &File, inputs: &[InputPlan]) -> Result<LineupPlan,
             && !open.contains(&bind.port())
         {
             return Err(at().err(format!(
-                "port {} is not open on this host for UDP inputs ([listen] udp_ports = {open:?} \
-                 in the host file; on NixOS, services.totalblonder.inputPorts.udp): pick one of \
-                 those, or open it there",
-                bind.port()
+                "port {} is not open on this host for UDP inputs; open ports: {}",
+                bind.port(),
+                open.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")
             )));
         }
     }

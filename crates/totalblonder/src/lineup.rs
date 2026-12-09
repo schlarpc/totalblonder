@@ -1340,10 +1340,9 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
         let mut e = error(
             "412 Precondition Failed",
             "precondition_failed",
-            format!(
-                "the lineup changed since If-Match {m} was read: it is {etag} now (the ETag \
-                 header). Nothing was changed: GET it again and make your change on it"
-            ),
+            "the lineup changed since it was read; nothing was changed: read it again and \
+             make the change on it"
+                .to_owned(),
         );
         e.etag = Some(etag);
         return e;
@@ -1550,7 +1549,7 @@ pub fn health(
                 Ok(_) => {
                     off = true;
                     why.push(format!(
-                        "the host file {} is not the configuration that runs (reload it)",
+                        "the host file {} differs from what runs",
                         h.display()
                     ));
                 }
@@ -1568,17 +1567,14 @@ pub fn health(
                 Ok(_) => {
                     off = true;
                     why.push(format!(
-                        "the lineup file {} was edited and is not the lineup that runs (POST \
-                         /api/reload takes it)",
+                        "the lineup file {} was edited and differs from what runs",
                         f.display()
                     ));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     off = true;
                     why.push(format!(
-                        "the lineup file {} is missing: the server runs the lineup it had (POST \
-                         /api/reload makes the file from the seed; a PUT of the whole lineup \
-                         writes it)",
+                        "the lineup file {} is missing; the server runs the lineup it had",
                         f.display()
                     ));
                 }
@@ -1692,17 +1688,16 @@ fn on_disk(file: &Path) -> Result<Option<String>, Answer> {
 /// exists, else it is missing); `etag` is the running lineup's.
 fn edited(file: &Path, there: bool, etag: &str) -> Answer {
     let what = if there {
-        "was edited and is not the lineup that runs: reload it (POST /api/reload) to take \
-         the edit"
+        "was edited and differs from what runs"
     } else {
-        "is missing: reload (POST /api/reload) to make it from the seed"
+        "is missing"
     };
     error(
         "409 Conflict",
         "lineup_edited",
         format!(
-            "{} {what}, or PUT the whole lineup with If-Match: {etag} (the ETag of the lineup \
-             that runs) to replace it with what you send",
+            "{} {what}; nothing was changed. A whole lineup sent with If-Match: {etag} \
+             replaces it",
             file.display()
         ),
     )

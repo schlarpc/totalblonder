@@ -80,14 +80,14 @@ impl ModulatorView {
 pub fn write_line(w: &tb_eqam::write::WriteReport) -> (Level, String) {
     use tb_eqam::write::WriteOutcome as O;
     let form = match w.kind {
-        WriteKind::StreamTable => "statusedit.cgi (stream table)",
-        WriteKind::RfPlan => "qamconfig.cgi (RF plan)",
+        WriteKind::StreamTable => "stream table",
+        WriteKind::RfPlan => "RF plan",
     };
     let (level, what) = match &w.outcome {
-        O::Verified => (Level::Ok, "written and read back".to_owned()),
-        O::AlreadyInPlace => (Level::Info, "already in place, nothing posted".to_owned()),
+        O::Verified => (Level::Ok, "written".to_owned()),
+        O::AlreadyInPlace => (Level::Info, "already in place".to_owned()),
         O::Aborted(e) => (Level::Minor, format!("not written: {e}")),
-        O::Failed(e) => (Level::Major, format!("FAILED after posting: {e}")),
+        O::Failed(e) => (Level::Major, format!("failed after sending: {e}")),
     };
     let changed: Vec<String> = w
         .after
@@ -95,7 +95,7 @@ pub fn write_line(w: &tb_eqam::write::WriteReport) -> (Level, String) {
         .filter(|a| !w.before.contains(a))
         .cloned()
         .collect();
-    let mut text = format!("modulator write {form}: {what}");
+    let mut text = format!("modulator {form}: {what}");
     if !changed.is_empty() {
         text += &format!(" ({})", changed.join(", "));
     }
@@ -128,10 +128,10 @@ pub fn halt_text(h: &Json) -> String {
     let mm = h["mismatches"].as_array().map_or(&[][..], |v| &v[..]);
     let mut t = match (h["reason"].as_str(), h["outcome"].as_str()) {
         (Some("same_drift_returned"), _) => {
-            format!("the {form} drifted back after every write: something else changes the box")
+            format!("the {form} changes back after every write")
         }
         (_, Some("aborted")) => format!(
-            "the {form} write was stopped before it was sent: {}",
+            "the {form} write was not sent: {}",
             h["error"].as_str().unwrap_or("no reason given")
         ),
         _ if !mm.is_empty() => format!(
@@ -186,85 +186,67 @@ fn alarm_words(
             "modulator:unreachable".into(),
             Severity::Major,
             "Modulator unreachable".into(),
-            format!("its status page at {base} cannot be read"),
+            format!("no answer from {base}"),
         ),
         AlarmKey::ModuleNotLocked(md) => (
             format!("modulator:rf{}", md.index() + 1),
             Severity::Major,
             format!("RF module {} not locked", md.index() + 1),
-            "the box's status page does not say Locked".into(),
+            "the box does not show Locked".into(),
         ),
         AlarmKey::InputAbsent(s) => (
             format!("modulator:input{}", slot(s)),
             Severity::Major,
             format!("Modulator sees no input on slot {}", slot(s)),
-            "the status page shows the slot's input absent".into(),
+            "the box shows the input absent".into(),
         ),
         AlarmKey::WritesHalted => (
             "modulator:halted".into(),
             Severity::Major,
             "Modulator writes halted".into(),
-            format!(
-                "{}; nothing is written to the box until someone resumes the writes",
-                halted.map_or_else(|| "a write did not go through".to_owned(), halt_text)
-            ),
+            halted.map_or_else(|| "a write did not go through".to_owned(), halt_text),
         ),
         AlarmKey::NotMpts => (
             "modulator:not_mpts".into(),
             Severity::Minor,
             "Modulator not in MPTS mode".into(),
-            "the box's pages do not say MPTS; nothing is written to it until they do".into(),
+            "the box is not in MPTS mode; nothing is written to it".into(),
         ),
         AlarmKey::ProgramTableUncleared => (
             "modulator:program_table".into(),
             Severity::Minor,
             "Modulator program table not cleared".into(),
-            "the box's program table has not been known to be cleared for longer than the \
-             limit; it grows until it runs out of memory, and a reboot of the box clears it"
-                .into(),
+            "not cleared within the limit; a reboot of the box clears it".into(),
         ),
         AlarmKey::TablePatchTrouble => (
             "modulator:table_patch".into(),
             Severity::Minor,
             "Modulator program-table patch not working".into(),
-            "the patch that keeps the box's program table cleared is not known to be in \
-             place and working; the server's log says why"
-                .into(),
+            "the patch is not known to be working; see the server log".into(),
         ),
         AlarmKey::ProgramsMismatch(s) => (
             format!("modulator:programs{}", slot(s)),
             Severity::Minor,
             format!("Modulator slot {}: programs differ", slot(s)),
-            format!(
-                "the box's Stream Info shows programs or streams in slot {} that this server \
-                 does not send there",
-                slot(s)
-            ),
+            "Stream Info lists programs or streams this server does not send".into(),
         ),
         AlarmKey::Oversubscribed(s) => (
             format!("modulator:oversubscribed{}", slot(s)),
             Severity::Minor,
             format!("Modulator slot {}: input oversubscribed", slot(s)),
-            format!(
-                "the box's Diagnostics page reports the input of slot {} as oversubscribed",
-                slot(s)
-            ),
+            "reported on the box's Diagnostics page".into(),
         ),
         AlarmKey::NotManualMode => (
             "modulator:not_manual".into(),
             Severity::Minor,
             "Modulator not in Manual mode".into(),
-            "the box's admin page does not show Manual configuration mode; nothing is \
-             written to it until it does"
-                .into(),
+            "the box is not in Manual mode; nothing is written to it".into(),
         ),
         AlarmKey::NoLoginLeft => (
             "modulator:no_login".into(),
             Severity::Minor,
             "No login left on the modulator".into(),
-            "the box admits no more sessions for this account; nothing is read until one is \
-             free"
-                .into(),
+            "the box admits no more sessions for this account".into(),
         ),
     }
 }
@@ -297,11 +279,11 @@ pub fn snapshot(
     // why a drift is not being written now, if it is not (the same for both forms: every
     // slot and the RF plan are the plan's, SPEC §10.2)
     let held: Option<String> = if let Some(l) = left {
-        Some(format!("the supervisor is paused ({l} s left)"))
+        Some(format!("paused, {l} s left"))
     } else if cfg.mode == ReconcileMode::Report {
-        Some("report mode: drift is reported, never written".into())
+        Some("report mode".into())
     } else if sup.halted().is_some() {
-        Some("writes are halted until someone resumes them".into())
+        Some("writes halted".into())
     } else {
         None
     };
@@ -411,22 +393,20 @@ pub fn snapshot(
             "modulator:paused".into(),
             Severity::Minor,
             "Modulator supervisor paused".into(),
-            format!("no reads and no writes for {l} s more"),
+            format!("{l} s left"),
         );
     }
     if !drift.is_empty() {
-        let next = held.clone().unwrap_or_else(|| {
-            format!(
-                "apply writes it once it is seen on {} polls in a row",
-                cfg.confirm_polls
-            )
-        });
+        let held = held
+            .as_ref()
+            .map(|h| format!("; not written: {h}"))
+            .unwrap_or_default();
         c(
             "modulator:drift".into(),
             Severity::Minor,
             "Modulator drift".into(),
             format!(
-                "{} item{}: {}: the box has {}, the plan says {}; {next}",
+                "{} item{}: {}: the box has {}, the plan says {}{held}",
                 drift.len(),
                 if drift.len() == 1 { "" } else { "s" },
                 drift[0].1.what,
@@ -562,7 +542,7 @@ mod tests {
         });
         assert_eq!(
             halt_text(&back),
-            "the RF plan drifted back after every write: something else changes the box"
+            "the RF plan changes back after every write"
         );
         let d = crate::config::load(&crate::config::tests::example_with_modulator())
             .unwrap()
@@ -645,7 +625,7 @@ mod tests {
         assert_eq!(level, Level::Ok);
         assert_eq!(
             text,
-            "modulator write statusedit.cgi (stream table): written and read back (slot 3 url = b)"
+            "modulator stream table: written (slot 3 url = b)"
         );
     }
 }
