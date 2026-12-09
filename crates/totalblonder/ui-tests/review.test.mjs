@@ -88,8 +88,8 @@ test("the report's actions are in the operator's words, without the server's boo
     "Step 1: Carrier 9: taken off",
     "Step 1: Channel names, guide and ratings updated",
     "Step 2: Carrier 9: added, TSID 265",
-    "Modulator slots, where the box differs: slot 1 239.10.0.1:5000 (TB1); slots 3, 4: cleared",
-    "Modulator RF settings, where the box differs: level 38 dBmV, carriers on slots 1",
+    "Modulator slots that differ from the plan: slot 1 239.10.0.1:5000 (TB1); slots 3, 4: cleared",
+    "Modulator RF settings that differ from the plan: level 38 dBmV, carriers on slots 1",
   ]);
   // one step: no step said
   assert.deepEqual(L.actionWords(["step 1 of 1: inputs"]), ["Inputs updated"]);

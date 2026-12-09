@@ -1149,8 +1149,8 @@ export function actionWords(actions) {
     out.push({ step, text: t.charAt(0).toUpperCase() + t.slice(1) });
   }
   return out.map((x) => {
-    if (x.slots) return `${x.step}Modulator slots, where the box differs: ${slots.get(x.step).join('; ')}`;
-    if (x.rf) return `${x.step}Modulator RF settings, where the box differs: ${rf.get(x.step).join('; ')}`;
+    if (x.slots) return `${x.step}Modulator slots that differ from the plan: ${slots.get(x.step).join('; ')}`;
+    if (x.rf) return `${x.step}Modulator RF settings that differ from the plan: ${rf.get(x.step).join('; ')}`;
     return `${x.step}${x.text}`;
   });
 }

@@ -1217,7 +1217,7 @@ out of the box.
 
 **Halted writes.** `/healthz` says `degraded: the modulator's writes are halted: …`, and the
 web UI raises the major alarm "Modulator writes halted". The Modulator page (under
-Plant in the web UI's menu) shows why, each value the write meant beside what the box read back, and
+Output in the web UI's menu) shows why, each value the write meant beside what the box read back, and
 a **Resume writes** button. From a shell, see why:
 
 ```sh

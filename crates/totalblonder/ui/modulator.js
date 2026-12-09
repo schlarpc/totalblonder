@@ -157,7 +157,7 @@ function draw(d) {
       const des = say(s.desired);
       const obs = s.observed ? say(s.observed) : '';
       const input = !s.observed ? '' : s.observed.input === 'present' ? mbps(s.observed.bitrate_bps) : s.observed.input === 'absent' ? 'absent' : '';
-      const why = s.drift.map((x) => `${x.what}: the box has ${x.observed || 'nothing'}, the plan says ${x.expected || 'nothing'}`).join('\n');
+      const why = s.drift.map((x) => `${x.what}: modulator has ${x.observed || 'nothing'}, plan has ${x.expected || 'nothing'}`).join('\n');
       // (a slot is a carrier: carrier N is slot N. An empty one, with no carrier N in the
       // line-up or pending, links to adding it; owner, 2026-12-08: "how do i make new slots
       // on the modulator?")
@@ -172,7 +172,7 @@ function draw(d) {
   if ($('slots').innerHTML !== html) $('slots').innerHTML = html;
   // (the drift not of one slot: the RF modules' settings)
   const other = d.drift.filter((x) => !/^slot \d+ /.test(x.what));
-  const items = other.map((x) => `<li>${esc(x.what)}: the box has ${esc(x.observed || 'nothing')}, the plan says ${esc(x.expected || 'nothing')}</li>`).join('');
+  const items = other.map((x) => `<li>${esc(x.what)}: modulator has ${esc(x.observed || 'nothing')}, plan has ${esc(x.expected || 'nothing')}</li>`).join('');
   const folded = !other.length ? '' : `<details><summary>${stateWord(`${other.length} RF setting${other.length === 1 ? '' : 's'} differ`, 'warn')}</summary><ul class="drift-list">${items}</ul></details>`;
   if (lastDrift !== folded) { lastDrift = folded; $('drift').innerHTML = folded; }
 }
@@ -190,7 +190,7 @@ function drawHalt(h, asked) {
     : h.outcome === 'aborted'
       ? `the ${form} write was not sent: ${h.error ?? ''}`
       : h.mismatches.length
-        ? `the box did not take the ${form} write`
+        ? `the modulator did not accept the ${form} write`
         : `the ${form} write failed: ${h.error ?? ''}`;
   $('dev-halt-why').textContent = `Halted at ${clock(h.since_unix * 1000)}: ${why}.`;
   const rows = h.mismatches.map((m) => `<tr><td>${esc(m.what)}</td><td>${esc(nothing(m.expected))}</td><td class="is-diff">${esc(nothing(m.observed))}</td></tr>`).join('');
