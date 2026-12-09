@@ -653,7 +653,7 @@ fn read(f: &crate::config::SubtitleFile) -> SubFile {
 /// subtitle files, read now, and its own tracks, once it is attached to the input:
 /// [`Subtitles::attach`]).
 pub fn captioner(p: &ProgramPlan) -> Option<Subtitles> {
-    if p.caption_services.is_empty() {
+    if !p.makes_captions() {
         return None;
     }
     let (n, d) = p.format.fps();
@@ -1090,5 +1090,183 @@ mod tests {
         // the captioner gone, the decoder thread is told no track is wanted
         drop(s);
         assert_eq!(inbox.wanted().0, None);
+    }
+
+    /// What each CEA-608 channel and CEA-708 service showed, by picture.
+    #[derive(Default)]
+    struct Shown {
+        cc1: Vec<String>,
+        cc3: Vec<String>,
+        /// CEA-708 services 1 to 6.
+        svc: [Vec<String>; 6],
+    }
+
+    /// `services` on subtitle files of `cues` each (in order), run on a 480i input's pictures
+    /// for `pictures`: every picture checked as the encoder checks it, its CEA-608 constructs
+    /// one per field period (the budget of CTA-708-E §4.3.6: one pair a field a frame, 960
+    /// bit/s of each field), every channel and service decoded as a receiver does.
+    fn multiplexed(services: &[&[u8; 3]], cues: &[&str], pictures: u64) -> Shown {
+        use tb_captions::cea608::Channel;
+        use tb_captions::cea608::decode::Decoder as Dec608;
+        use tb_captions::cea708::ServiceNumber;
+        use tb_captions::cea708::decode::Decoder as Dec708;
+        let files = services
+            .iter()
+            .zip(cues)
+            .map(|(l, t)| SubFile {
+                path: PathBuf::from(format!("/{}.srt", String::from_utf8_lossy(*l))),
+                language: Some(**l),
+                text: Text::Cues(vec![Cue::plain(Millis(1000), Millis(4000), &[t])]),
+            })
+            .collect();
+        let picks = services
+            .iter()
+            .map(|l| SubtitlePick {
+                language: **l,
+                input_track: None,
+            })
+            .collect();
+        let mut s = started(picks, files, true);
+        let mut d1 = Dec608::new(Channel::Cc1);
+        let mut d3 = Dec608::new(Channel::Cc3);
+        let mut d708: Vec<Dec708> = (1..=6)
+            .map(|n| Dec708::new(ServiceNumber::new(n).unwrap()))
+            .collect();
+        let mut seen = Shown::default();
+        let mut out = Vec::new();
+        for k in 0..pictures {
+            let media = Some(MediaAt {
+                run: 1,
+                ms: (k * 1001 / 30) as i64,
+            });
+            s.picture(media, 2, Some(true), true, &mut out);
+            tb_m2v_syntax::captions::validate_shown(&out, 4, 2, 2)
+                .unwrap_or_else(|e| panic!("picture {k}: {e}"));
+            let cons: Vec<_> = tb_captions::ccdata::constructs(&out).collect();
+            // the CEA-608 budget: one construct of each field a frame, never more
+            assert_eq!(cons.iter().filter(|c| c.ty == 0).count(), 1, "picture {k}");
+            assert_eq!(cons.iter().filter(|c| c.ty == 1).count(), 1, "picture {k}");
+            assert_eq!(cons.len(), 20);
+            for c in &cons {
+                match c.ty {
+                    0 if c.valid && d1.feed(c.data) => seen.cc1.push(d1.text()),
+                    1 if c.valid && d3.feed(c.data) => seen.cc3.push(d3.text()),
+                    0 | 1 => {}
+                    _ => {
+                        for (n, d) in d708.iter_mut().enumerate() {
+                            if d.feed(c.valid, c.ty, c.data) {
+                                seen.svc[n].push(d.svc.text());
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(d1.parity_errors + d3.parity_errors, 0);
+            for d in &d708 {
+                assert_eq!(d.reassembler().seq_breaks, 0, "one sequence of packets");
+                assert_eq!(d.reassembler().shortened + d.reassembler().orphans, 0);
+                assert_eq!(d.svc.cut + d.svc.unknown, 0);
+            }
+        }
+        seen
+    }
+
+    /// Two languages (GUIDE "Captions"): English on CC1 and CEA-708 service 1, Spanish on CC3
+    /// and service 2 (CTA-608-E §4.1: CC3 "usually used for second language captions";
+    /// CTA-708-E §6.1: service 2 "the Secondary Language Service"), in one `cc_data()` a
+    /// picture, each channel and service decodable alone and showing its own language only.
+    #[test]
+    fn two_languages_on_cc1_and_cc3_and_two_cea708_services() {
+        let seen = multiplexed(&[b"eng", b"spa"], &["Hello", "Hola"], 180);
+        let has = |v: &[String], t: &str| v.iter().any(|x| x.trim() == t);
+        assert!(
+            has(&seen.cc1, "Hello") && !has(&seen.cc1, "Hola"),
+            "{:?}",
+            seen.cc1
+        );
+        assert!(
+            has(&seen.cc3, "Hola") && !has(&seen.cc3, "Hello"),
+            "{:?}",
+            seen.cc3
+        );
+        assert!(
+            has(&seen.svc[0], "Hello") && !has(&seen.svc[0], "Hola"),
+            "{:?}",
+            seen.svc[0]
+        );
+        assert!(
+            has(&seen.svc[1], "Hola") && !has(&seen.svc[1], "Hello"),
+            "{:?}",
+            seen.svc[1]
+        );
+        assert!(seen.svc[2..].iter().all(Vec::is_empty));
+        // and each is cleared at the cue's end
+        assert_eq!(seen.cc1.last().map(|t| t.trim()), Some(""));
+        assert_eq!(seen.cc3.last().map(|t| t.trim()), Some(""));
+    }
+
+    /// Six languages: the third to sixth on CEA-708 services 3 to 6 alone (CEA-608 has two
+    /// synchronous caption channels, CC1 and CC3; CC2 and CC4 share their fields), all in the
+    /// DTVCC channel's 8640 bit/s, each service decodable; CEA-608 carries the first two.
+    #[test]
+    fn six_languages_take_cea708_services_3_to_6() {
+        let langs: [&[u8; 3]; 6] = [b"eng", b"spa", b"fra", b"deu", b"ita", b"por"];
+        let texts = ["One", "Dos", "Trois", "Vier", "Cinque", "Seis"];
+        let seen = multiplexed(&langs, &texts, 180);
+        let has = |v: &[String], t: &str| v.iter().any(|x| x.trim() == t);
+        assert!(has(&seen.cc1, "One") && has(&seen.cc3, "Dos"));
+        for (n, t) in texts.iter().enumerate() {
+            assert!(has(&seen.svc[n], t), "service {}: {:?}", n + 1, seen.svc[n]);
+            for (m, u) in texts.iter().enumerate() {
+                assert!(
+                    m == n || !has(&seen.svc[n], u),
+                    "service {} shows {u}",
+                    n + 1
+                );
+            }
+        }
+        assert!(
+            texts[2..]
+                .iter()
+                .all(|t| !has(&seen.cc1, t) && !has(&seen.cc3, t))
+        );
+    }
+
+    /// Services by position: with services [eng, spa] and only a Spanish track, Spanish keeps
+    /// CC3 and service 2 (what each service is on never moves); a track a service names that
+    /// the input does not have leaves that service out (no fallback with several services).
+    #[test]
+    fn a_service_keeps_its_place_when_another_has_no_track() {
+        let pick = |l: &[u8; 3]| SubtitlePick {
+            language: *l,
+            input_track: None,
+        };
+        let mut s = Subtitles::new(
+            "t".into(),
+            vec![pick(b"eng"), pick(b"spa")],
+            Vec::new(),
+            tb_captions::FieldRate::NTSC,
+            true,
+        )
+        .unwrap();
+        let inbox = CueInbox::default();
+        inbox.set_tracks(vec![Some(*b"spa"), Some(*b"fra")]);
+        s.attach(Some(inbox.clone()));
+        let plan = s.planned().unwrap();
+        assert_eq!(plan.services, [(1, Origin::Track(0))]);
+        assert_eq!(s.sent_by(&plan), sent_of(1));
+        assert_eq!(
+            sent_of(1).services,
+            Services::NONE
+                .with_608(tb_captions::cea608::Field::Two)
+                .with_dtvcc(2)
+        );
+        inbox.set_tracks(vec![Some(*b"spa"), Some(*b"eng")]);
+        let plan = s.planned().unwrap();
+        assert_eq!(
+            plan.services,
+            [(0, Origin::Track(1)), (1, Origin::Track(0))]
+        );
+        assert_eq!(s.sent_by(&plan), sent_of(0).union(sent_of(1)));
     }
 }

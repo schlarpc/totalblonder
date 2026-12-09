@@ -285,11 +285,18 @@ pub(super) struct AudioKeys {
     pub trusted_dialnorm: O<[u8; 2]>,
 }
 
-/// A program's `captions` table (inherited key by key).
+/// A program's `captions` table (inherited key by key; `services` as a whole list).
 #[derive(Debug, Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct CaptionsKeys {
     pub from: O<String>,
+    pub services: O<Vec<S<CaptionServiceKeys>>>,
+}
+
+/// One caption service of a program (`captions.services`).
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct CaptionServiceKeys {
     pub language: O<String>,
     pub input_track: O<u8>,
 }

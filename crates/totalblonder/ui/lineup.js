@@ -15,11 +15,12 @@ import * as audio from './audio.js';
 import * as help from './help.js';
 import { q, helpKey } from './help.js';
 import * as subtitles from './subtitles.js';
+import * as captions from './captions.js';
 
 export const $ = (id) => document.getElementById(id);
 
 /** The fields a program's row and form edit (`number` and `source_id` while it is new). */
-const FIELDS = ['virtual_channel', 'short_name', 'long_name', 'carrier', 'format', 'codec', 'max_kbps', 'min_kbps', 'weight', 'live_input', 'standby_input', 'audio', 'raster', 'aspect', 'passthrough', 'captions_from', 'captions_language', 'number', 'source_id'];
+const FIELDS = ['virtual_channel', 'short_name', 'long_name', 'carrier', 'format', 'codec', 'max_kbps', 'min_kbps', 'weight', 'live_input', 'standby_input', 'audio', 'raster', 'aspect', 'passthrough', 'captions_from', 'captions_services', 'number', 'source_id'];
 /** The plant's defaults the Line-up page edits (`[defaults]`). */
 export const DEFAULT_FIELDS = ['format', 'max_kbps', 'standby_input', 'audio'];
 export const dk = (f) => `d:|${f}`;
@@ -35,7 +36,7 @@ export const CODEC_NAME = { mpeg2: 'MPEG-2', h264: 'H.264' };
 export const statmuxOn = () => (S.drafts.has('@statmux') ? S.drafts.get('@statmux') === 'true' : S.lineup?.statmux?.enabled !== false);
 
 /** The fields kept in a `captions` table (inherited key by key, as `video`). */
-export const CAPTIONS = { captions_from: 'from', captions_language: 'language' };
+export const CAPTIONS = { captions_from: 'from', captions_services: 'services' };
 /** The captions' sources, as the loader names them, and as the pages say them. */
 const CAPTIONS_FROM = [['auto', 'Automatic'], ['input', 'Input captions'], ['input_subtitles', 'Input subtitles'], ['off', 'None']];
 export const FORMATS = ['1080i', '1080p', '720p', '480i'];
@@ -52,7 +53,9 @@ export const INPUT_DEFAULT = { sender: 'any', app: 'live', decode: 'gpu', clock:
 export const CARRIER_FIELDS = ['destination', 'tsid', 'format', 'max_kbps', 'standby_input'];
 const NUMBER = new Set(['max_kbps', 'min_kbps', 'weight', 'max_variant_kbps', 'tsid', 'srt_buffer_ms', 'number', 'source_id']);
 /** Fields whose draft is JSON (a whole list). */
-const JSON_FIELDS = new Set(['audio', 'subtitles']);
+const JSON_FIELDS = new Set(['audio', 'subtitles', 'captions_services']);
+/** A table's or an element's own value of a field as the page keeps it ('' when not set). */
+const said = (f, v) => (v == null ? '' : JSON_FIELDS.has(f) ? JSON.stringify(v) : String(v));
 /** Fields the lineup keeps as true or false (GUIDE §12: `passthrough`). */
 const BOOL = new Set(['passthrough']);
 /** Rates the line-up keeps in kbit/s and the page shows in Mb/s. */
@@ -103,7 +106,7 @@ export const programs = () => {
 function own(c, p, f) {
   if (f === 'carrier') return String(c.id);
   if (VIDEO[f]) return p.video?.[VIDEO[f]] != null ? String(p.video[VIDEO[f]]) : '';
-  if (CAPTIONS[f]) return p.captions?.[CAPTIONS[f]] != null ? String(p.captions[CAPTIONS[f]]) : '';
+  if (CAPTIONS[f]) return said(f, p.captions?.[CAPTIONS[f]]);
   if (JSON_FIELDS.has(f)) return p[f] != null ? JSON.stringify(p[f]) : '';
   return p[f] != null ? String(p[f]) : '';
 }
@@ -111,7 +114,7 @@ function own(c, p, f) {
 export function defOwn(f) {
   const d = S.lineup?.defaults;
   if (VIDEO[f]) return d?.video?.[VIDEO[f]] != null ? String(d.video[VIDEO[f]]) : '';
-  if (CAPTIONS[f]) return d?.captions?.[CAPTIONS[f]] != null ? String(d.captions[CAPTIONS[f]]) : '';
+  if (CAPTIONS[f]) return said(f, d?.captions?.[CAPTIONS[f]]);
   if (JSON_FIELDS.has(f)) return d?.[f] != null ? JSON.stringify(d[f]) : '';
   return d?.[f] != null ? String(d[f]) : '';
 }
@@ -173,7 +176,6 @@ export function loaderDefault(f, format) {
   if (f === 'raster' || f === 'aspect') return 'input';
   if (f === 'passthrough') return 'false';
   if (f === 'captions_from') return 'auto';
-  if (f === 'captions_language') return 'eng';
   if (f === 'min_kbps') return '';
   if (f === 'max_kbps') return String(format.startsWith('1080') ? 15000 : format.startsWith('720') ? 10000 : 4000);
   return '';
@@ -257,7 +259,7 @@ export function carriers() {
 }
 export const caOwn = (k, f) => {
   const v = VIDEO[f] ? k.c?.video?.[VIDEO[f]] : CAPTIONS[f] ? k.c?.captions?.[CAPTIONS[f]] : k.c?.[f];
-  return v != null ? String(v) : '';
+  return said(f, v);
 };
 export const caValue = (k, f) => (S.drafts.has(ck(k.id, f)) ? S.drafts.get(ck(k.id, f)) : caOwn(k, f));
 /** What a carrier's program gets when neither it nor the carrier sets the field. */
@@ -553,6 +555,19 @@ export function stage(what, id, f, raw) {
     else S.drafts.set('@statmux', v);
   }
   S.checked = null;
+}
+
+/** A program's caption services once the pending changes are made, and where they come
+ * from: its own, its carrier's, the plant's defaults, or none set anywhere, one in English
+ * (the loader's default). */
+export function captionServicesOf(c, p, own = true) {
+  const mine = own ? value(c, p, 'captions_services') : '';
+  if (mine !== '') return { list: JSON.parse(mine), from: 'program' };
+  const k = carriers().find((x) => x.id === value(c, p, 'carrier'));
+  if (k?.c?.captions?.services) return { list: k.c.captions.services, from: `carrier ${k.id}` };
+  const d = S.lineup?.defaults?.captions?.services;
+  if (d) return { list: d, from: 'defaults' };
+  return { list: captions.DEFAULT, from: 'default' };
 }
 
 /** The audio list a host of the page (a program's form, the defaults box) has now. */
@@ -913,7 +928,7 @@ function formHtml(c, p) {
         </div></div>
         <div class="sec"><h3>Captions</h3><div class="rows">
           ${row('captions_from', 'From', `<select id="pf-captions_from" data-f="captions_from">${inheritOptions(v('captions_from'), named('captions_from', inh('captions_from')), from('captions_from'), CAPTIONS_FROM)}</select>`)}
-          ${row('captions_language', 'Language', `<input id="pf-captions_language" data-f="captions_language" class="f-lang" maxlength="3" spellcheck="false" placeholder="${esc(inh('captions_language'))}" value="${esc(v('captions_language'))}">`)}
+          <div class="rows${ch('captions_services') ? ' is-changed' : ''}">${captions.editor(value(c, p, 'captions_services'), captionServicesOf(c, p))}</div>
         </div></div>
         <div class="sec"><h3>Audio</h3><div class="rows${ch('audio') ? ' is-changed' : ''}">
           ${audio.editor(value(c, p, 'audio'), audioInherited(c, p))}
@@ -965,7 +980,7 @@ const FIELD_NAME = {
   min_kbps: 'Minimum bitrate', long_name: 'Long name', source_id: 'Source ID', number: 'Program number',
   bind: 'Address', sender: 'Sender', app: 'Application', srt_buffer_ms: 'SRT latency', url: 'URL',
   max_variant_kbps: 'Max variant bitrate', path: 'Path', destination: 'Destination',
-  tsid: 'TSID', plan: 'Plan', codec: 'Codec', weight: 'Weight', raster: 'Raster', aspect: 'Aspect', passthrough: 'Passthrough', captions_from: 'Captions from', captions_language: 'Captions language', subtitles: 'Subtitles', statmux: 'Statmux', level_dbmv: 'Output level', rf_module: 'RF module', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
+  tsid: 'TSID', plan: 'Plan', codec: 'Codec', weight: 'Weight', raster: 'Raster', aspect: 'Aspect', passthrough: 'Passthrough', captions_from: 'Captions from', captions_services: 'Caption services', subtitles: 'Subtitles', statmux: 'Statmux', level_dbmv: 'Output level', rf_module: 'RF module', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
 };
 const UNIT = { srt_buffer_ms: ' ms' };
 
@@ -978,6 +993,11 @@ export function showValue(x, v, side = 'to') {
   if (x.field === '@added' || x.field === '@removed') return v === '' ? '—' : v;
   // (a value not set there is said as what it takes instead; the pending list shows it gray)
   if (x.field === 'subtitles') return v === '' ? 'none' : subtitles.summary(JSON.parse(v));
+  if (x.field === 'captions_services') {
+    if (v !== '') return captions.summary(JSON.parse(v));
+    const e = programs().find((y) => y.p.id === x.id);
+    return captions.summary(e ? captionServicesOf(e.c, e.p, false).list : captions.DEFAULT);
+  }
   if (x.field === 'audio') {
     if (v !== '') return audio.summary(JSON.parse(v));
     if (x.what === 'defaults') return 'as input';
@@ -994,7 +1014,7 @@ export function showValue(x, v, side = 'to') {
   if (v === '') {
     if (x.what === 'program') {
       // (what a program inherits: its video's format and ceiling, its standby input)
-      if (!['format', 'max_kbps', 'standby_input', 'codec', 'min_kbps', 'weight', 'raster', 'aspect', 'passthrough', 'captions_from', 'captions_language'].includes(x.field)) return 'none';
+      if (!['format', 'max_kbps', 'standby_input', 'codec', 'min_kbps', 'weight', 'raster', 'aspect', 'passthrough', 'captions_from'].includes(x.field)) return 'none';
       // (the From side: what the program runs with now, before a pending move)
       const inh = side === 'from' ? inheritedNow(x.id, x.field) : inherited(x.id, x.field);
       if (x.field === 'standby_input') return standbyName(inh);
@@ -1409,6 +1429,13 @@ export function bind() {
       drawKeepingFocus();
       return;
     }
+    if (t.dataset.capK) {
+      // (a caption service's field: the whole list is the value)
+      const list = captions.read(t.closest('.caps'));
+      stage(host.dataset.what, host.dataset.id, 'captions_services', JSON.stringify(list));
+      drawKeepingFocus();
+      return;
+    }
     if (t.dataset.subK) {
       // (a subtitle file's field: the whole list is the value)
       const list = subtitles.read(t.closest('.subs'));
@@ -1420,6 +1447,20 @@ export function bind() {
     if (!f) return;
     stage(host.dataset.what, host.dataset.id, f, t.value);
     drawKeepingFocus();
+  });
+  page.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-cap-own], [data-cap-add], [data-cap-del], [data-cap-inherit]');
+    if (!b) return;
+    const host = b.closest('[data-what]');
+    const e2 = programs().find((x) => x.p.id === host.dataset.id);
+    let list = b.dataset.capOwn != null
+      ? (e2 ? captionServicesOf(e2.c, e2.p).list : captions.DEFAULT).map((s) => ({ ...s }))
+      : captions.read(b.closest('.caps'));
+    if (b.dataset.capAdd != null) list = [...list, { language: 'eng' }].slice(0, captions.MOST);
+    else if (b.dataset.capDel != null) list = list.filter((_, i) => i !== Number(b.dataset.capDel));
+    else if (b.dataset.capInherit != null) list = null;
+    stage(host.dataset.what, host.dataset.id, 'captions_services', list == null ? '' : JSON.stringify(list));
+    draw();
   });
   page.addEventListener('click', (e) => {
     const b = e.target.closest('[data-sub-add], [data-sub-del]');

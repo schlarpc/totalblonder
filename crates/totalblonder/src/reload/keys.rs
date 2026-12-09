@@ -236,8 +236,10 @@ pub const KEYS: &[KeyRule] = &[
     r("defaults.audio[].trusted_dialnorm", Gates),
     r("defaults.standby_input", Input),
     r("defaults.captions.from", InPlace),
-    r("defaults.captions.language", InPlace),
-    r("defaults.captions.input_track", InPlace),
+    r("defaults.captions.services", InPlace),
+    r("defaults.captions.services[]", InPlace),
+    r("defaults.captions.services[].language", InPlace),
+    r("defaults.captions.services[].input_track", InPlace),
     r("defaults.passthrough", Gates),
     r("defaults.importance", InPlace),
     // [[carrier]]

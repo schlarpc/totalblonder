@@ -129,7 +129,8 @@ const IN_FLIGHT_MAX: i64 = 10 * 90_000;
 /// A program's captions (the module documentation).
 pub struct Feed {
     from: CaptionsFrom,
-    lang: Lang,
+    /// The languages of its services, by position (`ProgramPlan::caption_languages`).
+    langs: Vec<Lang>,
     service: String,
     format: Format,
     /// The captioner of the input's text tracks.
@@ -145,8 +146,8 @@ pub struct Feed {
     relay: Relay,
     sp: Splicer,
     phase: Phase,
-    /// What the PMT says (and in which language).
-    announced: (Services, Lang),
+    /// What the PMT says (and in which languages).
+    announced: (Services, Vec<Lang>),
     /// What the source sending (or ending) sent, for its erase.
     sent: Sent,
     /// The program's picture shows the live input, and did at the last picture.
@@ -168,10 +169,10 @@ impl Feed {
     /// The feed of program `p`, with its captioner (`captioner::captioner`), announcing no
     /// service until it sends one.
     pub fn new(p: &ProgramPlan, ours: Option<Subtitles>, inbox: Option<CueInbox>) -> Self {
-        let lang = p.psip.video.captions.first().map_or(Lang::ENG, |c| c.lang);
+        let langs = p.caption_languages.clone();
         let mut f = Feed {
             from: p.captions_from,
-            lang,
+            langs: langs.clone(),
             service: p.service.clone(),
             format: p.format,
             ours: None,
@@ -182,7 +183,7 @@ impl Feed {
             relay: Relay::new(),
             sp: Splicer::new(),
             phase: Phase::Idle,
-            announced: (Services::NONE, lang),
+            announced: (Services::NONE, langs),
             sent: Sent::default(),
             live: false,
             was_live: false,
@@ -210,7 +211,7 @@ impl Feed {
     /// captioner is replaced, and the next starts as any change of source does.
     pub fn reconfigure(&mut self, p: &ProgramPlan, ours: Option<Subtitles>) {
         self.from = p.captions_from;
-        self.lang = p.psip.video.captions.first().map_or(self.lang, |c| c.lang);
+        self.langs = p.caption_languages.clone();
         self.format = p.format;
         // (the old captioner finishes its packet; the new one starts clean)
         match self.phase {
@@ -239,7 +240,7 @@ impl Feed {
     /// says (none while no source is sending, also while one is being switched).
     pub fn status(&self) -> (Option<Source>, Option<Lang>) {
         match self.phase {
-            Phase::Sending(s) => (Some(s), Some(self.announced.1)),
+            Phase::Sending(s) => (Some(s), self.announced.1.first().copied()),
             _ => (None, None),
         }
     }
@@ -343,16 +344,16 @@ impl Feed {
     /// The PMT should say `want`: asks `announce` (the carrier's tables) and takes it if made.
     fn announce(
         &mut self,
-        want: (Services, Lang),
-        announce: &mut dyn FnMut(Services, Lang) -> bool,
+        want: (Services, Vec<Lang>),
+        announce: &mut dyn FnMut(Services, &[Lang]) -> bool,
     ) {
         if want == self.announced {
             return;
         }
         // (the same entries, a field of CEA-608 more or less: the data stream is one entry,
         // `config::caption_services`; nothing to send)
-        if crate::config::caption_services(want.0, want.1)
-            == crate::config::caption_services(self.announced.0, self.announced.1)
+        if crate::config::caption_services(want.0, &want.1)
+            == crate::config::caption_services(self.announced.0, &self.announced.1)
         {
             self.announced = want;
             return;
@@ -362,7 +363,7 @@ impl Feed {
         if withdraws && (!self.in_flight.is_empty() || !self.sp.is_idle()) {
             return;
         }
-        if announce(want.0, want.1) {
+        if announce(want.0, &want.1) {
             tracing::info!(
                 program = self.service,
                 cea608_field_1 = want.0.field[0],
@@ -380,7 +381,7 @@ impl Feed {
     pub fn picture(
         &mut self,
         p: &Picture,
-        announce: &mut dyn FnMut(Services, Lang) -> bool,
+        announce: &mut dyn FnMut(Services, &[Lang]) -> bool,
         out: &mut Vec<u8>,
     ) {
         out.clear();
@@ -426,7 +427,7 @@ impl Feed {
                 self.sent = self.sent.union(self.presence.sent());
                 let w = (
                     self.announced.0.union(self.presence.sent().services),
-                    self.lang,
+                    self.langs.clone(),
                 );
                 self.announce(w, announce);
             }
@@ -448,9 +449,9 @@ impl Feed {
                 (None, _, _) => Sent::default(),
             };
             let target = sent.services;
-            self.announce((target, self.lang), announce);
+            self.announce((target, self.langs.clone()), announce);
             if let Some(s) = want
-                && self.announced == (target, self.lang)
+                && self.announced == (target, self.langs.clone())
             {
                 self.sent = sent;
                 self.phase = Phase::Sending(s);
@@ -627,6 +628,8 @@ mod tests {
         announced: Services,
         /// (picture, services announced from it on)
         log: Vec<(u64, Services)>,
+        /// The languages of each announcement of `log`.
+        langs: Vec<Vec<Lang>>,
         /// Each picture's constructs.
         out: Vec<Vec<u8>>,
         reasm: Reassembler,
@@ -642,6 +645,7 @@ mod tests {
                 idx: 0,
                 announced,
                 log: Vec::new(),
+                langs: Vec::new(),
                 out: Vec::new(),
                 reasm: Reassembler::new(),
             }
@@ -669,13 +673,14 @@ mod tests {
                 input: InputTake::Frame(if live { self.idx } else { i64::MAX }),
             };
             let mut out = Vec::new();
-            let mut got: Option<Services> = None;
-            let mut announce = |s: Services, _: Lang| {
-                got = Some(s);
+            let mut got: Option<(Services, Vec<Lang>)> = None;
+            let mut announce = |s: Services, l: &[Lang]| {
+                got = Some((s, l.to_vec()));
                 true
             };
             self.feed.picture(&pic, &mut announce, &mut out);
-            if let Some(s) = got {
+            if let Some((s, l)) = got {
+                self.langs.push(l);
                 self.announced = s;
                 self.log.push((self.k, s));
             }
@@ -717,7 +722,7 @@ mod tests {
     /// source with exactly its services announced.
     #[test]
     fn auto_prefers_the_inputs_captions_then_its_text_track() {
-        let p = plan("{ from = \"auto\", language = \"spa\" }");
+        let p = plan("{ from = \"auto\", services = [ { language = \"spa\" } ] }");
         assert_eq!(p.captions_from, CaptionsFrom::Auto);
         // no track, no captions: nothing, nothing announced
         let mut r = Run::new(&p, Some(CueInbox::default()));
@@ -955,5 +960,59 @@ mod tests {
         assert_eq!(r.feed.status().0, Some(Source::InputSubtitles));
         assert_eq!(r.log.last().unwrap().1, cc1_svc1());
         assert!(!r.out.last().unwrap().is_empty());
+    }
+
+    /// Two services: each announced in its own language as it comes (A/65 §6.9.2), the
+    /// services sent never more than those announced (the run checks every picture); when
+    /// the input's tracks change, the services made change in the running stream.
+    #[test]
+    fn two_services_follow_the_input_s_tracks() {
+        use tb_psip::descriptor::{CaptionKind, ServiceNumber};
+        let p = plan(
+            "{ from = \"input_subtitles\", services = [ { language = \"eng\" }, \
+             { language = \"spa\" } ] }",
+        );
+        let inbox = inbox_with(vec![Some(*b"spa")]);
+        let mut r = Run::new(&p, Some(inbox.clone()));
+        let spa = Lang::new("spa").unwrap();
+        let cc3_svc2 = Services::NONE.with_608(Field::Two).with_dtvcc(2);
+        for _ in 0..30 {
+            r.picture(true, None);
+        }
+        // Spanish alone: on CC3 and service 2, its place, announced in its language
+        assert_eq!(r.log, [(0, cc3_svc2)]);
+        assert_eq!(r.langs, [vec![Lang::ENG, spa]]);
+        let entries = |s: Services| -> Vec<(CaptionKind, Lang)> {
+            crate::config::caption_services(s, &[Lang::ENG, spa])
+                .into_iter()
+                .map(|c| (c.kind, c.lang))
+                .collect()
+        };
+        let n = |k| CaptionKind::Digital(ServiceNumber::new(k).unwrap());
+        assert_eq!(
+            entries(cc3_svc2),
+            [
+                (CaptionKind::Line21 { field2: true }, Lang::ENG),
+                (n(2), spa)
+            ]
+        );
+        // the English track comes: both, each in its language
+        inbox.set_tracks(vec![Some(*b"spa"), Some(*b"eng")]);
+        let k0 = r.k;
+        let both = cc3_svc2.union(cc1_svc1());
+        while r.log.last().map(|(_, s)| *s) != Some(both) {
+            r.picture(true, None);
+            assert!(r.k < k0 + 120, "{:?}", r.log);
+        }
+        r.picture(true, None);
+        assert_eq!(r.feed.status().0, Some(Source::InputSubtitles));
+        assert_eq!(
+            entries(both),
+            [
+                (CaptionKind::Line21 { field2: false }, Lang::ENG),
+                (n(1), Lang::ENG),
+                (n(2), spa)
+            ]
+        );
     }
 }

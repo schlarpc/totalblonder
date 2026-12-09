@@ -6,7 +6,8 @@
 // - SPEC §13.5.2: a path segment after an array of tables names an element by its id where
 //   the elements have one, else by its place, from 1 (`audio`, `rf_module`).
 // - GUIDE §4 (Captions): a program's captions are one table,
-//   `captions = { from, language }`, inherited key by key as `video` is; it names no file.
+//   `captions = { from, services = [ { language, input_track } ] }`, inherited key by key as
+//   `video` is, `services` a whole list of one to six; it names no file.
 // - GUIDE §5 (Files): a subtitle file is its file input's, `subtitles = [ { path, language } ]`,
 //   a list replaced whole.
 
@@ -52,10 +53,10 @@ function noFlatCaptions(ops) {
 test("an existing program's captions are set in its captions table (GUIDE §4)", () => {
   reset(PLANT);
   S.drafts.set(pk("news", "captions_from"), "input_subtitles");
-  S.drafts.set(pk("news", "captions_language"), "eng");
+  S.drafts.set(pk("news", "captions_services"), JSON.stringify([{ language: "eng" }]));
   const { ops } = patch();
   noFlatCaptions(ops);
-  assert.deepEqual(ops, [{ op: "add", path: "/carrier/1/program/news/captions", value: { from: "input_subtitles", language: "eng" } }]);
+  assert.deepEqual(ops, [{ op: "add", path: "/carrier/1/program/news/captions", value: { from: "input_subtitles", services: [{ language: "eng" }] } }]);
 });
 
 test("a new program's captions are set in its captions table (GUIDE §4)", () => {
@@ -64,12 +65,36 @@ test("a new program's captions are set in its captions table (GUIDE §4)", () =>
   assert.equal(err, null);
   S.drafts.set(pk("movies", "live_input"), "f");
   S.drafts.set(pk("movies", "captions_from"), "input_subtitles");
-  S.drafts.set(pk("movies", "captions_language"), "spa");
+  S.drafts.set(pk("movies", "captions_services"), JSON.stringify([{ language: "spa" }]));
   const { ops } = patch();
   noFlatCaptions(ops);
   const add = ops.find((o) => o.op === "add" && o.path === "/carrier/1/program/movies");
   assert.ok(add, JSON.stringify(ops));
-  assert.deepEqual(add.value.captions, { from: "input_subtitles", language: "spa" });
+  assert.deepEqual(add.value.captions, { from: "input_subtitles", services: [{ language: "spa" }] });
+});
+
+test("a program's caption services are one list in its captions table, replaced whole (GUIDE §4)", () => {
+  const two = [{ language: "eng" }, { language: "spa", input_track: 3 }];
+  reset({ ...PLANT, carrier: [{ ...PLANT.carrier[0], program: [{ ...PLANT.carrier[0].program[0], captions: { from: "auto", services: [{ language: "eng" }] } }] }] });
+  S.drafts.set(pk("news", "captions_services"), JSON.stringify(two));
+  assert.deepEqual(patch().ops, [{ op: "replace", path: "/carrier/1/program/news/captions/services", value: two }]);
+  // back to what it inherits: the list removed, the table kept
+  S.drafts.set(pk("news", "captions_services"), "");
+  assert.deepEqual(patch().ops, [{ op: "remove", path: "/carrier/1/program/news/captions/services" }]);
+});
+
+test("the program's form lists its caption services, each with what it goes out on (GUIDE §4)", () => {
+  reset({ ...PLANT, carrier: [{ ...PLANT.carrier[0], program: [{ ...PLANT.carrier[0].program[0], captions: { services: [{ language: "eng" }, { language: "spa", input_track: 3 }, { language: "fra" }] } }] }] });
+  const html = L.programFormHtml("news");
+  assert.ok(/data-cap-k="language"[^>]*value="eng"/.test(html), html);
+  assert.ok(/data-cap-k="language"[^>]*value="spa"/.test(html), html);
+  assert.ok(/data-cap-k="input_track"[^>]*value="3"/.test(html), html);
+  for (const on of ["CC1, service 1", "CC3, service 2", "service 3"]) assert.ok(html.includes(on), on);
+  assert.ok(html.includes("data-cap-add"), "fewer than six: one more may be added");
+  assert.ok(!html.includes('data-f="captions_language"'), "no language of the whole table");
+  // none set: what it inherits, English by default
+  reset(PLANT);
+  assert.ok(/<span class="dim">eng \(from the default\)<\/span>/.test(L.programFormHtml("news")), L.programFormHtml("news"));
 });
 
 test("a program's captions offer no file: the From choices are the loader's (GUIDE §4)", () => {

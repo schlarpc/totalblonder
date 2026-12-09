@@ -520,12 +520,14 @@ impl Watch {
                 let captions = self
                     .now("program_captions", &pw)
                     .and_then(crate::captions::Source::of_code);
-                let caption_lang = p
-                    .psip
-                    .video
-                    .captions
-                    .first()
-                    .map(|c| String::from_utf8_lossy(&c.lang.bytes()).into_owned());
+                // (its services' languages, by service: "eng, spa")
+                let caption_lang = (!p.caption_languages.is_empty()).then(|| {
+                    p.caption_languages
+                        .iter()
+                        .map(|l| String::from_utf8_lossy(&l.bytes()).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                });
                 let rung = p.rung.get().min(p.ladder.len().saturating_sub(1));
                 let fmt = |r: usize| p.ladder.get(r).map_or("?", |f| f.name());
                 // (a program with no input shows the slate: that is its plan)

@@ -1374,9 +1374,10 @@ turn with the rest of the guide, which it would otherwise hold back for good.
   sent.
   - **The source decided, and changed in the running stream** (2026-12-07,
     `totalblonder::captions`, `tb_captions::switch`). `captions.from = "auto"` (the default)
-    takes the live input's own CEA-608/708 while its pictures carry captions, else its text
-    subtitle track (in `captions.language`, else its first), else none; `off`, `input` and
-    `input_subtitles` name one. "Carries captions": caption data (a parity-valid
+    takes the live input's own CEA-608/708 while its pictures carry captions, else the
+    services it makes from its text subtitle tracks (each service's in its language, else,
+    for a program's one service, the first), else none; `off`, `input` and `input_subtitles`
+    name one. "Carries captions": caption data (a parity-valid
     pair that is not the null pair and not XDS, CTA-608-E §9; a DTVCC block of a service 1 to
     6 with a byte other than NUL) in 2 frames within 1 s; it stops after 30 s with no
     construct with `cc_valid` 1, or 5 min of padding only (`tb_captions::switch::Presence`
@@ -1427,6 +1428,43 @@ turn with the rest of the guide, which it would otherwise hold back for good.
     logged ("subtitle cue sent without its colors"). Plain files (no colors, no alignment
     other than centered, no position) give the bytes they gave before styling was carried
     (`tb-captions/tests/plain_bytes.rs`).
+  - **Several caption services** (2026-12-08, `captions.services = [ { language,
+    input_track } ]`, one to six, default one in English; until then one service, from
+    `captions.language` and `captions.input_track`). Service *i* goes on
+    (`captioner::track_of`): the 1st on CC1 and CEA-708 service 1, the 2nd on CC3 and
+    service 2, the 3rd to 6th on CEA-708 services 3 to 6 alone. Why: CTA-708-E §6.1 makes
+    service 1 the "Primary Caption Service" and service 2 the "Secondary Language Service";
+    CTA-608-E §4.1 Table 1 makes CC1 the "Primary Synchronous Caption Service" and CC3 (field
+    2) the "Secondary Synchronous Caption Service ... usually used for second language
+    captions", while CC2 and CC4 are "Special Non-Synchronous Use Captions" that share
+    field 1's and field 2's one pair a frame with CC1 and CC3 (CTA-708-E §4.1: 960/1.001
+    bit/s of CEA-608 in all, §4.3.6: one CEA-608 construct per field per frame), so a third
+    language would halve a synchronous channel's rate; a third to sixth language is
+    CEA-708 alone. Six: the standard services (§6.1: "6 Standard services"; 7 to 63 need
+    the extended header, §6.2.2, and receivers' menus offer CS1 to CS6). The descriptor then
+    has at most seven entries (A/65 §6.9.2 and CTA-708-E §4.5 allow 16). All services are in
+    one `cc_data()` a picture (A/53-4 §6.2.3: `cc_count` constructs, field 1 and field 2
+    pairs, then DTVCC), the captioner placing each service's packets in the DTVCC channel's
+    nine slots a field period (8640/1.001 bit/s shared, §4.1; service blocks
+    time-division-multiplexed, §6.2). The PMT and EIT entries (`config::caption_services`):
+    one CEA-608 entry, in service 1's language (it "has no meaning", A/65 §6.9.2; CTA-708-E
+    §4.5 signals at most one CEA-608 data stream, and "the CEA-608 data itself signals the
+    individual CEA-608 caption channels": so each CEA-608 channel's language cannot be
+    announced, the nearest A/65 allows is each CEA-708 service's), then each CEA-708
+    service *n* in service *n*'s language; `easy_reader` 0, `wide_aspect_ratio` as before.
+    The input's own CEA-708 services are announced in the services' languages by number.
+    Choosing (`config::resolve`): each service the track it names; a program's one service
+    falls back to the first track, several do not (two would show one track under two
+    languages): a service without its track is left out and the others keep their places.
+    Two services naming one track are refused; so is a subtitle file of caption bytes named
+    by one of several (it carries its own channels). Passthrough and made services are one
+    or the other per program: `auto` passes the input's own while it carries captions, and
+    makes the services otherwise. Tests: `captioner` (two and six languages decoded per
+    channel and service from one `cc_data()`, the CEA-608 budget held every picture),
+    `config::tests::several_caption_services` (the descriptor's bytes against Table 6.26),
+    `captions::tests::two_services_follow_the_input_s_tracks`, and the offline
+    `reload::two_caption_languages_on_air` (CC1, CC3, services 1 and 2 read back from the
+    carrier, the PMT's entries and languages).
   - **Subtitle files are a file input's** (2026-12-08, `[[input.file]] subtitles = [ { path,
     language } ]`; until then a program's `captions = { from = "file", file }`). A subtitle
     file's times are its media's own, so it lines up only with that media: a library file
@@ -6168,8 +6206,10 @@ inherited keys are named under `defaults`.
 | `defaults.audio[].trusted_dialnorm` | gates |  |
 | `defaults.standby_input` | input |  |
 | `defaults.captions.from` | in place |  |
-| `defaults.captions.language` | in place |  |
-| `defaults.captions.input_track` | in place |  |
+| `defaults.captions.services` | in place |  |
+| `defaults.captions.services[]` | in place |  |
+| `defaults.captions.services[].language` | in place |  |
+| `defaults.captions.services[].input_track` | in place |  |
 | `defaults.passthrough` | gates |  |
 | `defaults.importance` | in place |  |
 | `carrier` | carrier |  |
@@ -6453,7 +6493,7 @@ resolved with its default and why, in `GET /api/config` (the explained plan, §1
 |---|---|---|
 | `carrier[]` (`id`, `destination`, `tsid`) | lineup | the lineup; the interface is the one of the carrier's modulator port (removed 2026-12-09: `interface_address`, a choice whose only other values left the slot dark) |
 | `carrier[].program[]` (`number`, `id`, `short_name`, `long_name`, `virtual_channel`, `source_id`, `service_type`, `live_input`) | lineup | the services |
-| inherited keys at each level: `video.*` (`format`, `codec`, `max_kbps`, `min_kbps`, `weight`, `preset`, `threads`, `raster`, `aspect`, `film`, `ladder`, `passthrough`, `vbv_delay`), `audio[]` (`language`, `codec`, `layout`, `rate_kbps`, `label`, `input_track`, `passthrough`, `trusted_dialnorm`), `standby_input`, `captions.*` (`from`, `language`, `input_track`), `passthrough`, `importance` | lineup, under `defaults`, `carrier/{id}` and `…/program/{id}` | resolution, format, rates, sources and standby |
+| inherited keys at each level: `video.*` (`format`, `codec`, `max_kbps`, `min_kbps`, `weight`, `preset`, `threads`, `raster`, `aspect`, `film`, `ladder`, `passthrough`, `vbv_delay`), `audio[]` (`language`, `codec`, `layout`, `rate_kbps`, `label`, `input_track`, `passthrough`, `trusted_dialnorm`), `standby_input`, `captions.*` (`from`, `services[]`: `language`, `input_track`), `passthrough`, `importance` | lineup, under `defaults`, `carrier/{id}` and `…/program/{id}` | resolution, format, rates, sources and standby |
 | `input.decode`, `input.clock`, `input.srt_buffer_ms` | lineup | the operator's choice (`decode` needs a restart, and is refused live as in §13.4) |
 | `input.rtmp[]` (`id`, `app`), `input.udp[]` (`id`, `bind`, `sender`), `input.srt[]` (`id`), `input.hls[]` (`id`, `url`, `max_variant_kbps`), `input.file[]` (`id`, `path`, `subtitles[]`: `path`, `language`) | lineup | the sources; a UDP port within `[listen] udp_ports`, a path within `file_dirs` (RTMP and SRT inputs are on the host's one listener of their kind) |
 | `guide.*` (`schedule_file`, `length_h`, `daylight_saving`), `rating_system[]` (`region`, `name`, `dimension[]`: `name`, `graduated`, `values[]`: `abbrev`, `text`) | lineup | guide data |

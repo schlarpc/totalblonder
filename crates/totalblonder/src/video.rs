@@ -1158,11 +1158,11 @@ fn record(sent: &mut VecDeque<(i64, Instant)>, pts: i64) {
 /// the program's tables told of each change of the services it sends (`unix`: now, seconds).
 fn feed_picture(s: &mut HubSession, p: &crate::captions::Picture, unix: i64, cc: &mut Vec<u8>) {
     let (tables, tx, id, number) = (&s.tables, &s.tx, s.plan.id, s.plan.psip.number);
-    let mut announce = |svc: tb_captions::switch::Services, lang: tb_psip::text::Lang| {
+    let mut announce = |svc: tb_captions::switch::Services, langs: &[tb_psip::text::Lang]| {
         tables.switch_captions(
             id,
             number,
-            crate::config::caption_services(svc, lang),
+            crate::config::caption_services(svc, langs),
             unix,
             tx,
         )

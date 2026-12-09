@@ -62,7 +62,7 @@ export const HELP = {
     ['Input subtitles', 'The input’s subtitles only, sent as captions. A file input’s subtitle files are its subtitles: add them on the <a href="#inputs">Inputs</a> page.'],
     ['None', 'No captions.'],
   ])],
-  captions_language: ['Captions language', '<p>A three-letter language code, for example <code>eng</code> or <code>spa</code>. TVs list the captions by it.</p>'],
+  captions_services: ['Caption services', '<p>One to six caption services, each in a language: a three-letter code, for example <code>eng</code> or <code>spa</code>. Each uses the input’s subtitle track in its language, or the track number in Track. The first goes out on CC1, the second on CC3, the others on digital captions only. TVs list them by language.</p><p>Not set: one, <code>eng</code>.</p>'],
   audio: ['Audio', '<p>Up to three audio tracks, each picked from the input by language. As input: the input’s main audio, in its own channel layout.</p>'],
   // a carrier's page: what its programs use when they do not set it
   'carrier.format': ['Format', `<p>The output resolution and frame rate of the carrier’s programs that do not set their own.</p>${FORMATS}${NOT_SET_CARRIER}`],

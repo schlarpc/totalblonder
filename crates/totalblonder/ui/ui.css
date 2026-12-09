@@ -176,6 +176,10 @@ tr.is-removed td.c-act { text-decoration: none; }
 .addrow .err { padding: 0; }
 .row input.f-lang { width: 4em; }
 .aud .row select { min-width: 0; }
+/* a program's caption services: a language and a track number each */
+.caps .cap-row input.f-num { width: 5em; }
+.row > .caps { flex: 1 1 16em; min-width: 0; }
+.row > .caps > .row { padding-left: 0; padding-right: 0; }
 /* a file input's subtitle files: each path as wide as the input's own path field */
 .subs .sub-row input[data-sub-k="path"] { flex: 1 1 16em; min-width: 12em; }
 /* a value of more than a few words wraps under itself, in the column of the fields */

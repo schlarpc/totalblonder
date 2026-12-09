@@ -69,7 +69,8 @@ impl Files {
         let limits = "min_kbps = 1000, weight = 1.0";
         let given = |l: usize| {
             if l == level {
-                "importance = 0\ncaptions = { from = \"input_subtitles\" }\n".to_owned()
+                "importance = 0\ncaptions = { from = \"input_subtitles\", services = [ { language = \"eng\" } ] }\n"
+                    .to_owned()
             } else {
                 String::new()
             }
@@ -332,14 +333,14 @@ fn no_caption_files(s: &Server, _: &Report, hub: &[HubReload]) {
     );
 }
 
-/// The program's captions line (`captions = { from = "input_subtitles" }`, at whichever
+/// The program's captions line (`captions = { from = "input_subtitles", ... }`, at whichever
 /// level) made `to`.
 fn set_captions(f: &mut Files, to: &str) {
     let a = f
         .lineup
         .find("captions = { from = \"input_subtitles\"")
         .unwrap();
-    let b = a + f.lineup[a..].find('}').unwrap() + 1;
+    let b = a + f.lineup[a..].find('\n').unwrap();
     f.lineup.replace_range(a..b, to);
 }
 
@@ -347,7 +348,7 @@ fn captions_from(s: &Server, _: &Report, hub: &[HubReload]) {
     program_change(hub, |c| c.captions && !c.video);
     let p = &s.running().carriers[0].programs[0];
     assert_eq!(p.captions_from, crate::config::CaptionsFrom::Input);
-    assert!(p.caption_services.is_empty());
+    assert!(!p.makes_captions());
 }
 
 fn captions_language(s: &Server, _: &Report, hub: &[HubReload]) {
@@ -359,6 +360,18 @@ fn captions_language(s: &Server, _: &Report, hub: &[HubReload]) {
             .captions
             .iter()
             .all(|c| c.lang == tb_psip::text::Lang::new("spa").unwrap())
+    );
+}
+
+fn caption_services_two(s: &Server, _: &Report, hub: &[HubReload]) {
+    program_change(hub, |c| c.captions && !c.video);
+    let p = &s.running().carriers[0].programs[0];
+    assert_eq!(
+        p.caption_languages,
+        [
+            tb_psip::text::Lang::ENG,
+            tb_psip::text::Lang::new("spa").unwrap()
+        ]
     );
 }
 
@@ -505,10 +518,22 @@ fn cases() -> Vec<Case> {
         importance
     ));
     v.extend(at_levels!(
-        "captions.language",
-        "from = \"input_subtitles\" ",
-        "from = \"input_subtitles\", language = \"spa\" ",
+        "captions.services[].language",
+        "{ language = \"eng\" } ]",
+        "{ language = \"spa\" } ]",
         captions_language
+    ));
+    v.extend(at_levels!(
+        "captions.services[].input_track",
+        "{ language = \"eng\" } ]",
+        "{ language = \"eng\", input_track = 2 } ]",
+        captions_track
+    ));
+    v.extend(at_levels!(
+        "captions.services[]",
+        "{ language = \"eng\" } ]",
+        "{ language = \"eng\" }, { language = \"spa\" } ]",
+        caption_services_two
     ));
     v.extend([
         Case {
@@ -537,32 +562,21 @@ fn cases() -> Vec<Case> {
             taken: no_caption_files,
         },
     ]);
-    for (level, from, track) in [
-        (0, "defaults.captions.from", "defaults.captions.input_track"),
-        (
-            1,
-            "carrier[].captions.from",
-            "carrier[].captions.input_track",
-        ),
-        (
-            2,
-            "carrier[].program[].captions.from",
-            "carrier[].program[].captions.input_track",
-        ),
+    for (level, from) in [
+        (0, "defaults.captions.from"),
+        (1, "carrier[].captions.from"),
+        (2, "carrier[].program[].captions.from"),
     ] {
         v.push(Case {
             key: from,
             level,
-            change: |f| set_captions(f, "captions = { from = \"input\" }"),
-            taken: captions_from,
-        });
-        v.push(Case {
-            key: track,
-            level,
             change: |f| {
-                set_captions(f, "captions = { from = \"auto\", input_track = 2 }");
+                set_captions(
+                    f,
+                    "captions = { from = \"input\", services = [ { language = \"eng\" } ] }",
+                )
             },
-            taken: captions_track,
+            taken: captions_from,
         });
     }
     v.extend([

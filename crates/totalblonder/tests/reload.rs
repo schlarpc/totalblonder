@@ -942,6 +942,98 @@ fn captions_change_in_the_running_stream() {
     eprintln!("captions off for {gap_ms:.0} ms of pictures; PMT versions {v:?}");
 }
 
+/// Two caption languages (GUIDE "Captions": `captions.services`), English and Spanish, from
+/// two subtitle files of b's live file input: on the air, read as a receiver reads them, CC1
+/// and CEA-708 service 1 show the English, CC3 and service 2 the Spanish (CTA-608-E §4.1,
+/// CTA-708-E §6.1), each picture carries only services its PMT announced before (A/65
+/// §6.9.2), and the PMT says one CEA-608 data stream (CTA-708-E §4.5) and each CEA-708
+/// service in its language. The carrier is clean for `tb-ts-verify` and the MPEG-2 for
+/// `tb-m2v-verify`, every picture's `cc_data()` checked by the encoder as it is given it.
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn two_caption_languages_on_air() {
+    use tb_captions::cea608::Channel;
+    use tb_captions::cea608::decode::Decoder as Dec608;
+    use tb_captions::cea708::ServiceNumber;
+    use tb_captions::cea708::decode::Decoder as Dec708;
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    // (on the input's clock: it is cut to 3 s after it starts)
+    let (eng, spa) = (d.join("b.en.srt"), d.join("b.es.srt"));
+    std::fs::write(&eng, "1\n00:00:04,000 --> 00:00:06,000\nHello\n").unwrap();
+    std::fs::write(&spa, "1\n00:00:04,000 --> 00:00:06,000\nHola\n").unwrap();
+    std::fs::write(d.join("f.ts"), []).unwrap();
+    let file = format!(
+        "[[input.file]]\nid = \"f\"\npath = \"{}\"\nsubtitles = [ \
+         {{ path = \"{}\", language = \"spa\" }}, {{ path = \"{}\", language = \"eng\" }} ]\n",
+        d.join("f.ts").display(),
+        spa.display(),
+        eng.display()
+    );
+    let text = plant(
+        &gpu,
+        false,
+        &file,
+        "A",
+        &format!(
+            "{B480}, raster = \"format\", aspect = \"4:3\" }}\nlive_input = \"f\"\n\
+             captions = {{ from = \"input_subtitles\", services = [ {{ language = \"eng\" }}, \
+             {{ language = \"spa\" }} ] "
+        ),
+    );
+    let r = run_inputs(d, "two-languages", &text, &[], 8.0);
+    clean(&r.ts[0], "two languages");
+    m2v_clean(&r.ts[0], 0x41, 1);
+    let pics = captions_announced(&r.ts[0], 0x40, 0x41, "two languages");
+    let entries = common::last_caption_entries(&r.ts[0], 0x40, 0x41);
+    assert_eq!(
+        entries,
+        [
+            (common::CaptionSvc::Cea608, *b"eng"),
+            (common::CaptionSvc::Digital(1), *b"eng"),
+            (common::CaptionSvc::Digital(2), *b"spa"),
+        ]
+    );
+    // read as a receiver reads them, in display order
+    let mut cc1 = Dec608::new(Channel::Cc1);
+    let mut cc3 = Dec608::new(Channel::Cc3);
+    let mut s1 = Dec708::new(ServiceNumber::new(1).unwrap());
+    let mut s2 = Dec708::new(ServiceNumber::new(2).unwrap());
+    let (mut t1, mut t3, mut u1, mut u2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for p in &pics {
+        for c in &p.constructs {
+            let (valid, ty, data) = (c[0] & 0x04 != 0, c[0] & 0x03, [c[1], c[2]]);
+            match ty {
+                0 if valid && cc1.feed(data) => t1.push(cc1.text().trim().to_owned()),
+                1 if valid && cc3.feed(data) => t3.push(cc3.text().trim().to_owned()),
+                0 | 1 => {}
+                _ => {
+                    if s1.feed(valid, ty, data) {
+                        u1.push(s1.svc.text().trim().to_owned());
+                    }
+                    if s2.feed(valid, ty, data) {
+                        u2.push(s2.svc.text().trim().to_owned());
+                    }
+                }
+            }
+        }
+    }
+    for (what, seen, want, not) in [
+        ("CC1", &t1, "Hello", "Hola"),
+        ("CC3", &t3, "Hola", "Hello"),
+        ("service 1", &u1, "Hello", "Hola"),
+        ("service 2", &u2, "Hola", "Hello"),
+    ] {
+        assert!(
+            seen.iter().any(|t| t == want) && !seen.iter().any(|t| t == not),
+            "{what}: {seen:?}"
+        );
+    }
+    assert_eq!(cc1.parity_errors + cc3.parity_errors, 0);
+    assert_eq!(s1.reassembler().seq_breaks, 0);
+}
+
 /// A second reload that changes the video entry again while the first one's switch is still
 /// on its way (its new stream's first access unit not yet coded) must not separate any PMT
 /// from the MGT and CVCT that describe it: the storm's `VCT-SLD` (SPEC §13.4). Each switch

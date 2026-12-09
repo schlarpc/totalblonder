@@ -646,6 +646,7 @@ fn program(
             p.captions_from,
             p.subtitle_files.clone(),
             p.caption_services.clone(),
+            p.caption_languages.clone(),
             p.psip.video.captions.clone(),
         )
     };
@@ -653,6 +654,7 @@ fn program(
         m.captions_from = new.captions_from;
         m.subtitle_files = new.subtitle_files.clone();
         m.caption_services = new.caption_services.clone();
+        m.caption_languages = new.caption_languages.clone();
         m.psip.video.captions = new.psip.video.captions.clone();
         c.captions = true;
     }
@@ -1545,7 +1547,7 @@ mod tests {
             &a,
             &a.replace(
                 "from = \"input_subtitles\"",
-                "from = \"input_subtitles\", language = \"spa\"",
+                "from = \"input_subtitles\", services = [ { language = \"spa\" } ]",
             ),
         )
         .unwrap();

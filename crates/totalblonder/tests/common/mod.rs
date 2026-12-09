@@ -366,6 +366,9 @@ pub enum CaptionSvc {
     Digital(u8),
 }
 
+/// A caption service and its language, as a caption_service_descriptor entry says them.
+pub type CaptionEntry = (CaptionSvc, [u8; 3]);
+
 /// A PMT's version and its caption services.
 type Announced = (Option<u8>, Vec<CaptionSvc>);
 
@@ -392,6 +395,38 @@ pub struct CaptionedPicture {
 
 /// The caption services of a PMT section's elementary stream `video_pid` (None: not a PMT).
 fn pmt_captions(sec: &[u8], video_pid: u16) -> Option<(u8, Vec<CaptionSvc>)> {
+    pmt_caption_entries(sec, video_pid).map(|(v, e)| (v, e.into_iter().map(|(s, _)| s).collect()))
+}
+
+/// The caption services of the last PMT on `pmt_pid` for `video_pid`, each with its language
+/// as the caption_service_descriptor writes it (A/65 §6.9.2 Table 6.26).
+pub fn last_caption_entries(ts: &[u8], pmt_pid: u16, video_pid: u16) -> Vec<CaptionEntry> {
+    let mut last = Vec::new();
+    for p in ts.as_chunks::<188>().0 {
+        let pid = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
+        let afc = (p[3] >> 4) & 3;
+        if p[0] != 0x47 || afc & 1 == 0 || pid != pmt_pid || p[1] & 0x40 == 0 {
+            continue;
+        }
+        let at = if afc & 2 != 0 {
+            5 + usize::from(p[4])
+        } else {
+            4
+        };
+        let Some(payload) = p.get(at..) else { continue };
+        let ptr = usize::from(payload[0]);
+        if let Some((_, e)) = payload
+            .get(1 + ptr..)
+            .and_then(|sec| pmt_caption_entries(sec, video_pid))
+        {
+            last = e;
+        }
+    }
+    last
+}
+
+/// [`pmt_captions`], each service with its language.
+fn pmt_caption_entries(sec: &[u8], video_pid: u16) -> Option<(u8, Vec<CaptionEntry>)> {
     if sec.first() != Some(&0x02) || sec.len() < 12 {
         return None;
     }
@@ -416,11 +451,12 @@ fn pmt_captions(sec: &[u8], video_pid: u16) -> Option<(u8, Vec<CaptionSvc>)> {
                         let Some(e) = body.get(1 + 6 * k..7 + 6 * k) else {
                             break;
                         };
-                        out.push(if e[3] & 0x80 != 0 {
+                        let svc = if e[3] & 0x80 != 0 {
                             CaptionSvc::Digital(e[3] & 0x3F)
                         } else {
                             CaptionSvc::Cea608
-                        });
+                        };
+                        out.push((svc, [e[0], e[1], e[2]]));
                     }
                 }
                 j += 2 + l;

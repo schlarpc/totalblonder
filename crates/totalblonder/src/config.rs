@@ -1063,10 +1063,13 @@ pub struct ProgramPlan {
     /// The subtitle files of its live input, when that is a file input (`[[input.file]]
     /// subtitles`): the input's first text subtitle tracks, before those inside the file.
     pub subtitle_files: Vec<SubtitleFile>,
-    /// The caption services the server makes from the live input's text subtitle tracks,
-    /// in order, each with the track it takes (`captions.from = "input_subtitles"`, and
-    /// `"auto"` where the input's pictures carry no captions); none with `off` and `input`.
+    /// Its caption services (`captions.services`), in order, each with the track of the live
+    /// input it takes: made by the server with `captions.from = "input_subtitles"`, and
+    /// `"auto"` where the input's pictures carry no captions (`crate::captioner`).
     pub caption_services: Vec<SubtitlePick>,
+    /// Their languages, by position: also those the input's own services are announced in
+    /// (`caption_services`).
+    pub caption_languages: Vec<tb_psip::text::Lang>,
     /// Where its captions come from (`captions.from`): the source decided, or one source.
     pub captions_from: CaptionsFrom,
     /// Film mode (`film = "auto"`).
@@ -1104,6 +1107,15 @@ impl ProgramPlan {
     pub fn captioned(&self) -> bool {
         self.captions_from == CaptionsFrom::InputSubtitles
     }
+
+    /// Whether the server may make its captions (`input_subtitles`, or `auto` where its
+    /// input's pictures carry none).
+    pub fn makes_captions(&self) -> bool {
+        matches!(
+            self.captions_from,
+            CaptionsFrom::InputSubtitles | CaptionsFrom::Auto
+        ) && !self.caption_services.is_empty()
+    }
 }
 
 /// Where a program's captions come from (`captions.from`, GUIDE "Captions";
@@ -1134,9 +1146,11 @@ impl CaptionsFrom {
     }
 }
 
-/// The caption_service_descriptor entries of `services` in `lang` (A/65 §6.9.2): one CEA-608
-/// entry, then the DTVCC services. `wide_aspect_ratio` is set, as the program's captions have
-/// always been announced.
+/// The caption_service_descriptor entries of `services` (A/65 §6.9.2): one CEA-608 entry,
+/// then the DTVCC services, each in the language of the program's service at its place
+/// (`langs`: service 1 first): CEA-708 service *n* in the *n*-th, else the first; the CEA-608
+/// entry in the first. `wide_aspect_ratio` is set, as the program's captions have always
+/// been announced; `easy_reader` is not.
 ///
 /// One CEA-608 entry whichever fields carry CEA-608: "There shall be at most one CEA-608
 /// datastream signaled. The CEA-608 data itself signals the individual CEA-608 caption
@@ -1147,13 +1161,14 @@ impl CaptionsFrom {
 /// announced an entry per field.
 pub fn caption_services(
     services: tb_captions::switch::Services,
-    lang: tb_psip::text::Lang,
+    langs: &[tb_psip::text::Lang],
 ) -> Vec<tb_psip::descriptor::CaptionService> {
     use tb_psip::descriptor::{CaptionKind, CaptionService, ServiceNumber};
+    let first = langs.first().copied().unwrap_or(tb_psip::text::Lang::ENG);
     let mut v = Vec::new();
     if services.field[0] || services.field[1] {
         v.push(CaptionService {
-            lang,
+            lang: first,
             kind: CaptionKind::Line21 {
                 field2: !services.field[0],
             },
@@ -1164,7 +1179,7 @@ pub fn caption_services(
     for n in services.dtvcc_services() {
         if let Some(sn) = ServiceNumber::new(n) {
             v.push(CaptionService {
-                lang,
+                lang: langs.get(usize::from(n) - 1).copied().unwrap_or(first),
                 kind: CaptionKind::Digital(sn),
                 easy_reader: false,
                 wide: true,

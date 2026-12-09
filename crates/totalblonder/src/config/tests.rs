@@ -390,7 +390,7 @@ fn the_token_file() {
 fn programs_inherit_from_the_carrier_and_the_defaults() {
     let t = String::from(
         "[defaults]\nvideo = { format = \"720p\", max_kbps = 8000 }\naudio = [ { language = \"spa\" } ]\n\
-         captions = { from = \"input\", language = \"spa\" }\nimportance = 2\n\
+         captions = { from = \"input\", services = [ { language = \"spa\" } ] }\nimportance = 2\n\
          [[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\nvideo = { max_kbps = 6000 }\n\
          [[carrier.program]]\nnumber = 1\nid = \"a\"\nshort_name = \"A\"\nvirtual_channel = \"20.1\"\nsource_id = 1\n\
          [[carrier.program]]\nnumber = 2\nid = \"b\"\nshort_name = \"B\"\nvirtual_channel = \"20.2\"\nsource_id = 2\n\
@@ -1920,11 +1920,11 @@ fn silent_changes_are_errors_or_warnings() {
     let e = err(&plant(
         "",
         &[&format!(
-            "{v}\ncaptions = {{ from = \"input\", input_track = 1 }}"
+            "{v}\ncaptions = {{ from = \"input\", services = [ {{ input_track = 1 }} ] }}"
         )],
         "",
     ));
-    assert!(e.contains("captions.input_track"), "{e}");
+    assert!(e.contains("captions.services[1].input_track"), "{e}");
     // a language that is not ISO 639-2
     let e = err(&audio_one("{ language = \"xyz\" }", ""));
     assert!(e.contains("ISO 639-2") && e.contains("\"xyz\""), "{e}");
@@ -2321,11 +2321,11 @@ fn captions_from_an_input_subtitle_track() {
         INPUTS,
         &[
             &format!(
-                "{}\ncaptions = {{ from = \"input_subtitles\", language = \"spa\" }}",
+                "{}\ncaptions = {{ from = \"input_subtitles\", services = [ {{ language = \"spa\" }} ] }}",
                 live("", "{ language = \"eng\" }")
             ),
             &format!(
-                "{}\ncaptions = {{ from = \"input_subtitles\", input_track = 2 }}",
+                "{}\ncaptions = {{ from = \"input_subtitles\", services = [ {{ input_track = 2 }} ] }}",
                 live("", "{ language = \"eng\" }")
             ),
         ],
@@ -2374,7 +2374,7 @@ fn captions_from_an_input_subtitle_track() {
     let zero = plant(
         INPUTS,
         &[&format!(
-            "{}\ncaptions = {{ from = \"input_subtitles\", input_track = 0 }}",
+            "{}\ncaptions = {{ from = \"input_subtitles\", services = [ {{ input_track = 0 }} ] }}",
             live("", "{ language = \"eng\" }")
         )],
         "",
@@ -2383,7 +2383,7 @@ fn captions_from_an_input_subtitle_track() {
     let other = plant(
         INPUTS,
         &[&format!(
-            "{}\ncaptions = {{ from = \"input\", input_track = 1 }}",
+            "{}\ncaptions = {{ from = \"input\", services = [ {{ input_track = 1 }} ] }}",
             live("", "{ language = \"eng\" }")
         )],
         "",
@@ -2399,7 +2399,7 @@ fn one_cea608_entry_for_both_fields() {
     use tb_captions::switch::Services;
     use tb_psip::descriptor::CaptionKind;
     let kinds = |field: [bool; 2], dtvcc: u8| -> Vec<CaptionKind> {
-        crate::config::caption_services(Services { field, dtvcc }, Lang::ENG)
+        crate::config::caption_services(Services { field, dtvcc }, &[Lang::ENG])
             .into_iter()
             .map(|c| c.kind)
             .collect()
@@ -2421,6 +2421,124 @@ fn one_cea608_entry_for_both_fields() {
     assert!(kinds([false, false], 0).is_empty());
 }
 
+/// GUIDE §4 "Captions": a program's caption services, `captions.services`, 1 to 6, each in
+/// its language and on the track it names; refused: none, seven, two on one track, a track
+/// number with `input` or `off`, the old `captions.language`, and a subtitle file of caption
+/// bytes (SCC, MCC) taken by one of several services. The PMT's caption_service_descriptor
+/// is A/65 §6.9.2 Table 6.26's, byte by byte: one CEA-608 entry (CTA-708-E §4.5), then each
+/// CEA-708 service in its own language.
+#[test]
+fn several_caption_services() {
+    let dir = tempfile::tempdir().unwrap();
+    let scc = dir.path().join("m.scc");
+    std::fs::write(&scc, "Scenarist_SCC V1.0\n\n00:00:01;00\t9420 9420\n").unwrap();
+    let file = format!(
+        "[[input.file]]\nid = \"movie\"\npath = \"/srv/m.mkv\"\n\
+         subtitles = [ {{ path = \"/srv/m.en.srt\", language = \"eng\" }}, \
+         {{ path = \"{}\", language = \"fra\" }} ]\n",
+        scc.display()
+    );
+    let prog = |captions: &str| {
+        format!(
+            "live_input = \"movie\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\n\
+             captions = {captions}"
+        )
+    };
+    let two = prog(
+        "{ from = \"input_subtitles\", services = [ { language = \"eng\" }, \
+         { language = \"spa\", input_track = 3 } ] }",
+    );
+    let p = load(&plant(&file, &[&two], "")).unwrap();
+    let q = &p.carriers[0].programs[0];
+    let spa = Lang::new("spa").unwrap();
+    assert_eq!(q.caption_languages, [Lang::ENG, spa]);
+    assert_eq!(
+        q.caption_services,
+        [
+            SubtitlePick {
+                language: *b"eng",
+                input_track: None
+            },
+            SubtitlePick {
+                language: *b"spa",
+                input_track: Some(3)
+            }
+        ]
+    );
+    // the PMT's most: the CEA-608 stream (CC1 and CC3), services 1 and 2
+    let d = tb_psip::descriptor::Descriptor::CaptionService(q.psip.video.captions.clone());
+    let mut b = Vec::new();
+    d.write(&mut b).unwrap();
+    assert_eq!(
+        b,
+        [
+            0x86, 19, 0xE3, // tag, 1 + 6 x 3, reserved '111' and number_of_services 3
+            b'e', b'n', b'g', 0x7E, 0x7F, 0xFF, // digital_cc 0, '1', '11111', line21_field 0
+            b'e', b'n', b'g', 0xC1, 0x7F, 0xFF, // digital_cc 1, '1', service 1; wide
+            b's', b'p', b'a', 0xC2, 0x7F, 0xFF, // service 2 in Spanish
+        ]
+    );
+    // as a receiver reads them back
+    let back = tb_captions::descriptor::parse_caption_service_descriptor(&b[2..]);
+    assert_eq!(back.len(), 3);
+    assert_eq!(back[2].language, *b"spa");
+    // six; the default one; the input's own announced in the services' languages
+    let six = prog(
+        "{ services = [ { language = \"eng\" }, { language = \"spa\" }, \
+         { language = \"deu\" }, { language = \"ita\" }, { language = \"por\" }, \
+         { language = \"jpn\" } ] }",
+    );
+    let p = load(&plant(&file, &[&six, &prog("{ from = \"input\" }")], "")).unwrap();
+    assert_eq!(p.carriers[0].programs[0].caption_services.len(), 6);
+    assert_eq!(p.carriers[0].programs[1].caption_languages, [Lang::ENG]);
+    let input =
+        prog("{ from = \"input\", services = [ { language = \"eng\" }, { language = \"spa\" } ] }");
+    let p = load(&plant(&file, &[&input], "")).unwrap();
+    let c = &p.carriers[0].programs[0].psip.video.captions;
+    assert_eq!(c.len(), 7, "{c:?}");
+    assert_eq!(
+        (c[1].lang, c[2].lang, c[3].lang),
+        (Lang::ENG, spa, Lang::ENG)
+    );
+    // refused
+    for (captions, words) in [
+        ("{ services = [] }", "at least one service"),
+        (
+            "{ services = [ { language = \"eng\" }, { language = \"spa\" }, { language = \"deu\" }, \
+             { language = \"ita\" }, { language = \"por\" }, { language = \"jpn\" }, \
+             { language = \"fra\" } ] }",
+            "at most 6",
+        ),
+        (
+            "{ services = [ { language = \"spa\" }, { language = \"spa\" } ] }",
+            "same track",
+        ),
+        (
+            "{ from = \"off\", services = [ { input_track = 1 } ] }",
+            "captions.services[1].input_track",
+        ),
+        (
+            "{ language = \"spa\" }",
+            "captions = { services = [ { language",
+        ),
+        ("{ services = [ { language = \"spanish\" } ] }", "ISO 639-2"),
+        (
+            "{ services = [ { language = \"eng\" }, { language = \"fra\" } ] }",
+            "caption bytes",
+        ),
+        (
+            "{ services = [ { language = \"eng\" }, { input_track = 2 } ] }",
+            "caption bytes",
+        ),
+    ] {
+        let e = err(&plant(&file, &[&prog(captions)], ""));
+        assert!(e.contains(words), "{captions}: {e}");
+    }
+    // the file of caption bytes taken by a program's one service: what it carries
+    let one = prog("{ services = [ { language = \"fra\" } ] }");
+    load(&plant(&file, &[&one], "")).unwrap();
+}
+
 /// GUIDE §5 "Files": a subtitle file is given to its file input (`[[input.file]]
 /// subtitles`), where it is a text subtitle track of that input, before the input's own; a
 /// program whose live input it is takes it as any text track. A program's `captions.file`
@@ -2440,7 +2558,7 @@ fn a_subtitle_file_is_its_file_input_s() {
         file,
         &[
             &prog("{ from = \"auto\" }"),
-            &prog("{ from = \"input_subtitles\", input_track = 2 }"),
+            &prog("{ from = \"input_subtitles\", services = [ { input_track = 2 } ] }"),
             &prog("{ from = \"off\" }"),
         ],
         "",
@@ -2472,7 +2590,7 @@ fn a_subtitle_file_is_its_file_input_s() {
             input_track: Some(2)
         }]
     );
-    assert!(progs[2].caption_services.is_empty());
+    assert!(!progs[2].makes_captions());
     // a file input's subtitle language is an ISO 639-2 code
     let bad = file.replace("\"eng\"", "\"english\"");
     let e = err(&plant(bad.as_str(), &[&prog("{ from = \"auto\" }")], ""));

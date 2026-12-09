@@ -145,9 +145,10 @@ fn rung_of(loc: &Loc, s: &str) -> Result<Format, ConfigError> {
     })
 }
 
-/// A program's `captions.file`, which is now a file input's (GUIDE §5 "Files": a subtitle
-/// file is matched to its input's own time, so it is given to that input): said in those
-/// words, at its place, before the schema's "unknown field".
+/// Keys a program's `captions` had, said where they went, at their place, before the schema's
+/// "unknown field": `captions.file` is a file input's (GUIDE §5 "Files": a subtitle file is
+/// matched to its input's own time, so it is given to that input); `captions.language` and
+/// `captions.input_track` are each caption service's (`captions.services`).
 fn moved_keys(text: &str, lines: &Lines) -> Result<(), ConfigError> {
     #[derive(serde::Deserialize, Default)]
     #[serde(default)]
@@ -177,18 +178,30 @@ fn moved_keys(text: &str, lines: &Lines) -> Result<(), ConfigError> {
     #[serde(default)]
     struct Captions {
         file: Option<S<toml::Value>>,
+        language: Option<S<toml::Value>>,
+        input_track: Option<S<toml::Value>>,
     }
     // (a file the probe cannot read is the schema's to refuse)
     let Ok(p) = toml::from_str::<Probe>(text) else {
         return Ok(());
     };
     let root = Loc::root(lines.clone());
-    let refuse = |loc: Loc, c: &Option<Captions>| match c.as_ref().and_then(|c| c.file.as_ref()) {
-        Some(v) => Err(loc.key("captions").key("file").at(v.span()).err(
-            "a subtitle file is given to its file input: [[input.file]] subtitles = [ { path = \
-             \"...\" } ]",
-        )),
-        None => Ok(()),
+    let refuse = |loc: Loc, c: &Option<Captions>| {
+        let Some(c) = c else { return Ok(()) };
+        if let Some(v) = &c.file {
+            return Err(loc.key("captions").key("file").at(v.span()).err(
+                "a subtitle file is given to its file input: [[input.file]] subtitles = [ { \
+                 path = \"...\" } ]",
+            ));
+        }
+        for (k, v) in [("language", &c.language), ("input_track", &c.input_track)] {
+            if let Some(v) = v {
+                return Err(loc.key("captions").key(k).at(v.span()).err(format!(
+                    "a caption service's: captions = {{ services = [ {{ {k} = ... }} ] }}"
+                )));
+            }
+        }
+        Ok(())
     };
     refuse(root.key("defaults"), &p.defaults.captions)?;
     for c in &p.carrier {
@@ -1886,49 +1899,109 @@ fn program(
             _ => Vec::new(),
         })
         .unwrap_or_default();
-    let clang = lv.captions(|c| &c.language);
-    let caption_lang = match clang {
-        Some((s, _)) => language(&inherited(ploc, "captions.language", clang), s.get_ref())?,
-        None => Lang::ENG,
+    // The program's caption services (GUIDE "Captions"): service 1 on CC1 and CEA-708 service
+    // 1, service 2 on CC3 and service 2, services 3 to 6 on CEA-708 alone
+    // (`captioner::track_of`); each in its language, from the live input's text subtitle
+    // track it names. With `input` and `off` the list gives the languages of the input's own.
+    let sv = lv.captions(|c| &c.services);
+    let sloc = inherited(ploc, "captions.services", sv);
+    let given: Vec<(Loc, &schema::CaptionServiceKeys)> = match sv {
+        Some((s, _)) => s
+            .get_ref()
+            .iter()
+            .enumerate()
+            .map(|(k, e)| (sloc.nth(k + 1).at(e.span()), e.get_ref()))
+            .collect(),
+        None => Vec::new(),
     };
-    let ctrack = lv.captions(|c| &c.input_track);
-    let caption_services = match (from, ctrack) {
-        ("input_subtitles" | "auto", t) => {
-            if live.is_none() && from == "input_subtitles" {
-                return Err(cloc.err("\"input_subtitles\" needs a live_input"));
+    if sv.is_some() && given.is_empty() {
+        return Err(sloc.err("at least one service; for no captions, from = \"off\""));
+    }
+    if given.len() > crate::captioner::MAX_SERVICES {
+        return Err(sloc.err(format!(
+            "{} services: at most {} (CEA-708's standard services 1 to 6, CTA-708-E §6.1)",
+            given.len(),
+            crate::captioner::MAX_SERVICES
+        )));
+    }
+    let mut caption_services: Vec<crate::config::SubtitlePick> = Vec::new();
+    let mut caption_langs: Vec<Lang> = Vec::new();
+    for (l, e) in &given {
+        let lang = match &e.language {
+            Some(v) => language(&l.of("language", v), v.get_ref())?,
+            None => Lang::ENG,
+        };
+        let input_track = match &e.input_track {
+            Some(n) if *n.get_ref() == 0 => {
+                return Err(l
+                    .of("input_track", n)
+                    .err("input_track counts the input's text subtitle tracks from 1"));
             }
-            let input_track = match t {
-                Some((n, _)) if *n.get_ref() == 0 => {
-                    return Err(inherited(ploc, "captions.input_track", ctrack)
-                        .err("input_track counts the input's text subtitle tracks from 1"));
-                }
-                Some((n, _)) => Some(*n.get_ref()),
-                None => None,
-            };
-            vec![crate::config::SubtitlePick {
-                language: caption_lang.bytes(),
-                input_track,
-            }]
+            Some(n) if !matches!(from, "input_subtitles" | "auto") => {
+                return Err(l.of("input_track", n).err(format!(
+                    "a subtitle track with captions.from = {from:?}: set captions.from = \
+                     \"input_subtitles\" or \"auto\""
+                )));
+            }
+            Some(n) => Some(*n.get_ref()),
+            None => None,
+        };
+        let pick = crate::config::SubtitlePick {
+            language: lang.bytes(),
+            input_track,
+        };
+        if caption_services.contains(&pick) {
+            return Err(l.err(
+                "two services take the same track: give each its own language or input_track",
+            ));
         }
-        (_, Some(_)) => {
-            return Err(inherited(ploc, "captions.input_track", ctrack).err(format!(
-                "a subtitle track with captions.from = {from:?}: set captions.from = \
-                 \"input_subtitles\" or \"auto\""
-            )));
+        caption_services.push(pick);
+        caption_langs.push(lang);
+    }
+    if given.is_empty() {
+        caption_services.push(crate::config::SubtitlePick {
+            language: Lang::ENG.bytes(),
+            input_track: None,
+        });
+        caption_langs.push(Lang::ENG);
+    }
+    if from == "input_subtitles" && live.is_none() {
+        return Err(cloc.err("\"input_subtitles\" needs a live_input"));
+    }
+    // A subtitle file of caption bytes (SCC, MCC) carries its own channels and services: the
+    // program's one service may take it, not one of several. The files are the input's first
+    // tracks, so which file a service names is known here (`config::resolve`, without the
+    // fallback that only a program's one service has).
+    if caption_services.len() > 1 && matches!(from, "input_subtitles" | "auto") {
+        let langs: Vec<Option<[u8; 3]>> = subtitle_files.iter().map(|f| f.language).collect();
+        for (k, r) in crate::config::resolve(&caption_services, &langs)
+            .iter()
+            .enumerate()
+        {
+            let Some((f, _)) = r else { continue };
+            let bytes = std::fs::read_to_string(&subtitle_files[*f].path)
+                .ok()
+                .and_then(|t| tb_captions::bytes::sniff(&t));
+            if bytes.is_some() {
+                return Err(given[k].0.err(format!(
+                    "{} is caption bytes (SCC or MCC) with its own channels: one service only",
+                    subtitle_files[*f].path.display()
+                )));
+            }
         }
-        _ => Vec::new(),
-    };
+    }
     // The caption services the program may announce: its PMT is held to its size with them
     // (`tb_psip::lineup::Carrier::new`), and it announces those it sends as it sends them
-    // (`tb_psip::build::OnAir::captions`, `crate::captions`). The services it makes from a
-    // text track: CC1 and service 1. A subtitle file of caption bytes sends what it carries,
-    // told by its content as the captioner tells it (an SCC file is CEA-608 alone); a file
-    // not readable now is announced as any subtitle file (the check of the paths says it
-    // cannot be read). The input's own: both fields and the standard services.
+    // (`tb_psip::build::OnAir::captions`, `crate::captions`). Those it makes from text tracks:
+    // each service's channel and CEA-708 service (`captioner::sent_of`). A subtitle file of
+    // caption bytes sends what it carries, told by its content as the captioner tells it (an
+    // SCC file is CEA-608 alone); a file not readable now is announced as any subtitle file
+    // (the check of the paths says it cannot be read). The input's own: both fields and the
+    // standard services.
     use tb_captions::switch::Services;
-    let made = Services::NONE
-        .with_608(tb_captions::cea608::Field::One)
-        .with_dtvcc(1);
+    let made = (0..caption_services.len()).fold(Services::NONE, |a, i| {
+        a.union(crate::captioner::sent_of(i).services)
+    });
     let bytes: Vec<Services> = subtitle_files
         .iter()
         .filter_map(|f| std::fs::read_to_string(&f.path).ok())
@@ -1939,13 +2012,13 @@ fn program(
         CaptionsFrom::Off => Services::NONE,
         CaptionsFrom::InputSubtitles => bytes.iter().fold(made, |a, b| a.union(*b)),
         // (the input's own: both fields and the standard services; with auto, its text
-        // track's are among them)
+        // tracks' are among them)
         CaptionsFrom::Input | CaptionsFrom::Auto => Services {
             field: [true, true],
             dtvcc: 0x3F,
         },
     };
-    let captions = crate::config::caption_services(services, caption_lang);
+    let captions = crate::config::caption_services(services, &caption_langs);
     let psip = Program {
         number,
         pmt_pid: EsPid::new(base).map_err(|e| ploc.wrap(e))?,
@@ -2118,6 +2191,7 @@ fn program(
         live: live.map(|(s, _)| s),
         subtitle_files,
         caption_services,
+        caption_languages: caption_langs,
         captions_from,
         standby: standby.map(|(s, _)| s),
         ladder,

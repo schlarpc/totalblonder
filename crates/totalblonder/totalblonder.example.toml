@@ -28,15 +28,17 @@
 video = { format = "480i", max_kbps = 4000 }
 audio = [ { language = "eng", layout = "stereo" } ]
 standby_input = "loop"        # an input shown while a program's live input is away (live, standby, slate)
-# captions = { from = "auto", language = "eng" }   # from: "auto" (the default: the input's own
-                              # captions, else its text subtitle track), "off", "input" (the input's
-                              # own captions) or "input_subtitles" (a text subtitle track of the live
-                              # input: a file input's subtitle files, then its SubRip, WebVTT,
-                              # ASS/SSA, mov_text tracks; not bitmap ones), sent as CEA-608 CC1 and
-                              # CEA-708 service 1; language: ISO 639-2, the service's and the track's
-                              # taken
-# captions = { from = "input_subtitles", language = "spa", input_track = 2 }   # input_track: the
-                              # input's 2nd text subtitle track, whatever its language
+# captions = { from = "auto", services = [ { language = "eng" } ] }   # from: "auto" (the
+                              # default: the input's own captions, else its text subtitle tracks),
+                              # "off", "input" (the input's own captions) or "input_subtitles" (text
+                              # subtitle tracks of the live input: a file input's subtitle files,
+                              # then its SubRip, WebVTT, ASS/SSA, mov_text tracks; not bitmap ones).
+                              # services: 1 to 6, each the track in its language (ISO 639-2;
+                              # default "eng"): the 1st on CEA-608 CC1 and CEA-708 service 1, the
+                              # 2nd on CC3 and service 2, the 3rd to 6th on CEA-708 services 3 to 6
+# captions = { from = "input_subtitles", services = [ { language = "eng" }, { language = "spa", input_track = 2 } ] }
+                              # input_track: the input's 2nd text subtitle track, whatever its
+                              # language
 # passthrough = false         # the live input's own video and sound go on air while they are compliant
                               # (GUIDE §12); a stream opts out with its own passthrough = false
 # importance = 0              # higher is kept longer: overload steps down, and a busy decoder sheds,

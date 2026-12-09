@@ -6599,12 +6599,6 @@
     "type": "object",
     "additionalProperties": false,
     "properties": {
-     "input_track": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 255,
-      "description": "With from = \"input_subtitles\" or \"auto\": the input's text subtitle track by number, from 1, instead of by language."
-     },
      "from": {
       "type": "string",
       "enum": [
@@ -6613,15 +6607,19 @@
        "input",
        "input_subtitles"
       ],
-      "description": "Where the captions come from: auto (the default: the input's own CEA-608/708 while its pictures carry captions, else its text subtitle track in the caption language, else its first, else none), none, the input's own, or a text subtitle track of the input (a file input's subtitle files are its first). A change takes effect in the running stream."
+      "description": "Where the captions come from: auto (the default: the input's own CEA-608/708 while its pictures carry captions, else the services made from its text subtitle tracks, else none), none, the input's own, or the services made from the input's text subtitle tracks (a file input's subtitle files are its first). A change takes effect in the running stream."
      },
-     "language": {
-      "type": "string",
-      "pattern": "^[a-z]{3}$",
-      "description": "ISO 639-2 code of the caption services; with from = \"input_subtitles\" or \"auto\", also the language of the input's subtitle track taken."
+     "services": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/CaptionService"
+      },
+      "minItems": 1,
+      "maxItems": 6,
+      "description": "The program's caption services, 1 to 6, a list replaced whole (default: one, English). The first goes on CEA-608 CC1 and CEA-708 service 1, the second on CC3 and service 2, the third to sixth on CEA-708 services 3 to 6. Each is announced in its language; with from = \"input\" the input's own services take these languages by number."
      }
     },
-    "description": "A program's captions, set at any level, key by key."
+    "description": "A program's captions, set at any level, key by key (`services` as a whole list)."
    },
    "CaptionsPatch": {
     "type": [
@@ -6630,15 +6628,6 @@
     ],
     "additionalProperties": false,
     "properties": {
-     "input_track": {
-      "type": [
-       "integer",
-       "null"
-      ],
-      "minimum": 1,
-      "maximum": 255,
-      "description": "With from = \"input_subtitles\" or \"auto\": the input's text subtitle track by number, from 1, instead of by language."
-     },
      "from": {
       "type": [
        "string",
@@ -6650,18 +6639,22 @@
        "input",
        "input_subtitles"
       ],
-      "description": "Where the captions come from: auto (the default: the input's own CEA-608/708 while its pictures carry captions, else its text subtitle track in the caption language, else its first, else none), none, the input's own, or a text subtitle track of the input (a file input's subtitle files are its first). A change takes effect in the running stream."
+      "description": "Where the captions come from: auto (the default: the input's own CEA-608/708 while its pictures carry captions, else the services made from its text subtitle tracks, else none), none, the input's own, or the services made from the input's text subtitle tracks (a file input's subtitle files are its first). A change takes effect in the running stream."
      },
-     "language": {
+     "services": {
       "type": [
-       "string",
+       "array",
        "null"
       ],
-      "pattern": "^[a-z]{3}$",
-      "description": "ISO 639-2 code of the caption services; with from = \"input_subtitles\" or \"auto\", also the language of the input's subtitle track taken."
+      "items": {
+       "$ref": "#/components/schemas/CaptionService"
+      },
+      "minItems": 1,
+      "maxItems": 6,
+      "description": "The program's caption services, 1 to 6, a list replaced whole (default: one, English). The first goes on CEA-608 CC1 and CEA-708 service 1, the second on CC3 and service 2, the third to sixth on CEA-708 services 3 to 6. Each is announced in its language; with from = \"input\" the input's own services take these languages by number."
      }
     },
-    "description": "A JSON merge patch (RFC 7396) of a Captions: the keys given are set, null removes one (back to its inherited or default value), a list is replaced whole. A program's captions, set at any level, key by key."
+    "description": "A JSON merge patch (RFC 7396) of a Captions: the keys given are set, null removes one (back to its inherited or default value), a list is replaced whole. A program's captions, set at any level, key by key (`services` as a whole list)."
    },
    "Carrier": {
     "type": "object",
@@ -9301,7 +9294,7 @@
        "string",
        "null"
       ],
-      "description": "The language the caption services are announced in (ISO 639-2), while captions are sent."
+      "description": "The languages of the caption services (ISO 639-2), by service, comma-separated (\"eng, spa\"), while captions are sent."
      },
      "captions_from": {
       "type": "string",
@@ -10113,6 +10106,24 @@
     "required": [
      "path"
     ]
+   },
+   "CaptionService": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "language": {
+      "type": "string",
+      "pattern": "^[a-z]{3}$",
+      "description": "ISO 639-2 code of the service (default eng), as the PMT and EIT announce it; also the language of the input's text subtitle track it takes."
+     },
+     "input_track": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 255,
+      "description": "With from = \"input_subtitles\" or \"auto\": the input's text subtitle track by number, from 1 (its subtitle files first), instead of by language."
+     }
+    },
+    "description": "One caption service of a program."
    }
   },
   "responses": {

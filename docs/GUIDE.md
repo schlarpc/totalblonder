@@ -401,20 +401,22 @@ a 16:9 frame at 720 × 480 and 704 × 480 only. A 16:9 input of another 480-line
 always 16:9; there the key only decides their 480i rung. The metric `video_aspect_wide` is 1
 while the frame on air is 16:9 and 0 while it is 4:3.
 
-**Captions.** `captions` says where a program's captions come from:
+**Captions.** `captions` says where a program's captions come from (`from`) and which caption
+services it has (`services`):
 
 ```toml
-captions = { from = "auto", language = "spa" }                     # the default, in Spanish
+captions = { from = "auto", services = [ { language = "spa" } ] }  # the default, in Spanish
 captions = { from = "input" }                                      # the input's own captions
-captions = { from = "input_subtitles", language = "spa" }          # the input's Spanish subtitles
-captions = { from = "input_subtitles", input_track = 2 }           # its second subtitle track
+captions = { from = "input_subtitles", services = [ { language = "spa" } ] }   # Spanish subtitles
+captions = { from = "input_subtitles", services = [ { input_track = 2 } ] }    # its 2nd track
+captions = { from = "input_subtitles", services = [ { language = "eng" }, { language = "spa" } ] }
 captions = { from = "off" }                                        # none
 ```
 
 - `from = "auto"` (the default): the server decides, all the time, while the program runs:
   - if the live input's pictures carry captions (CEA-608 or CEA-708), they are passed;
-  - otherwise, if the live input has a text subtitle track, it is sent as captions (as with
-    `input_subtitles`: the track in `language`, else the first; `input_track = N` names one);
+  - otherwise, if the live input has text subtitle tracks, the services are made from them
+    (as with `input_subtitles`);
   - otherwise, no captions.
 
   The input "carries captions" once its pictures have had caption text in two frames within
@@ -438,13 +440,46 @@ no action by the viewer, as it does when a channel's captions begin; a few TVs p
 caption service only when the viewer selects captions again. The Status page and the Watch
 page say the caption source a program sends; "none" means captions are set and the input
 has none to give (not an alarm).
-- `from = "input_subtitles"`: a text subtitle track of the live input, sent as CEA-608 (CC1)
-  and CEA-708 (service 1) captions. The track is the input's first text subtitle track in
-  `language`; `input_track = N` takes its *N*-th text subtitle track instead, whatever its
-  language. Without such a track the first one is taken, and the server logs it. The program
-  must have a `live_input`.
-- `language` is an ISO 639-2 code (default `eng`): the caption service's, as the PMT
-  announces it.
+- `from = "input_subtitles"`: each service made from a text subtitle track of the live input.
+  The program must have a `live_input`.
+
+`services` is a list of one to six caption services (default: one, `{ language = "eng" }`),
+inherited as a whole list. Each has:
+- `language`: an ISO 639-2 code (default `eng`). The service takes the input's first text
+  subtitle track in this language, and the PMT and the guide announce the service in it.
+- `input_track = N` (optional): takes the input's *N*-th text subtitle track instead,
+  whatever its language.
+
+Each service's place in the list says what it goes out on:
+
+| Service | CEA-608 | CEA-708 |
+|---|---|---|
+| 1st | CC1 | service 1 |
+| 2nd | CC3 | service 2 |
+| 3rd to 6th | — | services 3 to 6 |
+
+CC1 and CC3 are the two CEA-608 channels meant for captions in time with the sound: CC1 the
+primary language, CC3 (on the second field) "usually used for second language captions"
+(CTA-608-E §4.1). Each has a field's whole bandwidth, one character pair a frame. CC2 and CC4
+share those fields and are meant for captions out of time with the sound, so a third
+language has no CEA-608 channel: TVs that read only CEA-608 show the first two. CEA-708 has
+six standard services (CTA-708-E §6.1); TVs offer them as CS1 to CS6. All services share the
+caption channel's 9600 bit/s, which subtitles use a small part of.
+
+A program with one service takes the input's first text track when none is in its language
+or number (and logs it). With several services, a service whose track the input does not
+have is left out (and its place is kept: the Spanish of `[eng, spa]` stays on CC3 and service
+2 when the input has no English track). Two services may not name the same track.
+
+The PMT and the guide (the caption service descriptor) list one CEA-608 entry, whichever
+channels the CEA-608 data has (the CEA-608 data itself names its channels, CTA-708-E §4.5;
+its language field "has no meaning", A/65 §6.9.2), and each CEA-708 service in its language.
+With `from = "input"` (or `auto` passing the input's own), `services` gives the languages
+the input's own CEA-708 services are announced in, by number (service 2 in the second
+language, and so on; the first where the list is shorter).
+
+A program sends either the input's own captions or the services it makes, never both at
+once: `auto` takes the input's own while its pictures carry captions.
 
 A live input's text subtitle tracks are, in order:
 - its **subtitle files**, when it is a file input (§5, "Files": `subtitles`): SubRip, WebVTT
@@ -453,8 +488,8 @@ A live input's text subtitle tracks are, in order:
   (`.mkv`, `.webm`), and `mov_text` (3GPP timed text) and WebVTT tracks in MP4. An MPEG-TS
   input carries no text subtitles that the server reads.
 
-So a subtitle file in `language` is taken before a track inside the file, and `input_track =
-1` is the first subtitle file. **Bitmap subtitles are not read**: PGS (Blu-ray), VobSub (DVD)
+So a subtitle file in a service's `language` is taken before a track inside the file, and
+`input_track = 1` is the first subtitle file. **Bitmap subtitles are not read**: PGS (Blu-ray), VobSub (DVD)
 and DVB subtitles are pictures, and captions are text. A file input logs each bitmap track it
 leaves out, and a program whose input has no text subtitle track logs that it has no
 captions.
@@ -467,7 +502,8 @@ had them. Fonts, sizes, outlines, shadows and rotation have no counterpart in ca
 A subtitle file may also be caption bytes already: an SCC file (Scenarist, CEA-608 byte
 pairs) or an MCC file (MacCaption, CEA-708 caption data with its CEA-608). These are sent as
 they are, not laid out again: SCC on CC1, MCC on whatever services it carries (CC1, CC3,
-CEA-708 service 1 and others). Their time codes count frames at 29.97 Hz (SCC; a `;` before
+CEA-708 service 1 and others). Since they carry their own channels, only a program with one
+service may take one (the server refuses a list of several that names it). Their time codes count frames at 29.97 Hz (SCC; a `;` before
 the frames is drop-frame, which reads as the clock) or at MCC's `Time Code Rate`.
 
 The times in a subtitle file are the live input's own: a cue at 10 s appears with the picture
@@ -2361,7 +2397,7 @@ server makes it in steps and does the waiting:
 | A program's `virtual_channel`, `source_id` or `service_type` (the program stays on its carrier at its `number`) | Picture and sound go on: only the tables change (the channel's entry in the table of channels, and with a new `source_id` its guide). The TV shows the new number once it reads the table: some at once, most when the viewer tunes again or after a scan. A program on its slate shows the new number on it. A new `source_id` starts the channel's guide anew in the TV, and the old `source_id` is never given to another service. If the tracks change in the same reload and the service type with them, the server makes two steps: the tracks, then the type (or the other way where the rules need it) |
 | `video.min_kbps`, `video.weight`, `[tuning.statmux]` | Nothing. The statmux takes them at its next allocation; a higher floor is given only once the other programs have been lowered |
 | `importance`, `[overload]`, `[tuning.overload]` | Nothing. They count from the next decision of the overload governor and the decoders' placement |
-| `captions.from`, `captions.language`, `captions.input_track`, a file input's `subtitles` | No freeze: the picture and sound go on. The old captions are cleared from the screen, the program's tables say the new caption services, then the new captions start (or none). A TV showing captions shows the new ones; some TVs need the viewer to select captions again for a new caption service |
+| `captions.from`, `captions.services`, a file input's `subtitles` | No freeze: the picture and sound go on. The old captions are cleared from the screen, the program's tables say the new caption services, then the new captions start (or none). A TV showing captions shows the new ones; some TVs need the viewer to select captions again for a new caption service |
 | `video.format`, `max_kbps`, `film`, `raster`, `aspect`, `ladder`, `preset`, `threads` | That program freezes or goes black for about a second (the TV re-syncs to the new stream), as when the overload governor steps it down. Other programs are not touched. Programs change one at a time |
 | `video.codec` (MPEG-2 to H.264 or back), a format change that changes an H.264 program's level | As above, and the program's PMT names the new codec from the new stream's first picture. The TV restarts its video decoder there: expect it to re-acquire the picture (a second or two of black or a frozen picture on some sets). No rescan: the channel, its PIDs and its number stay. A TV that cannot decode H.264 loses the picture of that channel (MPEG-2-only sets) |
 | A program's `live_input` or `standby_input`; an input's settings (`[[input.*]]`: its address, port, key, URL, path); an input added or removed | The programs whose input changes: a freeze of about a second, then their standby input (or the slate, with silence) at the next GOP, then the new input once it has run cleanly for 3 seconds (a cut at a GOP, picture and sound together). A standby input that changes while the program is on its live input shows nothing. Programs whose input does not change are not touched, also when another program is attached to or detached from the input they share. A listener that moves frees its old port first; a port that cannot be bound refuses the reload (as `--check --env` would). No rescan |
