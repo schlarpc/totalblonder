@@ -2538,7 +2538,7 @@ fn several_caption_services() {
     load(&plant(&file, &[&one], "")).unwrap();
 }
 
-/// Film mode (GUIDE §5 "Frame rates"): `speed` on a file input and an HLS input, `"film"` or a
+/// Film mode (GUIDE §5.3): `speed` on a file input and an HLS input, `"film"` or a
 /// ratio from 1/2 to 2, carried to its subtitle files; refused on a live network input, out
 /// of range, and where a program passes the input through.
 #[test]

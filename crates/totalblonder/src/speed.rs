@@ -1,4 +1,4 @@
-//! An input's speed (GUIDE §5, "Film mode"; SPEC §9.6): a factor on the clock of a file input
+//! An input's speed (GUIDE §5.3; SPEC §5.4, "Film mode"): a factor on the clock of a file input
 //! or an HLS VOD playlist, by which everything with a time slows down or speeds up together.
 //!
 //! Film made for 25 frames a second (European television and DVDs: film run 4 % fast) is

@@ -140,7 +140,7 @@ path = "/srv/totalblonder/standby.ts"
 # subtitles = [ { path = "/srv/totalblonder/standby.srt", language = "eng" } ]   # its subtitle
                               # files (SubRip, WebVTT, ASS/SSA, SCC, MCC; times on the file's own
                               # clock): text subtitle tracks of the input, before those inside it
-# speed = "film"              # film mode (GUIDE §5 "Frame rates"): the file played at this speed,
+# speed = "film"              # film mode (GUIDE §5.3): the file played at this speed,
                               # "film" = 25 -> 24000/1001 frames/s, or "N/D" from 1/2 to 2; its
                               # sound keeps its pitch. Not set: its own speed
 

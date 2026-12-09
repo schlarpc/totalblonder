@@ -1015,6 +1015,15 @@ In brief:
   no cadence model: each picture is decided from the units at the head of its queue, so a cut,
   a dropped or repeated frame, the slate or video cost only the picture at the break. Latency:
   two frame periods at most.
+- **Which picture each unit shows** [built 2026-12-09] is one cadence for every source rate
+  (`tb_timeline::pulldown`, SPEC §5.4 "Frame-rate conversion"): a Bresenham accumulator on
+  the exact ratio `R` of the program's display units to the source's, locked to the input's
+  mapped times, which each program's feeds use to place their pictures (`crate::source`).
+  3:2 at 23.976 is its case `R = 5/2`; 25p is `2400/1001`, 50i by fields `1200/1001`. Every
+  program's units go through the assembler: soft (`video.film`, pictures of 2 and 3 fields)
+  or hard (each frame period's two units one ordinary frame, `FilmCfg::three` off). The
+  decoding clock that turns the displays into DTS and the buffer model's time (H.262 Annex
+  C.9, C.11) is `tb_m2v_rate::DecodeClock`, verified against a blind contract.
 - **The encoder** takes the display with each frame (`Encoder::submit_shown`), refuses what
   the stream could not legally say (§7.5), and guarantees that display time is covered exactly
   once whatever is submitted: a picture that is given up (deadline policy, hold, failed plan,

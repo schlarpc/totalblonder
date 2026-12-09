@@ -478,6 +478,82 @@ there. Three things made it, and with them gone it is within a millisecond at ev
   pictures until the server was started again. The hub now makes those periods up as
   repeats (`video::MAX_BEHIND`).
 
+**Frame-rate conversion [built 2026-12-09].** The frame clock chooses per *display unit*: a
+field of an interlaced program (59.94 a second at 480i and 1080i), a frame period of a
+progressive one (59.94 at 720p, 29.97 at 1080p). Which picture of a source at another rate
+each unit shows is one cadence, from the exact rates (`tb_timeline::pulldown`): with
+`R = a / b` the program's display units per source unit (a source frame, or a field of an
+interlaced source taken field by field), source unit `k` is shown for
+`⌊((k+1)·a + p) / b⌋ − ⌊(k·a + p) / b⌋` units, phase `p / b`, computed by a Bresenham
+accumulator in whole numbers: never fewer than `⌊R⌋` or more than `⌈R⌉`, and no unit gained
+or lost over any length of run. On an interlaced program a source frame that starts on an
+even unit starts with the top field, and one of an odd number of fields turns the next.
+
+| Source | Program | R | Shown for |
+|---|---|---|---|
+| 23.976p | 480i, 1080i | 5/2 | 2, 3 (3:2 pulldown) |
+| 24p | 480i, 1080i | 2500/1001 | 2 and 3, 498 threes in 1001 |
+| 25p | 480i, 1080i | 2400/1001 | 2 and 3, 398 threes in 1001 |
+| 29.97p | 480i, 1080i | 2 | 2 |
+| 30p | 480i, 1080i | 2000/1001 | 2, and 1 twice in 1001 |
+| 50i, by fields | 480i, 1080i | 1200/1001 | 1 and 2 |
+| 59.94p | 480i, 1080i | 1 | 1 |
+| 23.976p, 25p | 720p | 5/2, 2400/1001 | 2 and 3 frame periods |
+| 50p, 50i bobbed | 720p | 1200/1001 | 1 and 2 |
+| 60p | 720p | 1000/1001 | 1, and 0 (left out) once in 1001 |
+| 25p | 1080p | 1200/1001 | 1 and 2 frame periods |
+
+- *Expression.* **Soft** where each source picture can be one coded picture that says how
+  long it is shown (H.262 §6.3.10 and §7.12, repeat_first_field and top_field_first on
+  progressive_frame 1; H.264 pic_struct, Table D-1): a progressive source, every picture 2 or
+  3 fields (1 to 3 frame periods at 720p), a sequence that may repeat a field (H.262 Table
+  8-7: not 1080p at 29.97) and the program's `video.film` switch on. **Hard** otherwise: each
+  frame period's fields are taken from the source units the cadence chose (one instant, or two
+  woven) and coded as an ordinary frame, and a frame shown again is coded again (§8.2). An
+  interlaced source is taken by fields unless it is at the program's frame rate on an
+  interlaced program (then its frames go whole, R = 2, each field on its own parity). A field
+  shown on a field of the other parity is resampled to that field's lines by the converter's
+  polyphase filter, half a field line away (`tb_convert`, the row lattices).
+- *Locked to the input.* The cadence's phase is set by the source's first picture: it is
+  shown from the first unit at or after its mapped time (§5.3), from the first field of a
+  frame for an even whole R (29.97p on 480i: up to a unit early, so its frames are never
+  woven). The difference between where the cadence places each picture and its mapped time
+  is filtered (jitter of milliseconds is ignored) and kept within three quarters of a slip:
+  past that the phase moves by one display unit (a picture shown for one unit more or less,
+  and only one that stays within `⌊R⌋` and `⌈R⌉`: a 3 becomes a 2 or a 2 a 3), or by R units
+  where R is whole (a picture repeated or left out, the fields keeping their parity). With
+  `[input] clock = "lock"` the map has the output's rate and the cadence never slips but at
+  the map's own moves; with `"follow"` it slips as often as the producer's clock is off by a
+  unit (100 ppm: every 167 s at 480i).
+- *Breaks.* Source units missing from a run (the decoder or the producer dropped them) are
+  skipped in phase: the picture before is shown over their units. Anything else that does not
+  fit the cadence (a discontinuity, a new session of the map, the loop of a file input, a
+  change of rate or scan, the standby input taking over) begins it anew at the next picture.
+- *The rate.* The rate is the one the bitstream gives, unless the pictures come at another: a
+  soft-telecined MPEG-2 stream says 29.97 and gives 23.976. After eight intervals their mean
+  decides, snapped to the nearest standard rate within 1 % (23.976, 24, 25, 29.97, 30, 50,
+  59.94, 60); a source at none, or of no rate, is shown by the plain rule above.
+
+Until 2026-12-09 a program chose a picture per field with the plain rule only, and an
+interlaced source's frames went whole into the program's frames: a 50i input repeated one
+frame in five (its two fields again, a step back in time five times a second) and left two
+fields in five unseen.
+
+**Film mode [built 2026-12-09].** A file input or an HLS VOD playlist may be played at a
+speed (`speed`, GUIDE §5.3): `"film"` (25 to 24000/1001 frames a second,
+`s = 960/1001`) or a ratio `N/D` from 1/2 to 2. Its time is its own time over `s`, for
+everything: time stamps are scaled exactly before the input's pacing (a stream's time base
+divided by `N`, its stamps times `D`); frame rates (announced and in the bitstream) times `s`,
+so a 25p film is 23.976 and the cadence above makes it 3:2; its sound is stretched to the new
+length with its pitch kept (WSOLA, `tb_audio::stretch`: frames of 21 ms overlapped by half,
+each within 5.3 ms of where the speed puts it, the positions whole-number functions of the
+frame so the length never drifts); its subtitles' times are scaled; a scheduled VOD
+playlist's air times, and its `EXT-X-DATERANGE` guide events, are stretched about its first
+`EXT-X-PROGRAM-DATE-TIME`. Refused: on RTMP, SRT and UDP inputs at load, and on a live HLS
+playlist when it is read (a live input plays at its producer's pace); and for a program that
+passes such an input through (what passes keeps its own speed). The server cannot tell film
+from 25p video: it is the operator's choice.
+
 ### 5.5 Wall-clock time
 
 The STT (§7.4) needs UTC. The mux converts a slot time to UTC through a
@@ -6559,7 +6635,7 @@ resolved with its default and why, in `GET /api/config` (the explained plan, §1
 | `carrier[].program[]` (`number`, `id`, `short_name`, `long_name`, `virtual_channel`, `source_id`, `service_type`, `live_input`) | lineup | the services |
 | inherited keys at each level: `video.*` (`format`, `codec`, `max_kbps`, `min_kbps`, `weight`, `preset`, `threads`, `raster`, `aspect`, `film`, `ladder`, `passthrough`, `vbv_delay`), `audio[]` (`language`, `codec`, `layout`, `rate_kbps`, `label`, `input_track`, `passthrough`, `trusted_dialnorm`), `standby_input`, `captions.*` (`from`, `services[]`: `language`, `input_track`), `passthrough`, `importance` | lineup, under `defaults`, `carrier/{id}` and `…/program/{id}` | resolution, format, rates, sources and standby |
 | `input.decode`, `input.clock`, `input.srt_buffer_ms` | lineup | the operator's choice (`decode` needs a restart, and is refused live as in §13.4) |
-| `input.rtmp[]` (`id`, `app`), `input.udp[]` (`id`, `bind`, `sender`), `input.srt[]` (`id`), `input.hls[]` (`id`, `url`, `max_variant_kbps`), `input.file[]` (`id`, `path`, `subtitles[]`: `path`, `language`) | lineup | the sources; a UDP port within `[listen] udp_ports`, a path within `file_dirs` (RTMP and SRT inputs are on the host's one listener of their kind) |
+| `input.rtmp[]` (`id`, `app`), `input.udp[]` (`id`, `bind`, `sender`), `input.srt[]` (`id`), `input.hls[]` (`id`, `url`, `max_variant_kbps`, `speed`), `input.file[]` (`id`, `path`, `subtitles[]`: `path`, `language`; `speed`, film mode §5.4) | lineup | the sources; a UDP port within `[listen] udp_ports`, a path within `file_dirs` (RTMP and SRT inputs are on the host's one listener of their kind) |
 | `guide.*` (`schedule_file`, `length_h`, `daylight_saving`), `rating_system[]` (`region`, `name`, `dimension[]`: `name`, `graduated`, `values[]`: `abbrev`, `text`) | lineup | guide data |
 | `statmux.enabled`, `overload.*` (`enabled`, `recover_s`, `ladder_1440`) | lineup | statmux and overload settings |
 | `modulator_plan.*` (`level_dbmv`, `rf_module[]`: `first_rf_channel`, `modulation`, `channel_plan`, `carriers_on`) | lineup | the modulator's lineup sync |

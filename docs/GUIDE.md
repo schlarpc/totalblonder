@@ -14,7 +14,7 @@ It lists every key with its default. The design behind each feature is in [`SPEC
 2. [Build and run](#2-build-and-run)
 3. [How a configuration is organized](#3-how-a-configuration-is-organized)
 4. [Channels: carriers and programs](#4-channels-carriers-and-programs)
-5. [Inputs](#5-inputs)
+5. [Inputs](#5-inputs); [frame rates and film mode](#53-frame-rates)
 6. [Audio](#6-audio)
 7. [The program guide](#7-the-program-guide)
 8. [Bit rate: the statmux](#8-bit-rate-the-statmux)
@@ -365,8 +365,9 @@ H.264 instead:
   model of H.264 transport streams allows at the level the format has (3.0 or 4.0).
 - MPEG-2 and H.264 programs can share a carrier; the statmux divides the rate between them.
 - `film = true` works with H.264 as with MPEG-2: a 24 frames/s source is coded as 24
-  pictures a second, and each picture tells the TV to show it for three or two fields (or
-  frame periods at 720p). Check this on your TVs first. Film pictures are longer, so the
+  pictures a second (a 25 frames/s source as 25), and each picture tells the TV to show it
+  for three or two fields (or frame periods at 720p; §5.3). Check this on your TVs first.
+  Film pictures are longer, so the
   encoder's delay takes more of `delay_ms`: at the default 1100 an H.264 film program at
   1080i, 480i or 720p has room for one thread only. For two threads set `delay_ms = 1300`.
   The server says so when it loads the file.
@@ -797,6 +798,68 @@ without that cost, add them in several reloads, each no larger than
 `decoder_ready_workers`, or start the server again with a larger `ready_workers`: at a
 start the server makes a worker for every input and for the pool before it goes on air,
 which makes the start about a tenth of a second longer for each.
+
+### 5.3 Frame rates
+
+Every program has a fixed frame rate: 29.97 frames a second at 480i, 1080i and 1080p, 59.94 at
+720p. An interlaced program (480i, 1080i) shows 59.94 fields a second: each frame is two
+fields, shown one after the other. An input can have another rate: 23.976 (film), 24, 25
+(European TV, many DVDs), 30, 50 or 60. The server converts the rate for you. You set nothing
+for this.
+
+**How the conversion works.** The server shows each picture of the input for a whole number of
+fields (or of frames at 720p and 1080p). The numbers follow from the two rates. For a 25
+frames/s input on 480i that is 2.4 fields a picture on average, so the pictures are shown for 2
+and 3 fields in turn. Film at 23.976 is shown for 3 and 2 fields: this is the usual 3:2
+pulldown. No picture is shown twice in a row, and none is left out. An interlaced input at 50
+fields a second is converted field by field: each of its fields is shown once or twice.
+
+What you can still see:
+
+- A 25 frames/s input moves a little less smoothly than film does at 23.976, because its
+  pictures are shown for 2 and 3 fields in an irregular order. For film on a 25 frames/s
+  file, use film mode (below).
+- At 1080p (29.97 frames, no fields) a 25 frames/s input has one picture in five shown for
+  two frames. That cannot be avoided at that format. Use 1080i if it matters.
+- A producer whose clock is off moves the pattern by one field now and then: at 100 parts per
+  million, about every three minutes. You do not see it. With `[input] clock = "lock"` (§5.2)
+  this does not happen.
+
+**The flags (`film = true`).** With `film = true` on a program (§4), a picture shown for 3
+fields is sent once, with a flag that tells the TV to show its first field again. This saves
+bit rate and looks better. It applies to inputs at 23.976, 24, 25 and 29.97 frames a second.
+Without `film = true`, the server builds each frame from the fields itself, as before. Check
+the flags on your TVs first.
+
+**Film mode (`speed`).** Many 25 frames/s files are films. A film was shot at 24 frames a
+second and was run 4 % fast to make 25. Film mode plays such a file at its true speed:
+
+```toml
+[[input.file]]
+id = "movie"
+path = "/srv/films/movie.mkv"
+speed = "film"
+```
+
+- `speed = "film"` plays the file at 23.976 frames a second instead of 25. A film of 100
+  minutes then takes 104 minutes 18 seconds.
+- The picture moves as film does on US TV: 3:2 pulldown, and with `film = true` the flags.
+- The sound is slowed with the picture and keeps its pitch. Voices sound as they should.
+- Subtitles, the file's own and its subtitle files, move with the picture.
+- You can give another speed as a ratio, for example `speed = "24/25"`. It must be between
+  `1/2` and `2`.
+- Use film mode only for films. Video that was shot at 25 frames a second plays too slowly.
+  The server cannot tell the two apart.
+
+Film mode works for file inputs and for HLS VOD playlists (`[[input.hls]]` with `speed`). For
+a scheduled VOD playlist (§5, "A VOD playlist as a 24/7 channel"), the schedule stretches
+with the media: what the playlist dates one hour after its first `EXT-X-PROGRAM-DATE-TIME`
+airs 1 hour 2.5 minutes after it. The guide from its `EXT-X-DATERANGE` lines moves and
+lengthens the same way. Keep the first date of the playlist fixed, so that air times stay
+where they are. A live HLS playlist cannot be slowed: the server says so in the log once a
+minute and does not play it. RTMP, SRT and UDP inputs do not take `speed`: the server refuses
+the configuration. A program that passes its input through (§12) cannot use an input with a
+speed.
 
 ## 6. Audio
 
