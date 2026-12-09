@@ -355,7 +355,7 @@ fn the_control_api_moves() {
     std::fs::write(&server.config, at(b)).unwrap();
     let (code, body) = http(a, "POST", "/api/reload?dry_run=1").unwrap();
     assert!(code == 200 && body.contains("\"planned\""), "{code} {body}");
-    assert!(body.contains(&format!("a listener on {b}")), "{body}");
+    assert!(body.contains(&format!("moves to {b}")), "{body}");
     // (the file on disk is not what runs until it is reloaded: /healthz says so)
     let (_, health) = http(a, "GET", "/healthz").unwrap();
     assert!(
