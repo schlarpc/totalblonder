@@ -134,28 +134,38 @@ impl TrackStep {
 type VersionStamp = (tb_psip::version::Key, tb_psip::version::Stored);
 
 impl BuildInputs {
-    /// The MGT and CVCT with the streams `on_air`, built on a copy of `versions`, and the
-    /// versions they took (to be recorded when they are sent, so the table thread's next
-    /// build of the same content keeps them). `None` when the build fails.
+    /// The MGT and CVCT of the programs on air `programs` ([`Inner::programs`]) with their
+    /// streams `on_air` (by place), built on a copy of `versions`, and the versions they took
+    /// (to be recorded when they are sent, so the table thread's next build of the same
+    /// content keeps them). `None` when the build fails.
     fn psip_tables(
         &self,
+        programs: &[Program],
         on_air: &[OnAir],
         versions: &Versions,
     ) -> Option<(Vec<tb_psip::build::Table>, Vec<VersionStamp>)> {
-        self.psip_tables_of(on_air, versions, false)
+        self.psip_tables_of(programs, on_air, versions, false)
     }
 
     /// [`BuildInputs::psip_tables`], with the EITs when `eit` (their events' caption services
     /// follow what the programs send, `OnAir::captions`).
+    ///
+    /// The programs are those on air now, not `lineup`'s: a program announced or retired
+    /// since the table thread's last build is in them or not, as it is in the PAT on air.
+    /// (Until 2026-12-09 this built from `lineup`: a switch between a program's announcement
+    /// and the next build sent a CVCT and EITs without it, SCTE 54 §7.8.1.1, A/65 §5.2,
+    /// §6.5.)
     fn psip_tables_of(
         &self,
+        programs: &[Program],
         on_air: &[OnAir],
         versions: &Versions,
         eit: bool,
     ) -> Option<(Vec<tb_psip::build::Table>, Vec<VersionStamp>)> {
         let mut v = versions.clone();
+        let lineup = Carrier::new(self.lineup.tsid(), programs.to_vec()).ok()?;
         let set = tb_psip::build::build_on_air(
-            &self.lineup,
+            &lineup,
             on_air,
             &self.schedules,
             &self.guide,
@@ -715,7 +725,7 @@ impl CarrierTables {
         let saved = versions.clone();
         let also = inputs
             .as_ref()
-            .and_then(|b| b.psip_tables(on_air, versions));
+            .and_then(|b| b.psip_tables(programs, on_air, versions));
         let sent = match (also, pmt_table(&p, versions)) {
             (Some((also, stamps)), Ok((t, _))) => {
                 let ok = tx
@@ -830,7 +840,7 @@ impl CarrierTables {
         o.captions = Some(captions);
         let p = o.apply(base);
         let saved = versions.clone();
-        let also = inputs.psip_tables_of(on_air, versions, true);
+        let also = inputs.psip_tables_of(programs, on_air, versions, true);
         let sent = match (also, pmt_table(&p, versions)) {
             (Some((also, stamps)), Ok((t, _))) => {
                 let ok = tx
@@ -891,7 +901,7 @@ impl CarrierTables {
         {
             o.video_entry = Some(video.clone());
         }
-        inputs.psip_tables(&on, &g.versions).is_some()
+        inputs.psip_tables(&g.programs, &on, &g.versions).is_some()
     }
 
     /// Puts each held video entry ([`CarrierTables::hold_video`]) into the streams on air
@@ -1037,7 +1047,7 @@ impl CarrierTables {
         let saved = versions.clone();
         let also = inputs
             .as_ref()
-            .and_then(|b| b.psip_tables(on_air, versions));
+            .and_then(|b| b.psip_tables(programs, on_air, versions));
         let sent = match (also, pmt_table(&q, versions)) {
             (Some((also, stamps)), Ok((t, _))) => {
                 let msg = match step {
@@ -1411,7 +1421,6 @@ mod tests {
     /// was built from the table thread's last lineup, from before the announcements, and
     /// had no channel; it was on air until the next build, up to 10 s.
     #[test]
-    #[ignore = "finding: a switch after an announcement sends a CVCT without the announced program (SCTE 54 §7.8.1.1; A/65 §5.2, §6.5)"]
     fn a_switch_after_an_announcement_describes_the_program() {
         use tb_psip::descriptor::{CaptionKind, CaptionService};
         let p = plant("{ rate_kbps = 192 }");
