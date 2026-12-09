@@ -10,7 +10,7 @@ use tb_eqam::client::{ClientConfig, Next};
 use tb_eqam::controller::Controller;
 use tb_eqam::pages::eventlog::EventAlarm;
 use tb_eqam::plan::{DesiredState, ModulePlan, RfPlan, SlotConfig, StreamTable};
-use tb_eqam::supervisor::{Action, Alarm, AlarmKey, HaltReason, ReconcileMode, SupervisorConfig};
+use tb_eqam::supervisor::{Action, Alarm, AlarmKey, HaltReason, SupervisorConfig};
 use tb_eqam::types::{Accounts, Credentials, FirstChannel, OutputLevel, QamMap, QamMode, Slot};
 use tb_eqam::write::{WriteKind, WriteOutcome};
 use tb_eqam::{Method, TransportFailure};
@@ -54,22 +54,20 @@ struct Sim {
 
 impl Sim {
     fn new(
-        mode: ReconcileMode,
         streams: StreamTable,
         dev: FakeDevice,
         tweak: impl FnOnce(&mut SupervisorConfig),
     ) -> Self {
-        Self::with_plan(mode, live_plan(), streams, dev, tweak)
+        Self::with_plan(live_plan(), streams, dev, tweak)
     }
 
     fn with_plan(
-        mode: ReconcileMode,
         rf: RfPlan,
         streams: StreamTable,
         dev: FakeDevice,
         tweak: impl FnOnce(&mut SupervisorConfig),
     ) -> Self {
-        Self::with_accounts(admin_only(), mode, rf, streams, dev, tweak)
+        Self::with_accounts(admin_only(), rf, streams, dev, tweak)
     }
 
     /// Polling as the Guest, writing as the Administrator.
@@ -82,28 +80,17 @@ impl Sim {
             read_only: Some(Credentials::new("Guest", "guest").unwrap()),
             ..admin_only()
         };
-        Self::with_accounts(
-            accounts,
-            ReconcileMode::Apply,
-            live_plan(),
-            streams,
-            dev,
-            tweak,
-        )
+        Self::with_accounts(accounts, live_plan(), streams, dev, tweak)
     }
 
     fn with_accounts(
         accounts: Accounts,
-        mode: ReconcileMode,
         rf: RfPlan,
         streams: StreamTable,
         dev: FakeDevice,
         tweak: impl FnOnce(&mut SupervisorConfig),
     ) -> Self {
-        let mut cfg = SupervisorConfig {
-            mode,
-            ..SupervisorConfig::default()
-        };
+        let mut cfg = SupervisorConfig::default();
         tweak(&mut cfg);
         let ctl = Controller::new(
             accounts,
@@ -181,12 +168,7 @@ impl Sim {
 
 #[test]
 fn polls_on_schedule_one_request_at_a_time_and_spaced() {
-    let mut s = Sim::new(
-        ReconcileMode::Report,
-        StreamTable::new(),
-        FakeDevice::surveyed(),
-        |_| {},
-    );
+    let mut s = Sim::new(StreamTable::new(), FakeDevice::surveyed(), |_| {});
     s.run_until(secs(3600), |_, _| {});
     // Every 30 s for status; every 5 min for the rest; one login.
     let status = s.count("GET status.cgi");
@@ -227,14 +209,12 @@ fn polls_on_schedule_one_request_at_a_time_and_spaced() {
     );
 }
 
+/// A pause (polling as the Guest) holds the writes: the drift is raised once, and nothing
+/// is posted.
 #[test]
-fn report_mode_alarms_on_drift_and_never_writes() {
-    let mut s = Sim::new(
-        ReconcileMode::Report,
-        one_stream(),
-        FakeDevice::surveyed(),
-        |_| {},
-    );
+fn a_paused_supervisor_alarms_on_drift_and_never_writes() {
+    let mut s = Sim::guest(one_stream(), FakeDevice::surveyed(), |_| {});
+    s.ctl.supervisor_mut().pause(secs(3601));
     s.run_until(secs(3600), |_, _| {});
     assert!(s.dev.posts().is_empty());
     let drift: Vec<_> = s
@@ -253,12 +233,7 @@ fn report_mode_alarms_on_drift_and_never_writes() {
 
 #[test]
 fn apply_mode_fixes_drift_once_after_confirmation() {
-    let mut s = Sim::new(
-        ReconcileMode::Apply,
-        one_stream(),
-        FakeDevice::surveyed(),
-        |_| {},
-    );
+    let mut s = Sim::new(one_stream(), FakeDevice::surveyed(), |_| {});
     s.run_until(secs(3600), |_, _| {});
     let posts = s.dev.posts();
     assert_eq!(posts.len(), 1, "{:?}", s.dev.targets());
@@ -300,12 +275,7 @@ fn apply_mode_fixes_drift_once_after_confirmation() {
 #[test]
 fn an_assigned_slot_without_input_alarms_until_it_arrives() {
     let slot = Slot::new(1).unwrap();
-    let mut s = Sim::new(
-        ReconcileMode::Apply,
-        one_stream(),
-        FakeDevice::surveyed(),
-        |_| {},
-    );
+    let mut s = Sim::new(one_stream(), FakeDevice::surveyed(), |_| {});
     s.run_until(secs(600), |_, _| {});
     let absent = |s: &Sim| {
         s.alarms()
@@ -328,7 +298,7 @@ fn an_assigned_slot_without_input_alarms_until_it_arrives() {
 fn rf_drift_is_applied_as_the_four_module_sequence() {
     let mut dev = FakeDevice::surveyed();
     dev.modules[3].on[2] = false; // someone turned carrier 15 off
-    let mut s = Sim::new(ReconcileMode::Apply, StreamTable::new(), dev, |_| {});
+    let mut s = Sim::new(StreamTable::new(), dev, |_| {});
     s.run_until(secs(1800), |_, _| {});
     let posts: Vec<_> = s.dev.posts().iter().map(|p| p.target.clone()).collect();
     assert_eq!(posts, vec!["/cgi-bin/qamconfig.cgi"; 4]);
@@ -372,7 +342,7 @@ fn rf_settings_that_drifted_are_written_back() {
     dev.modules[1].map = 12; // HRC
     dev.modules[2].first = 14;
     dev.modules[0].on[1] = false;
-    let mut s = Sim::with_plan(ReconcileMode::Apply, plan, StreamTable::new(), dev, |_| {});
+    let mut s = Sim::with_plan(plan, StreamTable::new(), dev, |_| {});
     s.run_until(secs(1800), |_, _| {});
     let posts: Vec<_> = s.dev.posts().iter().map(|p| p.target.clone()).collect();
     assert_eq!(
@@ -402,7 +372,7 @@ fn a_slot_with_a_foreign_name_is_cleared() {
     dev.rows[15] = ("RTP://10.0.0.9:1234".into(), "ESPN".into());
     dev.pro_idiom[6] = true;
     dev.modules[3].on[2] = false;
-    let mut s = Sim::new(ReconcileMode::Apply, one_stream(), dev, |_| {});
+    let mut s = Sim::new(one_stream(), dev, |_| {});
     s.run_until(secs(3600), |_, _| {});
     let mut posts: Vec<_> = s.dev.posts().iter().map(|p| p.target.clone()).collect();
     posts.dedup();
@@ -436,18 +406,21 @@ fn a_slot_with_a_foreign_name_is_cleared() {
     assert_eq!(logged, 2, "one write of each form");
 }
 
-/// Report mode is a dry run: with drift in every form (a foreign slot, an unused slot that
-/// holds a stream, Pro:Idiom, the RF plan) it reports all of it once and posts nothing.
+/// A pause holds every write: with drift in every form (a foreign slot, an unused slot that
+/// holds a stream, Pro:Idiom, the RF plan) the supervisor, polling as the Guest, reports all
+/// of it once and posts nothing.
 #[test]
-fn report_mode_writes_nothing_whatever_differs() {
+fn a_pause_writes_nothing_whatever_differs() {
     let mut dev = FakeDevice::surveyed();
     dev.rows[2] = ("UDP://239.20.0.3:5000".into(), "LAB3".into());
     dev.pro_idiom[6] = true;
     dev.level = 35;
     dev.modules[3].on[2] = false;
-    let mut s = Sim::new(ReconcileMode::Report, one_stream(), dev, |_| {});
+    let mut s = Sim::guest(one_stream(), dev, |_| {});
+    s.ctl.supervisor_mut().pause(secs(2 * 86_400 + 1));
     s.run_until(secs(2 * 86_400), |_, _| {});
     assert!(s.dev.posts().is_empty(), "{:?}", s.dev.targets());
+    assert!(!s.dev.log.iter().any(|l| l.user.as_deref() == Some("Admin")));
     let drift: Vec<_> = s
         .alarms()
         .into_iter()
@@ -477,12 +450,9 @@ fn report_mode_writes_nothing_whatever_differs() {
 /// behind the supervisor's back every hour, in every form.
 #[test]
 fn host_plumbing_is_never_written_by_the_reconcile_loop() {
-    let mut s = Sim::new(
-        ReconcileMode::Apply,
-        one_stream(),
-        FakeDevice::surveyed(),
-        |c| c.same_drift_limit = 1_000,
-    );
+    let mut s = Sim::new(one_stream(), FakeDevice::surveyed(), |c| {
+        c.same_drift_limit = 1_000
+    });
     s.run_until(secs(2 * 86_400), |dev, now| {
         if now.as_secs() % 3600 < 2 {
             dev.rows[3] = ("UDP://239.20.0.4:5000".into(), "LAB4".into());
@@ -541,7 +511,7 @@ fn host_plumbing_is_never_written_by_the_reconcile_loop() {
 fn a_failed_read_back_is_reported_not_retried() {
     let mut dev = FakeDevice::surveyed();
     dev.ignore_writes = true;
-    let mut s = Sim::new(ReconcileMode::Apply, one_stream(), dev, |_| {});
+    let mut s = Sim::new(one_stream(), dev, |_| {});
     s.run_until(secs(2 * 86_400), |_, _| {});
     assert_eq!(s.dev.posts().len(), 1, "{:?}", s.dev.targets());
     let halted: Vec<_> = s
@@ -574,15 +544,10 @@ fn a_failed_read_back_is_reported_not_retried() {
 #[test]
 fn same_drift_returning_after_three_reapplies_halts_writes() {
     // Slow polls keep the two simulated days short; the limits do not depend on them.
-    let mut s = Sim::new(
-        ReconcileMode::Apply,
-        one_stream(),
-        FakeDevice::surveyed(),
-        |c| {
-            c.status_interval = secs(120);
-            c.slow_interval = secs(3600);
-        },
-    );
+    let mut s = Sim::new(one_stream(), FakeDevice::surveyed(), |c| {
+        c.status_interval = secs(120);
+        c.slow_interval = secs(3600);
+    });
     // Something else clears slot 1 two minutes after every write.
     let mut set_at: Option<Duration> = None;
     s.run_until(secs(2 * 86_400), |dev, now| {
@@ -632,16 +597,11 @@ fn same_drift_returning_after_three_reapplies_halts_writes() {
 
 #[test]
 fn at_most_three_reconciles_per_day() {
-    let mut s = Sim::new(
-        ReconcileMode::Apply,
-        one_stream(),
-        FakeDevice::surveyed(),
-        |c| {
-            c.same_drift_limit = 100;
-            c.status_interval = secs(120);
-            c.slow_interval = secs(3600);
-        },
-    );
+    let mut s = Sim::new(one_stream(), FakeDevice::surveyed(), |c| {
+        c.same_drift_limit = 100;
+        c.status_interval = secs(120);
+        c.slow_interval = secs(3600);
+    });
     let mut set_at: Option<Duration> = None;
     s.run_until(secs(86_400 - 600), |dev, now| {
         if dev.rows[0].0.is_empty() {
@@ -657,12 +617,7 @@ fn at_most_three_reconciles_per_day() {
 
 #[test]
 fn reboot_triggers_a_full_comparison_and_event_log_alarms_again() {
-    let mut s = Sim::new(
-        ReconcileMode::Report,
-        StreamTable::new(),
-        FakeDevice::surveyed(),
-        |_| {},
-    );
+    let mut s = Sim::new(StreamTable::new(), FakeDevice::surveyed(), |_| {});
     s.run_until(secs(400), |_, _| {});
     let before = s
         .alarms()
@@ -721,7 +676,7 @@ fn reboot_triggers_a_full_comparison_and_event_log_alarms_again() {
 fn the_uncleared_table_alarms_and_clears_when_known_cleared() {
     let mut dev = FakeDevice::surveyed();
     dev.uptime = secs(86_400 - 120);
-    let mut s = Sim::new(ReconcileMode::Report, StreamTable::new(), dev, |c| {
+    let mut s = Sim::new(StreamTable::new(), dev, |c| {
         c.table_uncleared_limit = Some(secs(86_400))
     });
     s.run_until(secs(60), |_, _| {});
@@ -750,7 +705,7 @@ fn the_uncleared_table_alarms_and_clears_when_known_cleared() {
 fn nothing_is_written_outside_mpts() {
     let mut dev = FakeDevice::surveyed();
     dev.mpts = false;
-    let mut s = Sim::new(ReconcileMode::Apply, one_stream(), dev, |_| {});
+    let mut s = Sim::new(one_stream(), dev, |_| {});
     s.run_until(secs(3600), |_, _| {});
     assert!(s.dev.posts().is_empty());
     assert!(s.alarms().iter().any(|a| matches!(a, Alarm::NotMpts(_))));
@@ -760,7 +715,7 @@ fn nothing_is_written_outside_mpts() {
 fn logged_out_relogs_and_repeats_the_read() {
     let mut dev = FakeDevice::surveyed();
     dev.logout_after = Some(6);
-    let mut s = Sim::new(ReconcileMode::Report, StreamTable::new(), dev, |_| {});
+    let mut s = Sim::new(StreamTable::new(), dev, |_| {});
     s.run_until(secs(120), |_, _| {});
     assert_eq!(s.count("POST login.cgi"), 2);
     assert!(!s.alarms().iter().any(|a| matches!(a, Alarm::Unreachable)));
@@ -770,7 +725,7 @@ fn logged_out_relogs_and_repeats_the_read() {
 fn reads_are_retried_once_and_unreachable_is_raised_and_cleared() {
     let dev = FakeDevice::surveyed();
     // Login page, login post, then status times out once: retried, no failure.
-    let mut s = Sim::new(ReconcileMode::Report, StreamTable::new(), dev, |_| {});
+    let mut s = Sim::new(StreamTable::new(), dev, |_| {});
     s.run_until(secs(2), |_, _| {});
     s.dev.failures = vec![TransportFailure::Timeout];
     s.run_until(secs(40), |_, _| {});
@@ -797,12 +752,7 @@ fn reads_are_retried_once_and_unreachable_is_raised_and_cleared() {
 
 #[test]
 fn pause_stops_polling() {
-    let mut s = Sim::new(
-        ReconcileMode::Report,
-        StreamTable::new(),
-        FakeDevice::surveyed(),
-        |_| {},
-    );
+    let mut s = Sim::new(StreamTable::new(), FakeDevice::surveyed(), |_| {});
     s.run_until(secs(60), |_, _| {});
     let n = s.dev.log.len();
     let now = s.now;
@@ -886,20 +836,16 @@ mod live_pages {
             .collect()
     }
 
-    /// Defect B: while the admin page, as last read, shows a mode other than Manual, apply
-    /// mode asks for no write, and the alarm stands; Manual clears it and the write is asked
-    /// for. (The write's own visit reads the page again before it writes:
+    /// Defect B: while the admin page, as last read, shows a mode other than Manual, the
+    /// supervisor asks for no write, and the alarm stands; Manual clears it and the write is
+    /// asked for. (The write's own visit reads the page again before it writes:
     /// `a_write_needs_manual_mode_in_its_own_session`.)
     #[test]
-    fn apply_mode_writes_nothing_while_the_admin_page_shows_automatic() {
+    fn nothing_is_written_while_the_admin_page_shows_automatic() {
         use tb_eqam::client::Job;
-        use tb_eqam::supervisor::ReconcileMode;
         const STATUS: &[u8] = include_bytes!("fixtures/status.cgi.html");
         const ADMIN: &[u8] = include_bytes!("fixtures/admin.cgi.html");
-        let cfg = SupervisorConfig {
-            mode: ReconcileMode::Apply,
-            ..SupervisorConfig::default()
-        };
+        let cfg = SupervisorConfig::default();
         let desired = DesiredState {
             rf: live_plan(),
             streams: one_stream(),
@@ -1093,10 +1039,10 @@ mod live_pages {
     }
 }
 
-/// A reload's desired state (SPEC §13.4): a carrier added fills its slot, and apply mode
-/// writes it once confirmed; a carrier taken off empties its slot, and apply mode clears it.
+/// A reload's desired state (SPEC §13.4): a carrier added fills its slot, and the supervisor
+/// writes it once confirmed; a carrier taken off empties its slot, and it clears it.
 /// A slot no carrier names is cleared whatever it holds (here `LAB3`, at the first write).
-/// Report mode writes nothing and reports the drift.
+/// Paused, the supervisor writes nothing and reports the drift.
 #[test]
 fn a_reloaded_desired_state_is_written_whole() {
     let two = one_stream()
@@ -1117,7 +1063,7 @@ fn a_reloaded_desired_state_is_written_whole() {
         d.rows[2] = ("UDP://239.20.0.3:5000".into(), "LAB3".into());
         d
     };
-    let mut s = Sim::new(ReconcileMode::Apply, one_stream(), dev(), |_| {});
+    let mut s = Sim::new(one_stream(), dev(), |_| {});
     s.run_until(secs(1800), |_, _| {});
     assert_eq!(s.dev.posts().len(), 1, "{:?}", s.dev.targets());
     assert_eq!(s.dev.rows[2], (String::new(), String::new()));
@@ -1146,8 +1092,9 @@ fn a_reloaded_desired_state_is_written_whole() {
     assert_eq!(s.dev.posts().len(), 3, "{:?}", s.dev.targets());
     assert_eq!(s.dev.rows[1], (String::new(), String::new()));
     assert_eq!(s.ctl.supervisor().metrics().drift_items, 0);
-    // report mode: the added slot is drift, reported, never written
-    let mut s = Sim::new(ReconcileMode::Report, one_stream(), dev(), |_| {});
+    // paused: the added slot is drift, reported, never written
+    let mut s = Sim::guest(one_stream(), dev(), |_| {});
+    s.ctl.supervisor_mut().pause(secs(3601));
     s.run_until(secs(600), |_, _| {});
     let now = s.now;
     s.ctl.supervisor_mut().set_desired(desired(two), now);
@@ -1407,12 +1354,7 @@ fn a_pause_holds_the_writes_and_the_admin_not_the_guest_polls() {
 /// the admin page polled in it and read again before the write, no logout while running.
 #[test]
 fn without_a_guest_account_the_administrator_does_everything() {
-    let mut s = Sim::new(
-        ReconcileMode::Apply,
-        one_stream(),
-        FakeDevice::surveyed(),
-        |_| {},
-    );
+    let mut s = Sim::new(one_stream(), FakeDevice::surveyed(), |_| {});
     s.run_until(secs(3600), |_, _| {});
     let lines: Vec<(String, String)> = s.dev.log.iter().map(seen).collect();
     assert_eq!(s.count("POST login.cgi"), 1);

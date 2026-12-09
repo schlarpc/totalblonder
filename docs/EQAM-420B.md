@@ -93,8 +93,8 @@ Three defects in the firmware's configuration handling are confirmed in disassem
 
 ## Rules for working with the box
 
-- **The box is totalblonder's, all of it** (the owner's decision, 2026-12-06). In apply mode
-  the server's supervisor writes back the whole stream table (all 16 slots: a stream where
+- **The box is totalblonder's, all of it** (the owner's decision, 2026-12-06). The
+  server's supervisor writes back the whole stream table (all 16 slots: a stream where
   a carrier is sent, empty elsewhere, whatever was there; Pro:Idiom off) and the whole RF
   plan whenever they differ from its plan. A change made by hand in those forms is undone
   within minutes: change the lineup instead, or pause the supervisor

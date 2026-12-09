@@ -280,7 +280,6 @@ pub fn json(plant: &Plant) -> Value {
         "modulator_waiting": plant.device_waiting,
         "modulator": plant.device.as_ref().map(|d| json!({
             "url": d.base_url,
-            "mode": snake(&format!("{:?}", d.supervisor.mode)),
             "slots": d.desired.streams.slots().map(|(s, c)| json!({
                 "slot": s.get(),
                 "stream": match c {

@@ -1130,14 +1130,13 @@ fn a_file_that_cannot_be_removed_is_trouble_after_two_visits() {
 
 // ---- the controller's wiring ---------------------------------------------------------------
 
-fn controller(mode: crate::supervisor::ReconcileMode, limit_h: u64) -> Controller {
+fn controller(limit_h: u64) -> Controller {
     let desired = crate::plan::DesiredState {
         rf: crate::plan::testing::live_plan(),
         streams: crate::plan::StreamTable::new(),
         programs: Default::default(),
     };
     let supervisor = SupervisorConfig {
-        mode,
         table_uncleared_limit: Some(secs(limit_h * 3600)),
         ..SupervisorConfig::default()
     };
@@ -1170,13 +1169,12 @@ fn uncleared(actions: &[Action]) -> bool {
         .any(|a| matches!(a, Action::Alarm(Alarm::ProgramTableUncleared { .. })))
 }
 
-/// Report mode governs the web forms; the patch is applied all the same. The unit here has
-/// been up for 100 hours: the table's alarm is raised, the patch is written, and once its
-/// effect is seen the alarm clears and stays clear while the checks go on.
+/// The patch is kept apart from the web forms' writes. The unit here has been up for 100
+/// hours: the table's alarm is raised, the patch is written, and once its effect is seen the
+/// alarm clears and stays clear while the checks go on.
 #[test]
-fn report_mode_patches_and_the_tables_alarm_follows() {
-    use crate::supervisor::ReconcileMode;
-    let mut c = controller(ReconcileMode::Report, 24);
+fn the_patch_is_applied_and_the_tables_alarm_follows() {
+    let mut c = controller(24);
     let mut u = Unit::new();
     assert!(supervise(&mut c, &mut u, secs(0)).is_none(), "not reached");
     c.supervisor_mut().test_reach(secs(1), secs(360_000));
@@ -1226,8 +1224,7 @@ fn report_mode_patches_and_the_tables_alarm_follows() {
 /// The refusal is an alarm at once; the table's own alarm joins it at the limit and stays.
 #[test]
 fn a_unit_that_cannot_be_patched_is_loud() {
-    use crate::supervisor::ReconcileMode;
-    let mut c = controller(ReconcileMode::Report, 24);
+    let mut c = controller(24);
     let mut u = Unit::new();
     u.proc_version = "uClinux version 2.6.30".into();
     c.supervisor_mut().test_reach(secs(0), secs(3600));
@@ -1270,8 +1267,7 @@ fn a_unit_that_cannot_be_patched_is_loud() {
 /// up for two minutes.
 #[test]
 fn a_reboot_seen_by_the_supervisor_brings_the_patch_back() {
-    use crate::supervisor::ReconcileMode;
-    let mut c = controller(ReconcileMode::Apply, 24);
+    let mut c = controller(24);
     let mut u = Unit::patched();
     c.supervisor_mut().test_reach(secs(0), secs(500_000));
     assert_eq!(supervise(&mut c, &mut u, secs(1)).unwrap(), []);
@@ -1297,9 +1293,8 @@ fn a_reboot_seen_by_the_supervisor_brings_the_patch_back() {
 
 #[test]
 fn nothing_is_visited_while_paused_unreachable_or_without_the_account() {
-    use crate::supervisor::ReconcileMode;
     let mut u = Unit::new();
-    let mut c = controller(ReconcileMode::Report, 24);
+    let mut c = controller(24);
     c.supervisor_mut().test_reach(secs(0), secs(5000));
     c.supervisor_mut().pause(secs(600));
     assert!(supervise(&mut c, &mut u, secs(10)).is_none());
@@ -1339,8 +1334,7 @@ fn nothing_is_visited_while_paused_unreachable_or_without_the_account() {
 /// Every series of the patch, by name.
 #[test]
 fn the_patchs_series() {
-    use crate::supervisor::ReconcileMode;
-    let mut c = controller(ReconcileMode::Report, 24);
+    let mut c = controller(24);
     let mut u = Unit::patched();
     c.supervisor_mut().test_reach(secs(0), secs(5000));
     supervise(&mut c, &mut u, secs(1)).unwrap();

@@ -201,17 +201,16 @@ fn made_anew_on_air(changes: &mut Vec<keys::KeyChange>, plans: &[(plan::Plan, Pl
 /// --dry-run`). `device` is the running plan's supervisor; `new` the desired state the
 /// reload gives it (`None`: unchanged).
 ///
-/// What Stream Info should list is compared, never written. In `report` mode nothing is
-/// written. In `apply` mode the supervisor writes the box back to the plan, all of it (SPEC
-/// §10.2): a slot whose carrier is added gets its stream, a slot whose carrier is taken off
-/// is cleared, and the RF plan's `carriers_on` that follow them are written, each after the
-/// drift has been seen on `confirm_polls` polls and within its write limits.
+/// What Stream Info should list is compared, never written. The supervisor writes the box
+/// back to the plan, all of it (SPEC §10.2): a slot whose carrier is added gets its stream, a
+/// slot whose carrier is taken off is cleared, and the RF plan's `carriers_on` that follow
+/// them are written, each after the drift has been seen on `confirm_polls` polls and within
+/// its write limits (a pause holds them).
 pub fn modulator_lines(
     device: Option<&crate::config::DevicePlan>,
     new: Option<&tb_eqam::plan::DesiredState>,
 ) -> Vec<String> {
     use tb_eqam::plan::SlotConfig;
-    use tb_eqam::supervisor::ReconcileMode;
     let Some(d) = device else {
         return Vec::new();
     };
@@ -241,26 +240,14 @@ pub fn modulator_lines(
     if old.programs != n.programs {
         v.push("modulator: Stream Info checked against the new programs".into());
     }
-    match d.supervisor.mode {
-        ReconcileMode::Report => {
-            for s in &slots {
-                v.push(format!("modulator (report mode): no write; {s}: drift"));
-            }
-            if rf {
-                v.push("modulator (report mode): no write; RF carriers on or off: drift".into());
-            }
-        }
-        ReconcileMode::Apply => {
-            if rf {
-                v.push(format!(
-                    "modulator (apply mode): RF plan write: carriers on {}",
-                    carriers_on(&n.rf)
-                ));
-            }
-            for s in slots {
-                v.push(format!("modulator (apply mode): stream table write: {s}"));
-            }
-        }
+    if rf {
+        v.push(format!(
+            "modulator: RF plan write: carriers on {}",
+            carriers_on(&n.rf)
+        ));
+    }
+    for s in slots {
+        v.push(format!("modulator: stream table write: {s}"));
     }
     v
 }

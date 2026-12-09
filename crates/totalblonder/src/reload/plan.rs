@@ -1643,7 +1643,7 @@ mod tests {
     /// Carriers added and taken off (SPEC §13.4): a carrier added brings its programs as
     /// programs added, one taken off takes its programs off, and the tables give it an empty
     /// lineup; with a modulator, its slot and the RF plan's `carriers_on` follow, and the
-    /// report lists the writes (none in report mode; in apply mode the slot and the RF plan).
+    /// report lists the writes (the slot and the RF plan).
     /// A running carrier's socket or tsid, or a carrier added with a
     /// program that passes its input, stays refused.
     #[test]
@@ -1704,38 +1704,23 @@ mod tests {
                 .iter()
                 .any(|(id, l)| id.get() == 2 && l.programs().is_empty())
         );
-        // with a modulator (report mode): the slot and carriers_on follow, nothing written
-        let report = m("mode = \"report\"");
-        let p = run(&one(&report), &two(&report)).unwrap();
+        // with a modulator: the slot and carriers_on follow; the slot is written, and the RF
+        // plan's carriers_on with it
+        let apply = m("");
+        let p = run(&one(&apply), &two(&apply)).unwrap();
         let d = p.modulator.as_ref().unwrap();
         assert!(matches!(
             d.streams.get(tb_eqam::types::Slot::new(2).unwrap()),
             tb_eqam::plan::SlotConfig::Assigned { .. }
         ));
         assert_eq!(d.rf.modules()[0].carriers_on, [true, true, false, false]);
-        let old = crate::config::load(&one(&report)).unwrap();
-        let lines = crate::reload::modulator_lines(old.device.as_ref(), Some(d));
-        assert!(
-            lines
-                .iter()
-                .all(|l| l.contains("no write") || l.contains("Stream Info checked")),
-            "{lines:?}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("slot 2: stream UDP://239.1.1.2:5000, name TB2")),
-            "{lines:?}"
-        );
-        // apply mode (the default): the slot written, and the RF plan's carriers_on with it
-        let apply = m("");
         let old = crate::config::load(&one(&apply)).unwrap();
-        let p = run(&one(&apply), &two(&apply)).unwrap();
         let lines = crate::reload::modulator_lines(old.device.as_ref(), p.modulator.as_ref());
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("stream table write: slot 2")),
+                .any(|l| l
+                    .contains("stream table write: slot 2: stream UDP://239.1.1.2:5000, name TB2")),
             "{lines:?}"
         );
         assert!(
@@ -1744,7 +1729,7 @@ mod tests {
                 .any(|l| l.contains("RF plan write: carriers on slots 1, 2")),
             "{lines:?}"
         );
-        // taken off in apply mode: the slot cleared
+        // taken off: the slot cleared
         let old = crate::config::load(&two(&apply)).unwrap();
         let p = run(&two(&apply), &one(&apply)).unwrap();
         let lines = crate::reload::modulator_lines(old.device.as_ref(), p.modulator.as_ref());
@@ -1863,8 +1848,8 @@ mod tests {
 
     /// SPEC §13.4, §10.2: how the modulator is reached or supervised changes by a reload
     /// that replaces the supervisor whole, and the report's lines name every write the new
-    /// supervisor may make, as a start with the file would: none in report mode; in apply
-    /// mode the whole box (each slot of a carrier, every other slot cleared, the RF plan).
+    /// supervisor may make, as a start with the file would: the whole box (each slot of a
+    /// carrier, every other slot cleared, the RF plan).
     /// What the running supervisor takes in place (the slots as the carriers make them, the
     /// program table's settings) does not replace it.
     #[test]
@@ -1880,7 +1865,6 @@ mod tests {
                 base("", "")
             )
         };
-        let report = m("mode = \"report\"");
         let lines = |old: &str, new: &str| -> Vec<String> {
             let p = run(old, new).unwrap();
             let d = p
@@ -1896,17 +1880,13 @@ mod tests {
             assert!(rest.is_empty(), "nothing but the supervisor: {p:?}");
             crate::reload::beside::supervisor_lines(d.as_ref())
         };
-        // the address, in report mode: no write
-        let l = lines(&report, &report.replace("10.0.0.1", "10.0.0.2"));
-        assert!(l[0].contains("http://10.0.0.2 in report mode"), "{l:?}");
-        assert!(l.iter().all(|x| !x.contains("write,")), "{l:?}");
-        assert!(
-            l.iter().any(|x| x.contains("(report mode): no write")),
+        // the address: the slot of the carrier sent to the network, by name; every other slot
+        // cleared; the RF plan
+        let l = lines(&m(""), &m("").replace("10.0.0.1", "10.0.0.2"));
+        assert_eq!(
+            l[0], "modulator: the supervisor at http://10.0.0.2",
             "{l:?}"
         );
-        // report to apply: the slot of the carrier sent to the network, by name; every other
-        // slot cleared; the RF plan
-        let l = lines(&report, &m(""));
         assert!(
             l.iter().any(|x| x.contains(
                 "stream table write, where the box differs: slot 1: stream \
@@ -1926,9 +1906,6 @@ mod tests {
             )),
             "{l:?}"
         );
-        // back to report: no write
-        let l = lines(&m(""), &report);
-        assert!(l.iter().all(|x| !x.contains("write,")), "{l:?}");
         // the level, the poll interval, the credentials file: replaced too
         for new in [
             m("").replace("level_dbmv = 40", "level_dbmv = 38"),

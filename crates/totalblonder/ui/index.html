@@ -267,15 +267,11 @@
           <div class="form">
             <div class="fields">
               <table class="kv">
-                <tr><th scope="row">Mode<button type="button" class="hq" data-help="sup_mode" aria-label="Help: Mode" aria-expanded="false">?</button></th><td id="dev-sup">—</td></tr>
+                <tr><th scope="row">State</th><td id="dev-sup">—</td></tr>
                 <tr id="dev-drift-ro" hidden><th scope="row">Drift</th><td id="dev-drift">—</td></tr>
                 <tr id="dev-age-ro" hidden><th scope="row">Last read</th><td id="dev-age">—</td></tr>
               </table>
               <div class="actions left">
-                <span class="seg" role="group" aria-label="Mode">
-                  <button type="button" class="btn" id="mode-report" aria-pressed="false">Report</button>
-                  <button type="button" class="btn" id="mode-apply" aria-pressed="false">Apply</button>
-                </span>
                 <button type="button" class="btn" id="btn-pause">Pause for Box Admin (30 min)</button><button type="button" class="hq" data-help="pause" aria-label="Help: Pause for box admin" aria-expanded="false">?</button>
               </div>
               <p class="err" id="dev-err" role="alert" hidden></p>
@@ -303,7 +299,6 @@
         <p class="quiet" id="plan-note"></p>
         <div class="sec"><h3>Output</h3><div class="rows">
           <div class="row"><span class="lbl"><label for="plan-level">Output level</label><button type="button" class="hq" data-help="level_dbmv" aria-label="Help: Output level" aria-expanded="false">?</button></span><input id="plan-level" type="number" min="28" max="41" step="1"><span class="unit">dBmV</span></div>
-          <div class="row" id="plan-mode-row"><span class="lbl"><label for="plan-mode">Mode</label><button type="button" class="hq" data-help="sup_mode" aria-label="Help: Mode" aria-expanded="false">?</button></span><select id="plan-mode"><option value="apply">Apply</option><option value="report">Report</option></select></div>
         </div></div>
         <div class="sec"><h3>RF modules</h3><div class="rows">
         <div class="scroll">

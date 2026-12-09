@@ -27,10 +27,10 @@ use crate::config::{Host, Plant, source};
 use crate::reload::keys::{Effect, effect_of};
 use crate::video::HubReload;
 
-/// The files of a server: a host file with a lineup file, the modulator's supervisor on in
-/// report mode, statmux on, one carrier of one program captioned from the subtitle file of its
-/// live file input. The keys a program inherits (its floor and weight, importance, captions)
-/// are given at `level` alone (0: `[defaults]`, 1: the carrier, 2: the program).
+/// The files of a server: a host file with a lineup file, the modulator's supervisor on,
+/// statmux on, one carrier of one program captioned from the subtitle file of its live file
+/// input. The keys a program inherits (its floor and weight, importance, captions) are given
+/// at `level` alone (0: `[defaults]`, 1: the carrier, 2: the program).
 struct Files {
     dir: tempfile::TempDir,
     host: String,
@@ -80,7 +80,7 @@ impl Files {
             "[statmux]\nenabled = true\n\
              [overload]\nenabled = true\nrecover_s = 300.0\n\
              [defaults]\n{}video = {{ {} }}\n\
-             [modulator_plan]\nmode = \"report\"\nlevel_dbmv = 40\n\
+             [modulator_plan]\nlevel_dbmv = 40\n\
              [[input.file]]\nid = \"f\"\npath = \"{p}/files/f.ts\"\n\
              subtitles = [ {{ path = \"{p}/files/a.srt\" }} ]\n",
             given(0),

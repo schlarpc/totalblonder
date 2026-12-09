@@ -111,10 +111,6 @@ export const HELP = {
     ['HRC', 'Harmonically related carriers: an older plan with shifted frequencies. Use it only if your receivers expect it.'],
     ['IRC', 'Incrementally related carriers: an older plan with shifted frequencies. Use it only if your receivers expect it.'],
   ])}`],
-  sup_mode: ['Mode', opts([
-    ['Report', 'Reads the modulator, compares it with the plan and raises an alarm for each difference. Changes nothing. Use it to take over a modulator whose settings you do not know.'],
-    ['Apply', 'Writes each setting that differs from the plan.'],
-  ])],
   pause: ['Pause for box admin', '<p>Stops the supervisor from writing to the modulator and from logging in as its admin for 30 minutes, so you can use the modulator’s own web page as admin: it allows one admin login at a time. The supervisor goes on reading the modulator as Guest (without a Guest account it stops reading too). To only look at the modulator, log in there as Guest: no pause is needed. The supervisor resumes on its own.</p>'],
 };
 

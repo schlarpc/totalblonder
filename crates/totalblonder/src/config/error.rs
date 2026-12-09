@@ -228,16 +228,35 @@ fn narrow((l, c): (usize, usize)) -> (u32, u32) {
     )
 }
 
+/// Keys taken out of the format: how the parser names one (an unknown field among its table's
+/// others), the key, and why it went. No alias is kept: a file that sets one is refused, the
+/// key named as removed.
+const REMOVED: [(&str, &str, &str, &str); 1] = [(
+    "unknown field `mode`",
+    "`level_dbmv`",
+    "modulator_plan.mode",
+    "removed (2026-12-08): the supervisor always writes the box back to the plan; pause it \
+     to hold its writes (POST /api/modulator/pause)",
+)];
+
 /// The parser's error, with its line and column.
 pub(crate) fn parse_error(lines: &Lines, e: &toml::de::Error) -> ConfigError {
     let place = e.span().map(|s| lines.place(s.start));
+    let m = e.message();
+    let removed = REMOVED
+        .iter()
+        .find(|(field, beside, _, _)| m.starts_with(field) && m.contains(beside));
+    let (key, message) = match removed {
+        Some((_, _, key, why)) => ((*key).to_owned(), (*why).to_owned()),
+        None => (String::new(), plain(m)),
+    };
     ConfigError {
-        key: String::new(),
+        key,
         service: None,
         set_in: None,
         at: place.as_ref().map(|p| narrow(p.0)),
         file: place.and_then(|p| p.1).map(String::into_boxed_str),
-        message: plain(e.message()),
+        message,
     }
 }
 

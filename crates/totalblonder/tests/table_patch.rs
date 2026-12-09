@@ -433,10 +433,11 @@ fn series(text: &str, name: &str) -> Option<u64> {
         .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
 }
 
-/// The supervisor's thread, whole (`device::run`): report mode, polling the web interface
-/// with the read-only account, and keeping the patch in the emulated unit over telnet and
-/// FTP as the Administrator. Applied at start, checked again and left alone, applied again
-/// after the web interface shows a boot.
+/// The supervisor's thread, whole (`device::run`): polling the web interface with the
+/// read-only account, and keeping the patch in the emulated unit over telnet and FTP as the
+/// Administrator. Applied at start, checked again and left alone, applied again after the web
+/// interface shows a boot. (The web interface here serves no stream table's form, so a write
+/// of the web forms that comes due stops before it posts.)
 #[test]
 #[ignore = "needs the firmware's files (EQAM_WORK) and python3; about 4 minutes"]
 fn the_supervisors_thread_keeps_the_patch_in_the_unit() {
@@ -451,8 +452,6 @@ fn the_supervisors_thread_keeps_the_patch_in_the_unit() {
             .replace("enabled = false\n# url = ", "enabled = true\nurl = ")
             .replace("\n# credentials_file = ", "\ncredentials_file = ")
             .replace("\n# level_dbmv = 40 ", "\nlevel_dbmv = 40 ")
-            // (report mode, which the example does not have: it applies by default)
-            .replacen("\nmode = \"apply\" ", "\nmode = \"report\" ", 1)
             + &[2, 10, 6, 140]
                 .map(|ch| format!("[[modulator_plan.rf_module]]\nfirst_rf_channel = {ch}\n"))
                 .concat();
@@ -462,10 +461,6 @@ fn the_supervisors_thread_keeps_the_patch_in_the_unit() {
         .unwrap();
     assert!(plan.table_patch.enabled, "on unless turned off");
     assert_eq!(plan.table_patch.check_interval, DEFAULT_CHECK_INTERVAL);
-    assert_eq!(
-        plan.supervisor.mode,
-        tb_eqam::supervisor::ReconcileMode::Report
-    );
     // (checked every 20 s here, so the test sees a check that writes nothing)
     let table = TableSettings {
         patch: PatchConfig {

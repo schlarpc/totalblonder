@@ -1,6 +1,6 @@
 //! The modulator as the control API shows it (SPEC §13.7.1, `GET /api/modulator`): what the
 //! plan wants of each of the box's 16 slots against what its status page showed, the drift,
-//! the mode, a pause and its time left, why a write is held back, why the writes are halted,
+//! a pause and its time left, why a write is held back, why the writes are halted,
 //! whether the box answers; the supervisor's conditions for the alarms; its writes for the
 //! event log.
 //!
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value as Json, json};
 use tb_eqam::pages::status::{CarrierState, InputState, StreamCell};
 use tb_eqam::plan::DesiredState;
-use tb_eqam::supervisor::{AlarmKey, ReconcileMode, Supervisor};
+use tb_eqam::supervisor::{AlarmKey, Supervisor};
 use tb_eqam::types::{RfModule, Slot};
 use tb_eqam::write::WriteKind;
 
@@ -273,22 +273,15 @@ pub fn snapshot(
     writes: Writes,
     now: Duration,
 ) -> Snapshot {
-    let cfg = sup.config();
     let m = sup.metrics();
     let drift = sup.drift();
     let active: Vec<AlarmKey> = sup.alarms_active().copied().collect();
     let unreachable = active.contains(&AlarmKey::Unreachable);
     let left = paused.map(|u| u.saturating_duration_since(Instant::now()).as_secs());
-    let mode = match cfg.mode {
-        ReconcileMode::Report => "report",
-        ReconcileMode::Apply => "apply",
-    };
     // why a drift is not being written now, if it is not (the same for both forms: every
     // slot and the RF plan are the plan's, SPEC §10.2)
     let held: Option<String> = if let Some(l) = left {
         Some(format!("paused, {l} s left"))
-    } else if cfg.mode == ReconcileMode::Report {
-        Some("report mode".into())
     } else if sup.halted().is_some() {
         Some("writes halted".into())
     } else {
@@ -359,7 +352,6 @@ pub fn snapshot(
         .collect();
     let doc = json!({
         "base_url": base,
-        "mode": mode,
         "reachable": status.is_some() && !unreachable,
         "read_age_s": status.map(|(_, at)| now.saturating_sub(*at).as_secs()),
         "paused": left.is_some(),
@@ -440,9 +432,8 @@ mod tests {
     use tb_eqam::pages::status::StatusPage;
 
     /// The box's status page as captured, read by a supervisor of the example's plan: all 16
-    /// slots, desired against observed; a slot whose URL differs is drift, written in apply
-    /// mode and held back while paused or in report mode; nothing read yet is `not_read`, not
-    /// in sync. The document meets the OpenAPI schema of `GET /api/modulator`, and the
+    /// slots, desired against observed; a slot whose URL differs is drift, written, and held
+    /// back while paused; nothing read yet is `not_read`, not in sync. The document meets the OpenAPI schema of `GET /api/modulator`, and the
     /// conditions say drift and pause.
     #[test]
     fn desired_against_observed() {
@@ -450,9 +441,7 @@ mod tests {
             .unwrap()
             .device
             .unwrap();
-        let mut cfg = d.supervisor.clone();
-        cfg.mode = ReconcileMode::Apply;
-        let mut sup = Supervisor::new(cfg, d.desired.clone(), Duration::ZERO);
+        let mut sup = Supervisor::new(d.supervisor.clone(), d.desired.clone(), Duration::ZERO);
         let snap = snapshot(
             &sup,
             &d.desired,
@@ -493,7 +482,7 @@ mod tests {
         let slots = doc["slots"].as_array().unwrap();
         assert!(slots.iter().all(|s| !s["observed"].is_null()));
         let drifted: Vec<&Json> = slots.iter().filter(|s| s["state"] != "in_sync").collect();
-        // (in apply mode every drift is written: the stream table's and the RF plan's)
+        // (every drift is written: the stream table's and the RF plan's)
         assert!(drifted.iter().all(|s| s["state"] == "drift"), "{doc:#}");
         assert!(
             !drifted.is_empty(),

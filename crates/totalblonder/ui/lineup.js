@@ -66,7 +66,7 @@ export const S = {
   etag: null,     // its ETag (the If-Match of Apply)
   generation: null, // the server's start and the generation it was read at (`started:generation`)
   config: null,   // GET /api/config's body: the host's ports and file directories
-  // "p:<program>|field", "i:<input>|field", "c:<carrier>|field", "@mode", "@decode", "@clock"
+  // "p:<program>|field", "i:<input>|field", "c:<carrier>|field", "@decode", "@clock"
   // → value ('' = not set there)
   drafts: new Map(),
   // new inputs (id → kind), carriers (id), programs (id → its carrier's id)
@@ -333,7 +333,6 @@ export function pending() {
     ['@decode', 'inputs', 'decode', S.lineup?.input?.decode],
     ['@clock', 'inputs', 'clock', S.lineup?.input?.clock],
     ['@srt_buffer_ms', 'inputs', 'srt_buffer_ms', S.lineup?.input?.srt_buffer_ms != null ? String(S.lineup.input.srt_buffer_ms) : undefined],
-    ['@mode', 'modulator', 'mode', S.lineup?.modulator_plan?.mode],
     ['@statmux', 'statmux', 'statmux', String(S.lineup?.statmux?.enabled !== false)],
   ];
   if (S.drafts.has('@plan')) {
@@ -499,13 +498,11 @@ export function patch() {
   }
   // the modulator's plan: made whole where the lineup has none (a new install), else its
   // level and each module's first channel
-  let planMade = false;
   if (S.drafts.has('@plan')) {
     const P = JSON.parse(S.drafts.get('@plan'));
     if (L.modulator_plan?.level_dbmv == null) {
-      const value = { mode: S.drafts.get('@mode') ?? P.mode ?? 'apply', level_dbmv: P.level_dbmv, rf_module: P.rf.map((c, i) => ({ first_rf_channel: c, ...modKeys(P.mods?.[i]) })) };
+      const value = { level_dbmv: P.level_dbmv, rf_module: P.rf.map((c, i) => ({ first_rf_channel: c, ...modKeys(P.mods?.[i]) })) };
       ops.push({ op: 'add', path: '/modulator_plan', value });
-      planMade = true;
     } else {
       if (P.level_dbmv !== L.modulator_plan.level_dbmv) ops.push({ op: 'replace', path: '/modulator_plan/level_dbmv', value: P.level_dbmv });
       // (a module by its place, from 1, as every list without ids is named; SPEC §13.5.2)
@@ -524,11 +521,6 @@ export function patch() {
         }
       });
     }
-  }
-  for (const x of of('modulator')) {
-    if (x.field !== 'mode' || planMade) continue;
-    const has = L.modulator_plan?.mode != null;
-    ops.push({ op: has ? 'replace' : 'add', path: '/modulator_plan/mode', value: x.to });
   }
   return { ops, notes };
 }
@@ -1344,13 +1336,6 @@ async function follow(loc, first) {
   }
 }
 
-export function stageMode(mode) {
-  const now = S.lineup?.modulator_plan?.mode ?? '';
-  if (mode === now) S.drafts.delete('@mode');
-  else S.drafts.set('@mode', mode);
-  S.checked = null;
-  drawPending();
-}
 /** A module's keys a plan writes: modulation and channel plan, left out at the loader's
  * defaults (QAM-256 Annex B, STD). */
 function modKeys(m) {
@@ -1370,7 +1355,7 @@ export function planSummary(p) {
   return `${p.level_dbmv} dBmV, RF ${rf.join(', ')}${odd.length ? `; ${odd.join(', ')}` : ''}`;
 }
 
-/** Stages the modulator's plan (`{level_dbmv, rf: [4 first channels], mode}`); the lineup's
+/** Stages the modulator's plan (`{level_dbmv, rf: [4 first channels], mods}`); the lineup's
  * own plan again takes the draft back. */
 export function stagePlan(p) {
   const L = S.lineup?.modulator_plan;
@@ -1381,7 +1366,6 @@ export function stagePlan(p) {
   drawPending();
 }
 export const stagedPlan = () => (S.drafts.has('@plan') ? JSON.parse(S.drafts.get('@plan')) : null);
-export const stagedMode = () => (S.drafts.has('@mode') ? S.drafts.get('@mode') : null);
 
 /** Stages what is typed in the focused field before a redraw replaces it: its change fires
  * only as it is left, and a value put back into the new field by code fires none. */

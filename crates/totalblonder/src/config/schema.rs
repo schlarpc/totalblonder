@@ -160,7 +160,6 @@ pub(super) struct ModulatorKeys {
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct ModulatorPlanKeys {
-    pub mode: O<String>,
     pub level_dbmv: O<u8>,
     pub rf_module: Vec<S<RfModuleKeys>>,
 }

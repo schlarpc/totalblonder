@@ -492,7 +492,7 @@ fn real_main() -> anyhow::Result<()> {
                 bail!("{failed} of {} host checks failed", found.len());
             }
         }
-        // The modulator: what apply would write there now (read-only; nothing is written).
+        // The modulator: what the supervisor would write there now (read-only; nothing is written).
         if device {
             let d = plant
                 .device

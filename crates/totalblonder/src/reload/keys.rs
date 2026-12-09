@@ -57,8 +57,8 @@ pub enum Effect {
     /// made before anything is applied; its programs join it as programs a reload adds. A
     /// carrier taken off has its programs taken off first (each ends its streams cleanly),
     /// then its last tables go, then its stream stops and its socket is closed. Other
-    /// carriers are not touched. The modulator's supervisor follows (report mode writes
-    /// nothing; `--reload --dry-run` lists the writes of apply mode). A running carrier
+    /// carriers are not touched. The modulator's supervisor follows (`--reload --dry-run`
+    /// lists its writes). A running carrier
     /// whose `destination`, `tsid`, interface or rate changes is made anew in one reload
     /// of two steps: it is taken off, and comes back as a carrier added once its old stream
     /// has ended; the PCR interval and the null floor are every carrier's, so every carrier
@@ -66,10 +66,10 @@ pub enum Effect {
     Carrier,
     /// The modulator's supervisor, beside the signal path (SPEC §10.2, §13.4): its desired
     /// state and the program table's settings are taken in place; any other setting (its
-    /// address, mode, RF plan; on and off) ends it and starts it again as at a start of the
-    /// server. Within every guard of the supervisor either way: report mode writes nothing;
-    /// apply mode writes the box back to the plan, all of it, after the drift is confirmed
-    /// and within the write limits. `--reload --dry-run` lists the writes first. A reload
+    /// address, accounts, RF plan; on and off) ends it and starts it again as at a start of
+    /// the server. Within every guard of the supervisor either way: it writes the box back to
+    /// the plan, all of it, after the drift is confirmed and within the write limits, and a
+    /// pause holds its writes. `--reload --dry-run` lists the writes first. A reload
     /// makes no write a restart with the same file would not make.
     Modulator,
     /// Beside the signal path (SPEC §13.4): telemetry's exporters, the control API's

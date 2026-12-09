@@ -7936,14 +7936,6 @@
       "maximum": 41,
       "description": "The box's output level (needed with [modulator] enabled)."
      },
-     "mode": {
-      "type": "string",
-      "enum": [
-       "apply",
-       "report"
-      ],
-      "description": "`apply` (the default) writes back whatever of the box differs from the plan, all of it: the whole stream table and the RF plan; `report` is a dry run that writes nothing (GUIDE \u00a79.3)."
-     },
      "rf_module": {
       "type": "array",
       "items": {
@@ -7969,17 +7961,6 @@
       "minimum": 28,
       "maximum": 41,
       "description": "The box's output level (needed with [modulator] enabled)."
-     },
-     "mode": {
-      "type": [
-       "string",
-       "null"
-      ],
-      "enum": [
-       "apply",
-       "report"
-      ],
-      "description": "`apply` (the default) writes back whatever of the box differs from the plan, all of it: the whole stream table and the RF plan; `report` is a dry run that writes nothing (GUIDE \u00a79.3)."
      },
      "rf_module": {
       "type": [
@@ -9668,7 +9649,7 @@
        "held",
        "not_read"
       ],
-      "description": "drift: it differs and is being corrected (apply mode); held: it differs and the write is held back (paused, report mode, or writes halted: the box's held_back); not_read: the status page was not read yet."
+      "description": "drift: it differs and is being corrected; held: it differs and the write is held back (paused, or writes halted: the box's held_back); not_read: the status page was not read yet."
      },
      "drift": {
       "type": "array",
@@ -9703,7 +9684,6 @@
     "additionalProperties": false,
     "required": [
      "base_url",
-     "mode",
      "reachable",
      "read_age_s",
      "paused",
@@ -9723,13 +9703,6 @@
     "properties": {
      "base_url": {
       "type": "string"
-     },
-     "mode": {
-      "type": "string",
-      "enum": [
-       "report",
-       "apply"
-      ]
      },
      "reachable": {
       "type": "boolean",
@@ -9771,7 +9744,7 @@
        "string",
        "null"
       ],
-      "description": "Why a drift is not written now (paused, report mode, writes halted), if it is not; the same for the stream table and the RF plan."
+      "description": "Why a drift is not written now (paused, writes halted), if it is not; the same for the stream table and the RF plan."
      },
      "writes": {
       "type": "object",

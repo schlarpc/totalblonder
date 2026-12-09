@@ -246,8 +246,8 @@ service_name = "totalblonder"
 [modulator]                   # the EQAM-420B: how it is reached and kept, its supervisor on or off
 enabled = false
 # url = "http://10.42.0.184"
-# credentials_file = "/run/credentials/totalblonder.service/eqam"   # user, password; optionally a
-                              # read-only user and password on lines 3-4 (polled with in report mode)
+# credentials_file = "/run/credentials/totalblonder.service/eqam"   # the Administrator's user and
+                              # password on lines 1-2 (writes), the Guest's on lines 3-4 (polls)
 
 [modulator.program_table]     # the box's mux_sync lets its program table grow until it overruns its
                               # memory (about 86 h with two programs on a carrier): GUIDE §9, SPEC §10.4
@@ -255,16 +255,15 @@ patch = true                  # keep the fix in the running mux_sync: one instru
                               # each pass clears the whole table. Checked when the supervisor starts, when
                               # the box has rebooted and on the interval below; written only where it is
                               # missing and the box is firmware 1.1.13. Telnet and FTP as the
-                              # Administrator (lines 1-2 of credentials_file), whatever `mode` is
+                              # Administrator (lines 1-2 of credentials_file); a pause holds it
 check_interval_min = 360      # how often the patch is checked, 5..=720
 alarm_after_h = 24            # alarm when the table has not been known cleared for this long: since the
                               # box's boot or the last good check of the patch (0: no alarm)
 
 [modulator_plan]              # what the box holds, all of it: the server's whole (SPEC §10.2). Each carrier
                               # sent to the network has its slot (named TB1 ... TB16); every other slot is
-                              # cleared, whatever it holds; Pro:Idiom is off; the RF plan is this one
-mode = "apply"                # "apply" (write back whatever differs) or "report" (a dry run: compare and
-                              # alarm, write nothing; for bringing up a box, read-only account)
+                              # cleared, whatever it holds; Pro:Idiom is off; the RF plan is this one.
+                              # The supervisor writes back whatever differs; pause it to hold writes
 # level_dbmv = 40             # the output level, 28..=41 (needed with the modulator on)
 
 # [[modulator_plan.rf_module]]   # exactly four, modules 1 to 4 in order (the box's plan: notes/device.md §4;

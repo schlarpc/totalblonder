@@ -783,11 +783,14 @@ impl BoxDouble {
             .collect()
     }
 
-    /// A supervisor started since `since`, as far as the logins show: the Guest logged in to
-    /// poll, and the Administrator's check of the configuration mode at start logged in and
-    /// out (SPEC §10.2 "Logins").
-    fn started(&self, since: Instant) -> bool {
-        self.logins(since) == ["Guest", "Admin"] && self.logouts(since) == 1
+    /// A supervisor polls here, logged in since `since`: as the Guest, first.
+    fn polling(&self, since: Instant) -> bool {
+        self.logins(since).first().map(String::as_str) == Some("Guest")
+    }
+
+    /// The sessions logged in since `since` and not logged out.
+    fn open(&self, since: Instant) -> usize {
+        self.logins(since).len().saturating_sub(self.logouts(since))
     }
 
     fn logouts(&self, since: Instant) -> usize {
@@ -850,8 +853,8 @@ fn with_uptime(page: &[u8], up: Duration) -> Vec<u8> {
     [&page[..start], now.as_bytes(), &page[start + len..]].concat()
 }
 
-/// How long the test watches a supervisor in apply mode for its write: it polls every 10 s
-/// (the least the configuration takes) and writes after two polls have shown the drift.
+/// How long the test watches a supervisor for its write: it polls every 10 s (the least the
+/// configuration takes) and writes after two polls have shown the drift.
 const WRITE_WINDOW: Duration = Duration::from_secs(45);
 
 /// SPEC §13.4, §10.2: `[modulator]` changes by a reload that replaces the supervisor whole,
@@ -860,16 +863,15 @@ const WRITE_WINDOW: Duration = Duration::from_secs(45);
 /// the file's carriers are written to files, so every slot is to be empty, and its RF plan
 /// keeps every carrier on.
 ///
-/// - Report mode at address A: the supervisor logs in as the read-only account to poll, and
-///   as the Administrator for its check at start, logged out at once; it writes nothing.
-/// - A reload names address B: it logs out of A, which hears nothing more, and logs in at
-///   B the same way. Nothing is written.
-/// - `--reload --dry-run` of apply mode lists the writes (every slot cleared, the RF plan);
-///   nothing changes.
-/// - A reload to apply mode: it polls at B as the read-only account, and after two polls
-///   logs in as the Administrator and posts the stream table's form, once, with slots 1 and
-///   9 cleared (the RF plan already holds). That is what a server started with the same file posts to a box of its own in
-///   the same time (shown at the end).
+/// - Paused at once, at address A: the supervisor polls as the read-only account, and writes
+///   nothing.
+/// - A reload names address B: it logs out of A, which hears nothing more, and polls at B
+///   the same way; the pause holds for it. The reload lists the writes (every slot cleared,
+///   the RF plan); nothing is written.
+/// - Resumed: after the polls that confirm the drift it logs in at B as the Administrator
+///   and posts the stream table's form, once, with slots 1 and 9 cleared (the RF plan
+///   already holds). That is what a server started with the same file posts to a box of its
+///   own in the same time (shown at the end).
 /// - The modulator turned off: logged out, nothing more asked, its series gone.
 ///
 /// The carriers are clean throughout.
@@ -882,17 +884,11 @@ fn the_modulators_supervisor_follows_its_settings() {
     let (a, b, c) = (BoxDouble::start(), BoxDouble::start(), BoxDouble::start());
     let creds = dir.path().join("eqam");
     std::fs::write(&creds, "Admin\npw\nGuest\npw\n").unwrap();
-    // ("": report mode, which is no longer the default)
-    let modulator = |base: &str, more: &str| {
-        let more = if more.is_empty() {
-            "mode = \"report\""
-        } else {
-            more
-        };
+    let modulator = |base: &str| {
         let on = "carriers_on = [true, true, true, true]";
         format!(
             "[modulator]\nenabled = true\nurl = \"{base}\"\ncredentials_file = \"{}\"\n\
-             [modulator_plan]\nlevel_dbmv = 40\n{more}\n\
+             [modulator_plan]\nlevel_dbmv = 40\n\
              [modulator.program_table]\npatch = false\n\
              [[modulator_plan.rf_module]]\nfirst_rf_channel = 2\n{on}\n\
              [[modulator_plan.rf_module]]\nfirst_rf_channel = 10\n{on}\n\
@@ -905,69 +901,56 @@ fn the_modulators_supervisor_follows_its_settings() {
     let text = |control: SocketAddr, dir: &Path, m: &str| {
         plant(dir, &gpu, &format!("[control]\nbind = \"{control}\"\n{m}"))
     };
+    // the Guest polls in one session; the Administrator only checks and writes
+    let one_guest = |l: Vec<String>| {
+        l.first().map(String::as_str) == Some("Guest") && l[1..].iter().all(|u| u == "Admin")
+    };
     let t0 = Instant::now();
     let server = Server::start(
         dir.path(),
         &gpu,
-        &text(control, dir.path(), &modulator(&a.base, "")),
+        &text(control, dir.path(), &modulator(&a.base)),
         control,
     );
-    assert!(wait_for(Duration::from_secs(30), || a.started(t0)));
+    let (code, _) = http(control, "POST", "/api/modulator/pause?minutes=30").unwrap();
+    assert_eq!(code, 200);
+    assert!(wait_for(Duration::from_secs(30), || a.logins(t0).first()
+        == Some(&"Guest".to_owned())));
     let (_, metrics) = http(control, "GET", "/api/metrics").unwrap();
     assert!(metrics.contains("device_alarms_total"), "{metrics}");
 
-    // the address: out of A, in at B, the same account
+    // the address: out of A, in at B, the same accounts, still paused; the writes listed
     let t1 = Instant::now();
-    let r = server.reload(&text(control, dir.path(), &modulator(&b.base, "")));
+    let r = server.reload(&text(control, dir.path(), &modulator(&b.base)));
     assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
     assert!(
         r.text
-            .contains(&format!("the supervisor at {} in report mode", b.base))
-            && r.text.contains("(report mode): no write"),
+            .contains(&format!("modulator: the supervisor at {}", b.base))
+            && r.text.contains(
+                "modulator: stream table write, where the box differs: slots 1, 2, 3, 4, 5, 6, \
+                 7, 8, 9, 10, 11, 12, 13, 14, 15, 16: cleared"
+            )
+            && r.text
+                .contains("modulator: RF plan write, where the box differs"),
         "{}",
         r.text
     );
-    assert!(wait_for(Duration::from_secs(40), || a.logouts(t1) == 1));
-    assert!(wait_for(Duration::from_secs(30), || b.started(t1)));
+    assert!(wait_for(Duration::from_secs(40), || a.logouts(t1) >= 1));
+    assert!(wait_for(Duration::from_secs(30), || b.logins(t1) == ["Guest"]));
     let a_left = Instant::now();
+    // two polls and more: the drift is confirmed, and the pause holds the write
+    std::thread::sleep(Duration::from_secs(25));
+    assert_eq!(b.logins(t1), ["Guest"], "no Administrator while paused");
 
-    // the dry run of apply mode: the write is listed, nothing changes
-    std::fs::write(
-        &server.config,
-        text(control, dir.path(), &modulator(&b.base, "mode = \"apply\"")),
-    )
-    .unwrap();
-    let r = server.ask(&["--dry-run"]);
-    assert!(r.ok && r.text.contains("reload planned"), "{}", r.text);
-    assert!(
-        r.text.contains(
-            "would apply: modulator (apply mode): stream table write, where the box differs: \
-             slots 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16: cleared"
-        ) && r
-            .text
-            .contains("modulator (apply mode): RF plan write, where the box differs"),
-        "{}",
-        r.text
-    );
-
-    // apply mode: the Administrator logs in at B, and the one write follows two polls
+    // resumed: the Administrator logs in at B, checks, and writes
     let t2 = Instant::now();
-    let r = server.ask(&[]);
-    assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
-    assert!(wait_for(Duration::from_secs(30), || b.started(t2)));
-    std::thread::sleep(WRITE_WINDOW.saturating_sub(t2.elapsed()));
-    // the Guest polls, in one session; the Administrator checks at start, and logs in
-    // again for the write (and for the check after it, which a write that did not read back
-    // asks for)
-    let only_one_guest = |l: Vec<String>| {
-        l.first().map(String::as_str) == Some("Guest")
-            && l.len() >= 3
-            && l[1..].iter().all(|u| u == "Admin")
-    };
-    assert!(only_one_guest(b.logins(t2)), "{:?}", b.logins(t2));
-    assert_eq!(&b.logins(t1)[..2], ["Guest", "Admin"], "no other login");
+    let (code, _) = http(control, "POST", "/api/modulator/resume").unwrap();
+    assert_eq!(code, 200);
+    std::thread::sleep(WRITE_WINDOW);
+    assert!(one_guest(b.logins(t1)), "{:?}", b.logins(t1));
+    assert!(b.logins(t2).len() >= 2, "{:?}", b.logins(t2));
     let by_reload = b.writes(t0);
-    eprintln!("apply mode by reload wrote: {by_reload:#?}");
+    eprintln!("the supervisor by reload wrote: {by_reload:#?}");
     for l in server.log().lines().filter(|l| l.contains("device write")) {
         eprintln!("  {l}");
     }
@@ -984,17 +967,13 @@ fn the_modulators_supervisor_follows_its_settings() {
             .any(|f| f == format!("streamName{n}="))),
         "{by_reload:?}"
     );
-    assert!(
-        a.writes(t0).is_empty(),
-        "report mode wrote: {:?}",
-        a.writes(t0)
-    );
+    assert!(a.writes(t0).is_empty(), "paused, wrote: {:?}", a.writes(t0));
     assert!(
         b.since(t1)
             .iter()
             .filter(|r| r.at < t2)
             .all(|r| !r.is_write()),
-        "report mode wrote at B"
+        "paused, wrote at B"
     );
 
     // off: logged out, nothing more asked, its series and its pause gone
@@ -1005,7 +984,7 @@ fn the_modulators_supervisor_follows_its_settings() {
         "{}",
         r.text
     );
-    assert!(wait_for(Duration::from_secs(40), || b.logouts(t4) == 1));
+    assert!(wait_for(Duration::from_secs(40), || b.logouts(t4) >= 1));
     let quiet = Instant::now();
     std::thread::sleep(Duration::from_secs(3));
     assert!(b.since(quiet).is_empty() && a.since(a_left).is_empty());
@@ -1015,24 +994,20 @@ fn the_modulators_supervisor_follows_its_settings() {
     assert_eq!(code, 404);
     server.stop_and_check(&[]);
 
-    // a restart with the file of apply mode, at a box of its own: the same writes
+    // a restart with the same file, at a box of its own: the same writes
     let dir2 = tempfile::tempdir().unwrap();
     let control2 = free_port();
     let t5 = Instant::now();
     let server = Server::start(
         dir2.path(),
         &gpu,
-        &text(
-            control2,
-            dir2.path(),
-            &modulator(&c.base, "mode = \"apply\""),
-        ),
+        &text(control2, dir2.path(), &modulator(&c.base)),
         control2,
     );
     std::thread::sleep(WRITE_WINDOW.saturating_sub(t5.elapsed()));
     let by_restart = c.writes(t5);
-    eprintln!("apply mode by restart wrote: {by_restart:#?}");
-    assert!(only_one_guest(c.logins(t5)), "{:?}", c.logins(t5));
+    eprintln!("the supervisor by restart wrote: {by_restart:#?}");
+    assert!(one_guest(c.logins(t5)), "{:?}", c.logins(t5));
     assert_eq!(
         by_reload, by_restart,
         "a reload wrote what a restart does not"
@@ -1061,10 +1036,10 @@ fn the_modulators_supervisor_follows_its_settings() {
 /// Carrier 1 is clean over the whole run, and each stream of carrier 2 as far as its file
 /// holds it (a carrier made anew writes its file anew).
 ///
-/// Every file names report mode (since 92a0a9ea apply is the default). With apply, each
-/// supervisor would log in as the Administrator, and "no form is posted" would hold only
-/// because no supervisor here lives for the two polls before a write. Writes in apply mode
-/// across a reload are tested in `the_modulators_supervisor_follows_its_settings`.
+/// The supervisor is paused as soon as the server answers, and the pause holds for each
+/// supervisor a reload starts, so none here writes or checks as the Administrator: it polls
+/// as the read-only account. Writes across a reload are tested in
+/// `the_modulators_supervisor_follows_its_settings`.
 #[test]
 #[ignore = "a real-time server: run by hand, see the module documentation (about 1 minute)"]
 fn a_reload_in_steps_carries_what_is_beside() {
@@ -1088,7 +1063,7 @@ fn a_reload_in_steps_carries_what_is_beside() {
         let head = format!(
             "[control]\nbind = \"{control}\"\n[state]\nfile = \"{}\"\n\
              [modulator]\nenabled = true\nurl = \"{}\"\ncredentials_file = \"{}\"\n\
-             [modulator_plan]\nmode = \"report\"\nlevel_dbmv = 40\n\
+             [modulator_plan]\nlevel_dbmv = 40\n\
              [modulator.program_table]\npatch = false\n\
              [[modulator_plan.rf_module]]\nfirst_rf_channel = 2\n\
              [[modulator_plan.rf_module]]\nfirst_rf_channel = 10\n\
@@ -1110,7 +1085,9 @@ fn a_reload_in_steps_carries_what_is_beside() {
     };
     let t0 = Instant::now();
     let server = Server::start(dir.path(), &gpu, &text(ca, &sa, &w1, ""), ca);
-    assert!(wait_for(Duration::from_secs(30), || w1.started(t0)));
+    let (code, _) = http(ca, "POST", "/api/modulator/pause?minutes=30").unwrap();
+    assert_eq!(code, 200);
+    assert!(wait_for(Duration::from_secs(30), || w1.polling(t0)));
     assert_eq!(reload_of(ca)["generation"], 1);
 
     // an address that cannot be bound, in a file of two steps: nothing is applied
@@ -1159,8 +1136,8 @@ fn a_reload_in_steps_carries_what_is_beside() {
                 .is_some_and(|v| v.len() == 2)
         );
         assert!(
-            // (the one logout: the Administrator's at start)
-            w2.since(t0).is_empty() && w1.logouts(t0) == 1,
+            // (the Guest's session open at w1)
+            w2.since(t0).is_empty() && w1.open(t0) == 1,
             "the supervisor was replaced before the last step"
         );
         following.join().unwrap()
@@ -1177,13 +1154,13 @@ fn a_reload_in_steps_carries_what_is_beside() {
     assert!(
         asked
             .text
-            .contains(&format!("the supervisor at {} in report mode", w2.base)),
+            .contains(&format!("modulator: the supervisor at {}", w2.base)),
         "{}",
         asked.text
     );
     let a_bytes = std::fs::read(&sa).unwrap();
     assert!(wait_for(Duration::from_secs(40), || w1.logouts(t1) == 1));
-    assert!(wait_for(Duration::from_secs(30), || w2.started(t1)));
+    assert!(wait_for(Duration::from_secs(30), || w2.polling(t1)));
     // (tsid 0x0999 = 2457: the carrier made anew has its versions in the new file)
     let saved = wait_for(Duration::from_secs(15), || {
         json(&sb)["versions"].get("2457").is_some()
@@ -1203,7 +1180,7 @@ fn a_reload_in_steps_carries_what_is_beside() {
         a_bytes,
         "the old state file was written"
     );
-    assert!(healthy(cb));
+    assert!(healthy_but_paused(cb));
     let r = server.ask(&[]);
     assert!(r.ok && r.text.contains("reload unchanged"), "{}", r.text);
 
@@ -1220,9 +1197,9 @@ fn a_reload_in_steps_carries_what_is_beside() {
         "{}",
         r.text
     );
-    assert!(closed(cb) && healthy(cc));
+    assert!(closed(cb) && healthy_but_paused(cc));
     assert!(wait_for(Duration::from_secs(40), || w2.logouts(t2) == 1));
-    assert!(wait_for(Duration::from_secs(30), || w3.started(t2)));
+    assert!(wait_for(Duration::from_secs(30), || w3.polling(t2)));
     assert!(
         wx.since(t0).is_empty(),
         "the box of the reload that was replaced was spoken to"
@@ -1250,6 +1227,15 @@ fn a_reload_in_steps_carries_what_is_beside() {
 }
 
 /// Whether the control API answers its health at `addr`, healthy or not.
+/// Healthy but for the modulator's pause (`/healthz` says the pause, and nothing else).
+fn healthy_but_paused(addr: SocketAddr) -> bool {
+    http(addr, "GET", "/healthz").is_ok_and(|(c, b)| {
+        c == 200
+            && b.starts_with("degraded: the modulator's supervisor is paused")
+            && !b.contains(';')
+    })
+}
+
 fn healthy_or_degraded(addr: SocketAddr) -> bool {
     http(addr, "GET", "/healthz").is_ok_and(|(c, _)| c == 200)
 }

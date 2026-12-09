@@ -1001,7 +1001,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     // modulator is on", while the lineup is made through the web UI of the server that
     // could not start)
     let mp = &f.modulator_plan;
-    let no_plan = mp.mode.is_none() && mp.level_dbmv.is_none() && mp.rf_module.is_empty();
+    let no_plan = mp.level_dbmv.is_none() && mp.rf_module.is_empty();
     let device_waiting = (mod_on && no_plan).then(|| {
         String::from("the modulator has no plan yet: it is not supervised until one is applied")
     });
@@ -3027,7 +3027,7 @@ fn device_plan(
     carriers: &[CarrierPlan],
 ) -> Result<DevicePlan, ConfigError> {
     use tb_eqam::plan::{DesiredState, RfPlan, SlotConfig, StreamTable};
-    use tb_eqam::supervisor::{ReconcileMode, SupervisorConfig};
+    use tb_eqam::supervisor::SupervisorConfig;
     use tb_eqam::types::{OutputLevel, Proto, Slot, StreamUrl};
     let m = &f.modulator;
     let need = |at: &Loc, k: &str| {
@@ -3036,11 +3036,6 @@ fn device_plan(
     };
     let (url, creds) = device_host(lm, f)?;
     let mp = &f.modulator_plan;
-    let (mode, l) = cx.or(&lp.key("mode"), &mp.mode, "apply".to_owned());
-    let mode = match one_of(&l, &mode, &["apply", "report"])? {
-        "report" => ReconcileMode::Report,
-        _ => ReconcileMode::Apply,
-    };
     let level = mp
         .level_dbmv
         .as_ref()
@@ -3097,7 +3092,6 @@ fn device_plan(
         base_url: url.get_ref().trim_end_matches('/').to_owned(),
         credentials_file: PathBuf::from(creds.get_ref()),
         supervisor: SupervisorConfig {
-            mode,
             status_interval: std::time::Duration::from_secs(every),
             table_uncleared_limit: (alarm_h != 0)
                 .then(|| std::time::Duration::from_secs(alarm_h * 3600)),

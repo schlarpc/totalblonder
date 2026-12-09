@@ -27,24 +27,11 @@ use crate::write::{
     rf_status_mismatches, stream_mismatches,
 };
 
-/// `apply` (the default) or `report` (SPEC §10.2). The box is this server's whole: in apply
-/// mode the supervisor writes back whatever of it differs from the plan. Report mode is the
-/// same supervisor with its writes taken out: a dry run, kept for bringing up a box whose
-/// state is not known, and for watching a box with the read-only account while a person
-/// holds the single Administrator session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReconcileMode {
-    /// Detect and alarm; never write.
-    Report,
-    /// Rewrite the affected form, within the limits.
-    Apply,
-}
-
-/// Supervisor settings (SPEC §10.2, §10.4, §13.2 `[device]`).
+/// Supervisor settings (SPEC §10.2, §10.4, §13.2 `[device]`). The box is this server's
+/// whole: the supervisor writes back whatever of it differs from the plan, within the write
+/// limits; a pause ([`Supervisor::pause`]) holds the writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisorConfig {
-    /// Report or apply.
-    pub mode: ReconcileMode,
     /// `status.cgi` poll interval (30 s).
     pub status_interval: Duration,
     /// Interval of the other pages (5 min).
@@ -76,7 +63,6 @@ pub struct SupervisorConfig {
 impl Default for SupervisorConfig {
     fn default() -> Self {
         SupervisorConfig {
-            mode: ReconcileMode::Apply,
             status_interval: Duration::from_secs(30),
             slow_interval: Duration::from_secs(300),
             min_reconcile_gap: Duration::from_secs(600),
@@ -163,8 +149,8 @@ pub enum Alarm {
     Unreachable,
     /// The page header does not say MPTS. Nothing is written.
     NotMpts(TsMode),
-    /// Desired and observed differ (raised in report mode, and in apply mode while a write
-    /// is held back).
+    /// Desired and observed differ, and a write is held back: by a pause, a halt, the rate
+    /// limit, or a configuration mode other than Manual.
     Drift(Vec<(WriteKind, Mismatch)>),
     /// The uptime dropped: the box rebooted. A full comparison follows. Raised at most once
     /// per [`REBOOT_REACTION_GAP`].
@@ -217,7 +203,7 @@ pub enum Alarm {
         previous: u64,
     },
     /// The admin page shows a configuration mode other than Manual (`None`: none marked).
-    /// In apply mode nothing is written while this holds.
+    /// Nothing is written while this holds.
     NotManualMode(Option<crate::pages::admin::ConfigMode>),
     /// The login was refused (wrong credentials).
     LoginRejected,
@@ -803,9 +789,7 @@ impl Supervisor {
             return out;
         }
         self.table_uncleared(now, &mut out);
-        if !paused {
-            self.reconcile(now, &mut out);
-        }
+        self.reconcile(now, paused, &mut out);
         out
     }
 
@@ -833,7 +817,9 @@ impl Supervisor {
         }
     }
 
-    fn reconcile(&mut self, now: Duration, out: &mut Vec<Action>) {
+    /// Writes back what differs, within the guards; `paused`: a pause holds every write, and
+    /// the drift is only raised.
+    fn reconcile(&mut self, now: Duration, paused: bool, out: &mut Vec<Action>) {
         let drift = self.drift();
         self.metrics.drift_items = drift.len();
         if drift.is_empty() {
@@ -858,11 +844,9 @@ impl Supervisor {
                     && !self.writing.contains_key(k)
             })
             .collect();
-        let held = self.config.mode == ReconcileMode::Report
-            || self.halted.is_some()
-            || !self.writing.is_empty();
+        let held = paused || self.halted.is_some() || !self.writing.is_empty();
         if held || ready.is_empty() {
-            if self.config.mode == ReconcileMode::Report || self.halted.is_some() {
+            if paused || self.halted.is_some() {
                 out.extend(self.raise(AlarmKey::Drift, Alarm::Drift(drift)));
             }
             return;

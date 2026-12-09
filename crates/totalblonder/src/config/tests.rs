@@ -1814,13 +1814,12 @@ fn h264_in_the_carrier_budget() {
 }
 
 /// The modulator's desired state is the whole box (SPEC §10.2): a carrier sent to the network
-/// has its slot, every other slot is empty (cleared on the box), the mode is `apply` unless
-/// the file says `report`; `carriers_on` follows the carriers configured; the carrier rate
-/// follows the module's modulation. The keys of the ownership design are gone.
+/// has its slot, every other slot is empty (cleared on the box); `carriers_on` follows the
+/// carriers configured; the carrier rate follows the module's modulation. The keys of the
+/// ownership design are gone, and so is the mode (the supervisor always applies).
 #[test]
 fn the_modulator() {
     use tb_eqam::plan::SlotConfig;
-    use tb_eqam::supervisor::ReconcileMode;
     use tb_eqam::types::Slot;
     let s = |n| Slot::new(n).unwrap();
     let modules = |m1: &str| {
@@ -1846,7 +1845,6 @@ fn the_modulator() {
         )
     };
     let d = load(&two(&m("", ""))).unwrap().device.unwrap();
-    assert_eq!(d.supervisor.mode, ReconcileMode::Apply);
     assert!(matches!(
         d.desired.streams.get(s(1)),
         SlotConfig::Assigned { .. }
@@ -1860,11 +1858,14 @@ fn the_modulator() {
         d.desired.rf.modules()[0].carriers_on,
         [true, false, false, false]
     );
-    let d = load(&two(&m("mode = \"report\"", "")))
-        .unwrap()
-        .device
-        .unwrap();
-    assert_eq!(d.supervisor.mode, ReconcileMode::Report);
+    // the mode is gone (2026-12-08): named as removed, whatever its value
+    for mode in ["report", "apply"] {
+        let e = err(&two(&m(&format!("mode = \"{mode}\""), "")));
+        assert!(
+            e.contains("modulator_plan.mode") && e.contains("removed"),
+            "{e}"
+        );
+    }
     for gone in [
         "clear_slots = [3]",
         "owner = \"LAB\"",
@@ -2069,15 +2070,13 @@ pub(crate) fn example_with_modulator() -> String {
     t
 }
 
-/// `[modulator.program_table]` (SPEC §10.4): the patch is on unless turned off, whatever the
-/// supervisor's mode; the interval and the alarm have their defaults and bounds; the key the
+/// `[modulator.program_table]` (SPEC §10.4): the patch is on unless turned off; the interval and the alarm have their defaults and bounds; the key the
 /// alarm had before is gone.
 #[test]
 fn the_program_table_patch_is_on_by_default() {
     use std::time::Duration;
     let example = example_with_modulator();
     let d = load(&example).unwrap().device.unwrap();
-    assert_eq!(d.supervisor.mode, tb_eqam::supervisor::ReconcileMode::Apply);
     assert!(d.table_patch.enabled);
     assert_eq!(d.table_patch.check_interval, Duration::from_secs(6 * 3600));
     assert_eq!(
@@ -2704,9 +2703,11 @@ fn the_modulator_on_with_no_plan_waits_for_one() {
     let p = load(&planned).unwrap();
     assert!(p.device.is_some() && p.device_waiting.is_none());
     // part of a plan is a plan, and is checked as one
-    let e = load(&format!("{host}[modulator_plan]\nmode = \"report\"\n"))
-        .map(|_| ())
-        .unwrap_err();
+    let mut modules = host.to_owned();
+    for ch in [2, 10, 6, 140] {
+        modules += &format!("[[modulator_plan.rf_module]]\nfirst_rf_channel = {ch}\n");
+    }
+    let e = load(&modules).map(|_| ()).unwrap_err();
     assert!(e.to_string().contains("level_dbmv"), "{e}");
 }
 

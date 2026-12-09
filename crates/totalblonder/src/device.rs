@@ -2,12 +2,11 @@
 //! over plain HTTP/1.0 to the box's Boa server. Every request has passed `tb_eqam::screen`
 //! before it reaches [`Http::send`]: this module cannot build a request of its own.
 //!
-//! The box is this server's whole (SPEC §10.2): mode `apply` (the default) writes back
-//! whatever of its stream table and RF plan differs from the plan; `report`, a dry run, never
-//! writes the web forms.
+//! The box is this server's whole (SPEC §10.2): the supervisor writes back whatever of its
+//! stream table and RF plan differs from the plan; a pause holds the writes.
 //!
-//! The same thread keeps the program-table patch in the unit (SPEC §10.4), whatever the mode:
-//! when the controller says a visit is due, [`unit_link::UnitLink`] carries out the telnet
+//! The same thread keeps the program-table patch in the unit (SPEC §10.4): when the
+//! controller says a visit is due, [`unit_link::UnitLink`] carries out the telnet
 //! and FTP operations the visit asks for, one visit at a time, between two web requests.
 //!
 //! The modulator is not trusted to answer, to answer briefly or to answer in time. A request
@@ -463,9 +462,9 @@ impl DeviceDesired {
 ///
 /// So a reload writes nothing to the box that a restart with the same file would not: the
 /// new supervisor begins as one begins at a start, with no drift confirmed and nothing
-/// read; every guard of `tb_eqam::supervisor` stands between it and a write (report mode
-/// writes nothing; apply mode writes the box back to the plan after `confirm_polls` polls,
-/// within the write limits, and stops writing at a write that does not read back).
+/// read; every guard of `tb_eqam::supervisor` stands between it and a write (it writes the
+/// box back to the plan after `confirm_polls` polls, within the write limits, holds its
+/// writes while paused, and stops writing at a write that does not read back).
 #[derive(Debug, Clone, Default)]
 pub struct Supervision {
     job: std::sync::Arc<std::sync::Mutex<(u64, Option<Job>)>>,
@@ -1214,18 +1213,18 @@ pub fn dry_run(
             .map(|(_, m)| format!("  {}: {:?} -> {:?}", m.what, m.observed, m.expected))
             .collect();
         if items.is_empty() {
-            out += &format!("{what}: as configured; apply writes nothing\n");
+            out += &format!("{what}: as configured; the supervisor writes nothing\n");
             continue;
         }
-        out += &format!("{what}: apply would post {form} with:\n");
+        out += &format!("{what}: the supervisor would post {form} with:\n");
         out += &items.join("\n");
         out.push('\n');
     }
     for a in alarms {
         if let Alarm::NotMpts(m) = a {
             out += &format!(
-                "the box is in {m:?} mode, not MPTS: apply writes nothing until it is set to \
-                 MPTS by hand (SPEC §10.3)\n"
+                "the box is in {m:?} mode, not MPTS: the supervisor writes nothing until it is set \
+                 to MPTS by hand (SPEC §10.3)\n"
             );
         }
     }

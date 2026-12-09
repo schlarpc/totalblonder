@@ -1,11 +1,11 @@
 // The modulator (SPEC §13.7.1, GET /api/modulator): its 16 slots desired against observed,
-// the drift, the mode (a line-up change: modulator_plan.mode, staged with the edits), pause and
-// resume (POST /api/modulator/pause, /resume: at once), and halted writes: why, what the write
+// the drift, pause and resume (POST /api/modulator/pause, /resume: at once; a pause holds the
+// writes and the admin logins), and halted writes: why, what the write
 // meant against what the box read back, and their resume (POST /api/modulator/writes/resume).
 
 import { call, Polled } from './api.js';
 import { esc, mbps, duration, clock, stateWord } from './fmt.js';
-import { stageMode, stagedMode, stagePlan, stagedPlan, S, load, carriers } from './lineup.js';
+import { stagePlan, stagedPlan, S, load, carriers } from './lineup.js';
 
 const $ = (id) => document.getElementById(id);
 const dev = new Polled('/api/modulator');
@@ -21,8 +21,8 @@ export function summary() {
 }
 
 function said(d) {
-  const text = !d.reachable ? 'unreachable' : d.paused ? `paused ${duration(d.paused_left_s)}` : d.halted ? `${d.mode}, writes halted`
-    : d.drift.length ? `${d.mode}, ${d.drift.length} drift` : `${d.mode}, in sync`;
+  const text = !d.reachable ? 'unreachable' : d.paused ? `paused ${duration(d.paused_left_s)}` : d.halted ? 'writes halted'
+    : d.drift.length ? `${d.drift.length} drift` : 'in sync';
   const cls = !d.reachable || d.halted ? 'is-bad' : d.paused || d.drift.length ? 'is-warn' : '';
   return { text, cls };
 }
@@ -44,7 +44,6 @@ function drawPlan() {
       level_dbmv: lp.level_dbmv,
       rf: (lp.rf_module ?? []).map((m) => m.first_rf_channel),
       mods: (lp.rf_module ?? []).map((m) => ({ modulation: m.modulation ?? '256b', channel_plan: m.channel_plan ?? 'std' })),
-      mode: lp.mode,
     }
     : null);
   // (the fields are set when the plan behind them changes, not at every poll: a plan being
@@ -62,9 +61,7 @@ function drawPlan() {
       set(`plan-qam-${i}`, p?.mods?.[i - 1]?.modulation ?? '256b');
       set(`plan-map-${i}`, p?.mods?.[i - 1]?.channel_plan ?? 'std');
     }
-    if (lp?.level_dbmv == null) set('plan-mode', p?.mode ?? 'apply');
   }
-  $('plan-mode-row').hidden = lp?.level_dbmv != null;
   $('plan-note').hidden = lp?.level_dbmv != null;
   $('plan-note').textContent = 'No plan yet. Set one here, then review and apply it on the Line-up page.';
   $('plan-staged').hidden = !stagedPlan();
@@ -77,7 +74,7 @@ function readPlan(redrawPending) {
   const rf = [1, 2, 3, 4].map((i) => n(`plan-rf-${i}`));
   if (level == null || rf.some((c) => c == null)) return;
   const mods = [1, 2, 3, 4].map((i) => ({ modulation: $(`plan-qam-${i}`).value, channel_plan: $(`plan-map-${i}`).value }));
-  stagePlan({ level_dbmv: level, rf, mods, mode: $('plan-mode').value });
+  stagePlan({ level_dbmv: level, rf, mods });
   redrawPending();
   drawPlan();
 }
@@ -121,7 +118,7 @@ const STATE = { in_sync: '', drift: 'drift', held: 'drift, not written', not_rea
 function draw(d) {
   if (!d) return;
   const sup = $('dev-sup');
-  const supHtml = stateWord(!d.reachable ? 'unreachable' : d.paused ? `paused ${duration(d.paused_left_s)}` : d.halted ? `${d.mode}, writes halted` : d.mode,
+  const supHtml = stateWord(!d.reachable ? 'unreachable' : d.paused ? `paused ${duration(d.paused_left_s)}` : d.halted ? 'writes halted' : 'running',
     !d.reachable || d.halted ? 'bad' : d.paused ? 'warn' : '');
   if (sup.innerHTML !== supHtml) sup.innerHTML = supHtml;
   drawHalt(d.halted, d.resume_asked);
@@ -131,14 +128,6 @@ function draw(d) {
   const late = d.read_age_s == null || d.read_age_s > 120;
   $('dev-age-ro').hidden = !late || d.paused;
   $('dev-age').innerHTML = stateWord(d.read_age_s == null ? 'never' : `${duration(d.read_age_s)} ago`, 'bad');
-  const staged = stagedMode();
-  for (const m of ['report', 'apply']) {
-    const b = $(`mode-${m}`);
-    const on = (staged ?? d.mode) === m;
-    b.setAttribute('aria-pressed', String(on));
-    b.classList.toggle('is-on', on);
-    b.title = staged && staged === m ? 'Staged. Review and apply it on the Line-up page.' : '';
-  }
   const pb = $('btn-pause');
   pb.textContent = d.paused ? 'Resume' : 'Pause for Box Admin (30 min)';
   pb.classList.toggle('is-on', d.paused);
@@ -201,7 +190,7 @@ function drawHalt(h, asked) {
 }
 
 export function bind(redrawPending) {
-  const ids = ['plan-level', 'plan-mode'];
+  const ids = ['plan-level'];
   for (let i = 1; i <= 4; i++) ids.push(`plan-rf-${i}`, `plan-qam-${i}`, `plan-map-${i}`);
   for (const id of ids) {
     $(id).addEventListener('change', () => readPlan(redrawPending));
@@ -215,13 +204,6 @@ export function bind(redrawPending) {
     await poll();
     b.disabled = !!dev.body?.resume_asked;
   });
-  for (const m of ['report', 'apply']) {
-    $(`mode-${m}`).addEventListener('click', () => {
-      stageMode(m);
-      redrawPending();
-      draw(dev.body);
-    });
-  }
   $('btn-pause').addEventListener('click', async () => {
     const paused = dev.body?.paused;
     const b = $('btn-pause');

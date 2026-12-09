@@ -58,8 +58,8 @@ impl Controller {
     }
 
     /// The same controller, keeping the program-table patch in the unit as `config` says
-    /// (SPEC §10.4), with the Administrator account for telnet and FTP. This does not depend
-    /// on the supervisor's mode: `report` governs the web forms only.
+    /// (SPEC §10.4), with the Administrator account for telnet and FTP. A pause holds it as
+    /// it holds the writes of the web forms.
     pub fn with_table_patch(mut self, config: PatchConfig, now: Duration) -> Self {
         self.patcher = Patcher::new(config, now);
         self.refresh_patch(now);

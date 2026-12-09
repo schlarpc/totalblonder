@@ -109,25 +109,15 @@ impl BesideChange {
 /// --check --device` reads the box and says, value by value, what would be written now.
 pub fn supervisor_lines(new: Option<&DevicePlan>) -> Vec<String> {
     use tb_eqam::plan::SlotConfig;
-    use tb_eqam::supervisor::ReconcileMode;
     let Some(d) = new else {
         return vec!["modulator: the supervisor stops; no write".to_owned()];
     };
-    let apply = d.supervisor.mode == ReconcileMode::Apply;
-    let mut v = vec![format!(
-        "modulator: the supervisor at {} in {} mode",
-        d.base_url,
-        if apply { "apply" } else { "report" },
-    )];
-    if !apply {
-        v.push("modulator (report mode): no write".to_owned());
-        return v;
-    }
+    let mut v = vec![format!("modulator: the supervisor at {}", d.base_url)];
     let mut empty = Vec::new();
     for (s, c) in d.desired.streams.slots() {
         match c {
             SlotConfig::Assigned { url } => v.push(format!(
-                "modulator (apply mode): stream table write, where the box differs: slot {}: \
+                "modulator: stream table write, where the box differs: slot {}: \
                  stream {url}, name {}",
                 s.get(),
                 d.desired.streams.name_text(s)
@@ -137,13 +127,13 @@ pub fn supervisor_lines(new: Option<&DevicePlan>) -> Vec<String> {
     }
     if !empty.is_empty() {
         v.push(format!(
-            "modulator (apply mode): stream table write, where the box differs: slots {}: \
+            "modulator: stream table write, where the box differs: slots {}: \
              cleared",
             empty.join(", ")
         ));
     }
     v.push(format!(
-        "modulator (apply mode): RF plan write, where the box differs: level {} dBmV, \
+        "modulator: RF plan write, where the box differs: level {} dBmV, \
          carriers on {}, each module's channel, modulation and channel plan",
         d.desired.rf.level().get(),
         crate::reload::carriers_on(&d.desired.rf)
