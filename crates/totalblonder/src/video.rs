@@ -3686,6 +3686,8 @@ pub fn run<D: SurfaceDevice>(
                     dc: dc.as_mut(),
                 };
                 let mut old = std::mem::replace(&mut encs[i], pass);
+                // (the input's own pictures and captions from here: not the feed's)
+                sessions[i].captions.passed();
                 if let Err(e) = old.close(&mut cx) {
                     tracing::warn!("closing the encoder for passthrough: {e}");
                 }

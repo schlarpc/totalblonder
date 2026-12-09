@@ -240,6 +240,19 @@ impl Feed {
         self.set_ours(ours);
     }
 
+    /// The program's video passes its input's own stream from here (SPEC §12.1), whose
+    /// pictures carry that stream's captions, not the feed's: what a receiver shows when the
+    /// program's pictures are made again is not the captioner's, which then starts anew with
+    /// its erase ([`Subtitles::passed`]).
+    pub fn passed(&mut self) {
+        for o in [self.ours.as_mut(), self.old_ours.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            o.passed();
+        }
+    }
+
     /// The program moved to `format` (a step of its ladder): the input's carrier follows its
     /// rate.
     pub fn reformat(&mut self, format: Format) {

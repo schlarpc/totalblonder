@@ -171,6 +171,9 @@ pub struct Subtitles {
     /// The field period of the program's grid the captioner's next picture is at (none: a
     /// new captioner, at the next picture it is given).
     next: Option<u64>,
+    /// The program's pictures since the last one given were not the server's
+    /// ([`Subtitles::passed`]).
+    foreign: bool,
     /// Where the input's decoder thread leaves the cues of its own tracks, and the generation
     /// of this captioner's wish there.
     inbox: Option<(CueInbox, u64)>,
@@ -223,6 +226,7 @@ impl Subtitles {
             fed: Vec::new(),
             raw_fed: 0,
             next: None,
+            foreign: false,
             inbox: None,
             pending: Vec::new(),
             given: Vec::new(),
@@ -308,6 +312,15 @@ impl Subtitles {
             .is_some()
             .then(|| self.base + self.capt.position().0);
         self.restart(at, false);
+    }
+
+    /// The program's video passes its input's own stream (with its captions) until the next
+    /// picture given: those pictures are not a gap of this captioner's, and what a receiver
+    /// shows after them is not its own. It starts anew at the next picture, with its erase,
+    /// as at a new run of the input.
+    pub fn passed(&mut self) {
+        self.next = None;
+        self.foreign = true;
     }
 
     /// The captioner's tracks for the plan, on the grid of the frame's aspect.
@@ -401,12 +414,12 @@ impl Subtitles {
             Some(_) | None if !on_field_1 => {}
             Some(m) => {
                 let off = self.base + self.capt.position().0 - m.ms;
-                if self.run != Some(m.run) || off.abs() > Self::SLACK_MS {
+                if self.run != Some(m.run) || off.abs() > Self::SLACK_MS || self.foreign {
                     // (said when it starts a run, or when there is text to place; a program
                     // whose input has sent no cue resyncs unheard: the second walkthrough saw
                     // 12 lines a second of it, its offset swinging between -801 and 267 ms on
                     // an RTMP input with no subtitles)
-                    let new_run = self.run != Some(m.run);
+                    let new_run = self.run != Some(m.run) || self.foreign;
                     let text = !self.plan.is_empty();
                     if new_run || text {
                         tracing::info!(
@@ -427,11 +440,12 @@ impl Subtitles {
                         );
                     }
                     self.run = Some(m.run);
+                    self.foreign = false;
                     self.restart(Some(m.ms), false);
                 }
             }
             None => {
-                if self.run.take().is_some() {
+                if self.run.take().is_some() || std::mem::take(&mut self.foreign) {
                     self.restart(None, false);
                 }
             }
@@ -937,6 +951,53 @@ mod tests {
                 assert!(k.abs_diff(want) <= 1, "{what}: {seen:?}");
             }
         }
+    }
+
+    /// Pictures of a passthrough (the input's own stream, with its own captions:
+    /// [`Subtitles::passed`]) are not a gap of the captioner's: after them what a receiver
+    /// shows is not its own, so it clears it (GUIDE §4, a change of caption source) and shows
+    /// the cue of the input's time again; nothing of what was due during the passthrough is
+    /// sent late.
+    #[test]
+    fn a_passthrough_is_a_change_of_source() {
+        use tb_captions::cea608::decode::Decoder as Dec608;
+        let mut s = subs(vec![
+            Cue::plain(Millis(1000), Millis(2000), &["during"]),
+            Cue::plain(Millis(2500), Millis(6000), &["steady"]),
+        ]);
+        let mut d1 = Dec608::new(tb_captions::cea608::Channel::Cc1);
+        let mut t1: Vec<(u64, String)> = Vec::new();
+        let mut out = Vec::new();
+        let mut edm = 0;
+        // 7 s of 480i pictures; a passthrough from 0.5 to 3 s (pictures 15 to 89)
+        for k in (0..210u64).filter(|k| !(15..90).contains(k)) {
+            if k == 90 {
+                s.passed();
+            }
+            let media = Some(MediaAt {
+                run: 1,
+                ms: (k * 1001 / 30) as i64,
+            });
+            s.picture(media, 2 * k, 2, Some(true), true, &mut out);
+            for c in tb_captions::ccdata::constructs(&out) {
+                if c.ty == 0 && c.valid {
+                    edm += usize::from((c.data[0] & 0x7F, c.data[1] & 0x7F) == (0x14, 0x2C));
+                    if d1.feed(c.data) {
+                        let t: String = d1.text().trim().into();
+                        if t1.last().map_or(!t.is_empty(), |(_, l)| *l != t) {
+                            t1.push((k, t));
+                        }
+                    }
+                }
+            }
+        }
+        let texts: Vec<&str> = t1.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(texts, ["steady", ""], "{t1:?}");
+        // (EDM, twice each: the start's erase, the erase at the first picture after the
+        // passthrough, the cue's end)
+        assert_eq!(edm, 6, "{t1:?}");
+        // shown again with the first picture after it (3 s), its load taking 13 frames
+        assert!(t1[0].0 >= 90 && t1[0].0 < 90 + 20, "{t1:?}");
     }
 
     /// The frame's aspect changes while a cue of the input's own track is shown: the caption
