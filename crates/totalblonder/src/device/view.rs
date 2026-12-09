@@ -248,6 +248,13 @@ fn alarm_words(
             "No login left on the modulator".into(),
             "the box admits no more sessions for this account".into(),
         ),
+        AlarmKey::WriteWaitingForAdmin => (
+            "modulator:write_waiting".into(),
+            Severity::Minor,
+            "Modulator write waiting for the admin session".into(),
+            "someone is logged in to the box as Administrator; the write takes over in 15 min"
+                .into(),
+        ),
     }
 }
 

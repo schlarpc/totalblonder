@@ -118,6 +118,15 @@ pub enum WriteError {
     /// so that such a path reports instead of losing the write).
     #[error("abandoned between steps")]
     Abandoned,
+    /// The admin page, read in the Administrator session the write was to use, does not show
+    /// Manual configuration mode (defect B, SPEC §10.3; `None`: no mode marked). Nothing was
+    /// sent but that read.
+    #[error("the box is not in Manual configuration mode ({0:?})")]
+    NotManualMode(Option<crate::pages::admin::ConfigMode>),
+    /// The admin page could not be read in the Administrator session the write was to use,
+    /// so Manual mode was not seen; nothing was sent but that read.
+    #[error("admin page: {0}")]
+    AdminPage(Box<WriteError>),
 }
 
 /// How a write ended.
@@ -149,6 +158,20 @@ pub struct WriteReport {
     /// The title of each POST response (what the CGI answers with is not known from the
     /// survey; recorded for the lead).
     pub post_responses: Vec<String>,
+}
+
+impl WriteReport {
+    /// The report of a write of `kind` that stopped before its first step, for `error`.
+    pub(crate) fn unstarted(kind: WriteKind, error: WriteError) -> Self {
+        WriteReport {
+            kind,
+            outcome: WriteOutcome::Aborted(error),
+            posts: 0,
+            before: vec![],
+            after: vec![],
+            post_responses: vec![],
+        }
+    }
 }
 
 /// What the machine wants next.

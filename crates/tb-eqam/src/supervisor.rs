@@ -66,10 +66,11 @@ pub struct SupervisorConfig {
     pub table_uncleared_limit: Option<Duration>,
     /// Consecutive failed status reads before the device is declared unreachable (3).
     pub unreachable_after: u32,
-    /// The session is an Administrator's, so `admin.cgi` can be read: the configuration mode
-    /// is checked (alarm unless Manual) and, in apply mode, nothing is written until Manual
-    /// mode has been seen (defect B, SPEC §10.3). A read-only account cannot read the page.
-    pub admin_reads: bool,
+    /// How often the configuration mode is checked between writes when the pages are polled
+    /// with the read-only account: a brief Administrator visit that reads `admin.cgi` and
+    /// logs out, made only when no person holds the Administrator session (1 h; SPEC §10.2).
+    /// When the Administrator polls, `admin.cgi` is read every `slow_interval`.
+    pub admin_check_interval: Duration,
 }
 
 impl Default for SupervisorConfig {
@@ -85,7 +86,7 @@ impl Default for SupervisorConfig {
             reboot_tolerance: Duration::from_secs(60),
             table_uncleared_limit: None,
             unreachable_after: 3,
-            admin_reads: false,
+            admin_check_interval: Duration::from_secs(3600),
         }
     }
 }
@@ -220,8 +221,17 @@ pub enum Alarm {
     NotManualMode(Option<crate::pages::admin::ConfigMode>),
     /// The login was refused (wrong credentials).
     LoginRejected,
+    /// The Administrator's login for a visit was refused (wrong credentials), when the pages
+    /// are polled with the read-only account.
+    AdminLoginRejected,
     /// Another Administrator holds the session; the supervisor waits.
     YieldingToOtherAdmin,
+    /// A write is due and a person holds the box's Administrator session: the write waits
+    /// until `until`, then takes the session over. Cleared when the write logs in.
+    WriteWaitingForAdmin {
+        /// When the write takes the session over.
+        until: Duration,
+    },
     /// The device has no login left for this account ("Maximum number of ... users reached":
     /// it admits a few at a time and keeps each for its idle timeout). Nothing is read until
     /// one is free; cleared by the next login.
@@ -255,6 +265,8 @@ pub enum AlarmKey {
     NotManualMode,
     /// [`Alarm::NoLoginLeft`].
     NoLoginLeft,
+    /// [`Alarm::WriteWaitingForAdmin`].
+    WriteWaitingForAdmin,
 }
 
 /// Something the supervisor wants done or known.
@@ -495,15 +507,17 @@ pub struct Supervisor {
     metrics: DeviceMetrics,
     /// The status page as last read, and when (`None`: not read yet).
     status: Option<(StatusPage, Duration)>,
+    /// The pages are polled with the read-only account: `admin.cgi` is read in an
+    /// Administrator's visit every `admin_check_interval`, and a pause holds only the
+    /// Administrator's visits. Otherwise the Administrator polls, and a pause holds the polls
+    /// too.
+    read_only_polls: bool,
 }
 
-/// The pages polled with `config`: [`all_pages`], and the admin page when the session may
-/// read it.
-fn pages_for(config: &SupervisorConfig) -> Vec<ReadPage> {
+/// The pages polled: [`all_pages`], and the admin page, read in the Administrator's session.
+fn polled() -> Vec<ReadPage> {
     let mut v = all_pages();
-    if config.admin_reads {
-        v.push(ReadPage::Admin);
-    }
+    v.push(ReadPage::Admin);
     v
 }
 
@@ -523,7 +537,7 @@ pub fn all_pages() -> Vec<ReadPage> {
 impl Supervisor {
     /// A supervisor keeping the device at `desired`, starting at `now` with every page due.
     pub fn new(config: SupervisorConfig, desired: DesiredState, now: Duration) -> Self {
-        let due = pages_for(&config).into_iter().map(|p| (p, now)).collect();
+        let due = polled().into_iter().map(|p| (p, now)).collect();
         Supervisor {
             config,
             desired,
@@ -552,7 +566,56 @@ impl Supervisor {
             read: BTreeSet::new(),
             metrics: DeviceMetrics::default(),
             status: None,
+            read_only_polls: false,
         }
+    }
+
+    /// Whether the pages are polled with the read-only account (the controller says so from
+    /// its accounts; without it the Administrator polls).
+    pub(crate) fn set_read_only_polls(&mut self, on: bool) {
+        self.read_only_polls = on;
+    }
+
+    /// How often `page` is read.
+    fn interval(&self, page: ReadPage) -> Duration {
+        match page {
+            ReadPage::Status => self.config.status_interval,
+            ReadPage::Admin if self.read_only_polls => self.config.admin_check_interval,
+            _ => self.config.slow_interval,
+        }
+    }
+
+    /// Whether a pause holds at `now`.
+    pub fn paused(&self, now: Duration) -> bool {
+        self.paused_until.is_some_and(|u| now < u)
+    }
+
+    /// Whether a pause holds reads of `page`: the Administrator's, which are all of them
+    /// when the Administrator polls.
+    fn held_by_pause(&self, page: ReadPage) -> bool {
+        !self.read_only_polls || page == ReadPage::Admin
+    }
+
+    /// Jobs the client took back unstarted because of a pause
+    /// ([`crate::client::Client::withdraw_admin_jobs`]): a read is due again when the pause
+    /// ends, and a write is decided afresh then.
+    pub fn withdrawn(&mut self, jobs: Vec<Job>) -> Vec<Action> {
+        for j in jobs {
+            match j {
+                Job::Read(p) => {
+                    self.outstanding.remove(&p);
+                }
+                Job::WriteStreams(_) => {
+                    self.writing.remove(&WriteKind::StreamTable);
+                }
+                Job::WriteRfPlan(_) => {
+                    self.writing.remove(&WriteKind::RfPlan);
+                }
+            }
+        }
+        self.clear(AlarmKey::WriteWaitingForAdmin)
+            .into_iter()
+            .collect()
     }
 
     /// Whether `page` has been read at least once (`--check --device` waits for the pages it
@@ -609,8 +672,10 @@ impl Supervisor {
         v
     }
 
-    /// Stop polling and writing until `until` (`POST /api/modulator/pause`), so a person can use
-    /// the web UI without being logged out.
+    /// Hold writes and the Administrator's logins until `until` (`POST
+    /// /api/modulator/pause`), so a person can work at the box's web UI as the Administrator
+    /// without being written over or logged out. Polls with the read-only account go on;
+    /// when the Administrator polls (no read-only account), the polls stop too.
     pub fn pause(&mut self, until: Duration) {
         self.paused_until = Some(until);
     }
@@ -624,7 +689,7 @@ impl Supervisor {
 
     /// Run a full comparison now (`POST /api/device/reconcile`, or after a reboot).
     pub fn compare_now(&mut self, now: Duration) {
-        for p in pages_for(&self.config) {
+        for p in polled() {
             self.due.insert(p, now);
         }
     }
@@ -655,7 +720,7 @@ impl Supervisor {
     }
 
     /// The unit's uptime at `now`, by its last reading, while the unit is reached and the
-    /// supervisor is not paused; `None` otherwise.
+    /// supervisor is not paused (the program-table patch is a write); `None` otherwise.
     pub fn unit_uptime(&self, now: Duration) -> Option<Duration> {
         if !self.metrics.reachable || self.paused_until.is_some_and(|u| now < u) {
             return None;
@@ -701,38 +766,46 @@ impl Supervisor {
         }
     }
 
-    /// When the next poll is due (for the adapter's sleep), if not paused.
+    /// When the next poll is due (for the adapter's sleep); a read a pause holds is due when
+    /// the pause ends.
     pub fn next_due(&self) -> Option<Duration> {
         self.due
             .iter()
             .filter(|(p, _)| !self.outstanding.contains(p))
-            .map(|(_, t)| *t)
+            .map(|(p, t)| match self.paused_until {
+                Some(u) if self.held_by_pause(*p) => (*t).max(u),
+                _ => *t,
+            })
             .min()
-            .map(|t| self.paused_until.map_or(t, |u| t.max(u)))
     }
 
     /// Advance to `now`: polls that are due, a reconcile if one is needed and allowed, the
-    /// program table's time uncleared.
+    /// program table's time uncleared. A pause holds the reconcile and the Administrator's
+    /// reads (all reads, when the Administrator polls).
     pub fn tick(&mut self, now: Duration) -> Vec<Action> {
         let mut out = Vec::new();
-        if let Some(u) = self.paused_until {
-            if now < u {
-                return out;
-            }
+        let paused = self.paused(now);
+        if !paused {
             self.paused_until = None;
         }
         let due: Vec<ReadPage> = self
             .due
             .iter()
             .filter(|(p, t)| **t <= now && !self.outstanding.contains(p))
+            .filter(|(p, _)| !(paused && self.held_by_pause(**p)))
             .map(|(p, _)| *p)
             .collect();
         for p in due {
             self.outstanding.insert(p);
             out.push(Action::Job(Job::Read(p)));
         }
+        if paused && !self.read_only_polls {
+            return out;
+        }
         self.table_uncleared(now, &mut out);
-        self.reconcile(now, &mut out);
+        if !paused {
+            self.reconcile(now, &mut out);
+        }
         out
     }
 
@@ -771,11 +844,10 @@ impl Supervisor {
         if self.mode_seen != Some(TsMode::Mpts) {
             return;
         }
-        // Defect B: no write before the admin page has shown Manual mode.
-        if self.config.mode == ReconcileMode::Apply
-            && self.config.admin_reads
-            && self.manual != Some(true)
-        {
+        // Defect B: no write while the admin page, as last read, shows a mode other than
+        // Manual. (Every write also reads the page first, in its own Administrator session,
+        // and goes on only on Manual: the client's visit.)
+        if self.manual == Some(false) {
             out.extend(self.raise(AlarmKey::Drift, Alarm::Drift(drift)));
             return;
         }
@@ -901,11 +973,8 @@ impl Supervisor {
             ClientEvent::Observed(o) => self.on_observation(now, *o, &mut out),
             ClientEvent::ReadFailed { page, error } => {
                 self.outstanding.remove(&page);
-                let retry = match page {
-                    ReadPage::Status => self.config.status_interval,
-                    _ => self.config.slow_interval,
-                };
-                if pages_for(&self.config).contains(&page) {
+                let retry = self.interval(page);
+                if polled().contains(&page) {
                     self.due.insert(page, now.saturating_add(retry));
                 }
                 if page == ReadPage::Status {
@@ -938,6 +1007,19 @@ impl Supervisor {
                 out.extend(self.clear(AlarmKey::NoLoginLeft));
             }
             ClientEvent::Session(_) => {}
+            ClientEvent::AdminSession(SessionEvent::YieldingToOtherAdmin { until }) => {
+                out.extend(self.raise(
+                    AlarmKey::WriteWaitingForAdmin,
+                    Alarm::WriteWaitingForAdmin { until },
+                ));
+            }
+            ClientEvent::AdminSession(SessionEvent::LoggedIn) => {
+                out.extend(self.clear(AlarmKey::WriteWaitingForAdmin));
+            }
+            ClientEvent::AdminSession(SessionEvent::LoginRejected) => {
+                out.push(Action::Alarm(Alarm::AdminLoginRejected))
+            }
+            ClientEvent::AdminSession(_) => {}
         }
         out
     }
@@ -955,13 +1037,9 @@ impl Supervisor {
         };
         self.outstanding.remove(&page);
         self.read.insert(page);
-        let interval = if page == ReadPage::Status {
-            self.config.status_interval
-        } else {
-            self.config.slow_interval
-        };
+        let interval = self.interval(page);
         // A reboot detected below may pull this forward again.
-        if pages_for(&self.config).contains(&page) {
+        if polled().contains(&page) {
             self.due.insert(page, now.saturating_add(interval));
         }
         match o {
@@ -1143,6 +1221,7 @@ impl Supervisor {
     fn on_write(&mut self, now: Duration, report: WriteReport, out: &mut Vec<Action>) {
         let kind = report.kind;
         let fixed = self.writing.remove(&kind).unwrap_or_default();
+        out.extend(self.clear(AlarmKey::WriteWaitingForAdmin));
         out.push(Action::WriteLogged(report.clone()));
         if report.posts > 0 {
             let n = self.metrics.writes_total.entry(kind).or_insert(0);
@@ -1164,6 +1243,9 @@ impl Supervisor {
                     }
                 }
             }
+            // Not Manual, as the write's own read of the admin page showed: `NotManualMode`
+            // stands, and nothing is written until a read shows Manual.
+            WriteOutcome::Aborted(WriteError::NotManualMode(_)) => {}
             WriteOutcome::Aborted(e) if transient(e) => {
                 out.push(Action::Alarm(Alarm::WriteAborted(Box::new(report.clone()))));
             }
@@ -1182,14 +1264,17 @@ impl Supervisor {
 
 /// Errors that leave the device unchanged and may clear by themselves.
 fn transient(e: &WriteError) -> bool {
-    matches!(
-        e,
-        WriteError::LoggedOut
-            | WriteError::Transport(_)
-            | WriteError::Status(_)
-            | WriteError::Parse(ParseError::ModulatorError)
-            | WriteError::ModuleCommunication(_)
-    )
+    match e {
+        WriteError::AdminPage(e) => transient(e),
+        e => matches!(
+            e,
+            WriteError::LoggedOut
+                | WriteError::Transport(_)
+                | WriteError::Status(_)
+                | WriteError::Parse(ParseError::ModulatorError)
+                | WriteError::ModuleCommunication(_)
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1386,7 +1471,7 @@ mod tests {
                 s.observe_uptime(now, short, &mut out);
                 s.tick(now);
                 s.tick(Duration::MAX);
-                for page in pages_for(&config) {
+                for page in polled() {
                     s.on_event(
                         now,
                         ClientEvent::ReadFailed {

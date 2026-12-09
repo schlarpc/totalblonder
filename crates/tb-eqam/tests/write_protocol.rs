@@ -9,13 +9,16 @@ use common::{FakeDevice, SID};
 use tb_eqam::Method;
 use tb_eqam::client::{Client, ClientConfig, ClientEvent, Job, Next};
 use tb_eqam::plan::{ModulePlan, RfPlan, SlotConfig, StreamTable};
-use tb_eqam::types::{Credentials, FirstChannel, OutputLevel, QamMap, QamMode, Slot};
+use tb_eqam::types::{Accounts, Credentials, FirstChannel, OutputLevel, QamMap, QamMode, Slot};
 use tb_eqam::write::{WriteError, WriteOutcome, WriteReport};
 
 /// Run one write job through the public client (it logs in first).
 fn run(dev: &mut FakeDevice, job: Job) -> WriteReport {
     let mut c = Client::new(
-        Credentials::new("Admin", "pass").unwrap(),
+        Accounts {
+            admin: Credentials::new("Admin", "pass").unwrap(),
+            read_only: None,
+        },
         ClientConfig::default(),
     );
     c.submit(job);
@@ -39,12 +42,21 @@ fn run(dev: &mut FakeDevice, job: Job) -> WriteReport {
     panic!("write did not finish");
 }
 
-/// Requests other than the login exchange.
+/// Requests other than the login exchange and the read of the admin page that comes first
+/// (it showed Manual mode: defect B).
 fn targets(dev: &FakeDevice) -> Vec<String> {
-    dev.targets()
+    let mut v: Vec<String> = dev
+        .targets()
         .into_iter()
         .filter(|t| !t.contains("login"))
-        .collect()
+        .collect();
+    assert_eq!(
+        v.first().map(String::as_str),
+        Some("GET admin.cgi"),
+        "{v:?}"
+    );
+    v.remove(0);
+    v
 }
 
 fn table() -> StreamTable {
@@ -86,7 +98,6 @@ fn plan(firsts: [u8; 4]) -> RfPlan {
 #[test]
 fn stream_table_write_posts_all_rows_and_verifies() {
     let mut dev = FakeDevice::surveyed();
-    dev.logged_in = true;
     let r = write_table(&mut dev, table());
     assert_eq!(r.outcome, WriteOutcome::Verified, "{r:?}");
     assert_eq!(r.posts, 1);
@@ -144,7 +155,6 @@ fn stream_table_write_posts_all_rows_and_verifies() {
 #[test]
 fn a_second_write_changes_only_the_intended_row_and_keeps_the_rest() {
     let mut dev = FakeDevice::surveyed();
-    dev.logged_in = true;
     assert_eq!(
         write_table(&mut dev, table()).outcome,
         WriteOutcome::Verified
@@ -171,7 +181,6 @@ fn a_second_write_changes_only_the_intended_row_and_keeps_the_rest() {
 #[test]
 fn every_slot_is_written_whatever_its_name() {
     let mut dev = FakeDevice::surveyed();
-    dev.logged_in = true;
     dev.rows[8] = ("UDP://239.20.0.9:5000".into(), "LAB9".into());
     dev.rows[4] = ("UDP://239.20.0.5:5000".into(), "ESPN".into());
     let r = write_table(&mut dev, table());
@@ -192,7 +201,6 @@ fn every_slot_is_written_whatever_its_name() {
 #[test]
 fn already_in_place_posts_nothing() {
     let mut dev = FakeDevice::surveyed();
-    dev.logged_in = true;
     let r = write_table(&mut dev, StreamTable::new());
     assert_eq!(r.outcome, WriteOutcome::AlreadyInPlace);
     assert_eq!(r.posts, 0);
@@ -202,7 +210,6 @@ fn already_in_place_posts_nothing() {
 #[test]
 fn an_unexpected_field_aborts_before_posting() {
     let mut dev = FakeDevice::surveyed();
-    dev.logged_in = true;
     dev.statusedit_extra = "<input type=\"text\" name=\"programNumber1\" value=\"0\">".into();
     let r = write_table(&mut dev, table());
     match r.outcome {
@@ -217,7 +224,6 @@ fn an_unexpected_field_aborts_before_posting() {
 #[test]
 fn a_write_that_does_not_stick_fails_on_read_back() {
     let mut dev = FakeDevice::surveyed();
-    dev.logged_in = true;
     dev.ignore_writes = true;
     let r = write_table(&mut dev, table());
     match r.outcome {
@@ -233,8 +239,9 @@ fn a_write_that_does_not_stick_fails_on_read_back() {
 #[test]
 fn logged_out_before_posting_aborts_cleanly() {
     let mut dev = FakeDevice::surveyed();
-    // Logged out right after the login exchange (login page, login post).
-    dev.logout_after = Some(2);
+    // Logged out right after the login exchange and the admin page (login page, login
+    // post, admin.cgi).
+    dev.logout_after = Some(3);
     let r = write_table(&mut dev, table());
     assert_eq!(r.outcome, WriteOutcome::Aborted(WriteError::LoggedOut));
     assert!(dev.posts().is_empty());
@@ -243,7 +250,6 @@ fn logged_out_before_posting_aborts_cleanly() {
 #[test]
 fn rf_plan_is_written_as_the_four_module_sequence() {
     let mut dev = FakeDevice::surveyed();
-    dev.logged_in = true;
     // Module 3 moves from 6/95/96/97 to 94/100/101/102.
     let r = write_plan(&mut dev, plan([2, 10, 94, 140]));
     assert_eq!(r.outcome, WriteOutcome::Verified, "{r:?}");
@@ -310,7 +316,6 @@ fn rf_plan_is_written_as_the_four_module_sequence() {
 fn even_an_unchanged_plan_saves_all_four_modules() {
     // Saving all four repairs the stale table bytes of defect A (SPEC §10.3 step 2).
     let mut dev = FakeDevice::surveyed();
-    dev.logged_in = true;
     let r = write_plan(&mut dev, plan([2, 10, 6, 140]));
     assert_eq!(r.outcome, WriteOutcome::Verified);
     assert_eq!(r.posts, 4);
@@ -319,7 +324,6 @@ fn even_an_unchanged_plan_saves_all_four_modules() {
 #[test]
 fn rf_plan_is_not_written_outside_mpts() {
     let mut dev = FakeDevice::surveyed();
-    dev.logged_in = true;
     dev.mpts = false;
     let r = write_plan(&mut dev, plan([2, 10, 94, 140]));
     assert_eq!(r.outcome, WriteOutcome::Aborted(WriteError::NotMpts));
@@ -329,7 +333,6 @@ fn rf_plan_is_not_written_outside_mpts() {
 #[test]
 fn intermediate_duplicate_channels_abort_before_posting() {
     let mut dev = FakeDevice::surveyed();
-    dev.logged_in = true;
     // Swap modules 2 and 3: after module 2 is saved, modules 2 and 3 would share 6/95/96/97.
     let r = write_plan(&mut dev, plan([2, 6, 10, 140]));
     assert!(
@@ -345,9 +348,9 @@ fn intermediate_duplicate_channels_abort_before_posting() {
 #[test]
 fn session_lost_mid_sequence_is_a_failure_after_posting() {
     let mut dev = FakeDevice::surveyed();
-    dev.logged_in = true;
-    // Login page, login post, status, module 1 page, module 1 post; then logged out.
-    dev.logout_after = Some(5);
+    // Login page, login post, admin page, status, module 1 page, module 1 post; then logged
+    // out.
+    dev.logout_after = Some(6);
     let r = write_plan(&mut dev, plan([2, 10, 94, 140]));
     assert_eq!(r.outcome, WriteOutcome::Failed(WriteError::LoggedOut));
     assert_eq!(r.posts, 1);
@@ -356,7 +359,6 @@ fn session_lost_mid_sequence_is_a_failure_after_posting() {
 #[test]
 fn a_plan_that_does_not_stick_fails_on_read_back_of_all_pages() {
     let mut dev = FakeDevice::surveyed();
-    dev.logged_in = true;
     dev.ignore_writes = true;
     let r = write_plan(&mut dev, plan([2, 10, 94, 140]));
     match r.outcome {

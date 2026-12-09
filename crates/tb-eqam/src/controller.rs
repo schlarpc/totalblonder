@@ -8,7 +8,7 @@ use crate::plan::DesiredState;
 use crate::request::{Response, TransportFailure};
 use crate::supervisor::{Action, Alarm, AlarmKey, Supervisor, SupervisorConfig};
 use crate::table_patch::{Intent, PatchConfig, PatchEvent, Patcher, Report, Run};
-use crate::types::Credentials;
+use crate::types::{Accounts, Credentials};
 
 /// What the adapter should do, and what the operator should hear about.
 #[derive(Debug)]
@@ -25,17 +25,18 @@ pub struct Controller {
     client: Client,
     supervisor: Supervisor,
     patcher: Patcher,
-    /// The Administrator account, for the patcher's telnet and FTP (the web session may be a
+    /// The Administrator account, for the patcher's telnet and FTP (the polls may be a
     /// read-only account's).
-    admin: Option<Credentials>,
+    admin: Credentials,
     /// The supervisor's count of boots, as last passed to the patcher.
     boots: u64,
 }
 
 impl Controller {
-    /// A controller starting at `now`.
+    /// A controller starting at `now`: it polls with `accounts`' read-only account where
+    /// there is one, else with its Administrator, and writes as the Administrator.
     pub fn new(
-        credentials: Credentials,
+        accounts: Accounts,
         client: ClientConfig,
         supervisor: SupervisorConfig,
         desired: DesiredState,
@@ -45,26 +46,22 @@ impl Controller {
             enabled: false,
             ..PatchConfig::default()
         };
+        let mut supervisor = Supervisor::new(supervisor, desired, now);
+        supervisor.set_read_only_polls(accounts.polls_read_only());
         Controller {
-            client: Client::new(credentials, client),
-            supervisor: Supervisor::new(supervisor, desired, now),
+            admin: accounts.admin.clone(),
+            client: Client::new(accounts, client),
+            supervisor,
             patcher: Patcher::new(off, now),
-            admin: None,
             boots: 0,
         }
     }
 
     /// The same controller, keeping the program-table patch in the unit as `config` says
-    /// (SPEC §10.4), with the Administrator account `admin` for telnet and FTP. This does
-    /// not depend on the supervisor's mode: `report` governs the web forms only.
-    pub fn with_table_patch(
-        mut self,
-        config: PatchConfig,
-        admin: Credentials,
-        now: Duration,
-    ) -> Self {
+    /// (SPEC §10.4), with the Administrator account for telnet and FTP. This does not depend
+    /// on the supervisor's mode: `report` governs the web forms only.
+    pub fn with_table_patch(mut self, config: PatchConfig, now: Duration) -> Self {
         self.patcher = Patcher::new(config, now);
-        self.admin = Some(admin);
         self.refresh_patch(now);
         self
     }
@@ -88,12 +85,11 @@ impl Controller {
     /// last visit's result says to wait.
     pub fn table_patch_run(&mut self, now: Duration) -> Option<Run> {
         self.refresh_patch(now);
-        let admin = self.admin.as_ref()?;
         if !self.patcher.due(now, self.supervisor.unit_uptime(now)) {
             return None;
         }
         self.patcher.begin();
-        Some(Run::new(admin.clone(), Intent::Patch))
+        Some(Run::new(self.admin.clone(), Intent::Patch))
     }
 
     /// The report of the visit [`Controller::table_patch_run`] gave.
@@ -153,6 +149,14 @@ impl Controller {
     pub fn next(&mut self, now: Duration) -> Step<'_> {
         let ticked = self.supervisor.tick(now);
         let mut actions = self.absorb(ticked);
+        if self.supervisor.paused(now) {
+            // A pause holds the writes and the Administrator's logins: those queued and not
+            // started are taken back.
+            let back = self.client.withdraw_admin_jobs();
+            if !back.is_empty() {
+                actions.extend(self.supervisor.withdrawn(back));
+            }
+        }
         for ev in self.client.drain_events() {
             let a = self.supervisor.on_event(now, ev);
             actions.extend(self.absorb(a));
@@ -185,9 +189,9 @@ impl Controller {
         out
     }
 
-    /// Gives the device session up at `now`, when the adapter stops: the logout request to
-    /// send, if a session was held ([`Client::end`]).
-    pub fn end(&mut self, now: Duration) -> Option<crate::refusal::Request> {
+    /// Gives the device sessions up at `now`, when the adapter stops: the logout requests to
+    /// send, one per session held ([`Client::end`]).
+    pub fn end(&mut self, now: Duration) -> Vec<crate::refusal::Request> {
         self.client.end(now)
     }
 

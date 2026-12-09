@@ -783,6 +783,13 @@ impl BoxDouble {
             .collect()
     }
 
+    /// A supervisor started since `since`, as far as the logins show: the Guest logged in to
+    /// poll, and the Administrator's check of the configuration mode at start logged in and
+    /// out (SPEC §10.2 "Logins").
+    fn started(&self, since: Instant) -> bool {
+        self.logins(since) == ["Guest", "Admin"] && self.logouts(since) == 1
+    }
+
     fn logouts(&self, since: Instant) -> usize {
         self.since(since)
             .iter()
@@ -853,15 +860,15 @@ const WRITE_WINDOW: Duration = Duration::from_secs(45);
 /// the file's carriers are written to files, so every slot is to be empty, and its RF plan
 /// keeps every carrier on.
 ///
-/// - Report mode at address A: the supervisor logs in as the read-only account, and
-///   writes nothing.
+/// - Report mode at address A: the supervisor logs in as the read-only account to poll, and
+///   as the Administrator for its check at start, logged out at once; it writes nothing.
 /// - A reload names address B: it logs out of A, which hears nothing more, and logs in at
-///   B as the read-only account. Nothing is written.
+///   B the same way. Nothing is written.
 /// - `--reload --dry-run` of apply mode lists the writes (every slot cleared, the RF plan);
 ///   nothing changes.
-/// - A reload to apply mode: it logs in at B as the Administrator, and after two polls
-///   posts the stream table's form, once, with slots 1 and 9 cleared (the RF plan already
-///   holds). That is what a server started with the same file posts to a box of its own in
+/// - A reload to apply mode: it polls at B as the read-only account, and after two polls
+///   logs in as the Administrator and posts the stream table's form, once, with slots 1 and
+///   9 cleared (the RF plan already holds). That is what a server started with the same file posts to a box of its own in
 ///   the same time (shown at the end).
 /// - The modulator turned off: logged out, nothing more asked, its series gone.
 ///
@@ -905,7 +912,7 @@ fn the_modulators_supervisor_follows_its_settings() {
         &text(control, dir.path(), &modulator(&a.base, "")),
         control,
     );
-    assert!(wait_for(Duration::from_secs(20), || a.logins(t0) == ["Guest"]));
+    assert!(wait_for(Duration::from_secs(30), || a.started(t0)));
     let (_, metrics) = http(control, "GET", "/api/metrics").unwrap();
     assert!(metrics.contains("device_alarms_total"), "{metrics}");
 
@@ -921,7 +928,7 @@ fn the_modulators_supervisor_follows_its_settings() {
         r.text
     );
     assert!(wait_for(Duration::from_secs(40), || a.logouts(t1) == 1));
-    assert!(wait_for(Duration::from_secs(20), || b.logins(t1) == ["Guest"]));
+    assert!(wait_for(Duration::from_secs(30), || b.started(t1)));
     let a_left = Instant::now();
 
     // the dry run of apply mode: the write is listed, nothing changes
@@ -947,9 +954,18 @@ fn the_modulators_supervisor_follows_its_settings() {
     let t2 = Instant::now();
     let r = server.ask(&[]);
     assert!(r.ok && r.text.contains("reload applied"), "{}", r.text);
-    assert!(wait_for(Duration::from_secs(40), || b.logins(t2) == ["Admin"]));
-    assert_eq!(b.logins(t1), ["Guest", "Admin"], "no login but these two");
+    assert!(wait_for(Duration::from_secs(30), || b.started(t2)));
     std::thread::sleep(WRITE_WINDOW.saturating_sub(t2.elapsed()));
+    // the Guest polls, in one session; the Administrator checks at start, and logs in
+    // again for the write (and for the check after it, which a write that did not read back
+    // asks for)
+    let only_one_guest = |l: Vec<String>| {
+        l.first().map(String::as_str) == Some("Guest")
+            && l.len() >= 3
+            && l[1..].iter().all(|u| u == "Admin")
+    };
+    assert!(only_one_guest(b.logins(t2)), "{:?}", b.logins(t2));
+    assert_eq!(&b.logins(t1)[..2], ["Guest", "Admin"], "no other login");
     let by_reload = b.writes(t0);
     eprintln!("apply mode by reload wrote: {by_reload:#?}");
     for l in server.log().lines().filter(|l| l.contains("device write")) {
@@ -1016,7 +1032,7 @@ fn the_modulators_supervisor_follows_its_settings() {
     std::thread::sleep(WRITE_WINDOW.saturating_sub(t5.elapsed()));
     let by_restart = c.writes(t5);
     eprintln!("apply mode by restart wrote: {by_restart:#?}");
-    assert_eq!(c.logins(t5), ["Admin"]);
+    assert!(only_one_guest(c.logins(t5)), "{:?}", c.logins(t5));
     assert_eq!(
         by_reload, by_restart,
         "a reload wrote what a restart does not"
@@ -1094,7 +1110,7 @@ fn a_reload_in_steps_carries_what_is_beside() {
     };
     let t0 = Instant::now();
     let server = Server::start(dir.path(), &gpu, &text(ca, &sa, &w1, ""), ca);
-    assert!(wait_for(Duration::from_secs(20), || w1.logins(t0) == ["Guest"]));
+    assert!(wait_for(Duration::from_secs(30), || w1.started(t0)));
     assert_eq!(reload_of(ca)["generation"], 1);
 
     // an address that cannot be bound, in a file of two steps: nothing is applied
@@ -1143,7 +1159,8 @@ fn a_reload_in_steps_carries_what_is_beside() {
                 .is_some_and(|v| v.len() == 2)
         );
         assert!(
-            w2.since(t0).is_empty() && w1.logouts(t0) == 0,
+            // (the one logout: the Administrator's at start)
+            w2.since(t0).is_empty() && w1.logouts(t0) == 1,
             "the supervisor was replaced before the last step"
         );
         following.join().unwrap()
@@ -1166,7 +1183,7 @@ fn a_reload_in_steps_carries_what_is_beside() {
     );
     let a_bytes = std::fs::read(&sa).unwrap();
     assert!(wait_for(Duration::from_secs(40), || w1.logouts(t1) == 1));
-    assert!(wait_for(Duration::from_secs(20), || w2.logins(t1) == ["Guest"]));
+    assert!(wait_for(Duration::from_secs(30), || w2.started(t1)));
     // (tsid 0x0999 = 2457: the carrier made anew has its versions in the new file)
     let saved = wait_for(Duration::from_secs(15), || {
         json(&sb)["versions"].get("2457").is_some()
@@ -1205,7 +1222,7 @@ fn a_reload_in_steps_carries_what_is_beside() {
     );
     assert!(closed(cb) && healthy(cc));
     assert!(wait_for(Duration::from_secs(40), || w2.logouts(t2) == 1));
-    assert!(wait_for(Duration::from_secs(20), || w3.logins(t2) == ["Guest"]));
+    assert!(wait_for(Duration::from_secs(30), || w3.started(t2)));
     assert!(
         wx.since(t0).is_empty(),
         "the box of the reload that was replaced was spoken to"

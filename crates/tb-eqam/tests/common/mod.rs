@@ -1,6 +1,8 @@
 //! An offline stand-in for the modulator: it renders the saved pages with its own state
 //! substituted, applies the two allowed form posts the way the firmware does (a row missing
-//! from a `statusedit.cgi` POST is zeroed), checks the session id, and records every request.
+//! from a `statusedit.cgi` POST is zeroed), keeps the sessions as the box does (one
+//! Administrator, whose login ends the one before, and four Guests; device §2), and records
+//! every request with the account whose session it carries.
 #![allow(dead_code)]
 #![allow(
     clippy::unwrap_used,
@@ -29,6 +31,12 @@ pub const STREAM_INFO: &[u8] = include_bytes!("../fixtures/streaminfo.cgi.html")
 pub const DIAGNOSTIC: &[u8] = include_bytes!("../fixtures/diagnostic.cgi.html");
 pub const DEBUG: &[u8] = include_bytes!("../fixtures/debug.cgi.html");
 pub const EVENT_LOG: &[u8] = include_bytes!("../fixtures/errorlog.cgi.html");
+pub const ADMIN: &[u8] = include_bytes!("../fixtures/admin.cgi.html");
+pub const ADMIN_GUEST: &[u8] = include_bytes!("../fixtures/admin.cgi_guest.html");
+pub const TOO_MANY_USERS: &[u8] = include_bytes!("../fixtures/synthetic/too_many_users.html");
+
+/// The login page's script when an Administrator is logged in (device §2).
+const ADMIN_PRESENT: &str = "var input; input = confirm(\"An Administrator is currently logged into the system.  If you are logging in as an Administrator, the current Administrator's session will be terminated.\"); return input;";
 
 /// Copy of the device table, for deriving carriers B-D.
 const NEXT: [u8; 157] = [
@@ -62,11 +70,24 @@ pub struct Logged {
     pub method: Method,
     pub target: String,
     pub fields: Vec<(String, String)>,
+    /// The account whose live session the request carried (`None`: the login exchange, or
+    /// an id that is not logged in).
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct FakeDevice {
-    pub logged_in: bool,
+    /// The sessions logged in: (user, session id).
+    pub sessions: Vec<(String, String)>,
+    /// The id the next `GET login.cgi` hands out.
+    pub next_sid: u32,
+    /// A person holds the Administrator session: the login page warns of it, and an
+    /// Administrator login ends it.
+    pub person_admin: bool,
+    /// How many times a login ended a person's Administrator session.
+    pub people_logged_out: u32,
+    /// The admin page shows Manual configuration mode (else Automatic).
+    pub manual: bool,
     pub rows: Vec<(String, String)>,
     pub modules: Vec<Module>,
     pub level: u8,
@@ -105,7 +126,11 @@ impl FakeDevice {
             map: 10,
         };
         FakeDevice {
-            logged_in: false,
+            sessions: vec![],
+            next_sid: SID.parse().unwrap(),
+            person_admin: false,
+            people_logged_out: 0,
+            manual: true,
             rows: vec![(String::new(), String::new()); 16],
             modules: vec![m(2), m(10), m(6), m(140)],
             level: 40,
@@ -151,25 +176,30 @@ impl FakeDevice {
             .collect()
     }
 
+    /// The account whose session `sid` is, if it is logged in.
+    pub fn user_of(&self, sid: &str) -> Option<String> {
+        self.sessions
+            .iter()
+            .find(|(_, s)| s == sid)
+            .map(|(u, _)| u.clone())
+    }
+
+    /// Whether this server holds an Administrator session.
+    pub fn admin_logged_in(&self) -> bool {
+        self.sessions.iter().any(|(u, _)| u == "Admin")
+    }
+
+    /// The requests that carried `user`'s session.
+    pub fn by(&self, user: &str) -> Vec<&Logged> {
+        self.log
+            .iter()
+            .filter(|l| l.user.as_deref() == Some(user))
+            .collect()
+    }
+
     pub fn handle(&mut self, req: &Request) -> Result<Response, TransportFailure> {
         let target = req.target().wire().to_owned();
         let fields: Vec<(String, String)> = req.fields().to_vec();
-        self.log.push(Logged {
-            method: req.method(),
-            target: target.clone(),
-            fields: fields.clone(),
-        });
-        if !self.failures.is_empty() {
-            return Err(self.failures.remove(0));
-        }
-        if let Some(n) = self.logout_after.as_mut() {
-            if *n == 0 {
-                self.logged_in = false;
-                self.logout_after = None;
-            } else {
-                *n -= 1;
-            }
-        }
         let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
         let q: Vec<(&str, &str)> = query
             .split('&')
@@ -177,24 +207,84 @@ impl FakeDevice {
             .collect();
         let qget = |k: &str| q.iter().find(|(a, _)| *a == k).map(|(_, v)| *v);
         let fget = |k: &str| fields.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
-        let page = path.trim_start_matches("/cgi-bin/");
-        if page == "login.cgi" {
-            return Ok(match req.method() {
-                Method::Get => Response::ok(LOGIN),
-                Method::Post => {
-                    self.logged_in = fget("session_id").as_deref() == Some(SID);
-                    Response::ok(LOGIN_POST)
-                }
-            });
-        }
+        let page = path.trim_start_matches("/cgi-bin/").to_owned();
         let sid = match req.method() {
             Method::Get => qget("session_id").map(str::to_owned),
             Method::Post => fget("session_id"),
         };
-        if !self.logged_in || sid.as_deref() != Some(SID) {
+        let failure = (!self.failures.is_empty()).then(|| self.failures.remove(0));
+        if failure.is_none()
+            && let Some(n) = self.logout_after.as_mut()
+        {
+            if *n == 0 {
+                self.sessions.clear();
+                self.logout_after = None;
+            } else {
+                *n -= 1;
+            }
+        }
+        let user = match page.as_str() {
+            "login.cgi" => None,
+            _ => sid.as_deref().and_then(|s| self.user_of(s)),
+        };
+        self.log.push(Logged {
+            method: req.method(),
+            target: target.clone(),
+            fields: fields.clone(),
+            user: user.clone(),
+        });
+        if let Some(f) = failure {
+            return Err(f);
+        }
+        if page == "login.cgi" {
+            return Ok(match req.method() {
+                Method::Get => {
+                    let id = self.next_sid;
+                    self.next_sid += 1;
+                    let mut p = String::from_utf8_lossy(LOGIN).replace(SID, &id.to_string());
+                    if self.person_admin || self.admin_logged_in() {
+                        p = p.replace("return true;", ADMIN_PRESENT);
+                    }
+                    Response::ok(p.into_bytes())
+                }
+                Method::Post => {
+                    let name = fget("txtUserName").unwrap_or_default();
+                    let id = fget("session_id").unwrap_or_default();
+                    if name == "Admin" {
+                        self.sessions.retain(|(u, _)| u != "Admin");
+                        if self.person_admin {
+                            self.person_admin = false;
+                            self.people_logged_out += 1;
+                        }
+                    } else if self.sessions.iter().filter(|(u, _)| *u == name).count() >= 4 {
+                        return Ok(Response::ok(TOO_MANY_USERS));
+                    }
+                    self.sessions.push((name, id.clone()));
+                    let p = String::from_utf8_lossy(LOGIN_POST).replace(SID, &id);
+                    Response::ok(p.into_bytes())
+                }
+            });
+        }
+        let Some(user) = user else {
+            return Ok(Response::ok(LOGGED_OUT));
+        };
+        if qget("logout") == Some("1") {
+            self.sessions.retain(|(_, s)| Some(s) != sid.as_ref());
             return Ok(Response::ok(LOGGED_OUT));
         }
-        let body = match (req.method(), page) {
+        if req.method() == Method::Post && user != "Admin" {
+            return Ok(Response::ok(ADMIN_GUEST));
+        }
+        let body = match (req.method(), page.as_str()) {
+            (Method::Get, "admin.cgi") if user != "Admin" => {
+                String::from_utf8_lossy(ADMIN_GUEST).into_owned()
+            }
+            (Method::Get, "admin.cgi") if self.manual => {
+                String::from_utf8_lossy(ADMIN).into_owned()
+            }
+            (Method::Get, "admin.cgi") => String::from_utf8_lossy(ADMIN)
+                .replace("<option value=\"0\">", "<option selected value=\"0\">")
+                .replace("<option selected value=\"1\">", "<option value=\"1\">"),
             (Method::Get, "status.cgi") => self.status(),
             (Method::Get, "statusedit.cgi") => self.statusedit(),
             (Method::Get, "qamconfig.cgi") => {

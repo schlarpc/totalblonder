@@ -683,6 +683,29 @@ impl fmt::Debug for Credentials {
     }
 }
 
+/// The box's web accounts as the supervisor uses them (SPEC §10.2 "Logins"): the
+/// Administrator, who alone may write and read `admin.cgi`, and the read-only Guest, when
+/// there is one, who polls. Without a Guest the Administrator does both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accounts {
+    /// The Administrator (lines 1 and 2 of the credentials file).
+    pub admin: Credentials,
+    /// The read-only account (lines 3 and 4), when the file has one.
+    pub read_only: Option<Credentials>,
+}
+
+impl Accounts {
+    /// The account the pages are polled with: the read-only one, else the Administrator.
+    pub fn poller(&self) -> &Credentials {
+        self.read_only.as_ref().unwrap_or(&self.admin)
+    }
+
+    /// Whether polls go out with the read-only account.
+    pub fn polls_read_only(&self) -> bool {
+        self.read_only.is_some()
+    }
+}
+
 /// Device uptime as printed in page headers: `6d 17h 50m 6s`.
 ///
 /// An `Uptime` is at most [`Uptime::MAX`]: the device prints the number, and a number near

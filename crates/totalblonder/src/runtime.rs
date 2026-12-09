@@ -3709,90 +3709,52 @@ pub fn run_with(
 }
 
 /// The modulator's supervisor of a plan (`[modulator]`), as a start and a reload make it,
-/// the same way: the credentials read from their file (in report mode the read-only
-/// account, where there is one), the Administrator's required for the program-table patch,
-/// the address resolved. A supervisor that cannot be made stops the start, or fails the
-/// reload with the running one untouched. Nothing is sent to the modulator here.
+/// the same way: the accounts read from their file, the address resolved. A supervisor that
+/// cannot be made stops the start, or fails the reload with the running one untouched.
+/// Nothing is sent to the modulator here.
 pub fn supervisor_job(
     d: &crate::config::DevicePlan,
 ) -> anyhow::Result<(crate::device::Supervised, crate::device::DeviceDesired)> {
-    let report = d.supervisor.mode == tb_eqam::supervisor::ReconcileMode::Report;
-    let logins = read_credentials(&d.credentials_file, report)
+    let accounts = read_credentials(&d.credentials_file)
         .context("the modulator's supervisor ([modulator]) cannot start")?;
-    if d.table_patch.enabled && logins.admin.is_none() {
-        bail!(
-            "the modulator's supervisor ([modulator]) cannot start: the program-table patch \
-             ([modulator.program_table] patch = true) needs the Administrator's user name and \
-             password on lines 1 and 2 of {}",
-            d.credentials_file.display()
-        );
-    }
     crate::device::Http::new(&d.base_url).with_context(|| {
         format!(
             "the modulator's supervisor ([modulator]) cannot start: {}",
             d.base_url
         )
     })?;
-    let mut supervisor = d.supervisor.clone();
-    supervisor.admin_reads = logins.web_is_admin;
     Ok((
         crate::device::Supervised {
             base: d.base_url.clone(),
-            credentials: logins.web,
-            admin: logins.admin,
-            supervisor,
+            accounts,
+            supervisor: d.supervisor.clone(),
             unit: None,
         },
         crate::device::DeviceDesired::new(d.desired.clone(), crate::device::TableSettings::of(d)),
     ))
 }
 
-/// Reads `user\npassword` from a credentials file (SPEC §10.1: never from the TOML).
-/// The account the supervisor logs in with. The file holds the Administrator (user, then
-/// password) and optionally, on lines 3 and 4, a read-only account (the box's Guest): in
-/// report mode, which never writes, that one is used, so the supervisor does not hold the
-/// single Administrator session and log people out of the web UI (SPEC §18 item 10).
-/// Returns the account and whether it is the Administrator (who alone may read `admin.cgi`).
-pub fn read_credentials(p: &std::path::Path, report: bool) -> anyhow::Result<DeviceLogins> {
+/// Reads the modulator's accounts from their credentials file (SPEC §10.1: never from the
+/// TOML; GUIDE §9.3). Lines 1 and 2 are the Administrator's user name and password, required:
+/// it writes, checks the configuration mode, and is the program-table patch's telnet and FTP
+/// login (notes/device.md §8). Lines 3 and 4, where present, are a read-only account's (the
+/// box's Guest), which polls, so the supervisor holds the box's one Administrator session
+/// only while it writes or checks (SPEC §10.2 "Logins", §18 item 10).
+pub fn read_credentials(p: &std::path::Path) -> anyhow::Result<tb_eqam::types::Accounts> {
     let text = std::fs::read_to_string(p).with_context(|| p.display().to_string())?;
     let l: Vec<&str> = text.lines().map(str::trim).collect();
     let at = |i: usize| l.get(i).copied().unwrap_or("");
     let account = |i: usize| {
         tb_eqam::types::Credentials::new(at(i), at(i + 1))
-            .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
+            .map_err(|e| anyhow::anyhow!("{}: lines {} and {}: {e}", p.display(), i + 1, i + 2))
     };
-    let admin = account(0);
-    if report && !at(2).is_empty() && !at(3).is_empty() {
-        tracing::info!(user = at(2), "device: polling with the read-only account");
-        Ok(DeviceLogins {
-            web: account(2)?,
-            web_is_admin: false,
-            admin: admin.ok(),
-        })
+    let admin = account(0)?;
+    let read_only = if at(2).is_empty() && at(3).is_empty() {
+        None
     } else {
-        let admin = admin?;
-        Ok(DeviceLogins {
-            web: admin.clone(),
-            web_is_admin: true,
-            admin: Some(admin),
-        })
-    }
-}
-
-/// The modulator's accounts, from its credentials file (GUIDE §9): lines 1 and 2 are the
-/// Administrator's user name and password, lines 3 and 4, where present, a read-only
-/// account's.
-#[derive(Debug, Clone)]
-pub struct DeviceLogins {
-    /// The account the web interface is polled with: the read-only one in report mode,
-    /// where the file has one, else the Administrator's.
-    pub web: tb_eqam::types::Credentials,
-    /// That account is the Administrator's.
-    pub web_is_admin: bool,
-    /// The Administrator's account, for the program-table patch: the unit's telnet and FTP
-    /// take the same login as its web interface (notes/device.md §8). `None` when lines 1
-    /// and 2 do not hold one and the web session does not need it.
-    pub admin: Option<tb_eqam::types::Credentials>,
+        Some(account(2)?)
+    };
+    Ok(tb_eqam::types::Accounts { admin, read_only })
 }
 
 #[cfg(test)]
@@ -3890,34 +3852,33 @@ mod tests {
         assert!((t.p0 - t.audio_p0).is_multiple_of(f));
     }
 
+    /// The read-only account, where the file has one, polls; the Administrator, required,
+    /// writes.
     #[test]
-    fn report_mode_polls_with_the_read_only_account_when_there_is_one() {
-        let dir = std::env::temp_dir().join(format!("tb-creds-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let both = dir.join("both");
-        std::fs::write(&both, "Admin\nsecret\nGuest\nother\n").unwrap();
-        let admin_only = dir.join("admin");
-        std::fs::write(&admin_only, "Admin\nsecret\n").unwrap();
-        let user = |p: &std::path::Path, report| {
-            let l = read_credentials(p, report).unwrap();
-            // the patch's telnet and FTP are the Administrator's, whoever polls the web
-            assert_eq!(l.admin.unwrap().username(), "Admin");
-            (l.web.username().to_owned(), l.web_is_admin)
+    fn the_read_only_account_polls_when_there_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p
         };
-        assert_eq!(user(&both, true), ("Guest".into(), false));
-        assert_eq!(user(&both, false), ("Admin".into(), true));
-        assert_eq!(user(&admin_only, true), ("Admin".into(), true));
-        // a file whose first two lines are no account: the read-only one still polls, and
-        // there is no Administrator for the patch
-        let guest_only = dir.join("guest");
-        std::fs::write(&guest_only, "\n\nGuest\nother\n").unwrap();
-        let l = read_credentials(&guest_only, true).unwrap();
-        assert_eq!((l.web.username(), l.admin.is_none()), ("Guest", true));
-        assert!(read_credentials(&guest_only, false).is_err());
+        let both = file("both", "Admin\nsecret\nGuest\nother\n");
+        let admin_only = file("admin", "Admin\nsecret\n");
+        let users = |p: &std::path::Path| {
+            let a = read_credentials(p).unwrap();
+            (
+                a.poller().username().to_owned(),
+                a.admin.username().to_owned(),
+            )
+        };
+        assert_eq!(users(&both), ("Guest".into(), "Admin".into()));
+        assert_eq!(users(&admin_only), ("Admin".into(), "Admin".into()));
+        // the Administrator is required; a half-written read-only account is an error
+        assert!(read_credentials(&file("guest", "\n\nGuest\nother\n")).is_err());
+        assert!(read_credentials(&file("half", "Admin\nsecret\nGuest\n")).is_err());
         // nothing printed of an account holds its password
-        let l = read_credentials(&both, true).unwrap();
-        assert!(!format!("{l:?}").contains("secret") && !format!("{l:?}").contains("other"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let a = read_credentials(&both).unwrap();
+        assert!(!format!("{a:?}").contains("secret") && !format!("{a:?}").contains("other"));
     }
 
     /// The virtual tuner end to end (SPEC §13.6): a carrier of the example plant, its mux
@@ -4357,8 +4318,10 @@ mod tests {
         let job = (
             crate::device::Supervised {
                 base,
-                credentials: tb_eqam::types::Credentials::new("Admin", "pw").unwrap(),
-                admin: None,
+                accounts: tb_eqam::types::Accounts {
+                    admin: tb_eqam::types::Credentials::new("Admin", "pw").unwrap(),
+                    read_only: None,
+                },
                 supervisor,
                 unit: None,
             },

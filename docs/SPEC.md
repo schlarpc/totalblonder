@@ -3029,11 +3029,14 @@ A typed client: one Rust type per form, parsed from the page and serialized back
 - Session: `GET login.cgi` for a `session_id`, `POST` the login form, then pass
   `?session_id=` on every request. A second Admin login invalidates the first, and the idle
   timeout is 15 minutes (device §2). The client detects the "Logged Out" page and logs in
-  again with backoff. `POST /api/modulator/pause` (§13.1, built) stops the supervisor so a person can use
-  the web UI without being logged out. The box holds four Guest logins at a time, each until
-  it is logged out or idle for 15 minutes: the supervisor logs out when it stops
-  (`GET status.cgi?logout=1&session_id=…`, the one logout the refusal list lets through), and
-  a login refused for want of a place raises the alarm `NoLoginLeft`.
+  again with backoff. The polls go out with the read-only account and the Administrator logs
+  in only to write and to check the configuration mode (§10.2 "Logins"). `POST
+  /api/modulator/pause` (§13.1, built) holds the writes and the Administrator's logins, so a
+  person can work at the web UI as the Administrator. The box holds four Guest logins at a
+  time, each until it is logged out or idle for 15 minutes: the supervisor logs out when it
+  stops, and after each Administrator visit (`GET status.cgi?logout=1&session_id=…`, the one
+  logout the refusal list lets through), and a login refused for want of a place raises the
+  alarm `NoLoginLeft`.
 - One request at a time, at least 1 s apart, with a 30 s timeout and one retry for reads. The
   box has a 125 MHz soft CPU, and one page fetch was seen to time out once (device §1, §2).
 - Writes are whole forms. The client fetches the form, checks that its set of field names is
@@ -3136,7 +3139,7 @@ every other slot empty, Pro:Idiom off everywhere).
 | `streaminfo.cgi` | 5 min | PMT PIDs, program numbers and stream types the box detects in each MPTS, compared with what we emit (manual §4.3) |
 | `diagnostic.cgi`, `debug.cgi` | 5 min | Oversubscription, TS sync errors, buffer overflows, 100 ms timeouts, bitrates (device §3, §11.3) |
 | `errorlog.cgi` | 5 min | Event log lines; the log is lost on power loss (manual §5) |
-| `admin.cgi` (bare) | 5 min | The configuration mode; only with an Administrator session |
+| `admin.cgi` (bare) | 1 h, in a brief Administrator visit (5 min when the Administrator polls); and by every write, first, in its own session | The configuration mode; Administrator sessions only (§10.2 "Logins") |
 
 The RF plan is read from the rendered QAM pages, not from the configuration export, because
 the export is known to disagree with the modulators on this unit (device §5).
@@ -3151,8 +3154,8 @@ alarms (`Drift`, raised once with every difference), and never writes. Report mo
 deliberately, as a dry run, for three reasons: a box brought up new, reset or moved from
 another use holds whatever it holds, and apply mode would overwrite all of it within a minute
 of the first login, so the first look at a box should be one that cannot write; report mode
-polls with the read-only account where the credentials file has one, so it never takes the
-single Administrator session from a person working at the box; and production on `nixark`
+never logs in as the Administrator but for the hourly check of the configuration mode
+(§10.2 "Logins"), so it never takes a person's Administrator session; and production on `nixark`
 runs it until the owner has read what apply would write there (`--check --device`, the same
 comparison done once). It costs one branch, and a test holds it to writing nothing whatever
 differs (`report_mode_writes_nothing_whatever_differs`).
@@ -3160,8 +3163,10 @@ differs (`report_mode_writes_nothing_whatever_differs`).
 **Guards on a write.** Apply mode does not write blind:
 
 1. Drift must be seen on `confirm_polls` (2) status polls in a row.
-2. Nothing is written while the page header says other than MPTS, and (with an
-   Administrator session) before the admin page has shown Manual mode (§10.3).
+2. Nothing is written while the page header says other than MPTS, or while the admin page,
+   as last read, shows a mode other than Manual. Every write reads the admin page first, in
+   the Administrator session it writes in, and posts nothing unless that read shows Manual
+   (§10.3).
 3. Writes are rate-limited: one reconcile per 10 minutes, three per day. A reconcile writes
    the RF plan first, then the stream table, one request at a time (§10.1).
 4. Each write reads its form first and aborts on an unexpected field set, and reads the form
@@ -3199,13 +3204,53 @@ The loop sends nothing that §10.1.1 classes as host plumbing: the refusal list 
 form but the two above, and a test drives two days of drift in every form and finds no other
 request (`host_plumbing_is_never_written_by_the_reconcile_loop`).
 
-**Logins.** The box admits one Administrator session (a second login ends the first) and
-four Guest sessions, each held until it is logged out or idle for 15 minutes (§10.1). The
-supervisor holds one session for its life: the Administrator's in apply mode, the Guest's in
-report mode where there is one. It logs out when it stops; a restart or a reload of
-`[modulator]` is one new login. `--check --device` is one more (Guest where there is one),
-logged out when it is done. The program-table patch logs in over telnet and FTP (§10.4),
-which do not count against the web logins.
+**Logins [decided 2026-12-08].** The box admits one Administrator session (a second login
+ends the first) and four Guest sessions, each held until it is logged out or idle for 15
+minutes (§10.1). The credentials file holds the Administrator on lines 1 and 2 (required)
+and a read-only account (the box's Guest) on lines 3 and 4.
+
+- *Polls.* With a read-only account, every page but `admin.cgi` is polled in one Guest
+  session, kept and reused for the supervisor's life (one of the four places, never one per
+  poll), and logged out when it stops; a restart or a reload of `[modulator]` is one new
+  login. A person can read the box's pages, or work at it as Guest, beside it.
+- *Administrator visits.* The Administrator logs in only for a write or for the check of the
+  configuration mode, and holds the session only for that. A visit is one job of the client,
+  with no poll in its middle: `GET login.cgi`; log in; read `admin.cgi`; for a write, go on
+  only if that read shows Manual (defect B, §10.3), then the write's own reads, posts and
+  read-back (§10.1); then log out. A write is due only after its guards (below) hold.
+- *A person holding the Administrator session.* The login page says so (device §2). A check
+  gives way at once and is tried again at its next time; it never logs the person out. A
+  write gives way for 15 minutes, with the alarm `WriteWaitingForAdmin` ("Modulator write
+  waiting for the admin session"), then takes the session over (the person is logged out),
+  as the supervisor did before when it lost its session to a person; the alarm clears when
+  the write logs in. Polls go on meanwhile. A person who needs the session for longer pauses
+  the supervisor.
+- *Without a read-only account* the supervisor polls and writes as the Administrator in one
+  session held for its life, as before this decision, reads `admin.cgi` every 5 minutes in
+  it, and says so in its log at start. A write still reads `admin.cgi` first.
+- `--check --device` is one more login of the polling account, logged out when it is done;
+  it never logs in to the web interface as the Administrator. It and the log at start say
+  which account polls and which writes. The program-table patch logs in over telnet and FTP
+  (§10.4), which do not count against the web logins.
+
+**The configuration-mode check [decided 2026-12-08].** Manual mode is checked at write time,
+in the write's own session: that is defect B's guarantee, and it needs no other read. It is
+also checked between writes, by a brief Administrator visit at start and then every hour
+(`admin_check_interval`), so the alarm `NotManualMode` is raised when the box is out of
+Manual mode even while nothing is written; a box in sync is not written for days, and the
+alarm would go unseen until the next drift. The cost was weighed against logging a person
+out: the visit reads the login page first and gives way when an Administrator is logged in,
+so it does not end a person's session, but for a window of about a second between that page
+and the login post (a person who logs in during the visit ends the visit instead); it costs
+three requests an hour. A visit on every poll would hold the session as before, and one only
+at write time would leave the alarm unknown between writes.
+
+**Pause.** `POST /api/modulator/pause` holds the writes and the Administrator's visits for
+its minutes; a write or a check queued and not started is withdrawn and decided again when
+the pause ends. With a read-only account the polls go on, so the drift and the alarms stay
+current; without one the polls stop too, since each holds the Administrator session. A
+person pauses to work at the box as the Administrator without being written over or logged
+out by a write; reading the box needs no pause.
 
 A drop in uptime means the box rebooted; that triggers an immediate full comparison, and a
 visit for the program-table patch (§10.4). A rebooted box that lost its stream table or RF
@@ -3244,8 +3289,10 @@ write (design-inputs "Decisions so far"; corruption-48 §5 item 1). That setting
 save of that form writes is now known (firmware §4.1): only the fields in the POST are
 applied, so the save carries Manual mode together with the GigE re-addressing (§18 item 2).
 The supervisor confirms Manual mode by that one bare read of `admin.cgi` (§10.1), which only
-an Administrator session may make: with one it alarms unless the mode is Manual, and in apply
-mode writes nothing until it has seen Manual (§18 item 3). Independently, the supervisor treats the
+an Administrator session may make: every write makes it first, in the session it writes in,
+and posts nothing unless it shows Manual; a brief visit every hour makes it between writes
+and alarms unless the mode is Manual (§10.2 "The configuration-mode check", §18 item 3).
+Independently, the supervisor treats the
 event-log line "Difference detected in Config File" as an alarm and re-checks everything after
 any reboot.
 
@@ -4360,7 +4407,7 @@ PUT   /api/services/{id}/events          replace the schedule (title, start, len
 POST  /api/services/{id}/now             "now/next" update from a live producer
 GET   /api/statmux/{c}                   complexities, allocations, pending rate changes
 GET   /api/device                        desired vs observed modulator state, drift, last writes
-POST  /api/modulator/pause?minutes=30    stop polling and writes [built]
+POST  /api/modulator/pause?minutes=30    hold writes and Administrator logins [built]
 POST  /api/modulator/resume              go on [built]
 POST  /api/modulator/writes/resume       lift a halt of the writes; retry at once [built]
 POST  /api/device/reconcile              run one comparison now; apply only if mode = "apply"
@@ -6851,7 +6898,7 @@ UI's, `/api/channels`, `/stream/{program}` and the player's; without it, 401 `un
 | GET | `/api/auth` | where the token is: `{token_file}` (open, no token) | 200 JSON |
 | POST | `/api/reload[?dry_run=1\|true]` | reload the host file and its lineup file | 200, 202, 409, 422, 500: the report |
 | POST | `/api/program/{id}/source?force=standby\|slate\|auto` | force a program's source (every program that runs) | 200, 400, 404 JSON |
-| POST | `/api/modulator/pause[?minutes=N]`, `/api/modulator/resume` | the supervisor stops and goes on | 200, 400, 404 text |
+| POST | `/api/modulator/pause[?minutes=N]`, `/api/modulator/resume` | the supervisor's writes and Administrator logins are held, and go on (§10.2 "Pause") | 200, 400, 404 text |
 | POST | `/api/modulator/writes/resume` | halted writes go on (why: `/api/state` `modulator_writes`) | 200, 400, 404 text |
 | POST | `/api/gpu/calibrate` | time the kernels now (disturbs the output) | 200, 409, 500 text |
 | GET | `/guide.xml` | the guide as XMLTV | 200, 503 |
@@ -8284,8 +8331,8 @@ For the owner:
    before the POST and compare after. Deleting the flash config file stays an optional extra.
 3. **Confirming Manual mode at run time. [done 2026-11-28: the one bare read is allowed]**
    A bare GET of `admin.cgi` shows the mode and was done safely once (device §11.3). A Guest
-   gets "Unauthorized Access", so the read happens only with an Administrator session (apply
-   mode, or no read-only account configured).
+   gets "Unauthorized Access", so the read happens only in an Administrator session: each
+   write's, and the hourly check's (§10.2 "Logins").
 4. **The program table's overrun. [done 2026-12-02: patched by hand; the server keeps it]**
    The one-instruction patch was written into the running `mux_sync` on 2026-12-02 (§10.4
    option 1), and the server holds the Administrator telnet and FTP login to put it back
@@ -8298,11 +8345,12 @@ For the owner:
    "now/next" call from producers, or placeholders only?
 9. **Caption and audio sources.** No current producer has audio or captions. Which comes
    first?
-10. **Supervisor login. [done 2026-11-28]** The supervisor's Admin session logs a human out
-    of the web UI and the reverse. A Guest login reads every page the supervisor polls
-    (status, QAM config, Stream Info, Diagnostics, Debug, event log, Status Edit) without
-    ending the Admin session. In report mode the supervisor now uses the read-only account
-    from lines 3-4 of its credentials file when they are there; apply mode still needs Admin.
+10. **Supervisor login. [done 2026-11-28; changed 2026-12-08]** The supervisor's Admin session
+    logs a human out of the web UI and the reverse. A Guest login reads every page the
+    supervisor polls (status, QAM config, Stream Info, Diagnostics, Debug, event log, Status
+    Edit) without ending the Admin session. The supervisor polls with the read-only account
+    from lines 3-4 of its credentials file when they are there, and logs in as Admin only to
+    write or to check the configuration mode, logging out after (§10.2 "Logins").
 11. **Syslog. [done 2026-11-27: destination 10.42.0.10:514 (VictoriaLogs), all three
     categories on; takes effect at the next boot; notes/first-air-log.md §0]** The box sent syslog to
     10.42.0.53 with all categories disabled (device §4, §11.3).

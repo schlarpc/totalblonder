@@ -111,6 +111,9 @@ pub enum SessionEvent {
         /// Until when.
         until: Duration,
     },
+    /// A polite session ([`Session::set_polite`]) found another Administrator logged in and
+    /// did not log in. It may try again at once; whether and when is the caller's.
+    OtherAdminPresent,
     /// The login exchange got a page it did not expect.
     LoginUnexpected(String),
     /// The login exchange failed at the transport.
@@ -155,6 +158,9 @@ pub struct Session {
     failures: u32,
     /// Set when a live session was lost: the next login page decides whether to yield.
     lost_live_session: bool,
+    /// Never end another Administrator's session: a login page that says one is logged in
+    /// ends the login exchange ([`SessionEvent::OtherAdminPresent`]).
+    polite: bool,
 }
 
 impl Session {
@@ -168,6 +174,23 @@ impl Session {
             },
             failures: 0,
             lost_live_session: false,
+            polite: false,
+        }
+    }
+
+    /// Whether the next login gives way to another Administrator who is logged in
+    /// ([`SessionEvent::OtherAdminPresent`]) instead of ending their session.
+    pub fn set_polite(&mut self, polite: bool) {
+        self.polite = polite;
+    }
+
+    /// When a login may start, if not at `now` (a backoff or a yield in force). `None` when
+    /// a request may be prepared now: a session is held, a login is under way, or one may
+    /// start.
+    pub fn waiting_until(&self, now: Duration) -> Option<Duration> {
+        match self.state {
+            State::Idle { not_before } if now < not_before => Some(not_before),
+            _ => None,
         }
     }
 
@@ -263,6 +286,11 @@ impl Session {
                     ..
                 },
             ) => {
+                if admin_present && self.polite {
+                    self.lost_live_session = false;
+                    events.push(SessionEvent::OtherAdminPresent);
+                    return (None, events);
+                }
                 if admin_present && self.lost_live_session {
                     // Someone took the session over: let them work.
                     self.lost_live_session = false;
@@ -503,6 +531,29 @@ mod tests {
         let (post, _) =
             s.on_login_response(secs(1501), Ok(&Response::ok(page.as_bytes().to_vec())));
         assert!(post.is_some());
+    }
+
+    /// A polite session never ends a person's Administrator session: a login page that says
+    /// one is logged in ends the exchange without the post, and it may be tried again at
+    /// once; when no one is, it logs in.
+    #[test]
+    fn a_polite_session_gives_way_to_another_admin() {
+        let mut s = session();
+        s.set_polite(true);
+        let page = String::from_utf8_lossy(fixtures::LOGIN).replace(
+            "return true;",
+            "var input; input = confirm(\"An Administrator is currently logged into the system.  If you are logging in as an Administrator, the current Administrator's session will be terminated.\"); return input;",
+        );
+        let SessionNeed::Send(_) = s.need(secs(0)).unwrap() else {
+            panic!()
+        };
+        let (post, ev) = s.on_login_response(secs(1), Ok(&Response::ok(page.into_bytes())));
+        assert!(post.is_none());
+        assert_eq!(ev, vec![SessionEvent::OtherAdminPresent]);
+        assert_eq!(s.waiting_until(secs(1)), None);
+        assert!(s.id().is_none());
+        login(&mut s, secs(2));
+        assert!(s.id().is_some());
     }
 
     #[test]

@@ -1142,13 +1142,16 @@ fn controller(mode: crate::supervisor::ReconcileMode, limit_h: u64) -> Controlle
         ..SupervisorConfig::default()
     };
     Controller::new(
-        Credentials::new("Guest", "guest").unwrap(),
+        crate::types::Accounts {
+            admin: admin(),
+            read_only: Some(Credentials::new("Guest", "guest").unwrap()),
+        },
         crate::client::ClientConfig::default(),
         supervisor,
         desired,
         secs(0),
     )
-    .with_table_patch(PatchConfig::default(), admin(), secs(0))
+    .with_table_patch(PatchConfig::default(), secs(0))
 }
 
 /// A visit through the controller, when it gives one.
@@ -1312,14 +1315,17 @@ fn nothing_is_visited_while_paused_unreachable_or_without_the_account() {
     assert!(!c.supervisor().metrics().table_patch.enabled);
     c.set_table_patch(PatchConfig::default(), secs(100_001));
     assert!(supervise(&mut c, &mut u, secs(100_001)).is_some());
-    // a controller made without the patch has no account for it and never visits
+    // a controller made without the patch never visits
     let desired = crate::plan::DesiredState {
         rf: crate::plan::testing::live_plan(),
         streams: crate::plan::StreamTable::new(),
         programs: Default::default(),
     };
     let mut c = Controller::new(
-        admin(),
+        crate::types::Accounts {
+            admin: admin(),
+            read_only: None,
+        },
         crate::client::ClientConfig::default(),
         SupervisorConfig::default(),
         desired,

@@ -1226,15 +1226,16 @@ module 2 slots 5–8, and so on. `carriers_on` turns a module's four carriers on
 default a carrier is on where the file configures a carrier sent to the network for its slot,
 and off everywhere else. A carrier's rate follows its module's `modulation` (§4).
 
-- **The credentials file** holds the Administrator's user name and password on two lines. A
-  read-only account (the box's Guest) may follow on lines 3 and 4. The Administrator's lines
-  are also the login for the program-table patch (§9.4), which uses telnet and FTP.
-- **`mode = "apply"`** (the default) writes back whatever differs. It logs in as the
-  Administrator and writes only after it has seen Manual mode.
+- **The credentials file** holds the Administrator's user name and password on lines 1 and
+  2, and the read-only account (the box's Guest) on lines 3 and 4. Give both: the supervisor
+  reads the box as Guest and logs in as the Administrator only to write (see "Logins"
+  below). The Administrator's lines are also the login for the program-table patch (§9.4),
+  which uses telnet and FTP.
+- **`mode = "apply"`** (the default) writes back whatever differs, and writes only when the
+  box's admin page, read just before the write, shows Manual mode.
 - **`mode = "report"`** is a dry run: the same reads, comparisons and alarms, and no write.
   Use it to bring up a box whose state you do not know, and read its drift alarm (or
-  `--check --device`) before you let it apply. With a read-only account in the file, report
-  mode polls as that account, so it never logs a person out of the web interface.
+  `--check --device`) before you let it apply.
 
 **What apply writes.** The whole stream table and the whole RF plan:
 
@@ -1261,8 +1262,8 @@ out of the box.
   or the supervisor starts again (a restart of the server, or a reload of `[modulator]`).
 - At most one reconcile in 10 minutes and three a day. A difference that comes back after
   three writes stops writes too: something else is changing the box.
-- Nothing is written while the box is not in MPTS mode, or before the admin page has shown
-  Manual mode.
+- Nothing is written while the box is not in MPTS mode, or unless the admin page, read by
+  the write itself as the Administrator, shows Manual mode.
 
 **Halted writes.** `/healthz` says `degraded: the modulator's writes are halted: …`, and the
 web UI raises the major alarm "Modulator writes halted". The Modulator page (under
@@ -1287,12 +1288,14 @@ day), and halts again if the box still does not take the write. The pause's
 
 Run `totalblonder --config my.toml --check --device` before you point a server in apply
 mode at a box. It reads the box (with the read-only account when there is one, and logs out),
-prints what apply would write there, value by value, and writes nothing.
+says which account polls and which writes, prints what apply would write there, value by
+value, and writes nothing.
 
 - **Alarms:** unreachable, not in MPTS mode, not in Manual mode, drift, writes halted, a
-  write aborted, reboot, an input absent, an RF module not locked, oversubscription, rising TS
-  sync errors, programs that differ from what is sent, event-log lines that matter, no login
-  left, and the two alarms of the program table (§9.4).
+  write aborted, a write waiting for the admin session, reboot, an input absent, an RF module
+  not locked, oversubscription, rising TS sync errors, programs that differ from what is
+  sent, event-log lines that matter, no login left, and the two alarms of the program table
+  (§9.4).
 - **Polling:** `[tuning.modulator] status_interval_s` (30, 10 to 3600) is how often the
   status page is read.
 
@@ -1302,14 +1305,29 @@ network settings, passwords, reboots or deletes, except for one bare read of tha
 
 **Logins.** The box admits one Administrator session (a second login ends the first) and
 four Guest sessions; a login holds its place until it is logged out or has been idle for 15
-minutes. The supervisor holds one session and logs it out when it stops. `--check --device`
-and the helper scripts each take one more: log out after the scripts (`tools/eqam_logout.sh`).
+minutes.
+
+- The supervisor reads the box in one Guest session, kept while it runs and logged out when
+  it stops.
+- It logs in as the Administrator only to write, and once an hour to check that the box is
+  in Manual mode. Each time it logs in, reads the admin page, writes if a write is due and
+  the page shows Manual, and logs out: a few seconds.
+- If you are logged in as the Administrator, the hourly check leaves you alone. A write
+  waits 15 minutes, with the alarm "Modulator write waiting for the admin session", then
+  logs you out and writes. Pause the supervisor (below) to keep the session longer.
+- Without lines 3 and 4 in the credentials file the supervisor reads and writes as the
+  Administrator and holds that session all the time, as older versions did, and logs a
+  warning at start.
+
+`--check --device` and the helper scripts each take one more login: log out after the
+scripts (`tools/eqam_logout.sh`).
 
 To keep the box's own log, point its syslog at your log store in its admin page. Logging
 starts at the box's next boot.
 
-**Using the box's web UI.** The box allows one Administrator session: the supervisor's
-logins would log you out. Pause it first, and let it go on when you are done (it goes on by
+**Using the box's web UI.** Log in as Guest to look: the supervisor does not get in your way.
+To change something as the Administrator, pause the supervisor first, so that no write
+logs you out or writes over your change, and let it go on when you are done (it goes on by
 itself after the time asked for):
 
 ```sh
@@ -1317,10 +1335,11 @@ curl -H "$AUTH" -X POST 'http://127.0.0.1:8090/api/modulator/pause?minutes=30'  
 curl -H "$AUTH" -X POST http://127.0.0.1:8090/api/modulator/resume
 ```
 
-While it is paused the supervisor neither reads nor writes, `device_paused` is 1 and
-`/healthz` says `degraded` with the time left. In apply mode, what you change by hand in the
-stream table or the RF plan is written back to the plan once the supervisor goes on: change
-the plan (the lineup) to keep it.
+While it is paused the supervisor does not write and does not log in as the Administrator;
+it goes on reading the box as Guest (without a read-only account it stops reading too).
+`device_paused` is 1 and `/healthz` says `degraded` with the time left. In apply mode, what
+you change by hand in the stream table or the RF plan is written back to the plan once the
+supervisor goes on: change the plan (the lineup) to keep it.
 
 **Changing the supervisor's settings.** `[modulator]`, `[modulator_plan]` and `[tuning.modulator]` change by a
 reload (§15): the supervisor logs out and starts again with the new settings. No carrier is

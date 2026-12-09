@@ -25,7 +25,7 @@ use tb_eqam::controller::Controller;
 use tb_eqam::plan::DesiredState;
 use tb_eqam::supervisor::{Action, DeviceMetrics, Sample, SupervisorConfig};
 use tb_eqam::table_patch::{PatchConfig, Report, TablePatchMetrics, Verdict};
-use tb_eqam::types::{Credentials, Slot};
+use tb_eqam::types::{Accounts, Slot};
 use tb_eqam::{Method, Request, Response, TransportFailure};
 
 use crate::control::Registry;
@@ -340,11 +340,12 @@ impl DeviceSeries {
 /// does not answer.
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The transport and the controller of one run. Dropping it logs the session out: the device
-/// admits four logins of the read-only account at a time and keeps each for its idle timeout
-/// (15 min), so a server that only went away would use one up at every start, and the fifth
-/// start in a quarter of an hour would find none (docs/EQAM-420B.md). The drop runs when the
-/// thread is told to stop, when it returns early and when it panics.
+/// The transport and the controller of one run. Dropping it logs the sessions out: the
+/// device admits four logins of the read-only account at a time and keeps each for its idle
+/// timeout (15 min), so a server that only went away would use one up at every start, and the
+/// fifth start in a quarter of an hour would find none (docs/EQAM-420B.md); an
+/// Administrator's visit cut short would hold the box's one Administrator session. The drop
+/// runs when the thread is told to stop, when it returns early and when it panics.
 struct Link {
     http: Http,
     ctl: Controller,
@@ -353,11 +354,16 @@ struct Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        let Some(req) = self.ctl.end(self.t0.elapsed()) else {
-            return;
-        };
-        self.http.timeout = LOGOUT_TIMEOUT;
-        match self.http.send(&req) {
+        let bye = self.ctl.end(self.t0.elapsed());
+        log_out(&mut self.http, &bye);
+    }
+}
+
+/// Sends the logout requests `bye`, each in [`LOGOUT_TIMEOUT`].
+fn log_out(http: &mut Http, bye: &[Request]) {
+    http.timeout = LOGOUT_TIMEOUT;
+    for req in bye {
+        match http.send(req) {
             Ok(_) => tracing::info!("device: logged out"),
             Err(e) => tracing::warn!("device: logout not sent: {e:?}"),
         }
@@ -365,8 +371,9 @@ impl Drop for Link {
 }
 
 /// A pause of the supervisor asked for through the control API (`POST /api/modulator/pause`,
-/// SPEC §13.1): until when it neither polls the modulator nor writes to it, so a person can
-/// use the box's web UI. Shared between the control thread and the supervisor's.
+/// SPEC §13.1): until when it neither writes to the modulator nor logs in as its
+/// Administrator (nor polls, when it polls as the Administrator), so a person can work at
+/// the box's web UI. Shared between the control thread and the supervisor's.
 #[derive(Debug, Clone, Default)]
 pub struct DevicePause(std::sync::Arc<std::sync::Mutex<Option<Instant>>>);
 
@@ -668,11 +675,10 @@ fn halt_view(h: &tb_eqam::supervisor::HaltReason, since_unix: i64) -> serde_json
 pub struct Supervised {
     /// The web interface, `http://host[:port]`.
     pub base: String,
-    /// The account of the web session: the read-only one in report mode, where there is one.
-    pub credentials: Credentials,
-    /// The Administrator account, for the program-table patch's telnet and FTP. Without it
-    /// the patch is not applied.
-    pub admin: Option<Credentials>,
+    /// The accounts: the pages are polled with the read-only one where there is one; the
+    /// Administrator writes, checks the configuration mode, and keeps the program-table
+    /// patch over telnet and FTP.
+    pub accounts: Accounts,
     /// The supervisor's settings.
     pub supervisor: SupervisorConfig,
     /// The unit's telnet and FTP addresses, when they are not ports 23 and 21 of the web
@@ -779,26 +785,29 @@ fn run_until(
 ) {
     let Supervised {
         base,
-        credentials,
-        admin,
+        accounts,
         supervisor,
         unit,
     } = setup;
     let (mut seen, desired) = want_desired.get();
     let (mut seen_table, table) = want_desired.table();
+    let admin = accounts.admin.username().to_owned();
+    match &accounts.read_only {
+        Some(r) => tracing::info!(
+            "device: polls as {}, writes as {admin}; {admin} logs in only to write and to \
+             check the configuration mode",
+            r.username()
+        ),
+        None => tracing::warn!(
+            "device: no read-only account in the credentials file (lines 3 and 4): polls and \
+             writes as {admin}, holding the box's one Administrator session"
+        ),
+    }
     // The telnet and FTP side, for the program-table patch. Its drop closes a session that
     // is open, however this function ends.
-    let mut unit = match (unit, &admin) {
-        (_, None) => {
-            if table.patch.enabled {
-                tracing::warn!(
-                    "device: no Administrator account: the program-table patch is not applied"
-                );
-            }
-            None
-        }
-        (Some((telnet, ftp)), Some(_)) => Some(UnitLink::at(telnet, ftp)),
-        (None, Some(_)) => match UnitLink::new(&base) {
+    let mut unit = match unit {
+        Some((telnet, ftp)) => Some(UnitLink::at(telnet, ftp)),
+        None => match UnitLink::new(&base) {
             Ok(u) => Some(u),
             Err(e) => {
                 tracing::error!(base, "device: telnet and FTP: {e}");
@@ -816,8 +825,9 @@ fn run_until(
         }
     };
     let t0 = Instant::now();
-    let mut ctl = Controller::new(
-        credentials,
+    let read_only_polls = accounts.polls_read_only();
+    let ctl = Controller::new(
+        accounts,
         ClientConfig::default(),
         SupervisorConfig {
             table_uncleared_limit: table.uncleared_limit,
@@ -825,10 +835,8 @@ fn run_until(
         },
         desired,
         t0.elapsed(),
-    );
-    if let Some(admin) = admin {
-        ctl = ctl.with_table_patch(table.patch, admin, t0.elapsed());
-    }
+    )
+    .with_table_patch(table.patch, t0.elapsed());
     // From here the transport and the controller are reached through the link, which logs
     // out when this function ends, however it ends.
     let mut link = Link { http, ctl, t0 };
@@ -983,21 +991,26 @@ fn run_until(
             // (a pause that ended, or was ended, is one until now: the next tick lifts it)
             let until = want.map_or(now, |u| now + u.saturating_duration_since(Instant::now()));
             ctl.supervisor_mut().pause(until);
+            let held = if read_only_polls {
+                "no writes, no Administrator logins; polls go on"
+            } else {
+                "no polls, no writes"
+            };
             tracing::warn!(
                 paused_s =
                     want.map_or(0, |u| u.saturating_duration_since(Instant::now()).as_secs()),
                 "device: {}",
                 if want.is_some() {
-                    "supervisor paused (no polls, no writes)"
+                    format!("supervisor paused ({held})")
                 } else {
-                    "supervisor resumed"
+                    "supervisor resumed".to_owned()
                 }
             );
             gauges.view.note(
                 crate::alarms::Level::Info,
                 match want {
                     Some(u) => format!(
-                        "modulator supervisor paused for {} s (no reads, no writes)",
+                        "modulator supervisor paused for {} s ({held})",
                         u.saturating_duration_since(Instant::now()).as_secs()
                     ),
                     None => "modulator supervisor resumed".to_owned(),
@@ -1087,43 +1100,61 @@ fn run_until(
     }
 }
 
+/// The client and a supervisor that is never advanced, for `--check --device`: the
+/// supervisor only compares what the client reads, so it asks for no read and no write. Its
+/// drop logs the session out.
+struct Look {
+    http: Http,
+    client: tb_eqam::client::Client,
+    sup: tb_eqam::supervisor::Supervisor,
+    t0: Instant,
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        let bye = self.client.end(self.t0.elapsed());
+        log_out(&mut self.http, &bye);
+    }
+}
+
 /// `--check --device`: logs in to the modulator (with the read-only account where the
 /// credentials file has one), reads the status page and the four RF module pages, logs out,
-/// and returns what `mode = "apply"` would write there now, value by value: the whole box is
-/// compared with the plan. With the program-table patch on, it then looks at the patch over
-/// telnet and FTP as the Administrator, with a visit that has no writing step, and says
-/// whether the server would write it. Nothing is written, whatever the configured mode.
-/// `unit` is as in [`Supervised`].
+/// and returns which account polls and which writes, and what the supervisor would write
+/// there now, value by value: the whole box is compared with the plan. With the
+/// program-table patch on, it then looks at the patch over telnet and FTP as the
+/// Administrator, with a visit that has no writing step, and says whether the server would
+/// write it. Nothing is written, and no Administrator logs in to the web interface. `unit`
+/// is as in [`Supervised`].
 pub fn dry_run(
     plan: &crate::config::DevicePlan,
-    logins: crate::runtime::DeviceLogins,
+    accounts: Accounts,
     unit: Option<(SocketAddr, SocketAddr)>,
     limit: Duration,
 ) -> anyhow::Result<String> {
-    let credentials = logins.web;
+    use tb_eqam::client::{Client, Job};
     use tb_eqam::request::ReadPage;
-    use tb_eqam::supervisor::{Alarm, ReconcileMode};
+    use tb_eqam::supervisor::{Alarm, Supervisor};
     use tb_eqam::types::RfModule;
     use tb_eqam::write::WriteKind;
     let http = Http::new(&plan.base_url)
         .map_err(|e| anyhow::anyhow!("modulator {}: {e}", plan.base_url))?;
-    let mut sup = plan.supervisor.clone();
-    sup.mode = ReconcileMode::Report;
-    sup.admin_reads = false;
+    let admin = accounts.admin.clone();
+    let accounts_line = accounts_line(&accounts);
     let t0 = Instant::now();
-    let ctl = Controller::new(
-        credentials,
-        ClientConfig::default(),
-        sup,
-        plan.desired.clone(),
-        t0.elapsed(),
-    );
-    let mut link = Link { http, ctl, t0 };
+    let mut look = Look {
+        http,
+        client: Client::new(accounts, ClientConfig::default()),
+        sup: Supervisor::new(plan.supervisor.clone(), plan.desired.clone(), t0.elapsed()),
+        t0,
+    };
     let pages: Vec<ReadPage> = std::iter::once(ReadPage::Status)
         .chain(RfModule::all().map(ReadPage::QamConfig))
         .collect();
+    for p in &pages {
+        look.client.submit(Job::Read(*p));
+    }
     let mut alarms = Vec::new();
-    while !pages.iter().all(|p| link.ctl.supervisor().has_read(*p)) {
+    while !pages.iter().all(|p| look.sup.has_read(*p)) {
         if t0.elapsed() > limit {
             anyhow::bail!(
                 "modulator {}: the pages were not all read in {} s (alarms: {alarms:?})",
@@ -1131,22 +1162,30 @@ pub fn dry_run(
                 limit.as_secs()
             );
         }
-        let Link { http, ctl, .. } = &mut link;
-        let step = ctl.next(t0.elapsed());
-        alarms.extend(step.actions.into_iter().filter_map(|a| match a {
-            Action::Alarm(a) => Some(a),
-            _ => None,
-        }));
-        match step.next {
+        let Look {
+            http, client, sup, ..
+        } = &mut look;
+        let mut events = client.drain_events();
+        match client.next(t0.elapsed()) {
             Next::Send(req) => {
                 let res = http.send(req);
-                let acts = ctl.on_response(t0.elapsed(), res);
-                alarms.extend(acts.into_iter().filter_map(|a| match a {
-                    Action::Alarm(a) => Some(a),
-                    _ => None,
-                }));
+                events.extend(client.on_response(t0.elapsed(), res));
             }
+            Next::Idle => anyhow::bail!(
+                "modulator {}: the pages could not be read (alarms: {alarms:?})",
+                plan.base_url
+            ),
             _ => std::thread::sleep(Duration::from_millis(100)),
+        }
+        for ev in events {
+            alarms.extend(
+                sup.on_event(t0.elapsed(), ev)
+                    .into_iter()
+                    .filter_map(|a| match a {
+                        Action::Alarm(a) => Some(a),
+                        _ => None,
+                    }),
+            );
         }
         if let Some(a) = alarms
             .iter()
@@ -1155,9 +1194,8 @@ pub fn dry_run(
             anyhow::bail!("modulator {}: {a:?}", plan.base_url);
         }
     }
-    let s = link.ctl.supervisor();
-    let drift = s.drift();
-    let mut out = format!("modulator {}: read\n", plan.base_url);
+    let drift = look.sup.drift();
+    let mut out = format!("modulator {}: read\n{accounts_line}\n", plan.base_url);
     for (k, form, what) in [
         (
             WriteKind::RfPlan,
@@ -1191,13 +1229,10 @@ pub fn dry_run(
             );
         }
     }
-    drop(link);
-    out += &match (plan.table_patch.enabled, logins.admin) {
-        (false, _) => "program-table patch: off ([modulator.program_table] patch = false)\n".into(),
-        (true, None) => {
-            "program-table patch: no Administrator account in the credentials file\n".to_owned()
-        }
-        (true, Some(admin)) => {
+    drop(look);
+    out += &match plan.table_patch.enabled {
+        false => "program-table patch: off ([modulator.program_table] patch = false)\n".into(),
+        true => {
             let mut unit = match unit {
                 Some((telnet, ftp)) => UnitLink::at(telnet, ftp),
                 None => UnitLink::new(&plan.base_url)
@@ -1208,6 +1243,22 @@ pub fn dry_run(
         }
     };
     Ok(out)
+}
+
+/// Which account polls and which writes (`--check --device`, `--check`).
+pub fn accounts_line(a: &Accounts) -> String {
+    let admin = a.admin.username();
+    match &a.read_only {
+        Some(r) => format!(
+            "polls as {:?}; writes as {admin:?}, logged in only to write and to check the \
+             configuration mode",
+            r.username()
+        ),
+        None => format!(
+            "polls and writes as {admin:?} (no read-only account on lines 3 and 4): holds the \
+             box's one Administrator session"
+        ),
+    }
 }
 
 /// What a look at the program-table patch found, for `--check --device`.
@@ -1256,7 +1307,7 @@ fn patch_line(report: &Report) -> String {
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use tb_eqam::types::Slot;
+    use tb_eqam::types::{Credentials, Slot};
 
     /// A transport to a server on a local socket that takes one connection, reads the request
     /// and then runs `answer` on the connection.
@@ -1419,14 +1470,16 @@ mod tests {
             .device
             .unwrap();
         let clock = crate::time::RealClock::new(Instant::now(), stop.clone());
-        let creds = Credentials::new("Guest", "pw").unwrap();
+        let accounts = Accounts {
+            admin: Credentials::new("Admin", "pw").unwrap(),
+            read_only: Some(Credentials::new("Guest", "pw").unwrap()),
+        };
         let table = TableSettings::of(&d);
         let runner = std::thread::spawn(move || {
             run(
                 Supervised {
                     base,
-                    credentials: creds,
-                    admin: None,
+                    accounts,
                     supervisor: d.supervisor,
                     unit: None,
                 },
@@ -1541,8 +1594,10 @@ mod tests {
             (
                 Supervised {
                     base: base.to_owned(),
-                    credentials: Credentials::new(user, "pw").unwrap(),
-                    admin: None,
+                    accounts: Accounts {
+                        admin: Credentials::new("Admin", "pw").unwrap(),
+                        read_only: (user != "Admin").then(|| Credentials::new(user, "pw").unwrap()),
+                    },
                     supervisor: d.supervisor.clone(),
                     unit: None,
                 },

@@ -175,8 +175,10 @@ impl Server {
         let job = (
             crate::device::Supervised {
                 base: d.base_url.clone(),
-                credentials: tb_eqam::types::Credentials::new("Guest", "pw").unwrap(),
-                admin: None,
+                accounts: tb_eqam::types::Accounts {
+                    admin: tb_eqam::types::Credentials::new("Admin", "pw").unwrap(),
+                    read_only: Some(tb_eqam::types::Credentials::new("Guest", "pw").unwrap()),
+                },
                 supervisor: d.supervisor.clone(),
                 unit: None,
             },

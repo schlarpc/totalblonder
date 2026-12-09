@@ -301,24 +301,19 @@ fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
         }
     }
     if let Some(d) = &plant.device {
-        let report = d.supervisor.mode == tb_eqam::supervisor::ReconcileMode::Report;
         v.push(
-            match crate::runtime::read_credentials(&d.credentials_file, report) {
-                Ok(l) if d.table_patch.enabled && l.admin.is_none() => Finding::fail(format!(
-                    "modulator credentials {}: the program-table patch needs the \
-                     Administrator's user name and password on lines 1 and 2",
-                    d.credentials_file.display()
-                )),
-                Ok(l) => Finding::ok(format!(
-                    "modulator credentials {}: user {:?}{}",
+            match crate::runtime::read_credentials(&d.credentials_file) {
+                Ok(a) => Finding::ok(format!(
+                    "modulator credentials {}: {}{}",
                     d.credentials_file.display(),
-                    l.web.username(),
-                    match (&l.admin, d.table_patch.enabled) {
-                        (Some(a), true) => format!(
+                    crate::device::accounts_line(&a),
+                    if d.table_patch.enabled {
+                        format!(
                             "; the program-table patch: user {:?} (telnet and FTP)",
-                            a.username()
-                        ),
-                        _ => String::new(),
+                            a.admin.username()
+                        )
+                    } else {
+                        String::new()
                     }
                 )),
                 Err(e) => Finding::fail(format!("modulator credentials: {e:#}")),

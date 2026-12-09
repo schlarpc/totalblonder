@@ -102,8 +102,9 @@ Three defects in the firmware's configuration handling are confirmed in disassem
   passwords, configuration mode, TS mode, clock, syslog or EAS settings; [`SPEC.md`](SPEC.md)
   §10.1.1 lists every setting and who holds it.
 - **Logins.** One Administrator session at a time (a second login ends the first) and four
-  Guest sessions, each held until logged out or idle for 15 minutes. The supervisor holds
-  one (the Administrator's in apply mode) and logs it out when it stops.
+  Guest sessions, each held until logged out or idle for 15 minutes. The supervisor polls in
+  one Guest session and logs it out when it stops; it logs in as the Administrator only to
+  write and for an hourly check of Manual mode, and logs out after each.
 - Never submit the admin page (`admin.cgi`) except by hand, deliberately: it holds the network
   settings, passwords, reboot, flush and delete. These GET URLs act at once: `admin.cgi` with
   `btnReboot`, `btnFlush` or `btnDeleteConfig` in the query. `tools/eqam_get.sh` refuses any

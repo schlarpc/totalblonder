@@ -476,10 +476,9 @@ fn the_supervisors_thread_keeps_the_patch_in_the_unit() {
     };
     // `--check --device` before the server has run: the web pages read, the patch looked
     // at and found missing, nothing written.
-    let logins = || totalblonder::runtime::DeviceLogins {
-        web: Credentials::new("Guest", "guest").unwrap(),
-        web_is_admin: false,
-        admin: Some(admin()),
+    let logins = || tb_eqam::types::Accounts {
+        admin: admin(),
+        read_only: Some(Credentials::new("Guest", "guest").unwrap()),
     };
     let mut for_check = plan.clone();
     for_check.base_url.clone_from(&base);
@@ -502,8 +501,7 @@ fn the_supervisors_thread_keeps_the_patch_in_the_unit() {
     let clock = totalblonder::time::RealClock::new(Instant::now(), stop.clone());
     let setup = Supervised {
         base,
-        credentials: Credentials::new("Guest", "guest").unwrap(),
-        admin: Some(admin()),
+        accounts: logins(),
         supervisor: tb_eqam::supervisor::SupervisorConfig {
             status_interval: Duration::from_secs(5),
             ..plan.supervisor

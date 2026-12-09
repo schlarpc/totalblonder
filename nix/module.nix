@@ -287,8 +287,9 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        A file with the modulator's Administrator user name and password on two lines (a
-        read-only account may follow on lines 3 and 4), passed to the unit as the systemd
+        A file with the modulator's Administrator user name and password on two lines, and the
+        read-only (Guest) account's on lines 3 and 4: the supervisor polls as the Guest and
+        logs in as the Administrator only to write. It is passed to the unit as the systemd
         credential `eqam`. `modulator.credentials_file` points at it unless the [modulator]
         table names another file. The Administrator's lines are also the telnet and FTP login
         of the program-table patch (`modulator.program_table.patch`, on by default).
