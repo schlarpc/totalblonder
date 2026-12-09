@@ -1398,6 +1398,102 @@ mod tests {
         assert_eq!(pmt_version(&build(&t)), 2);
     }
 
+    /// A carrier made anew (SPEC §13.4: taken off and added in one reload, a modulation
+    /// change) starts with no program, and its programs are announced one by one as their
+    /// first access units come. A change that goes with a stream (here the program's caption
+    /// services, as when its input's captions start) between an announcement and the table
+    /// thread's next build carries the MGT, the CVCT and the EITs of the programs on air: the
+    /// announced program among them. SCTE 54 §7.8.1.1 (p.17) and A/65 §5.2 (p.23): the VCT
+    /// describes every program of the PAT; A/65 §6.5 (p.40): every channel has its instance
+    /// in every EIT. Production on nixark, 2026-12-09, a carrier made anew with two programs:
+    /// `S3 VCT-COVERAGE ... program 2 of the PAT has no virtual channel`, then `S3
+    /// EIT-INSTANCE ... EIT-7 has no instance for source_id 19`: the caption switch's CVCT
+    /// was built from the table thread's last lineup, from before the announcements, and
+    /// had no channel; it was on air until the next build, up to 10 s.
+    #[test]
+    #[ignore = "finding: a switch after an announcement sends a CVCT without the announced program (SCTE 54 §7.8.1.1; A/65 §5.2, §6.5)"]
+    fn a_switch_after_an_announcement_describes_the_program() {
+        use tb_psip::descriptor::{CaptionKind, CaptionService};
+        let p = plant("{ rate_kbps = 192 }");
+        let c = &p.carriers[0];
+        let empty = CarrierPlan {
+            programs: Vec::new(),
+            lineup: Carrier::new(c.lineup.tsid(), Vec::new()).unwrap(),
+            ..c.clone()
+        };
+        let t = CarrierTables::new(&empty, Versions::new());
+        let (id, number) = (c.programs[0].id, c.programs[0].psip.number);
+        t.hold_add(
+            number,
+            OnAir {
+                captions: Some(Vec::new()),
+                ..OnAir::default()
+            },
+        );
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let mut targets = vec![crate::tables::TableTarget {
+            id: c.id,
+            lineup: c.lineup.clone(),
+            tx: tx.clone(),
+            tables: t.clone(),
+            services: c.programs.iter().map(|q| q.service.clone()).collect(),
+        }];
+        let unix = 1_800_000_000;
+        let rebuild = |targets: &mut Vec<crate::tables::TableTarget>| {
+            crate::tables::rebuild(
+                targets, &p.guide, &p.ratings, p.leap, p.dst, unix, None, None,
+            );
+        };
+        // the table thread's first build: the program held out
+        rebuild(&mut targets);
+        assert!(matches!(rx.try_recv(), Ok(CarrierMsg::Tables(..))));
+        // its first access unit: announced
+        let tag = t.reserve().unwrap();
+        let cfg = crate::carrier::program_config(&c.programs[0], 30, false);
+        assert!(t.announce(id, number, cfg, tag, &tx));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CarrierMsg::Tagged(m, _)) if matches!(*m, CarrierMsg::AddProgram(..))
+        ));
+        t.ack(tag);
+        // its captions start before the table thread builds again
+        let cc1 = CaptionService {
+            lang: tb_psip::text::Lang::ENG,
+            kind: CaptionKind::Line21 { field2: false },
+            easy_reader: false,
+            wide: true,
+        };
+        assert!(t.switch_captions(id, number, vec![cc1], unix, &tx));
+        let also = match rx.try_recv() {
+            Ok(CarrierMsg::Tagged(m, _)) => match *m {
+                CarrierMsg::PmtAt(_, Stream::Video, _, also) => also,
+                _ => panic!("not a PMT switch"),
+            },
+            _ => panic!("nothing sent"),
+        };
+        let cvct = also
+            .iter()
+            .find(|x| x.kind == tb_psip::build::TableKind::Cvct)
+            .expect("the switch's CVCT");
+        // (num_channels_in_section, after the long header and protocol_version)
+        assert_eq!(cvct.sections[0].bytes()[9], 1, "the CVCT's channels");
+        for eit in also
+            .iter()
+            .filter(|x| matches!(x.kind, tb_psip::build::TableKind::Eit(_)))
+        {
+            assert_eq!(eit.sections.len(), 1, "{:?}: its instances", eit.kind);
+        }
+        // and the table thread's next build agrees with what went on air
+        let mut before = t.lock().versions.clone();
+        rebuild(&mut targets);
+        let mut after = t.lock().versions.clone();
+        assert_eq!(
+            before.export(),
+            after.export(),
+            "the next build steps no version"
+        );
+    }
+
     /// The slow-table path: a video entry's switch before the table thread has built anything
     /// (or while its build would fail) is refused whole, so the hub does not start the new
     /// stream; once a build has been made, the switch carries the MGT and CVCT of exactly its
