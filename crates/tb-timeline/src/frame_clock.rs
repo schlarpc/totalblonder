@@ -81,6 +81,8 @@ pub struct FrameClock {
     interval: Option<i64>,
     /// How far after its output time the last new frame was shown (`tick − at`).
     placed: Option<i64>,
+    /// The times pushed are on the ticks ([`FrameClock::on_ticks`]).
+    ticks: bool,
 }
 
 impl FrameClock {
@@ -129,6 +131,11 @@ impl FrameClock {
         }
         self.last_tick = Some(t);
         let p = self.period();
+        if self.ticks
+            && let Some(p) = p
+        {
+            self.offset = p / 2;
+        }
         if !self.snapped
             && let (Some(p), Some(&(_, at))) = (p, self.pending.front())
         {
@@ -159,6 +166,19 @@ impl FrameClock {
                 Selection::Repeat(id)
             }
             None => Selection::Nothing,
+        }
+    }
+
+    /// The times pushed from now on are on the ticks: a cadence placed them
+    /// ([`crate::pulldown::Track`]), and each frame is shown from its own tick. The offset is
+    /// half a period and is neither snapped nor followed while this is on.
+    pub fn on_ticks(&mut self, on: bool) {
+        self.ticks = on;
+        if on {
+            self.snapped = true;
+            if let Some(p) = self.period() {
+                self.offset = p / 2;
+            }
         }
     }
 
@@ -219,7 +239,7 @@ impl FrameClock {
 
     /// A frame with phase `e = at − t` was selected: follow it if locked, then wrap.
     fn follow(&mut self, e: i64, p: i64) {
-        if !self.is_locked(p) {
+        if self.ticks || !self.is_locked(p) {
             return;
         }
         let tgt = target(self.offset, e, p);

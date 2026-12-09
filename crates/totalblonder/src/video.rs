@@ -43,6 +43,10 @@ pub struct Chosen {
     pub idx: i64,
     /// The picture, as decoded.
     pub pic: Arc<DevicePicture>,
+    /// The field of it this display unit shows, when the cadence takes the input field by
+    /// field (`tb_timeline::pulldown`, an interlaced source at another rate): 0 the first in
+    /// the picture's own order, 1 the second. `None`: the picture.
+    pub field: Option<u8>,
 }
 
 /// What a program shows in one frame period (the fallback chain's output, SPEC §9.5).
@@ -107,11 +111,13 @@ struct FieldSrc {
 /// The slate's source number in film keys.
 const SLATE_SRC: u32 = u32::MAX;
 
-/// The display units of one frame period of a film-mode program: two fields of an interlaced
-/// program (in display order), one frame of a progressive one. The choices of
-/// [`tb_timeline::select`] (a field per unit from a source at another rate, both fields from
-/// a source at the program's rate, the fields of an interlaced source in their own order,
-/// the slate when the input is away), said per unit for the assembler.
+/// The display units of one frame period of a program: two fields of an interlaced program
+/// (in display order), one frame of a progressive one, each what the cadence of frame-rate
+/// conversion chose for it ([`tb_timeline::pulldown`], `crate::source`): a whole picture of
+/// a source frame, one field of an interlaced source taken field by field (on whichever
+/// field of the program it falls: the converter resamples it to that field's lines, half a
+/// line away when the parities differ), both fields of an interlaced source frame at the
+/// program's own rate, or the slate when the input is away. Said per unit for the assembler.
 fn film_units(
     format: Format,
     scene: &Scene,
@@ -120,7 +126,7 @@ fn film_units(
 ) {
     use tb_timeline::film::{Key, Unit};
     let il = format.interlaced();
-    let (fps_n, fps_d) = format.fps();
+    let (fps_n, _) = format.fps();
     let Scene::Live { now, prev, fps, .. } = scene else {
         for _ in 0..if il { 2 } else { 1 } {
             out.push(Unit {
@@ -148,8 +154,8 @@ fn film_units(
         },
     };
     // one field of an interlaced picture: the first or the second in its own field order
-    let field = |c: &Chosen, second: bool| Unit {
-        key: Key::Unique,
+    let field = |c: &Chosen, second: bool, key: Key| Unit {
+        key,
         data: FieldSrc {
             pic: Some(Arc::clone(&c.pic)),
             idx: c.idx,
@@ -161,39 +167,47 @@ fn film_units(
             lp: false,
         },
     };
-    let same_rate = (fps * f64::from(fps_d) / f64::from(fps_n) - 1.0).abs() < 0.01;
-    if il {
-        if now.pic.interlaced {
-            out.push(field(now, false));
-            out.push(field(now, true));
-        } else {
-            // a field per unit, except from a source at the program's frame rate
-            let first = match prev {
-                Some(p) if !same_rate && !p.pic.interlaced => p,
-                _ => now,
+    // what the cadence chose for one unit
+    let one = |c: &Chosen| match c.field {
+        Some(f) => {
+            // (a field is another instant; on a progressive program it is a frame of its own,
+            // which a later unit may show again)
+            let key = if il {
+                Key::Unique
+            } else {
+                Key::Instant {
+                    src: 0x8000_0000,
+                    idx: 2 * c.idx + i64::from(f),
+                }
             };
-            out.push(whole(first));
-            out.push(whole(now));
+            field(c, f == 1, key)
         }
-    } else if now.pic.interlaced {
-        // bob: the fields of a picture in turn (the second when it is chosen again)
+        None => whole(c),
+    };
+    if il {
+        if now.pic.interlaced && now.field.is_none() {
+            // a frame of an interlaced source at the program's rate (or of no known rate):
+            // its fields in their own order, each on its own lines
+            out.push(field(now, false, Key::Unique));
+            out.push(field(now, true, Key::Unique));
+        } else {
+            out.push(one(prev.as_ref().unwrap_or(now)));
+            out.push(one(now));
+        }
+    } else if now.pic.interlaced && now.field.is_none() {
+        // an interlaced source of no known rate: bob, the fields of a picture in turn (the
+        // second when it is chosen again)
         let again = prev.as_ref().is_some_and(|p| p.idx == now.idx) && fps_n == 60_000;
-        let mut u = field(now, again);
-        u.key = Key::Instant {
-            src: 0x8000_0000,
-            idx: 2 * now.idx + i64::from(again),
-        };
-        out.push(u);
+        out.push(field(
+            now,
+            again,
+            Key::Instant {
+                src: 0x8000_0000,
+                idx: 2 * now.idx + i64::from(again),
+            },
+        ));
     } else {
-        out.push(whole(now));
-    }
-}
-
-fn rows(r: tb_timeline::select::Rows) -> Rows {
-    match r {
-        tb_timeline::select::Rows::All => Rows::All,
-        tb_timeline::select::Rows::Top => Rows::Top,
-        tb_timeline::select::Rows::Bottom => Rows::Bottom,
+        out.push(one(now));
     }
 }
 
@@ -211,23 +225,6 @@ pub(crate) fn caption_carrier(format: Format) -> tb_timeline::captions::CaptionC
         CaptionCfg::top_first(rate)
     } else {
         CaptionCfg::new(rate)
-    })
-}
-
-/// The selection state of a program's session ([`tb_timeline::select`]): one input, on the
-/// device.
-fn channel(format: Format) -> tb_timeline::select::Channel {
-    let (w, h) = format.size();
-    let (fps_n, fps_d) = format.fps();
-    tb_timeline::select::Channel::new(tb_timeline::select::ChannelCfg {
-        w,
-        h,
-        fps_n,
-        fps_d,
-        interlaced: format.interlaced(),
-        mosaic: false,
-        host: false,
-        tiles: 1,
     })
 }
 
@@ -1573,11 +1570,11 @@ fn sm_carrier(
 /// format (1080p at 29.97) film mode makes one-period pictures, which the encoder always
 /// accepts; a longer one would be refused there and its display time lost to the session's
 /// clock.
-fn film_cfg(format: crate::config::Format) -> tb_timeline::film::FilmCfg {
+fn film_cfg(format: crate::config::Format, soft: bool) -> tb_timeline::film::FilmCfg {
     tb_timeline::film::FilmCfg {
         interlaced: format.interlaced(),
         top_first: format.interlaced(),
-        three: format.repeats_allowed(),
+        three: soft && format.repeats_allowed(),
     }
 }
 
@@ -1602,16 +1599,25 @@ struct FilmTrack<T> {
     asm: tb_timeline::film::Assembler<T>,
     format: Format,
     p0: u64,
+    /// The program's pictures say how long they are shown (`video.film`: the soft
+    /// expression of the cadence, `tb_timeline::pulldown::Expression`). Otherwise each is a
+    /// frame period, made of the fields the cadence chose (hard), and goes to the encoder as
+    /// an ordinary frame.
+    soft: bool,
 }
 
 impl<T> FilmTrack<T> {
     /// The pictures of a session in `format` whose first frame period is at process time `t`,
     /// on the grid from `p0`.
-    fn new(format: Format, p0: u64, t: u64) -> Self {
+    fn new(format: Format, p0: u64, t: u64, soft: bool) -> Self {
         FilmTrack {
-            asm: tb_timeline::film::Assembler::new(film_cfg(format), film_unit(format, p0, t)),
+            asm: tb_timeline::film::Assembler::new(
+                film_cfg(format, soft),
+                film_unit(format, p0, t),
+            ),
             format,
             p0,
+            soft,
         }
     }
 
@@ -2344,10 +2350,9 @@ struct Per {
     pause_next: Vec<Option<u64>>,
     /// the experiment's `switch_every_s`: when its encoder is switched next.
     exp_next: Vec<Option<u64>>,
-    /// Film mode's assembler of display units into pictures.
+    /// The assembler of each program's display units into pictures (every program has one;
+    /// `None` only between a program's removal and its place's reuse).
     film: Vec<Option<FilmTrack<FieldSrc>>>,
-    /// Which rows of which picture make each frame when not in film mode.
-    chans: Vec<tb_timeline::select::Channel>,
     /// A reload takes it off ([`Leave`]).
     leaving: Vec<Option<Leave>>,
     /// A reload's new program, not yet announced: its mux configuration and the carrier's
@@ -2385,7 +2390,6 @@ impl Per {
             pause_next: Vec::new(),
             exp_next: Vec::new(),
             film: Vec::new(),
-            chans: Vec::new(),
             leaving: Vec::new(),
             announce: Vec::new(),
         }
@@ -2421,7 +2425,6 @@ impl Per {
             pause_next,
             exp_next,
             film,
-            chans,
             leaving,
             announce,
         } = self;
@@ -2458,8 +2461,7 @@ impl Per {
                 .and_then(|e| e.switch_every)
                 .map(|e| from + e),
         );
-        film.push(s.plan.film.then(|| FilmTrack::new(s.plan.format, s.p0, t)));
-        chans.push(channel(s.plan.format));
+        film.push(Some(FilmTrack::new(s.plan.format, s.p0, t, s.plan.film)));
         leaving.push(None);
         announce.push(None);
     }
@@ -2493,7 +2495,6 @@ impl Per {
             pause_next,
             exp_next,
             film,
-            chans,
             leaving,
             announce,
         } = self;
@@ -2526,7 +2527,6 @@ impl Per {
         pause_next.remove(i);
         exp_next.remove(i);
         film.remove(i);
-        chans.remove(i);
         leaving.remove(i);
         announce.remove(i);
     }
@@ -3243,7 +3243,6 @@ pub fn run<D: SurfaceDevice>(
             pause_next,
             exp_next,
             film,
-            chans,
             leaving,
             announce,
         } = &mut per;
@@ -3859,9 +3858,11 @@ pub fn run<D: SurfaceDevice>(
                 Ok(Frame::Written)
             };
             if let Some(track) = film[i].as_mut() {
-                // Film mode: this frame period's units to the assembler; a picture when one
-                // is decided (none in one tick of five with 3:2: nothing is due), on the
-                // program's grid (after frame periods it was not given, from here).
+                // This frame period's units to the assembler; a picture when one is decided
+                // (soft: none in one tick of five with 3:2, nothing is due), on the program's
+                // grid (after frame periods it was not given, from here). Hard: every frame
+                // period's two fields (or frame) are a picture, at once.
+                let soft = track.soft;
                 if track.align(t) {
                     tracing::debug!(
                         program = s.plan.service,
@@ -3873,6 +3874,8 @@ pub fn run<D: SurfaceDevice>(
                 let Some((pic, pts90)) = track.frame(units.drain(..)) else {
                     continue;
                 };
+                // (a hard picture is this frame period's, at its time as before)
+                let pts90 = if soft { pts90 } else { (t / 300) as i64 };
                 let shown = tb_m2v_encoder::Shown {
                     units: pic.units,
                     top_first: pic.top_first,
@@ -3983,8 +3986,8 @@ pub fn run<D: SurfaceDevice>(
                 record(&mut sent_at[i], pts90);
                 last_t[i] = t;
                 // H.264 before passthrough: the encoder ends on an IDR picture (one of the
-                // next two frame periods may bring no picture in film mode)
-                if key_before_pass(&pass_state[i], &s.plan, t, 2) {
+                // next two frame periods may bring no picture when soft)
+                if key_before_pass(&pass_state[i], &s.plan, t, if soft { 2 } else { 1 }) {
                     enc.force_key();
                 }
                 if let Some(p) = pause[i].as_mut()
@@ -3994,128 +3997,13 @@ pub fn run<D: SurfaceDevice>(
                     p.keyed = true;
                     enc.force_key();
                 }
-                if let Err(e) = enc.submit(&mut cx, src, pts90, &cc, Some(shown)) {
+                // (a hard picture is an ordinary frame to the encoder)
+                let shown = soft.then_some(shown);
+                if let Err(e) = enc.submit(&mut cx, src, pts90, &cc, shown) {
                     // (captions the encoder refuses must not cost the picture)
-                    if cc.is_empty() || enc.submit(&mut cx, src, pts90, &[], Some(shown)).is_err() {
-                        tracing::warn!(program = s.plan.service, "film submit: {e}");
+                    if cc.is_empty() || enc.submit(&mut cx, src, pts90, &[], shown).is_err() {
+                        tracing::warn!(program = s.plan.service, "submit: {e}");
                     }
-                }
-                continue;
-            }
-            // Not film mode: the shared selection says which rows of which picture make the
-            // frame, or that the frame before is shown again.
-            use tb_timeline::select::{Decision, SrcFrame, TileIn};
-            let src_frame = |c: &Chosen| SrcFrame {
-                idx: c.idx,
-                interlaced: c.pic.interlaced,
-                tff: c.pic.top_field_first,
-                w: c.pic.width,
-                h: c.pic.height,
-            };
-            let tile = match &scene {
-                Scene::Live { now, prev, fps, .. } => TileIn {
-                    now: Some(src_frame(now)),
-                    prev: prev.as_ref().map(src_frame),
-                    fps: *fps,
-                    stale: false,
-                },
-                Scene::Slate => TileIn {
-                    now: None,
-                    prev: None,
-                    fps: 0.0,
-                    stale: false,
-                },
-            };
-            let decision = chans[i].select(&[tile]).decision;
-            // the newest frame of the input this frame shows or has shown, for its captions
-            let mut shown_idx = match &scene {
-                Scene::Live { now, .. } => now.idx,
-                Scene::Slate => i64::MAX,
-            };
-            let src = match (&scene, decision) {
-                // (a frame period being made up: nothing is converted for a repeat)
-                _ if catching && !first[i] => Frame::Again,
-                (Scene::Live { now, prev, .. }, Decision::Convert { progressive, jobs }) => {
-                    shown_idx = now.idx;
-                    let parts: Vec<Part> = jobs
-                        .iter()
-                        .filter_map(|j| {
-                            // the picture the job names: this unit's or the one before
-                            let c = match prev {
-                                Some(p) if p.idx == j.frame.idx && now.idx != j.frame.idx => p,
-                                _ => now,
-                            };
-                            (c.idx == j.frame.idx).then(|| Part {
-                                pic: Arc::clone(&c.pic),
-                                srows: rows(j.srows),
-                                drows: rows(j.drows),
-                                weave_lp: j.weave_lp,
-                            })
-                        })
-                        .collect();
-                    let convert_at = Instant::now();
-                    let converted = parts.len() == jobs.len() && enc.convert(&mut cx, &parts);
-                    convert_time += convert_at.elapsed();
-                    if converted {
-                        Frame::Converted { progressive }
-                    } else {
-                        instead(enc, &mut cx, first[i])?
-                    }
-                }
-                (Scene::Live { .. }, Decision::Again) if !first[i] => Frame::Again,
-                (Scene::Live { .. }, _) => instead(enc, &mut cx, first[i])?,
-                (Scene::Slate, d) => {
-                    // (the selection's own slate is a device copy; this slate is drawn on
-                    // the host, whole when the program has just come to it)
-                    let whole = first[i] || matches!(d, Decision::Slate { copy: true });
-                    if enc.slate(&mut cx, s.provider.as_mut(), t, whole)? || whole {
-                        Frame::Written
-                    } else {
-                        Frame::Again
-                    }
-                }
-            };
-            first[i] = false;
-            let pts90 = (t / 300) as i64;
-            cc.clear();
-            if let Some(sh) = enc.shown(&cx) {
-                let (n, d) = format.fps();
-                let frc = tb_m2v_syntax::profile::frame_rate_code(n, d).unwrap_or(4);
-                let (count, _) = tb_m2v_syntax::captions::shown_counts(frc, sh.units, sh.units);
-                let tf = il.then_some(sh.top_first);
-                let media = match &scene {
-                    Scene::Live { now, .. } if now.idx >> 48 == 0 => now.pic.media,
-                    _ => None,
-                };
-                let wide = format.aspect() == crate::config::DisplayAspect::SixteenByNine;
-                let pic_in = crate::captions::Picture {
-                    media,
-                    field: crate::captions::grid_field(format, s.p0, t),
-                    fields: (count / 10) as u8,
-                    top_first: tf,
-                    wide,
-                    input: crate::captions::InputTake::Frame(shown_idx),
-                };
-                feed_picture(s, &pic_in, unix_s, &mut cc);
-            }
-            s.captions.submitted(pts90, &cc);
-            record(&mut sent_at[i], pts90);
-            last_t[i] = t;
-            // H.264 before passthrough: the encoder ends on an IDR picture
-            if key_before_pass(&pass_state[i], &s.plan, t, 1) {
-                enc.force_key();
-            }
-            if let Some(p) = pause[i].as_mut()
-                && !p.keyed
-                && t >= p.key_at
-            {
-                p.keyed = true;
-                enc.force_key();
-            }
-            if let Err(e) = enc.submit(&mut cx, src, pts90, &cc, None) {
-                // (captions the encoder refuses must not cost the picture)
-                if cc.is_empty() || enc.submit(&mut cx, src, pts90, &[], None).is_err() {
-                    tracing::warn!(program = s.plan.service, "submit: {e}");
                 }
             }
         }
@@ -5558,7 +5446,7 @@ pub fn run<D: SurfaceDevice>(
                                 until,
                                 every: old_every,
                                 period: old_period,
-                                film: film[i].as_ref().map(FilmTrack::fill),
+                                film: film[i].as_ref().filter(|f| f.soft).map(FilmTrack::fill),
                             });
                             fill_tail[i] = Some(Vec::new());
                             step_ev.set("fill_until_ms", until / 27_000);
@@ -5567,11 +5455,8 @@ pub fn run<D: SurfaceDevice>(
                             encs[i].set_time_code_start(&mut cx, (t_new - p0) / per);
                         }
                         every[i] = ev;
-                        chans[i] = channel(new_plan.format);
                         // (the new session's pictures go on the program's grid where it starts)
-                        film[i] = new_plan
-                            .film
-                            .then(|| FilmTrack::new(new_plan.format, p0, t_new));
+                        film[i] = Some(FilmTrack::new(new_plan.format, p0, t_new, new_plan.film));
                         let (w, h) = new_plan.format.size();
                         let (fn_, fd) = new_plan.format.fps();
                         s.provider.reformat(
@@ -5835,10 +5720,12 @@ mod film_tests {
     /// carry repeat_first_field (H.262 Table 8-7): not at 1080p29.97.
     #[test]
     fn long_pictures_only_where_the_sequence_may_repeat_a_field() {
-        assert!(film_cfg(Format::F1080i).three);
-        assert!(film_cfg(Format::F480i).three);
-        assert!(film_cfg(Format::F720p).three);
-        assert!(!film_cfg(Format::F1080p).three);
+        assert!(film_cfg(Format::F1080i, true).three);
+        assert!(film_cfg(Format::F480i, true).three);
+        assert!(film_cfg(Format::F720p, true).three);
+        assert!(!film_cfg(Format::F1080p, true).three);
+        // (and nowhere when the program does not use the flags: the hard expression)
+        assert!(!film_cfg(Format::F480i, false).three);
     }
 
     /// What one session of a program shows: its pictures' (presentation time, units, first
@@ -5901,7 +5788,7 @@ mod film_tests {
         let tick = 450_450; // the shortest period of every format here
         let ev = |f: Format| period(f) / tick;
         let mut format = start;
-        let mut track = FilmTrack::<()>::new(format, P0, P0);
+        let mut track = FilmTrack::<()>::new(format, P0, P0, true);
         let mut out: Vec<Shown> = vec![Vec::new()];
         let mut passing = false;
         let mut resume: Option<u64> = None;
@@ -5960,7 +5847,7 @@ mod film_tests {
                         fill = Some((track.fill(), t_new - per, ev(format), per, n));
                     }
                     format = to;
-                    track = FilmTrack::new(format, P0, t_new);
+                    track = FilmTrack::new(format, P0, t_new, true);
                     resume = Some(r);
                     out.push(Vec::new());
                 }
@@ -5992,7 +5879,7 @@ mod film_tests {
                 "{what}: session {n} shows {} pictures",
                 s.len()
             );
-            let cfg = film_cfg(*f);
+            let cfg = film_cfg(*f, true);
             for w in s.windows(2) {
                 let (a, b) = (unit_of(*f, w[0].0, what), unit_of(*f, w[1].0, what));
                 assert_eq!(

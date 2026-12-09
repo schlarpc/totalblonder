@@ -236,14 +236,56 @@ pub struct Cadence {
 /// One stored frame.
 struct Stored {
     id: FrameId,
-    /// Its place on the presentation timeline, as the frame clock was given it.
+    /// Its place on the presentation timeline, as the input's mapper put it.
     at: Ticks27,
     pic: Arc<DevicePicture>,
+    /// The cadence took it field by field: the frame clock has its two fields (clock ids
+    /// `2·id` and `2·id + 1`), not the frame.
+    fields: bool,
 }
 
-/// One input feeding the program (live or standby): its queue, frame clock and frames.
+/// The cadence of frame-rate conversion for a program of `c` ([`tb_timeline::pulldown`]): its
+/// display units on its grid from `c.p0`.
+fn cadence_track(c: &Cadence) -> tb_timeline::pulldown::Track {
+    use tb_timeline::pulldown::{Grid, Output, Rate, Track};
+    let units = u64::from(c.units.max(1));
+    let period = c.period.max(1);
+    // the frame rate, 27 MHz / period in lowest terms (1001/30000 s: 30000/1001)
+    let (mut a, mut b) = (crate::time::HZ, period);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let g = a.max(1);
+    let rate = Rate::new(
+        u32::try_from(crate::time::HZ / g).unwrap_or(u32::MAX),
+        u32::try_from(period / g).unwrap_or(u32::MAX),
+    );
+    Track::new(
+        Output {
+            rate,
+            interlaced: units == 2,
+            // (whether the stream says how long a picture is shown is the hub's to decide;
+            // where a picture is shown is the same either way)
+            repeats: false,
+        },
+        Grid {
+            origin: i64::try_from(c.p0).unwrap_or(i64::MAX),
+            unit: period / units,
+        },
+    )
+}
+
+/// One input feeding the program (live or standby): its queue, cadence, frame clock and
+/// frames.
 struct Feed {
     rx: Receiver<LiveEvent>,
+    /// Where each frame (or field) is shown on the program's grid: the cadence of frame-rate
+    /// conversion, locked to the frames' mapped times ([`tb_timeline::pulldown::Track`]).
+    track: tb_timeline::pulldown::Track,
+    /// The program's grid: unit 0's time and a unit's ticks.
+    grid: (u64, u64),
+    /// Chooses the frame (or field) of each display unit among those placed. Its ids are
+    /// `2·id + field`.
     clock: FrameClock,
     frames: VecDeque<Stored>,
     next_id: u64,
@@ -263,9 +305,12 @@ struct Feed {
 }
 
 impl Feed {
-    fn new(rx: Receiver<LiveEvent>, unit: u64, frames_in: Counter) -> Self {
+    fn new(rx: Receiver<LiveEvent>, cadence: &Cadence, frames_in: Counter) -> Self {
+        let unit = cadence.period / u64::from(cadence.units.max(1));
         Feed {
             rx,
+            track: cadence_track(cadence),
+            grid: (cadence.p0, unit),
             clock: FrameClock::new(Ticks27(unit as i64)),
             frames: VecDeque::new(),
             next_id: 0,
@@ -304,7 +349,7 @@ impl Feed {
                     self.frames_in.inc();
                     let id = FrameId(self.next_id);
                     self.next_id += 1;
-                    self.clock.push(id, Ticks27(at as i64));
+                    let fields = self.place(id, at, &pic);
                     if !pic.cc.is_empty() {
                         self.cc.push_back((id.0, pic.cc.clone()));
                         while self.cc.len() > CC_QUEUE {
@@ -315,6 +360,7 @@ impl Feed {
                         id,
                         at: Ticks27(at as i64),
                         pic,
+                        fields,
                     });
                     while self.frames.len() > STORE {
                         self.frames.pop_front();
@@ -338,18 +384,64 @@ impl Feed {
         }
     }
 
-    /// The frame clock's choice at `t`; frames older than it released.
-    fn tick(&mut self, t: Ticks27) -> Selection {
+    /// The frame of mapped time `at` to the frame clock, where the cadence shows it: the
+    /// frame, or its two fields (returns true), at the display units the cadence gives, or
+    /// at its own time when the cadence cannot place it (no rate the cadence knows).
+    fn place(&mut self, id: FrameId, at: u64, pic: &DevicePicture) -> bool {
+        use tb_timeline::pulldown::{Placed, Rate, Source};
+        let said = pic.rate.map(|(n, d)| Source {
+            rate: Rate::new(n, d),
+            interlaced: pic.interlaced,
+        });
+        let (p0, unit) = self.grid;
+        let on_grid = |u: i64| {
+            let t = i128::from(p0) + i128::from(u) * i128::from(unit);
+            Ticks27(i64::try_from(t.max(0)).unwrap_or(i64::MAX))
+        };
+        let (placed, _) = self.track.push(i64::try_from(at).unwrap_or(i64::MAX), said);
+        match placed {
+            Placed::Raw => {
+                self.clock.on_ticks(false);
+                self.clock.push(FrameId(2 * id.0), Ticks27(at as i64));
+                false
+            }
+            Placed::Frame(u) => {
+                self.clock.on_ticks(true);
+                self.clock.push(FrameId(2 * id.0), on_grid(u));
+                false
+            }
+            Placed::Fields(u0, u1) => {
+                self.clock.on_ticks(true);
+                self.clock.push(FrameId(2 * id.0), on_grid(u0));
+                self.clock.push(FrameId(2 * id.0 + 1), on_grid(u1));
+                true
+            }
+        }
+    }
+
+    /// The frame clock's choice at `t`, as a frame and the field of it when the cadence takes
+    /// the input field by field (in the frame's own order: 0 first, 1 second); frames older
+    /// than it released.
+    fn tick(&mut self, t: Ticks27) -> (Selection, Option<u8>) {
         if !self.parked {
             self.take_input();
         }
-        let sel = self.clock.tick(t);
-        if let Selection::New(id) | Selection::Repeat(id) = sel {
-            while self.frames.front().is_some_and(|f| f.id.0 < id.0) {
+        let (sel, cid) = match self.clock.tick(t) {
+            Selection::New(c) => (Selection::New(FrameId(c.0 / 2)), Some(c.0)),
+            Selection::Repeat(c) => (Selection::Repeat(FrameId(c.0 / 2)), Some(c.0)),
+            Selection::Nothing => (Selection::Nothing, None),
+        };
+        let mut field = None;
+        if let Some(c) = cid {
+            while self.frames.front().is_some_and(|f| f.id.0 < c / 2) {
                 self.frames.pop_front();
             }
+            field = self
+                .frame(FrameId(c / 2))
+                .filter(|f| f.fields)
+                .map(|_| (c % 2) as u8);
         }
-        sel
+        (sel, field)
     }
 
     fn frame(&self, id: FrameId) -> Option<&Stored> {
@@ -409,11 +501,10 @@ impl LiveProvider {
         times: FallbackTimes,
         stats: SourceStats,
     ) -> Self {
-        let unit = cadence.period / u64::from(cadence.units.max(1));
         LiveProvider {
             feeds: [
-                live.map(|rx| Feed::new(rx, unit, stats.frames.clone())),
-                standby.map(|rx| Feed::new(rx, unit, stats.frames.clone())),
+                live.map(|rx| Feed::new(rx, &cadence, stats.frames.clone())),
+                standby.map(|rx| Feed::new(rx, &cadence, stats.frames.clone())),
             ],
             fallback: Fallback::new(
                 Ticks27(times.hold as i64),
@@ -437,7 +528,7 @@ impl LiveProvider {
     }
 
     /// The source and frame to show at display time `t` (`None` frame: the slate).
-    fn choose(&mut self, t: u64) -> (Source, Option<FrameId>) {
+    fn choose(&mut self, t: u64) -> (Source, Option<(FrameId, Option<u8>)>) {
         let tt = Ticks27(t as i64);
         if !self.stats.polled.load(Ordering::Relaxed) {
             self.stats.polled.store(true, Ordering::Relaxed);
@@ -459,15 +550,19 @@ impl LiveProvider {
                 f.parked = *p;
             }
         }
-        let sel: [Selection; 2] = [0, 1].map(|i| {
+        let picks: [(Selection, Option<u8>); 2] = [0, 1].map(|i| {
             self.feeds[i]
                 .as_mut()
-                .map_or(Selection::Nothing, |f| f.tick(tt))
+                .map_or((Selection::Nothing, None), |f| f.tick(tt))
         });
-        if let (Some(f), Selection::New(_)) = (&self.feeds[0], sel[0])
-            && let Some(d) = f.clock.placed()
+        let sel = picks.map(|p| p.0);
+        // (where a new picture is shown against where the input's map put it: the cadence
+        // places it on a display unit near there)
+        if let (Some(f), Selection::New(id)) = (&self.feeds[0], sel[0])
+            && let Some(s) = f.frame(id)
         {
-            self.placed.add(t, d.0, &self.stats.placement);
+            self.placed
+                .add(t, (t as i64).saturating_sub(s.at.0), &self.stats.placement);
         }
         if let Some(f) = &self.feeds[0] {
             self.stats.repeats.set(f.clock.repeats);
@@ -538,9 +633,9 @@ impl LiveProvider {
             self.since = t;
             self.stats.source.set(code);
         }
-        let frame = feed_index(src).and_then(|i| match sel[i] {
-            Selection::New(id) | Selection::Repeat(id) => Some(id),
-            Selection::Nothing => None,
+        let frame = feed_index(src).and_then(|i| match picks[i] {
+            (Selection::New(id) | Selection::Repeat(id), field) => Some((id, field)),
+            (Selection::Nothing, _) => None,
         });
         (src, frame)
     }
@@ -549,7 +644,7 @@ impl LiveProvider {
     /// frame the store no longer has).
     fn chosen(&mut self, t: u64) -> Option<(Source, Chosen)> {
         let (src, id) = self.choose(t);
-        let id = id?;
+        let (id, field) = id?;
         let k = feed_index(src)?;
         let pic = self.feeds[k]
             .as_ref()?
@@ -560,6 +655,7 @@ impl LiveProvider {
             Chosen {
                 idx: index(k, id.0),
                 pic,
+                field,
             },
         ))
     }
@@ -600,11 +696,16 @@ impl FrameProvider for LiveProvider {
         // had no picture of the input for its first frames, and with a gap of the chain's
         // `hold` or more the input counted as lost: the slate for 3.5 s after about one
         // step in four, STATUS §1.6m.)
+        // (the cadence too: the new format's grid and display units)
         let unit = cadence.period / u64::from(cadence.units.max(1));
         for f in self.feeds.iter_mut().flatten() {
             f.clock = FrameClock::new(Ticks27(unit as i64));
-            for s in &f.frames {
-                f.clock.push(s.id, s.at);
+            f.track = cadence_track(&cadence);
+            f.grid = (cadence.p0, unit);
+            let frames = std::mem::take(&mut f.frames);
+            for mut s in frames {
+                s.fields = f.place(s.id, s.at.0.max(0) as u64, &s.pic);
+                f.frames.push_back(s);
             }
         }
         // (and the time in which the hub asks for no picture is not time without the input)
@@ -1131,5 +1232,122 @@ mod tests {
             }
         }
         assert!(pairs > 300, "{pairs}");
+    }
+
+    /// A picture of a source that says its rate and scan.
+    fn rated(rate: (u32, u32), interlaced: bool) -> Arc<DevicePicture> {
+        let d = crate::surface::tests::nv12(64, 32, 64);
+        let mut p = DevicePicture::from_bytes(&d, vec![1; 64 * 48]).unwrap();
+        p.rate = Some(rate);
+        p.interlaced = interlaced;
+        p.top_field_first = interlaced;
+        Arc::new(p)
+    }
+
+    /// The (picture, field) each display unit of an interlaced program shows over `periods`
+    /// frame periods, of an input whose frame `k` is due at `at(k)`.
+    fn units_shown(
+        pic: &Arc<DevicePicture>,
+        periods: u64,
+        at: impl Fn(u64) -> u64,
+    ) -> Vec<(i64, Option<u8>)> {
+        let (tx, rx) = channel();
+        let cad = Cadence {
+            p0: 0,
+            period: P,
+            gop: 15,
+            phase: 0,
+            delay: 0,
+            units: 2,
+        };
+        let mut p = LiveProvider::new(
+            Some(rx),
+            None,
+            Slate::new(64, 32, "T"),
+            cad,
+            FallbackTimes {
+                hold: 27_000_000,
+                promote_after: 0,
+            },
+            SourceStats::default(),
+        );
+        let mut next = 0;
+        let mut out = Vec::new();
+        for k in 0..periods {
+            // (frames up to a second ahead, as the mapper's buffer has them)
+            while at(next) < k * P + 27_000_000 {
+                tx.send(LiveEvent::Frame {
+                    at: at(next),
+                    pic: Arc::clone(pic),
+                })
+                .unwrap();
+                next += 1;
+            }
+            if let Scene::Live { now, prev, .. } = p.scene(k * P) {
+                let prev = prev.unwrap_or_else(|| now.clone());
+                out.push((prev.idx, prev.field));
+                out.push((now.idx, now.field));
+            }
+        }
+        out
+    }
+
+    /// Run lengths of what the units show.
+    fn runs<T: PartialEq + Copy>(v: &[T]) -> Vec<(T, usize)> {
+        let mut r: Vec<(T, usize)> = Vec::new();
+        for &x in v {
+            match r.last_mut() {
+                Some((y, n)) if *y == x => *n += 1,
+                _ => r.push((x, 1)),
+            }
+        }
+        r
+    }
+
+    /// A 25 frames/s input on a 29.97 Hz interlaced program (SPEC §5.4, "Frame-rate
+    /// conversion"): each picture is shown for two or three fields, in order, none left out
+    /// (2400 fields every 1001 pictures). Until the cadence engine, a program chose its
+    /// picture per frame period and showed one picture in five for two frame periods.
+    #[test]
+    fn a_25p_input_is_shown_for_two_and_three_fields() {
+        let shown = units_shown(&rated((25, 1), false), 1500, |k| 13_500_000 + k * 1_080_000);
+        let r = runs(&shown);
+        let body = &r[1..r.len() - 1];
+        assert!(body.len() > 1000, "{}", body.len());
+        for w in body.windows(2) {
+            assert_eq!(w[1].0.0, w[0].0.0 + 1, "the next picture, none left out");
+        }
+        assert!(
+            body.iter().all(|(_, n)| *n == 2 || *n == 3),
+            "2 or 3 fields each"
+        );
+        let fields: usize = body[..1001].iter().map(|(_, n)| n).sum();
+        assert!(
+            (2399..=2401).contains(&fields),
+            "{fields} fields for 1001 pictures"
+        );
+    }
+
+    /// A 25 Hz interlaced input (50 fields a second) is taken field by field: each of its
+    /// fields is shown on one or two fields of the program, in order. Until the cadence
+    /// engine the program showed its frames whole, one frame in five again: its two fields
+    /// again after the next, a step back in time five times a second.
+    #[test]
+    fn a_50i_input_is_shown_field_by_field() {
+        let shown = units_shown(&rated((25, 1), true), 1500, |k| 13_500_000 + k * 1_080_000);
+        let r = runs(&shown);
+        let body = &r[1..r.len() - 1];
+        assert!(body.len() > 2000, "{}", body.len());
+        for ((idx, field), n) in body {
+            assert!(field.is_some(), "a field of picture {idx}");
+            assert!(
+                *n == 1 || *n == 2,
+                "picture {idx} field {field:?}: {n} units"
+            );
+        }
+        let order = |x: &(i64, Option<u8>)| 2 * x.0 + i64::from(x.1.unwrap_or(0));
+        for w in body.windows(2) {
+            assert_eq!(order(&w[1].0), order(&w[0].0) + 1, "the next field");
+        }
     }
 }
