@@ -6088,16 +6088,16 @@ inherited keys are named under `defaults`.
 <!-- generated: totalblonder --reload-classes-md -->
 | Key | Class | Why a restart |
 |---|---|---|
-| `output.delay_ms` | restart | it moves the output time base (every program's Δ) |
+| `output.delay_ms` | restart | it moves the output time base |
 | `output.self_check` | restart | each carrier's self-check is made with its mux thread |
 | `output.interface` | restart | the output's sockets and pacers are made at start |
 | `output.interface[]` | restart | the output's sockets and pacers are made at start |
 | `output.interface[].address` | restart | the output's sockets and pacers are made at start |
 | `output.interface[].modulator_port` | restart | the output's sockets and pacers are made at start |
-| `output.interface[].multicast_ttl` | in place | set on the running carriers' sockets (`tb_output::sink::TtlHandle`); the datagrams after it have it. Restart-only until 2026-12-08 |
+| `output.interface[].multicast_ttl` | in place |  |
 | `guide.schedule_file` | tables |  |
 | `guide.length_h` | tables |  |
-| `guide.daylight_saving` | tables | the table thread sends the rule with each carrier's table set; each mux's next STT has it (restart-only until 2026-12-08) |
+| `guide.daylight_saving` | tables |  |
 | `gpu.index` | restart | the GPU and its arenas are set up at start |
 | `control.enabled` | beside |  |
 | `control.bind` | beside |  |
@@ -6176,7 +6176,7 @@ inherited keys are named under `defaults`.
 | `tuning.output.pcr_interval_ms` | carrier |  |
 | `tuning.gpu.*` | restart | the GPU and its arenas are set up at start |
 | `tuning.decode.ready_workers` | in place |  |
-| `tuning.decode.spare_cpu_cores` | in place | the decoders' placement compares the idle cores with it at its next decision (`placement::Governor::set_spare_cores`); restart-only until 2026-12-08 |
+| `tuning.decode.spare_cpu_cores` | in place |  |
 | `tuning.decode.*` | restart | the decoder pool and its placement are set up at start |
 | `tuning.statmux.*` | in place |  |
 | `tuning.overload.*` | in place |  |
