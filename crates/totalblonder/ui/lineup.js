@@ -27,9 +27,9 @@ const RASTER_NAME = { input: 'Input', format: 'Format' };
 const ASPECT_NAME = { input: 'Input', '4:3': '4:3', '16:9': '16:9' };
 /** The video codecs, as the loader names them and as the pages say them. */
 export const CODEC_NAME = { mpeg2: 'MPEG-2', h264: 'H.264' };
-/** Whether the statmux runs once the pending changes are made (`[statmux] enabled`; off by
+/** Whether the statmux runs once the pending changes are made (`[statmux] enabled`; on by
  * default): without it the floor rate and weight do nothing. */
-export const statmuxOn = () => (S.drafts.has('@statmux') ? S.drafts.get('@statmux') === 'true' : S.lineup?.statmux?.enabled === true);
+export const statmuxOn = () => (S.drafts.has('@statmux') ? S.drafts.get('@statmux') === 'true' : S.lineup?.statmux?.enabled !== false);
 
 /** The fields kept in a `captions` table (inherited key by key, as `video`). */
 export const CAPTIONS = { captions_from: 'from', captions_file: 'file', captions_language: 'language' };
@@ -303,7 +303,7 @@ export function pending() {
     ['@clock', 'inputs', 'clock', S.lineup?.input?.clock],
     ['@srt_buffer_ms', 'inputs', 'srt_buffer_ms', S.lineup?.input?.srt_buffer_ms != null ? String(S.lineup.input.srt_buffer_ms) : undefined],
     ['@mode', 'modulator', 'mode', S.lineup?.modulator_plan?.mode],
-    ['@statmux', 'statmux', 'statmux', String(S.lineup?.statmux?.enabled === true)],
+    ['@statmux', 'statmux', 'statmux', String(S.lineup?.statmux?.enabled !== false)],
   ];
   if (S.drafts.has('@plan')) {
     push({ what: 'modulator', id: null, field: 'plan', from: planSummary(S.lineup?.modulator_plan), to: planSummary(JSON.parse(S.drafts.get('@plan'))) });

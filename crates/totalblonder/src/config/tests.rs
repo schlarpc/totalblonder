@@ -1127,7 +1127,26 @@ fn the_floor_carries_the_first_picture() {
         2_367_000
     );
     // without the statmux the program always has its ceiling
-    load(&plant("", &[&prog(", min_kbps = 2000")], "")).unwrap();
+    load(&plant(
+        "[statmux]\nenabled = false\n",
+        &[&prog(", min_kbps = 2000")],
+        "",
+    ))
+    .unwrap();
+}
+
+/// The statmux is on unless the lineup says `enabled = false` (the owner, 2026-12-09: a
+/// lineup made from the web UI came up with it off, and the UI cannot turn it on).
+#[test]
+fn the_statmux_is_on_by_default() {
+    let v = "video = { format = \"480i\", max_kbps = 4000 }";
+    assert!(load(&plant("", &[v], "")).unwrap().statmux.is_some());
+    assert!(
+        load(&plant("[statmux]\nenabled = false\n", &[v], ""))
+            .unwrap()
+            .statmux
+            .is_none()
+    );
 }
 
 fn audio_one(audio: &str, extra: &str) -> String {
@@ -1475,15 +1494,17 @@ fn tables_that_cannot_keep_their_intervals_are_refused() {
 /// The budget: refused with the arithmetic, line by line, and the shortfall.
 #[test]
 fn budget_errors_show_the_arithmetic() {
+    // (without the statmux every program has its ceiling, so the ceilings must fit)
+    let off = "[statmux]\nenabled = false\n";
     let six = ["video = { format = \"720p\", max_kbps = 15000 }"; 6];
-    let e = err(&plant("", &six, ""));
+    let e = err(&plant(off, &six, ""));
     assert!(
         e.contains("carrier rate")
             && e.contains("program 6 video 720p (15000 kbit/s ceiling)")
             && e.contains("SHORT BY"),
         "{e}"
     );
-    let p = load(&plant("", &six[..2], "")).unwrap();
+    let p = load(&plant(off, &six[..2], "")).unwrap();
     let b = &p.carriers[0].budget;
     assert_eq!(b[0].bps, DEFAULT_TS_RATE as i64);
     assert_eq!(
@@ -1779,7 +1800,7 @@ fn h264_refusals() {
 fn h264_in_the_carrier_budget() {
     let three = |k: u32| {
         let v = format!("video = {{ format = \"1080i\", codec = \"h264\", max_kbps = {k} }}");
-        plant("", &[&v, &v, &v], "")
+        plant("[statmux]\nenabled = false\n", &[&v, &v, &v], "")
     };
     assert!(err(&three(13000)).contains("SHORT BY"));
     load(&three(11000)).unwrap();
@@ -1903,7 +1924,7 @@ fn silent_changes_are_errors_or_warnings() {
     load(&audio_one("{ language = \"qaa\" }", "")).unwrap();
     // the statmux's keys with the statmux off: warnings naming them
     let p = load(&plant(
-        "[tuning.statmux]\nalpha = 0.5",
+        "[statmux]\nenabled = false\n[tuning.statmux]\nalpha = 0.5",
         &["video = { format = \"480i\", max_kbps = 4000, min_kbps = 2000, weight = 2.0 }"],
         "",
     ))

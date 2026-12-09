@@ -1010,13 +1010,13 @@ reads it at once.
 
 ## 8. Bit rate: the statmux
 
-Without the statmux, every program gets its `max_kbps`. With it, each carrier's video bit
-rate is shared between its programs by how hard each is to encode at the moment, between each
-program's `min_kbps` and `max_kbps`:
+Each carrier's video bit rate is shared between its programs by how hard each is to encode at
+the moment, between each program's `min_kbps` and `max_kbps`. This is the statmux, and it is
+on unless the lineup turns it off:
 
 ```toml
 [statmux]
-enabled = true
+enabled = false   # every program at its max_kbps; the ceilings must fit the carrier
 ```
 
 A program showing its slate is held at its floor. The sum of the programs' rates never

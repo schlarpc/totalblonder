@@ -586,7 +586,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     let (statmux_on, _) = cx.or(
         &root.key("statmux").key("enabled"),
         &f.statmux.enabled,
-        false,
+        true,
     );
     let ts = root.key("tuning").key("statmux");
     let t = &f.tuning.statmux;
