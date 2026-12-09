@@ -27,7 +27,7 @@ code { font: 11px var(--f-num); }
 /* every field in the page alike: the same face and size as the text beside it */
 .main input:not([type="checkbox"]):not([type="radio"]), .main select { font: 12px var(--f-ui); padding: 1px 3px; border: 1px solid #7d8996;
   background: var(--panel); color: var(--ink); border-radius: 0; }
-.main input::placeholder { color: #8c96a0; }
+.main input::placeholder { color: #6e7882; } /* gray, and still read at 4.5:1 */
 .main input[type="number"] { text-align: right; }
 
 /* ---- the band and the strip */
