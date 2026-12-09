@@ -376,32 +376,40 @@ impl ReadyWorkers {
         self.starts_failing().map(|f| failing_reason(&f))
     }
 
-    /// One line for a reload's report: what the pool has for the `inputs` inputs the reload
-    /// starts.
+    /// One line for a reload's report: what the pool has for the `inputs` inputs (at least
+    /// one) the reload starts, said by its effect on air first: a decoder that starts its own
+    /// worker may make the pictures on air late for a moment (each may make a tick late on an
+    /// NVIDIA card). The pool's own state (its refill waiting) is the Status page's and the
+    /// log's, not the reload's: until 2026-12-08 every dry run said it, for a reload that
+    /// started no input too.
     pub fn report(&self, inputs: usize) -> String {
         let s = self.stats();
         let from_pool = (s.ready as usize).min(inputs);
-        let mut line = format!(
-            "decoder workers ready ahead: {} of {} wanted",
-            s.ready, s.wanted
-        );
-        if inputs > 0 {
-            line.push_str(&format!(
-                "; this reload starts {inputs} decoder{}: {from_pool} take{} a ready worker",
-                if inputs == 1 { "" } else { "s" },
-                if from_pool == 1 { "s" } else { "" },
-            ));
-            if inputs > from_pool {
-                line.push_str(&format!(
-                    ", {} start their own (each may make a tick late on an NVIDIA card)",
-                    inputs - from_pool
-                ));
-            }
+        let own = inputs - from_pool;
+        let n =
+            |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+        if own == 0 {
+            format!(
+                "this reload starts {}; {} a worker made ahead ({} of {} ready)",
+                n(inputs, "decoder", "decoders"),
+                if inputs == 1 {
+                    "it takes"
+                } else {
+                    "each takes"
+                },
+                s.ready,
+                s.wanted
+            )
+        } else {
+            format!(
+                "pictures on the air may be late for a moment: this reload starts {}, {} without \
+                 a worker made ahead ({} of {} ready)",
+                n(inputs, "decoder", "decoders"),
+                own,
+                s.ready,
+                s.wanted
+            )
         }
-        if s.waiting > 0 {
-            line.push_str("; the refill waits for the card to have room");
-        }
-        line
     }
 
     /// The pool's series (SERVER §4).

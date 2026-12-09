@@ -110,7 +110,7 @@ impl Effect {
             (Effect::Carrier, Change::Changed) => {
                 "that carrier's channels are off the air for about 5 s"
             }
-            (Effect::Modulator, _) => "nothing on air; the modulator supervisor restarts",
+            (Effect::Modulator, _) => "nothing on air",
             (Effect::Beside, _) => "nothing on air",
             (Effect::Restart(_), _) => "needs a restart",
         }
@@ -453,6 +453,22 @@ impl KeyChange {
         if self.effect == Effect::Input && element && self.change != Change::Changed {
             return "the programs that use it freeze for about 1 s, then show standby or the \
                     slate for at least 3 s";
+        }
+        // (the modulator's RF settings: what the box does with them once written. Until
+        // 2026-12-08 every key of the plan read "nothing on air; the modulator supervisor
+        // restarts", a module's modulation too)
+        if self.effect == Effect::Modulator {
+            let k = self.key.as_str();
+            if k.ends_with(".first_rf_channel") || k.ends_with(".channel_plan") {
+                return "that RF module's four carriers move to other frequencies: TVs need a scan";
+            }
+            if k.ends_with(".modulation") {
+                return "that RF module's four carriers drop for a moment while the modulator \
+                        changes them";
+            }
+            if k.ends_with(".level_dbmv") {
+                return "the signal level changes; nothing goes off the air";
+            }
         }
         let change = if element {
             self.change

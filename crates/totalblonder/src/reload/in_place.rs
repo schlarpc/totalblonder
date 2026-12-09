@@ -1005,3 +1005,63 @@ fn a_following_program_carries_what_fits_and_says_what_it_leaves_out() {
     assert_eq!(langs(&s), ["eng", "spa"]);
     assert!(s.status.lock().unwrap().audio_left_out.is_empty());
 }
+
+/// A carrier that a reload takes off and makes again is off the air for a moment, and the
+/// report's `changes` say so, whatever key made it so (owner's walkthrough, 2026-12-08: a
+/// module's modulation changed, which changes the rate of its carriers, read "nothing on air"
+/// while the reload took carrier 9 off and made it again). Module 1's modulation: carrier 1
+/// (slot 1) is made anew in a later step.
+#[test]
+fn a_carrier_made_anew_is_said_on_the_air() {
+    let mut s = Server::new(2);
+    edit(
+        &mut s.files.lineup,
+        "first_rf_channel = 2\n",
+        "first_rf_channel = 2\nmodulation = \"64b\"\n",
+    );
+    s.files.write();
+    let r = s.r.dry_run(&s.files.host_path(), 1_800_000_000);
+    assert!(r.error.is_none(), "{r:?}");
+    let items = |r: &Report| -> Vec<serde_json::Value> {
+        r.json()["changes"].as_array().cloned().unwrap_or_default()
+    };
+    let said: Vec<(String, String)> = items(&r)
+        .iter()
+        .map(|c| {
+            (
+                c["url"].as_str().unwrap_or("").to_owned(),
+                c["impact"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        said.iter()
+            .any(|(at, what)| at == "carrier/1" && what.contains("off the air")),
+        "{said:?}"
+    );
+    // the key itself says what the box does with it, not "nothing on air"
+    assert!(
+        said.iter().any(|(at, what)| {
+            at == "modulator_plan/rf_module/1/modulation" && what.contains("drop for a moment")
+        }),
+        "{said:?}"
+    );
+    // with the carrier's own key changed as well, the carrier is said once
+    edit(
+        &mut s.files.lineup,
+        "id = 1\ndestination",
+        "id = 1\ntsid = 0x0999\ndestination",
+    );
+    s.files.write();
+    let r = s.r.dry_run(&s.files.host_path(), 1_800_000_000);
+    let carrier_1 = items(&r)
+        .iter()
+        .filter(|c| {
+            c["url"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("carrier/1"))
+        })
+        .filter(|c| c["class"] == "carrier")
+        .count();
+    assert_eq!(carrier_1, 1, "{:?}", items(&r));
+}

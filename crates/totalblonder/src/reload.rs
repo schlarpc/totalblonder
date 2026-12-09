@@ -161,6 +161,40 @@ pub(crate) fn carriers_on(rf: &tb_eqam::plan::RfPlan) -> String {
     }
 }
 
+/// Each carrier a reload takes off and makes again (in one step, or in a later one: SPEC
+/// §13.4) as a change of that carrier, so the report's `changes` say that its channels are off
+/// the air for a moment. Such a carrier may follow from a key of another element (a module's
+/// modulation changes the carrier's rate), whose own change says nothing of it: until
+/// 2026-12-08 a report of a modulation change read "nothing on air" while it took carrier 9 off
+/// and made it again. A carrier whose own key already says so is not said twice.
+fn made_anew_on_air(changes: &mut Vec<keys::KeyChange>, plans: &[(plan::Plan, Plant)]) {
+    let off: Vec<u8> = plans
+        .iter()
+        .flat_map(|(p, _)| p.carriers_removed.iter().map(|c| c.id.get()))
+        .collect();
+    let mut again: Vec<u8> = plans
+        .iter()
+        .flat_map(|(p, _)| p.carriers_added.iter().map(|c| c.id.get()))
+        .filter(|id| off.contains(id))
+        .collect();
+    again.sort_unstable();
+    again.dedup();
+    for id in again {
+        let said = changes.iter().any(|c| {
+            c.effect == keys::Effect::Carrier
+                && c.path().get(..2) == Some(&["carrier".to_owned(), id.to_string()][..])
+        });
+        if !said {
+            changes.push(keys::KeyChange {
+                at: format!("carrier[{id}]"),
+                key: "carrier[]".to_owned(),
+                effect: keys::Effect::Carrier,
+                change: keys::Change::Changed,
+            });
+        }
+    }
+}
+
 /// The modulator writes a reload implies (SPEC §10.2, §13.4), one line each, for every report
 /// of a plant with a supervisor, so an operator sees them before applying (`--reload
 /// --dry-run`). `device` is the running plan's supervisor; `new` the desired state the
@@ -180,8 +214,10 @@ pub fn modulator_lines(
     let Some(d) = device else {
         return Vec::new();
     };
+    // (a reload that gives the box nothing new says nothing of it: until 2026-12-08 its report
+    // read "modulator: no write", a line that said nothing happens)
     let Some(n) = new else {
-        return vec!["modulator: no write".into()];
+        return Vec::new();
     };
     let old = &d.desired;
     let mut slots = Vec::new();
@@ -212,9 +248,6 @@ pub fn modulator_lines(
             if rf {
                 v.push("modulator (report mode): no write; RF carriers on or off: drift".into());
             }
-            if slots.is_empty() && !rf {
-                v.push("modulator: no write".into());
-            }
         }
         ReconcileMode::Apply => {
             if rf {
@@ -225,9 +258,6 @@ pub fn modulator_lines(
             }
             for s in slots {
                 v.push(format!("modulator (apply mode): stream table write: {s}"));
-            }
-            if v.is_empty() {
-                v.push("modulator: no write".into());
             }
         }
     }
@@ -1804,9 +1834,8 @@ impl Reloader {
 
     /// What the decoder workers made ahead have for a reload to the plan `new` (SPEC §13.4):
     /// how many are ready, and how many of the inputs the reload starts take one at once. Said
-    /// for a reload that starts inputs, and for every dry run of a server that keeps such
-    /// workers.
-    fn ready_note(&self, new: Option<&Plant>, dry: bool) -> Option<String> {
+    /// for a reload (or its dry run) that starts inputs, on a server that keeps such workers.
+    fn ready_note(&self, new: Option<&Plant>) -> Option<String> {
         let new = new?;
         let ready = {
             let set = self.targets.inputs.as_ref()?;
@@ -1838,7 +1867,7 @@ impl Reloader {
         };
         let starts = users(new).saturating_sub(users(&self.plant));
         let kept = ready.configured() > 0 || crate::inputs::ready_workers(new) > 0;
-        (kept && (starts > 0 || dry)).then(|| ready.report(starts))
+        (kept && starts > 0).then(|| ready.report(starts))
     }
 
     /// Whether the video hub has taken every reload sent to it and carried it out.
@@ -2021,6 +2050,7 @@ impl Reloader {
                 first_waits = waits;
             }
         }
+        made_anew_on_air(&mut r.changes, &plans);
         // 3. anything that needs a restart: nothing is applied
         if !r.refused.is_empty() || steps.len() != total {
             r.result = Outcome::Refused;
@@ -2054,7 +2084,7 @@ impl Reloader {
             .and_then(|(_, n)| n.device.as_ref())
             .map(|d| d.desired.clone())
             .filter(|d| Some(d) != self.device_given.as_ref());
-        let ready_note = self.ready_note(plans.last().map(|(_, n)| n), dry);
+        let ready_note = self.ready_note(plans.last().map(|(_, n)| n));
         let mut flight = Flight {
             id: self.current_id,
             steps: steps.into(),

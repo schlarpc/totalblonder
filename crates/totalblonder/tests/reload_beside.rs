@@ -1519,10 +1519,9 @@ fn a_reload_s_input_takes_a_worker_made_ahead() {
     std::fs::write(&server.config, text(2, true)).unwrap();
     let r = server.ask(&["--dry-run"]);
     assert!(
-        r.ok && r.text.contains(
-            "decoder workers ready ahead: 2 of 2 wanted; this reload starts 1 decoder: 1 takes \
-             a ready worker"
-        ),
+        r.ok && r
+            .text
+            .contains("this reload starts 1 decoder; it takes a worker made ahead (2 of 2 ready)"),
         "{}",
         r.text
     );
