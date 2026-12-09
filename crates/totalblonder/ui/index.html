@@ -131,7 +131,10 @@
       </section>
       <section class="box" id="defaults-box">
         <h2>Defaults</h2>
-        <div class="rows" id="defaults-rows" data-what="defaults"></div>
+        <div class="form">
+          <div class="fields"><div class="rows" id="defaults-rows" data-what="defaults"></div></div>
+          <aside class="help" aria-label="Help"><div class="help-intro"><p>What a program takes when neither it nor its carrier sets the field.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
+        </div>
       </section>
       <section class="box" id="inputs-list" hidden>
         <h2>Inputs</h2>
@@ -145,17 +148,25 @@
       </section>
       <section class="box" id="inputs-all" hidden>
         <h2>All inputs</h2>
-        <div class="rows" id="inputs-all-rows" data-what="inputs"></div>
+        <div class="form">
+          <div class="fields"><div class="rows" id="inputs-all-rows" data-what="inputs"></div></div>
+          <aside class="help" aria-label="Help"><div class="help-intro"><p>Settings every input takes.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
+        </div>
       </section>
       <section class="box" id="carriers-list" hidden>
         <h2>Carriers</h2>
         <div class="scroll" id="carriers-table" tabindex="0" aria-label="Carriers"></div>
-        <form class="addrow" id="ac-form">
-          <label for="ac-id">Carrier</label><select id="ac-id"></select>
-          <label for="ac-dst">Destination</label><input id="ac-dst" spellcheck="false" autocomplete="off" placeholder="udp://address:port">
-          <button type="submit" class="btn" id="ac-add">Add Carrier</button>
-          <span class="err" id="ac-err" role="alert" hidden></span>
-        </form>
+        <div class="form">
+          <div class="fields">
+            <form class="addrow" id="ac-form">
+              <span class="lbl"><label for="ac-id">Carrier</label><button type="button" class="hq" data-help="carrier_id" aria-label="Help: Carrier" aria-expanded="false">?</button></span><select id="ac-id"></select>
+              <span class="lbl"><label for="ac-dst">Destination</label><button type="button" class="hq" data-help="destination" aria-label="Help: Destination" aria-expanded="false">?</button></span><input id="ac-dst" spellcheck="false" autocomplete="off" placeholder="udp://address:port">
+              <button type="submit" class="btn" id="ac-add">Add Carrier</button>
+              <span class="err" id="ac-err" role="alert" hidden></span>
+            </form>
+          </div>
+          <aside class="help" aria-label="Help"><div class="help-intro"><p>Carrier N is the modulator&rsquo;s slot N: add one for each slot the box sends.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
+        </div>
       </section>
       <form class="box" id="lineup-form" hidden></form>
       <section class="box">
@@ -248,20 +259,25 @@
       <div id="dev-on" class="stack">
         <section class="box">
           <h2>Supervisor</h2>
-          <table class="kv">
-            <tr><th scope="row">Mode</th><td id="dev-sup">—</td></tr>
-            <tr id="dev-drift-ro" hidden><th scope="row">Drift</th><td class="is-warn" id="dev-drift">—</td></tr>
-            <tr id="dev-age-ro" hidden><th scope="row">Last read</th><td class="is-bad" id="dev-age">—</td></tr>
-          </table>
-          <div class="actions left">
-            <span class="seg" role="group" aria-label="Mode">
-              <button type="button" class="btn" id="mode-report" aria-pressed="false">Report</button>
-              <button type="button" class="btn" id="mode-apply" aria-pressed="false">Apply</button>
-            </span>
-            <button type="button" class="btn" id="btn-pause">Pause 30 min</button>
+          <div class="form">
+            <div class="fields">
+              <table class="kv">
+                <tr><th scope="row">Mode<button type="button" class="hq" data-help="sup_mode" aria-label="Help: Mode" aria-expanded="false">?</button></th><td id="dev-sup">—</td></tr>
+                <tr id="dev-drift-ro" hidden><th scope="row">Drift</th><td class="is-warn" id="dev-drift">—</td></tr>
+                <tr id="dev-age-ro" hidden><th scope="row">Last read</th><td class="is-bad" id="dev-age">—</td></tr>
+              </table>
+              <div class="actions left">
+                <span class="seg" role="group" aria-label="Mode">
+                  <button type="button" class="btn" id="mode-report" aria-pressed="false">Report</button>
+                  <button type="button" class="btn" id="mode-apply" aria-pressed="false">Apply</button>
+                </span>
+                <button type="button" class="btn" id="btn-pause">Pause for Box Admin (30 min)</button><button type="button" class="hq" data-help="pause" aria-label="Help: Pause for box admin" aria-expanded="false">?</button>
+              </div>
+              <p class="err" id="dev-err" role="alert" hidden></p>
+              <p class="note" id="dev-held" hidden></p>
+            </div>
+            <aside class="help" aria-label="Help"><div class="help-intro"><p>The supervisor keeps the box&rsquo;s slots and RF settings as the plan says, and says where the box differs.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
           </div>
-          <p class="err" id="dev-err" role="alert" hidden></p>
-          <p class="note" id="dev-held" hidden></p>
         </section>
         <section class="box" id="dev-halt" hidden>
           <h2>Writes halted</h2>
@@ -277,14 +293,16 @@
       </div>
       <section class="box" id="dev-plan" hidden>
         <h2>Plan</h2>
+        <div class="form">
+        <div class="fields">
         <p class="quiet" id="plan-note"></p>
         <div class="rows">
-          <div class="row"><label for="plan-level">Output level</label><input id="plan-level" type="number" min="28" max="41" step="1"><span class="unit">dBmV</span></div>
-          <div class="row" id="plan-mode-row"><label for="plan-mode">Mode</label><select id="plan-mode"><option value="apply">Apply</option><option value="report">Report</option></select></div>
+          <div class="row"><span class="lbl"><label for="plan-level">Output level</label><button type="button" class="hq" data-help="level_dbmv" aria-label="Help: Output level" aria-expanded="false">?</button></span><input id="plan-level" type="number" min="28" max="41" step="1"><span class="unit">dBmV</span></div>
+          <div class="row" id="plan-mode-row"><span class="lbl"><label for="plan-mode">Mode</label><button type="button" class="hq" data-help="sup_mode" aria-label="Help: Mode" aria-expanded="false">?</button></span><select id="plan-mode"><option value="apply">Apply</option><option value="report">Report</option></select></div>
         </div>
         <div class="scroll">
           <table class="t plan-t">
-            <thead><tr><th scope="col">RF module</th><th scope="col">First RF channel</th><th scope="col">Modulation</th><th scope="col">Channel plan</th><th scope="col">Slots</th></tr></thead>
+            <thead><tr><th scope="col">RF module</th><th scope="col">First RF channel<button type="button" class="hq" data-help="first_rf_channel" aria-label="Help: First RF channel" aria-expanded="false">?</button></th><th scope="col">Modulation<button type="button" class="hq" data-help="modulation" aria-label="Help: Modulation" aria-expanded="false">?</button></th><th scope="col">Channel plan<button type="button" class="hq" data-help="channel_plan" aria-label="Help: Channel plan" aria-expanded="false">?</button></th><th scope="col">Slots</th></tr></thead>
             <tbody>
             <tr><th scope="row">1</th><td><input id="plan-rf-1" type="number" min="1" max="158" step="1" aria-label="Module 1 first RF channel"></td><td><select id="plan-qam-1" aria-label="Module 1 modulation"><option value="256b">QAM-256</option><option value="64b">QAM-64</option></select></td><td><select id="plan-map-1" aria-label="Module 1 channel plan"><option value="std">STD</option><option value="hrc">HRC</option><option value="irc">IRC</option></select></td><td class="dim">1–4</td></tr>
             <tr><th scope="row">2</th><td><input id="plan-rf-2" type="number" min="1" max="158" step="1" aria-label="Module 2 first RF channel"></td><td><select id="plan-qam-2" aria-label="Module 2 modulation"><option value="256b">QAM-256</option><option value="64b">QAM-64</option></select></td><td><select id="plan-map-2" aria-label="Module 2 channel plan"><option value="std">STD</option><option value="hrc">HRC</option><option value="irc">IRC</option></select></td><td class="dim">5–8</td></tr>
@@ -293,7 +311,10 @@
             </tbody>
           </table>
         </div>
-        <p class="note" id="plan-staged" hidden>Staged. Check and apply it on the Line-up page.</p>
+        <p class="note" id="plan-staged" hidden>Staged. Review and apply it on the Line-up page.</p>
+        </div>
+        <aside class="help" aria-label="Help"><div class="help-intro"><p>What the box should hold: its output level, and each RF module&rsquo;s channels. Changes are staged with the line-up&rsquo;s, and reviewed and applied on the Line-up page.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
+        </div>
       </section>
     </section>
   </main>

@@ -12,6 +12,7 @@ import * as overview from './overview.js';
 import * as lineup from './lineup.js';
 import * as modulator from './modulator.js';
 import * as viewer from './viewer.js';
+import * as help from './help.js';
 
 const $ = (id) => document.getElementById(id);
 const live = new Polled('/api/live');
@@ -269,6 +270,7 @@ async function loop() {
   setTimeout(loop, Math.max(0, LIVE_EVERY - (performance.now() - t)));
 }
 
+help.bind();
 lineup.bind();
 modulator.bind(() => lineup.drawPending());
 viewer.bind(() => {

@@ -6,6 +6,7 @@
 
 import { esc } from './fmt.js';
 import * as L from './lineup.js';
+import { q, aside } from './help.js';
 
 // (not taken from lineup.js: the two modules import each other, and this runs first)
 const $ = (id) => document.getElementById(id);
@@ -92,6 +93,8 @@ export function drawForm(k) {
   const lc = liveCarrier(id);
   const progs = programsHtml(id);
   const dflt = (f) => (f === 'standby_input' ? L.standbyName(def(f)) : def(f) || 'Default');
+  // (where a carrier's empty field takes its value: the plant's defaults, or the server's own)
+  const from = (f) => (L.defOwn(f) ? 'from defaults' : 'default');
   $('lineup-crumb').innerHTML = `<a href="#carriers">Carriers</a> › Carrier ${esc(id)}`;
   host.dataset.what = 'carrier';
   host.dataset.id = id;
@@ -99,7 +102,7 @@ export function drawForm(k) {
     host.innerHTML = `<div class="form">
       <div class="fields">
         <div class="sec"><h3>Identity</h3><div class="rows">
-          <div class="row${k.isNew || k.removed ? ' is-changed' : ''}"><span class="lbl">Carrier</span><span>${esc(id)}</span>${k.isNew ? '<span class="was">new</span>' : k.removed ? '<span class="was">removed</span>' : ''}</div>
+          <div class="row${k.isNew || k.removed ? ' is-changed' : ''}"><span class="lbl">Carrier${q('carrier_id')}</span><span>${esc(id)}</span>${k.isNew ? '<span class="was">new</span>' : k.removed ? '<span class="was">removed</span>' : ''}</div>
           ${lc?.rf_channel != null ? `<div class="row"><span class="lbl">RF channel</span><span>${esc(lc.rf_channel)}</span></div>` : ''}
           ${row('tsid', 'TSID', `<input id="pf-tsid" data-f="tsid" type="number" min="0" max="65535" step="1" placeholder="${esc(L.tsidName(def('tsid')))}" value="${esc(v('tsid'))}">`)}
         </div></div>
@@ -108,19 +111,13 @@ export function drawForm(k) {
           ${row('interface_address', 'Interface', `<select id="pf-interface_address" data-f="interface_address">${interfaceOptions(id, v('interface_address'))}</select>`)}
         </div></div>
         <div class="sec"><h3>Programs</h3><div class="rows">
-          ${row('format', 'Format', `<select id="pf-format" data-f="format">${L.opt('', v('format'), dflt('format'))}${L.FORMATS.map((f) => L.opt(f, v('format'))).join('')}</select>`)}
+          ${row('format', 'Format', `<select id="pf-format" data-f="format">${L.inheritOptions(v('format'), dflt('format'), from('format'), L.FORMATS.map((f) => [f, f]))}</select>`)}
           ${row('max_kbps', 'Max rate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(def('max_kbps'))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')}
-          ${row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${L.inputOptions(v('standby_input'), dflt('standby_input'))}</select>`)}
+          ${row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${L.inputOptions(v('standby_input'), `${dflt('standby_input')} (${from('standby_input')})`)}</select>`)}
           <div class="row"><span class="lbl">On it</span><span class="val">${progs || '<span class="dim">No programs.</span>'}</span></div>
         </div></div>
       </div>
-      <aside class="help" aria-label="Help">
-        <h4>Carrier</h4><p>The modulator's input slot, 1 to 16. It does not change.</p>
-        <h4>Destination</h4><p><code>udp://ADDRESS:PORT</code>, <code>rtp://ADDRESS:PORT</code> or <code>file:/PATH</code>. For the modulator, a multicast group per carrier.</p>
-        <h4>Interface</h4><p>The host address it is sent from.</p>
-        <h4>Programs</h4><p>Defaults for the programs on this carrier.</p>
-        <h4>Remove</h4><p>Move its programs to another carrier first, on the <a href="#lineup">Line-up</a> page.</p>
-      </aside>
+      ${aside(`${L.INHERIT_INTRO}<p>Format, Max rate and Standby input are what the carrier’s programs take when they do not set them.</p>`)}
     </div>`;
   });
 }

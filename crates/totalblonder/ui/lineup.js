@@ -12,6 +12,8 @@ import * as viewer from './viewer.js';
 import * as inputsView from './inputs.js';
 import * as carriersView from './carriers.js';
 import * as audio from './audio.js';
+import * as help from './help.js';
+import { q } from './help.js';
 
 export const $ = (id) => document.getElementById(id);
 
@@ -120,6 +122,11 @@ export const defValue = (f) => (S.drafts.has(dk(f)) ? S.drafts.get(dk(f)) : defO
 export function audioOf(c, p) {
   const mine = value(c, p, 'audio');
   if (mine !== '') return { list: JSON.parse(mine), from: 'program' };
+  return audioInherited(c, p);
+}
+/** What a program's audio would be without tracks of its own: its carrier's, the defaults',
+ * or the input's (the way back from tracks set on the program). */
+export function audioInherited(c, p) {
   const k = carriers().find((x) => x.id === value(c, p, 'carrier'));
   if (k?.c?.audio) return { list: k.c.audio, from: `carrier ${k.id}` };
   const d = defValue('audio');
@@ -194,6 +201,26 @@ function inherited(id, f) {
   if (f === 'standby_input') return lp.standby_input ?? 'none';
   return loaderDefault(f, lp.formats?.[0] ?? '480i');
 }
+/** Where what a program inherits comes from, as its empty option says it: `from carrier N`,
+ * `from defaults`, or `default` (none set: the server's own). */
+export function inheritedFrom(id, f) {
+  const e = programs().find((x) => x.p.id === id);
+  const k = e && carriers().find((x) => x.id === value(e.c, e.p, 'carrier'));
+  if (k && caValue(k, f)) return `from carrier ${k.id}`;
+  if (defValue(f)) return 'from defaults';
+  return 'default';
+}
+
+/** A select's options where nothing is inherited (a plant-wide setting): each value once,
+ * `cur` chosen. */
+export const plainOptions = (choices, cur) => choices.map(([v, t]) => opt(v, cur, t)).join('');
+
+/** A select's options where its empty value inherits: the empty one says what it takes and
+ * where from (`480i (from carrier 2)`, `Off (default)`), then each value once. Until
+ * 2026-12-08 the empty one said the value alone (Off, On, Off), and read as the first option
+ * listed twice (owner's walkthrough). */
+export const inheritOptions = (cur, taken, from, choices) => opt('', cur, `${taken} (${from})`) + plainOptions(choices, cur);
+
 /** What program `id` runs with now for a field it does not set (the server's plan), before
  * any pending change: the From side of a change. */
 function inheritedNow(id, f) {
@@ -505,12 +532,18 @@ export function patch() {
 const signature = () => JSON.stringify(patch().ops);
 
 /** Stages a value (from a control's `data-what`, `data-id` and `data-f`). */
-function stage(what, id, f, raw) {
+export function stage(what, id, f, raw) {
   const v = typed(f, raw);
   if (what === 'program') S.drafts.set(pk(id, f), v);
   else if (what === 'input') S.drafts.set(ik(id, f), v);
   else if (what === 'carrier') S.drafts.set(ck(id, f), v);
-  else if (what === 'inputs') S.drafts.set(`@${f}`, v);
+  else if (what === 'inputs') {
+    // (a setting of every input lists each value once, the one in force chosen: choosing
+    // the one in force again takes the draft back)
+    const now = S.lineup?.input?.[f] != null ? String(S.lineup.input[f]) : '';
+    if (v === now || (now === '' && v === INPUT_DEFAULT[f] && f !== 'srt_buffer_ms')) S.drafts.delete(`@${f}`);
+    else S.drafts.set(`@${f}`, v);
+  }
   else if (what === 'defaults') S.drafts.set(dk(f), v);
   else if (what === 'statmux') {
     // (the lineup's own value again takes the draft back)
@@ -725,6 +758,7 @@ export function draw() {
     if (form) carriersView.drawForm(form); else carriersView.drawTable();
   }
   markDefaults($('page-lineup'));
+  help.refresh($('page-lineup'));
   drawPending();
 }
 
@@ -763,10 +797,10 @@ function drawTable() {
       ${cell(isChangedHere('virtual_channel'), `<input id="${fid('vc')}" class="f-vc" aria-label="${esc(id)} virtual channel" value="${esc(v('virtual_channel'))}" data-f="virtual_channel">`)}
       ${cell(isChangedHere('short_name'), `<input id="${fid('sn')}" class="f-sn" aria-label="${esc(id)} short name" value="${esc(v('short_name'))}" data-f="short_name" maxlength="7">`)}
       ${cell(isChangedHere('carrier'), `<select id="${fid('ca')}" aria-label="${esc(id)} carrier" data-f="carrier">${carrierOpts(value(c, p, 'carrier'))}</select>`)}
-      ${cell(isChangedHere('format'), `<select id="${fid('fm')}" aria-label="${esc(id)} format" data-f="format">${opt('', v('format'), inh('format'))}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
+      ${cell(isChangedHere('format'), `<select id="${fid('fm')}" aria-label="${esc(id)} format" data-f="format">${inheritOptions(v('format'), inh('format'), inheritedFrom(id, 'format'), FORMATS.map((f) => [f, f]))}</select>`)}
       ${cell(isChangedHere('max_kbps'), `<input id="${fid('mk')}" aria-label="${esc(id)} max rate, Mb/s" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}" data-f="max_kbps" class="f-num">`)}
       ${cell(isChangedHere('live_input'), `<select id="${fid('li')}" aria-label="${esc(id)} live input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
-      ${cell(isChangedHere('standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOptions(v('standby_input'), standbyName(inh('standby_input')))}</select>`)}
+      ${cell(isChangedHere('standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOptions(v('standby_input'), `${standbyName(inh('standby_input'))} (${inheritedFrom(id, 'standby_input')})`)}</select>`)}
       <td class="c-now"><span class="${nowClass(lp)}">${esc(isNew ? 'new' : nowWord(lp))}</span>${quiet ? ' <span class="is-warn">no sound</span>' : ''}</td>
       <td class="c-act"><a class="btn" href="#lineup/${encodeURIComponent(id)}">Edit</a> ${isNew ? '' : watchOf(id)} <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove ${esc(id)}">Remove</button>${dirty && !isNew ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
     </tr>`;
@@ -799,22 +833,26 @@ function drawDefaults() {
   const v = (f) => shown(f, defValue(f));
   const row = (f, label, control, unit) => formRow(ch(f), f, label, control, unit, 'df');
   keepFocus(host, () => {
-    host.innerHTML = row('format', 'Format', `<select id="df-format" data-f="format">${opt('', v('format'), '480i')}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)
+    host.innerHTML = row('format', 'Format', `<select id="df-format" data-f="format">${inheritOptions(v('format'), '480i', 'default', FORMATS.map((f) => [f, f]))}</select>`)
       + row('max_kbps', 'Max rate', `<input id="df-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(shown('max_kbps', loaderDefault('max_kbps', defValue('format') || '480i')))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')
-      + row('standby_input', 'Standby input', `<select id="df-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), 'Slate')}</select>`)
-      + `<div class="row${ch('audio') ? ' is-changed' : ''}"><span class="lbl">Audio</span>${audio.editor(defValue('audio'), null)}</div>`
+      + row('standby_input', 'Standby input', `<select id="df-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), 'slate (default)')}</select>`)
+      + `<div class="row${ch('audio') ? ' is-changed' : ''}"><span class="lbl">Audio${q('audio')}</span>${audio.editor(defValue('audio'), null)}</div>`
       // (the statmux on or off is applied by a restart alone, so it is said, not edited:
       // a control here could only stage a change every Check refuses; GUIDE §8 says how)
       + `<div class="row"><span class="lbl">Statmux</span><span class="val">${statmuxOn() ? 'On' : 'Off'}</span></div>`;
   });
 }
 
-/** A form's row: its label, its control, its unit, and what it was while it is changed. */
-export function formRow(x, f, label, control, unit = '', pre = 'pf') {
+/** A form's row: its label and its help's "?" (`help`, the field's own by default), its
+ * control, its unit, and what it was while it is changed. */
+export function formRow(x, f, label, control, unit = '', pre = 'pf', help = f) {
   // (the control, its unit and what it was in one cell: a line that wraps stays in the
   // fields' column, not under the label)
-  return `<div class="row${x ? ' is-changed' : ''}"><label for="${pre}-${f}">${label}</label><span class="fld">${control}${unit ? `<span class="unit">${unit}</span>` : ''}${x ? `<span class="was">was ${esc(showValue(x, x.from, 'from'))}</span>` : ''}</span></div>`;
+  return `<div class="row${x ? ' is-changed' : ''}"><span class="lbl"><label for="${pre}-${f}">${label}</label>${q(help)}</span><span class="fld">${control}${unit ? `<span class="unit">${unit}</span>` : ''}${x ? `<span class="was">was ${esc(showValue(x, x.from, 'from'))}</span>` : ''}</span></div>`;
 }
+
+/** The help column's intro on a form whose empty fields inherit. */
+export const INHERIT_INTRO = '<p>An empty field takes the value shown in gray.</p><p>Press <b>?</b> beside a field for its help.</p>';
 
 /** One program's settings, WRT-style: sections with their labels, a help column. */
 function drawForm(c, p) {
@@ -824,6 +862,7 @@ function drawForm(c, p) {
   const ch = (f) => pend.find((x) => x.what === 'program' && x.id === id && x.field === f);
   const v = (f) => shown(f, value(c, p, f));
   const inh = (f) => shown(f, inherited(id, f));
+  const from = (f) => inheritedFrom(id, f);
   const row = (f, label, control, unit) => formRow(ch(f), f, label, control, unit);
   const cur = value(c, p, 'carrier');
   const carrierOpts = carriers().filter((k) => !k.removed || k.id === cur).map((k) => opt(k.id, cur, k.id)).join('');
@@ -832,7 +871,6 @@ function drawForm(c, p) {
   // (a new program: its number among those free on its carrier, and its source id, are its own to set)
   const taken = new Set(programsOn(cur).filter((x) => x.p.id !== id).map((x) => Number(value(x.c, x.p, 'number') || x.p.number)));
   const numbers = [1, 2, 3, 4, 5, 6].filter((n) => !taken.has(n) || String(n) === v('number'));
-  const au = audioOf(c, p);
   $('lineup-crumb').innerHTML = `<a href="#lineup">Line-up</a> › Carrier ${esc(cur)} › ${esc(v('virtual_channel') || id)}`;
   host.dataset.what = 'program';
   host.dataset.id = id;
@@ -846,49 +884,36 @@ function drawForm(c, p) {
           ${isNew
             ? row('number', 'Program number', `<select id="pf-number" data-f="number">${numbers.map((n) => opt(n, v('number'))).join('')}</select>`)
               + row('source_id', 'Source id', `<input id="pf-source_id" data-f="source_id" type="number" min="1" max="4095" value="${esc(v('source_id'))}">`)
-            : (([n, was]) => `<div class="row${was != null ? ' is-changed' : ''}"><span class="lbl">Program number</span><span>${esc(n)}</span>${was != null ? `<span class="was">was ${esc(was)}</span>` : ''}</div>`)(numberShown(e))}
+            : (([n, was]) => `<div class="row${was != null ? ' is-changed' : ''}"><span class="lbl">Program number${q('number')}</span><span>${esc(n)}</span>${was != null ? `<span class="was">was ${esc(was)}</span>` : ''}</div>`)(numberShown(e))}
           <div class="row"><span class="lbl">Program id</span><code>${esc(id)}</code>${isNew ? '<span class="was">new</span>' : ''}</div>
         </div></div>
         <div class="sec"><h3>Placement</h3><div class="rows">
           ${row('carrier', 'Carrier', `<select id="pf-carrier" data-f="carrier">${carrierOpts}</select>`)}
         </div></div>
         <div class="sec"><h3>Video</h3><div class="rows">
-          ${row('format', 'Format', `<select id="pf-format" data-f="format">${opt('', v('format'), inh('format'))}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
-          ${row('codec', 'Codec', `<select id="pf-codec" data-f="codec">${opt('', v('codec'), CODEC_NAME[inh('codec')] ?? inh('codec'))}${Object.entries(CODEC_NAME).map(([k, n]) => opt(k, v('codec'), n)).join('')}</select>`)}
+          ${row('format', 'Format', `<select id="pf-format" data-f="format">${inheritOptions(v('format'), inh('format'), from('format'), FORMATS.map((f) => [f, f]))}</select>`)}
+          ${row('codec', 'Codec', `<select id="pf-codec" data-f="codec">${inheritOptions(v('codec'), CODEC_NAME[inh('codec')] ?? inh('codec'), from('codec'), Object.entries(CODEC_NAME))}</select>`)}
           ${row('max_kbps', 'Max rate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')}
           ${row('min_kbps', 'Floor rate', `<input id="pf-min_kbps" data-f="min_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('min_kbps') || 'none')}" value="${esc(v('min_kbps'))}">`, 'Mb/s')}
-          ${row('raster', 'Raster', `<select id="pf-raster" data-f="raster">${opt('', v('raster'), RASTER_NAME[inh('raster')] ?? inh('raster'))}${Object.entries(RASTER_NAME).map(([k, n]) => opt(k, v('raster'), n)).join('')}</select>`)}
-          ${row('aspect', 'Aspect', `<select id="pf-aspect" data-f="aspect">${opt('', v('aspect'), ASPECT_NAME[inh('aspect')] ?? inh('aspect'))}${Object.entries(ASPECT_NAME).map(([k, n]) => opt(k, v('aspect'), n)).join('')}</select>`)}
-          ${row('passthrough', 'Passthrough', `<select id="pf-passthrough" data-f="passthrough">${opt('', v('passthrough'), inh('passthrough') === 'true' ? 'On' : 'Off')}${opt('true', v('passthrough'), 'On')}${opt('false', v('passthrough'), 'Off')}</select>`)}
+          ${row('raster', 'Raster', `<select id="pf-raster" data-f="raster">${inheritOptions(v('raster'), RASTER_NAME[inh('raster')] ?? inh('raster'), from('raster'), Object.entries(RASTER_NAME))}</select>`)}
+          ${row('aspect', 'Aspect', `<select id="pf-aspect" data-f="aspect">${inheritOptions(v('aspect'), ASPECT_NAME[inh('aspect')] ?? inh('aspect'), from('aspect'), Object.entries(ASPECT_NAME))}</select>`)}
+          ${row('passthrough', 'Passthrough', `<select id="pf-passthrough" data-f="passthrough">${inheritOptions(v('passthrough'), inh('passthrough') === 'true' ? 'On' : 'Off', from('passthrough'), [['true', 'On'], ['false', 'Off']])}</select>`)}
           ${row('weight', 'Weight', `<input id="pf-weight" data-f="weight" type="number" step="0.1" max="10" placeholder="${esc(inh('weight'))}" value="${esc(v('weight'))}">`)}
         </div></div>
         <div class="sec"><h3>Sources</h3><div class="rows">
           ${row('live_input', 'Live input', `<select id="pf-live_input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
-          ${row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), standbyName(inh('standby_input')))}</select>`)}
+          ${row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), `${standbyName(inh('standby_input'))} (${from('standby_input')})`)}</select>`)}
         </div></div>
         <div class="sec"><h3>Captions</h3><div class="rows">
-          ${row('captions_from', 'From', `<select id="pf-captions_from" data-f="captions_from">${opt('', v('captions_from'), named('captions_from', inh('captions_from')))}${CAPTIONS_FROM.map(([k, n]) => opt(k, v('captions_from'), n)).join('')}</select>`)}
+          ${row('captions_from', 'From', `<select id="pf-captions_from" data-f="captions_from">${inheritOptions(v('captions_from'), named('captions_from', inh('captions_from')), from('captions_from'), CAPTIONS_FROM)}</select>`)}
           ${(v('captions_from') || inh('captions_from')) === 'file' ? row('captions_file', 'File', `<input id="pf-captions_file" data-f="captions_file" spellcheck="false" placeholder="${esc(inh('captions_file') || '/path/file.srt')}" value="${esc(v('captions_file'))}">`) : ''}
           ${row('captions_language', 'Language', `<input id="pf-captions_language" data-f="captions_language" class="f-lang" maxlength="3" spellcheck="false" placeholder="${esc(inh('captions_language'))}" value="${esc(v('captions_language'))}">`)}
         </div></div>
         <div class="sec"><h3>Audio</h3><div class="rows${ch('audio') ? ' is-changed' : ''}">
-          ${audio.editor(value(c, p, 'audio'), au.from === 'program' ? null : au)}
+          ${audio.editor(value(c, p, 'audio'), audioInherited(c, p))}
         </div></div>
       </div>
-      <aside class="help" aria-label="Help">
-        <h4>Defaults</h4><p>An empty field takes the plant's default, shown in gray.</p>
-        <h4>Short name</h4><p>Up to 7 characters. Receivers show it in the guide.</p>
-        <h4>Codec</h4><p>H.264 needs about half the rate of MPEG-2; some older TVs cannot show it.</p>
-        <h4>Floor rate, weight</h4><p>Used only with the statmux on: the least rate the program gets, and its share of the rest.</p>
-        <h4>Captions</h4><p>Automatic: the input's captions, else its subtitles. File: SRT, WebVTT, SCC or MCC.</p>
-        <h4>Raster, aspect</h4><p>Input keeps the picture's size and shape; Format uses the format's size; 4:3 or 16:9 adds bars.</p>
-        <h4>Passthrough</h4><p>On: the input's video and audio go out unchanged while they are compliant.</p>
-        <h4>Max rate</h4><p>The most this program gets.</p>
-        <h4>Carrier</h4><p>Check says what a move does to viewers.</p>
-        <h4>Inputs</h4><p>Add inputs on the <a href="#inputs">Inputs</a> page.</p>
-        <h4>Audio</h4><p>Up to three tracks, each taken from the input by language. With none set, the input's tracks.</p>
-        <h4>Check</h4><p>Shows what Apply would do. Nothing goes to air.</p>
-      </aside>
+      ${help.aside(INHERIT_INTRO)}
     </div>`;
   });
 }
@@ -1096,6 +1121,8 @@ async function check() {
   const a = await call('PATCH', '/api/lineup?dry_run=1', { body: ops, type: 'application/json-patch+json' });
   S.busy = false;
   report(a, 'Check');
+  // (a new push input's key is made by the review: read it again)
+  inputsView.forget();
   S.checked = a.ok && a.body?.report?.result === 'planned' ? sig : null;
   drawActions();
 }

@@ -66,7 +66,7 @@ function drawPlan() {
   }
   $('plan-mode-row').hidden = lp?.level_dbmv != null;
   $('plan-note').hidden = lp?.level_dbmv != null;
-  $('plan-note').textContent = 'No plan yet. Set one here, then check and apply it on the Line-up page.';
+  $('plan-note').textContent = 'No plan yet. Set one here, then review and apply it on the Line-up page.';
   $('plan-staged').hidden = !stagedPlan();
 }
 
@@ -136,10 +136,10 @@ function draw(d) {
     const on = (staged ?? d.mode) === m;
     b.setAttribute('aria-pressed', String(on));
     b.classList.toggle('is-on', on);
-    b.title = staged && staged === m ? 'Staged. Check and apply it on the Line-up page.' : '';
+    b.title = staged && staged === m ? 'Staged. Review and apply it on the Line-up page.' : '';
   }
   const pb = $('btn-pause');
-  pb.textContent = d.paused ? 'Resume' : 'Pause 30 min';
+  pb.textContent = d.paused ? 'Resume' : 'Pause for Box Admin (30 min)';
   pb.classList.toggle('is-on', d.paused);
   // (a halt says itself above)
   const held = d.drift.length && d.held_back && !d.halted ? `Drift not written: ${d.held_back}` : '';
