@@ -73,6 +73,9 @@ golden/film/s0 h262 groups=4 cbe946b274ac587b
 golden/film60/s0 h262 whole bb7b6b970839cc8a bytes=70935 pics=40 frames=40 findings=1 SEQ-END-MISSING=1
 golden/film60/s0 scte43 whole 726986f73ea0c24b bytes=70935 pics=40 frames=40 findings=5 SEQ-END-MISSING=1 BC-FORMAT=1 BC-COLOR-PREFERRED=3
 golden/film60/s0 h262 groups=3 8142980ce2b8a23f
+golden/film25/s0 h262 whole 9e77509ed49a1b29 bytes=84257 pics=40 frames=40 findings=1 SEQ-END-MISSING=1
+golden/film25/s0 scte43 whole 747899779023b8ad bytes=84257 pics=40 frames=40 findings=7 SEQ-END-MISSING=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0 h262 groups=4 00dfa99a7f1059c2
 fixture/dvd_like h262 whole ac1e3e3e0f17e50c bytes=216079 pics=300 frames=300 findings=3 GOP-TIMECODE-CONTINUITY=3
 fixture/dvd_like scte43 whole cfa25d02d369fe92 bytes=216079 pics=300 frames=300 findings=15 GOP-TIMECODE-CONTINUITY=3 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
 fixture/dvd_like h262 groups=21 e49d1534b0a248af
@@ -2338,423 +2341,513 @@ golden/film60/s0/mutant28 h262 groups=3 a696f678b51829cf
 golden/film60/s0/mutant29 h262 whole ada5b1c42f4a7871 bytes=70448 pics=40 frames=40 findings=7 SEQ-END-MISSING=1 SLICE-ORDER=1 SLICE-GAP=2 SLICE-TRUNCATED=2 MB-TYPE-VLC=1
 golden/film60/s0/mutant29 scte43 whole 3b600be81d437242 bytes=70448 pics=40 frames=40 findings=11 SEQ-END-MISSING=1 SLICE-ORDER=1 SLICE-GAP=2 SLICE-TRUNCATED=2 MB-TYPE-VLC=1 BC-FORMAT=1 BC-COLOR-PREFERRED=3
 golden/film60/s0/mutant29 h262 groups=3 10edde781bb8dc21
-fixture/dvd_like/mutant0 h262 whole df946577219d5111 bytes=216079 pics=300 frames=300 findings=7 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-ADDR-VLC=2 MB-TYPE-VLC=1
-fixture/dvd_like/mutant0 scte43 whole c1965df73595c30d bytes=216079 pics=300 frames=300 findings=19 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-ADDR-VLC=2 MB-TYPE-VLC=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant0 h262 groups=21 1199f6324101c065
-fixture/dvd_like/mutant1 h262 whole da5158dbbb19bfc5 bytes=216079 pics=300 frames=300 findings=8 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=2 MB-SKIP-I=3
-fixture/dvd_like/mutant1 scte43 whole b3d6e12214d85141 bytes=216079 pics=300 frames=300 findings=20 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=2 MB-SKIP-I=3 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant1 h262 groups=21 a0533d9bd9fa4016
-fixture/dvd_like/mutant2 h262 whole ae0c3909d670625a bytes=216079 pics=300 frames=300 findings=6 GOP-TIMECODE-CONTINUITY=3 MB-SKIP-I=1 BLK-OVERRUN=1 BLK-SATURATION=1
-fixture/dvd_like/mutant2 scte43 whole 735d6fcaab88c9e4 bytes=216079 pics=300 frames=300 findings=18 GOP-TIMECODE-CONTINUITY=3 MB-SKIP-I=1 BLK-OVERRUN=1 BLK-SATURATION=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant2 h262 groups=21 df398ceeb635d0a9
-fixture/dvd_like/mutant3 h262 whole 2ea2d27a35f3abc8 bytes=215833 pics=300 frames=300 findings=5 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-TYPE-VLC=1
-fixture/dvd_like/mutant3 scte43 whole f74fdc62c7d71a52 bytes=215833 pics=300 frames=300 findings=17 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-TYPE-VLC=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant3 h262 groups=21 f8ab57cca4de99c9
-fixture/dvd_like/mutant4 h262 whole 66f14ca9e5bc46da bytes=176881 pics=243 frames=243 findings=6 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 PIC-TEMPORAL-REF=1 SLICE-GAP=1
-fixture/dvd_like/mutant4 scte43 whole 4a9fb2b4ac3e69a0 bytes=176881 pics=243 frames=243 findings=18 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 PIC-TEMPORAL-REF=1 SLICE-GAP=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant4 h262 groups=17 d611ede1be32c6d6
-fixture/dvd_like/mutant5 h262 whole 19ae085fd781cf2b bytes=216079 pics=300 frames=300 findings=10 GOP-TIMECODE-CONTINUITY=3 SLICE-ORDER=1 SLICE-GAP=3 MB-ADDR-VLC=2 MB-TYPE-VLC=1
-fixture/dvd_like/mutant5 scte43 whole 9d40d1160baee437 bytes=216079 pics=300 frames=300 findings=22 GOP-TIMECODE-CONTINUITY=3 SLICE-ORDER=1 SLICE-GAP=3 MB-ADDR-VLC=2 MB-TYPE-VLC=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant5 h262 groups=21 53f1ace0ed1713b0
-fixture/dvd_like/mutant6 h262 whole a2aa4c2eaedd8e5d bytes=216079 pics=300 frames=300 findings=6 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 SLICE-TRUNCATED=1 MB-TYPE-VLC=1
-fixture/dvd_like/mutant6 scte43 whole 6b596429c7ba2f45 bytes=216079 pics=300 frames=300 findings=18 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 SLICE-TRUNCATED=1 MB-TYPE-VLC=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant6 h262 groups=21 df0779fef0ae42f5
-fixture/dvd_like/mutant7 h262 whole 43f87a6d98ea516c bytes=216079 pics=300 frames=300 findings=5 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 SLICE-ROW-OVERRUN=1
-fixture/dvd_like/mutant7 scte43 whole 6c51db0b72362358 bytes=216079 pics=300 frames=300 findings=17 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 SLICE-ROW-OVERRUN=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant7 h262 groups=21 b9d3212fe19e8999
-fixture/dvd_like/mutant8 h262 whole b72ae85f5f74bda6 bytes=215876 pics=299 frames=299 findings=18 GOP-TIMECODE-CONTINUITY=4 PIC-TEMPORAL-REF=3 OUT-FIELD-PARITY=2 SLICE-ROW-OVERRUN=1 MV-CODE-VLC=19
-fixture/dvd_like/mutant8 scte43 whole 866ae434131f3205 bytes=215876 pics=299 frames=299 findings=30 GOP-TIMECODE-CONTINUITY=4 PIC-TEMPORAL-REF=3 OUT-FIELD-PARITY=2 SLICE-ROW-OVERRUN=1 MV-CODE-VLC=19 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant8 h262 groups=21 b0594d17ca257649
-fixture/dvd_like/mutant9 h262 whole ef3060dc6b5a44ff bytes=197330 pics=274 frames=274 findings=29 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 SLICE-ORDER=11 SLICE-GAP=2 SLICE-TRUNCATED=7 MV-CODE-VLC=1 MV-OUTSIDE=7
-fixture/dvd_like/mutant9 scte43 whole 7eaa49efc066d373 bytes=197330 pics=274 frames=274 findings=41 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 SLICE-ORDER=11 SLICE-GAP=2 SLICE-TRUNCATED=7 MV-CODE-VLC=1 MV-OUTSIDE=7 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant9 h262 groups=19 994dff99a44b354f
-fixture/dvd_like/mutant10 h262 whole 5759813b1acd9a92 bytes=216079 pics=300 frames=300 findings=7 GOP-TIMECODE-CONTINUITY=3 SLICE-ORDER=1 SLICE-GAP=1 SLICE-TRUNCATED=1 MB-ADDR-VLC=1
-fixture/dvd_like/mutant10 scte43 whole a71f3a52c5343812 bytes=216079 pics=300 frames=300 findings=19 GOP-TIMECODE-CONTINUITY=3 SLICE-ORDER=1 SLICE-GAP=1 SLICE-TRUNCATED=1 MB-ADDR-VLC=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant10 h262 groups=21 7e160de97faee5ea
-fixture/dvd_like/mutant11 h262 whole 01ebfb1eb0c2af50 bytes=216079 pics=300 frames=300 findings=8 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=2 MB-TYPE-VLC=1 MB-SKIP-I=2
-fixture/dvd_like/mutant11 scte43 whole db3280b6ef3abdf6 bytes=216079 pics=300 frames=300 findings=20 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=2 MB-TYPE-VLC=1 MB-SKIP-I=2 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant11 h262 groups=21 e18da285fce77da0
-fixture/dvd_like/mutant12 h262 whole 61fbb194fb6bfeff bytes=216079 pics=300 frames=300 findings=5 GOP-TIMECODE-CONTINUITY=3 BLK-OVERRUN=1 BLK-SATURATION=1
-fixture/dvd_like/mutant12 scte43 whole 696753918d3295f3 bytes=216079 pics=300 frames=300 findings=17 GOP-TIMECODE-CONTINUITY=3 BLK-OVERRUN=1 BLK-SATURATION=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant12 h262 groups=21 776d891947cb1098
-fixture/dvd_like/mutant13 h262 whole 3367901813ec492f bytes=215950 pics=299 frames=299 findings=24 GOP-TIMECODE-CONTINUITY=4 PIC-TEMPORAL-REF=1 SLICE-ORDER=16 SLICE-QSCALE-ZERO=1 SLICE-EXTRA-INFO=1 SLICE-PICTURE-ID=29 SLICE-EMPTY=1
-fixture/dvd_like/mutant13 scte43 whole 52697d8244fc0f67 bytes=215950 pics=299 frames=299 findings=36 GOP-TIMECODE-CONTINUITY=4 PIC-TEMPORAL-REF=1 SLICE-ORDER=16 SLICE-QSCALE-ZERO=1 SLICE-EXTRA-INFO=1 SLICE-PICTURE-ID=29 SLICE-EMPTY=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant13 h262 groups=21 06b7b93422081314
-fixture/dvd_like/mutant14 h262 whole 11bb88af76aa3241 bytes=215908 pics=300 frames=300 findings=7 SC-SYSTEM=1 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=2
-fixture/dvd_like/mutant14 scte43 whole 8bc73836dad93705 bytes=215908 pics=300 frames=300 findings=19 SC-SYSTEM=1 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=2 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant14 h262 groups=21 888f25d4061e7b14
-fixture/dvd_like/mutant15 h262 whole ac1e3e3e0f17e50c bytes=216079 pics=300 frames=300 findings=3 GOP-TIMECODE-CONTINUITY=3
-fixture/dvd_like/mutant15 scte43 whole cfa25d02d369fe92 bytes=216079 pics=300 frames=300 findings=15 GOP-TIMECODE-CONTINUITY=3 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant15 h262 groups=21 e49d1534b0a248af
-fixture/dvd_like/mutant16 h262 whole 542a550712fcc197 bytes=216079 pics=300 frames=300 findings=5 GOP-TIMECODE-CONTINUITY=3 MB-TYPE-VLC=2
-fixture/dvd_like/mutant16 scte43 whole d625c70873afe349 bytes=216079 pics=300 frames=300 findings=17 GOP-TIMECODE-CONTINUITY=3 MB-TYPE-VLC=2 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant16 h262 groups=21 a6dfb0097354c1ee
-fixture/dvd_like/mutant17 h262 whole 2c4ff230b3efac84 bytes=216079 pics=300 frames=300 findings=5 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-ADDR-VLC=1
-fixture/dvd_like/mutant17 scte43 whole 274d1c96a4837964 bytes=216079 pics=300 frames=300 findings=17 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-ADDR-VLC=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant17 h262 groups=21 369b88ff203e7bca
-fixture/dvd_like/mutant18 h262 whole 4d72fe897fbf22ea bytes=215978 pics=300 frames=300 findings=5 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-TYPE-VLC=1
-fixture/dvd_like/mutant18 scte43 whole 7d4df1faf557374c bytes=215978 pics=300 frames=300 findings=17 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-TYPE-VLC=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant18 h262 groups=21 df03e430e8b0ff6c
-fixture/dvd_like/mutant19 h262 whole 0b9b21dd0725c901 bytes=190286 pics=269 frames=269 findings=8 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=1 MB-MOTION-TYPE=1
-fixture/dvd_like/mutant19 scte43 whole 70355a04e1c999b1 bytes=190286 pics=269 frames=269 findings=20 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=1 MB-MOTION-TYPE=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
-fixture/dvd_like/mutant19 h262 groups=19 d8f2893bda88c0c5
-built/conceal/mutant0 h262 whole e08d19aa4a0d4a9c bytes=192 pics=2 frames=0 findings=3 STUFF-NONZERO=2 ORD-SEQEXT-MISSING=1
-built/conceal/mutant0 scte43 whole e08d19aa4a0d4a9c bytes=192 pics=2 frames=0 findings=3 STUFF-NONZERO=2 ORD-SEQEXT-MISSING=1
-built/conceal/mutant0 h262 groups=1 c8fadcde731b18e5
-built/conceal/mutant1 h262 whole 49f8b3675209a785 bytes=192 pics=2 frames=1 findings=13 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6
-built/conceal/mutant1 scte43 whole 48ccb142cb2a6259 bytes=192 pics=2 frames=1 findings=16 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant1 h262 groups=1 7910eaef624056bc
-built/conceal/mutant2 h262 whole 815166791d4d2795 bytes=192 pics=2 frames=0 findings=2 STREAM-START=1 ORD-UNIT=1
-built/conceal/mutant2 scte43 whole 815166791d4d2795 bytes=192 pics=2 frames=0 findings=2 STREAM-START=1 ORD-UNIT=1
-built/conceal/mutant2 h262 groups=1 564f5f06ab12faee
-built/conceal/mutant3 h262 whole 66a8ee68562b4112 bytes=141 pics=2 frames=2 findings=11 SEQ-END-MISSING=1 ORD-NO-SLICE=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4
-built/conceal/mutant3 scte43 whole 7702818e8d224d4e bytes=141 pics=2 frames=2 findings=14 SEQ-END-MISSING=1 ORD-NO-SLICE=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant3 h262 groups=1 6c4658f52099e868
-built/conceal/mutant4 h262 whole 15799690ae0640f4 bytes=194 pics=2 frames=1 findings=15 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=7 MB-CONCEAL-MARKER=6
-built/conceal/mutant4 scte43 whole ae29eb30a9b0e912 bytes=194 pics=2 frames=1 findings=18 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=7 MB-CONCEAL-MARKER=6 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant4 h262 groups=1 50506671c9233f05
-built/conceal/mutant5 h262 whole 101a888f8db00eaf bytes=192 pics=1 frames=1 findings=17 SC-EMULATION=2 SC-RESERVED=1 SEQ-END-MISSING=1 ORD-PCE-STRAY=1 SLICE-TRUNCATED=4 MB-SKIP-I=1 MB-CONCEAL-MARKER=6 BLK-COEF-VLC=1
-built/conceal/mutant5 scte43 whole a738e5ebaad952eb bytes=192 pics=1 frames=1 findings=20 SC-EMULATION=2 SC-RESERVED=1 SEQ-END-MISSING=1 ORD-PCE-STRAY=1 SLICE-TRUNCATED=4 MB-SKIP-I=1 MB-CONCEAL-MARKER=6 BLK-COEF-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant5 h262 groups=1 09544186ce366be2
-built/conceal/mutant6 h262 whole 2507ca981e921fc7 bytes=192 pics=2 frames=2 findings=11 STUFF-NONZERO=1 ORD-PCE-MISSING=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4
-built/conceal/mutant6 scte43 whole bed48841e9cc30bf bytes=192 pics=2 frames=2 findings=14 STUFF-NONZERO=1 ORD-PCE-MISSING=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant6 h262 groups=1 34a2bf55c516aef9
-built/conceal/mutant7 h262 whole 988088afb0b18a2c bytes=192 pics=1 frames=1 findings=11 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=3 MB-CONCEAL-MARKER=5 BLK-SATURATION=2
-built/conceal/mutant7 scte43 whole 2bc747c601bd4d06 bytes=192 pics=1 frames=1 findings=14 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=3 MB-CONCEAL-MARKER=5 BLK-SATURATION=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant7 h262 groups=1 04d9554e4027b3e9
-built/conceal/mutant8 h262 whole af8ec61945a32c01 bytes=150 pics=2 frames=1 findings=11 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-NO-SLICE=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4
-built/conceal/mutant8 scte43 whole a8fde12ef47e1b0f bytes=150 pics=2 frames=1 findings=14 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-NO-SLICE=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant8 h262 groups=1 74ad0b5fe3c80595
-built/conceal/mutant9 h262 whole e47407257bb6b99f bytes=280 pics=4 frames=2 findings=25 STUFF-NONZERO=1 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 ORD-NO-SLICE=1 PIC-TEMPORAL-REF=1 PCE-FCODE-UNUSED=1 PCE-FIELD-PARITY=1 SLICE-GAP=1 SLICE-TRUNCATED=10 MB-CONCEAL-MARKER=9
-built/conceal/mutant9 scte43 whole 41187acc137f1707 bytes=280 pics=4 frames=2 findings=28 STUFF-NONZERO=1 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 ORD-NO-SLICE=1 PIC-TEMPORAL-REF=1 PCE-FCODE-UNUSED=1 PCE-FIELD-PARITY=1 SLICE-GAP=1 SLICE-TRUNCATED=10 MB-CONCEAL-MARKER=9 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant9 h262 groups=1 55c5aa9dabae78f8
-built/conceal/mutant10 h262 whole 2bffe270e84e35b9 bytes=192 pics=1 frames=0 findings=11 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 ORD-UNIT=5 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2
-built/conceal/mutant10 scte43 whole de7b63e1b971f335 bytes=192 pics=1 frames=0 findings=14 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 ORD-UNIT=5 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant10 h262 groups=1 f1733082dc885d71
-built/conceal/mutant11 h262 whole 49f8b3675209a785 bytes=192 pics=2 frames=1 findings=13 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6
-built/conceal/mutant11 scte43 whole 48ccb142cb2a6259 bytes=192 pics=2 frames=1 findings=16 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant11 h262 groups=1 7910eaef624056bc
-built/conceal/mutant12 h262 whole ed96d136831df128 bytes=192 pics=1 frames=1 findings=8 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=3 MB-CONCEAL-MARKER=4
-built/conceal/mutant12 scte43 whole 476525e8fe7b1c92 bytes=192 pics=1 frames=1 findings=11 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=3 MB-CONCEAL-MARKER=4 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant12 h262 groups=1 9712ee4323dfc44d
-built/conceal/mutant13 h262 whole d58381d54ea924e8 bytes=17 pics=0 frames=0 findings=2 SEQ-END-MISSING=1 HDR-TRUNCATED=1
-built/conceal/mutant13 scte43 whole d58381d54ea924e8 bytes=17 pics=0 frames=0 findings=2 SEQ-END-MISSING=1 HDR-TRUNCATED=1
-built/conceal/mutant13 h262 groups=1 d7654bb39235d675
-built/conceal/mutant14 h262 whole 04d65d775116749f bytes=207 pics=1 frames=1 findings=9 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 SLICE-GAP=1 SLICE-TRUNCATED=3 MB-CONCEAL-MARKER=3
-built/conceal/mutant14 scte43 whole 445114091d96d74d bytes=207 pics=1 frames=1 findings=12 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 SLICE-GAP=1 SLICE-TRUNCATED=3 MB-CONCEAL-MARKER=3 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant14 h262 groups=1 07ca7d37efffdc7c
-built/conceal/mutant15 h262 whole 8509a3715e5c7ba4 bytes=192 pics=1 frames=1 findings=13 ORD-PCE-STRAY=1 SLICE-TRUNCATED=5 MB-CONCEAL-MARKER=6 BLK-COEF-VLC=1
-built/conceal/mutant15 scte43 whole 73f4b850a81c2302 bytes=192 pics=1 frames=1 findings=16 ORD-PCE-STRAY=1 SLICE-TRUNCATED=5 MB-CONCEAL-MARKER=6 BLK-COEF-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant15 h262 groups=1 718b7979682dbf7f
-built/conceal/mutant16 h262 whole 4062696f26fb2e38 bytes=192 pics=2 frames=2 findings=14 SC-EMULATION=1 STUFF-NONZERO=1 ORD-PCE-MISSING=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=4 MB-SKIP-I=1 MB-CONCEAL-MARKER=5
-built/conceal/mutant16 scte43 whole c47d910cd290e128 bytes=192 pics=2 frames=2 findings=17 SC-EMULATION=1 STUFF-NONZERO=1 ORD-PCE-MISSING=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=4 MB-SKIP-I=1 MB-CONCEAL-MARKER=5 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant16 h262 groups=1 17bf8524d52d8c52
-built/conceal/mutant17 h262 whole 5b6fcbbd95432316 bytes=192 pics=2 frames=1 findings=16 SEQ-END-COMPLETE=1 SLICE-GAP=1 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=3 MB-CONCEAL-MARKER=5 BLK-DC-RANGE=3 BLK-SATURATION=2
-built/conceal/mutant17 scte43 whole 47d45b6c233e2b10 bytes=192 pics=2 frames=1 findings=19 SEQ-END-COMPLETE=1 SLICE-GAP=1 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=3 MB-CONCEAL-MARKER=5 BLK-DC-RANGE=3 BLK-SATURATION=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant17 h262 groups=1 869a7c509442a7ab
-built/conceal/mutant18 h262 whole 078f78c38be0a283 bytes=93 pics=1 frames=1 findings=8 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-QSCALE-ZERO=1 SLICE-EMPTY=1 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2
-built/conceal/mutant18 scte43 whole 386d3c557e747919 bytes=93 pics=1 frames=1 findings=11 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-QSCALE-ZERO=1 SLICE-EMPTY=1 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant18 h262 groups=1 f6d1f241a30aead9
-built/conceal/mutant19 h262 whole 2016cdd2e969084c bytes=227 pics=1 frames=1 findings=14 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-PCE-STRAY=1 SLICE-GAP=1 SLICE-TRUNCATED=5 MB-CONCEAL-MARKER=5
-built/conceal/mutant19 scte43 whole 92b738a1d83acd02 bytes=227 pics=1 frames=1 findings=17 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-PCE-STRAY=1 SLICE-GAP=1 SLICE-TRUNCATED=5 MB-CONCEAL-MARKER=5 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant19 h262 groups=1 8f3cb47f6e190769
-built/conceal/mutant20 h262 whole 7943da72278c2dff bytes=192 pics=1 frames=1 findings=16 ORD-PCE-STRAY=1 SLICE-VPOS=1 SLICE-TRUNCATED=6 MB-SKIP-I=1 MB-CONCEAL-MARKER=7
-built/conceal/mutant20 scte43 whole f5a9a43d3e774af7 bytes=192 pics=1 frames=1 findings=19 ORD-PCE-STRAY=1 SLICE-VPOS=1 SLICE-TRUNCATED=6 MB-SKIP-I=1 MB-CONCEAL-MARKER=7 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant20 h262 groups=1 05b0332d40c2c747
-built/conceal/mutant21 h262 whole 24b34a05d345e540 bytes=192 pics=2 frames=2 findings=14 STUFF-NONZERO=1 ORD-PCE-MISSING=1 OUT-FIELD-PARITY=1 SLICE-GAP=1 SLICE-TRUNCATED=4 MB-SKIP-I=1 MB-CONCEAL-MARKER=5
-built/conceal/mutant21 scte43 whole e11388810afc9c98 bytes=192 pics=2 frames=2 findings=16 STUFF-NONZERO=1 ORD-PCE-MISSING=1 OUT-FIELD-PARITY=1 SLICE-GAP=1 SLICE-TRUNCATED=4 MB-SKIP-I=1 MB-CONCEAL-MARKER=5 BC-FORMAT=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant21 h262 groups=1 ef413d2be2903fa7
-built/conceal/mutant22 h262 whole c645364bf8056d5a bytes=192 pics=2 frames=1 findings=9 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-VBV-DELAY-MIX=1 PIC-EXTRA-INFO=1 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2
-built/conceal/mutant22 scte43 whole 22e82d86ea6e37b2 bytes=192 pics=2 frames=1 findings=13 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-VBV-DELAY-MIX=1 PIC-EXTRA-INFO=1 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1 BC-VBV-DELAY=1
-built/conceal/mutant22 h262 groups=1 9690e85bdff9a004
-built/conceal/mutant23 h262 whole 3012c9d429f09fe0 bytes=142 pics=2 frames=2 findings=12 STUFF-NONZERO=1 SEQ-END-MISSING=1 ORD-NO-SLICE=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4
-built/conceal/mutant23 scte43 whole 887e5d32bf1d3474 bytes=142 pics=2 frames=2 findings=15 STUFF-NONZERO=1 SEQ-END-MISSING=1 ORD-NO-SLICE=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant23 h262 groups=1 5d64846f76f904db
-built/conceal/mutant24 h262 whole 5877ae5d2b28abad bytes=245 pics=3 frames=0 findings=4 SEQ-END-MISSING=1 ORD-SEQEXT-STRAY=1 ORD-UNIT=2
-built/conceal/mutant24 scte43 whole 5877ae5d2b28abad bytes=245 pics=3 frames=0 findings=4 SEQ-END-MISSING=1 ORD-SEQEXT-STRAY=1 ORD-UNIT=2
-built/conceal/mutant24 h262 groups=3 094df6dc2d6f204e
-built/conceal/mutant25 h262 whole 983214e3f36cb6d2 bytes=192 pics=2 frames=1 findings=13 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 SLICE-GAP=1 SLICE-TRUNCATED=4 MB-TYPE-VLC=1 MB-CONCEAL-MARKER=5
-built/conceal/mutant25 scte43 whole eefed4ee878d7c00 bytes=192 pics=2 frames=1 findings=16 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 SLICE-GAP=1 SLICE-TRUNCATED=4 MB-TYPE-VLC=1 MB-CONCEAL-MARKER=5 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant25 h262 groups=1 d7b76710171a9459
-built/conceal/mutant26 h262 whole b34b9bbe62e51c25 bytes=192 pics=2 frames=1 findings=12 SC-EMULATION=1 SEQ-END-COMPLETE=1 SLICE-GAP=2 SLICE-TRUNCATED=2 MB-TYPE-VLC=1 MB-CONCEAL-MARKER=4 BLK-COEF-VLC=1
-built/conceal/mutant26 scte43 whole 6f82251ca92f0add bytes=192 pics=2 frames=1 findings=15 SC-EMULATION=1 SEQ-END-COMPLETE=1 SLICE-GAP=2 SLICE-TRUNCATED=2 MB-TYPE-VLC=1 MB-CONCEAL-MARKER=4 BLK-COEF-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant26 h262 groups=1 04de848138f76168
-built/conceal/mutant27 h262 whole 308f93c28b846123 bytes=192 pics=2 frames=1 findings=16 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6 BLK-ESCAPE-2048=1 BLK-SATURATION=2
-built/conceal/mutant27 scte43 whole a1481c455262a971 bytes=192 pics=2 frames=1 findings=19 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6 BLK-ESCAPE-2048=1 BLK-SATURATION=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant27 h262 groups=1 8f14576216014680
-built/conceal/mutant28 h262 whole db928a98c4669365 bytes=134 pics=1 frames=1 findings=10 SEQ-END-MISSING=1 HDR-TRUNCATED=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4
-built/conceal/mutant28 scte43 whole bfdf00a57f91fcef bytes=134 pics=1 frames=1 findings=13 SEQ-END-MISSING=1 HDR-TRUNCATED=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant28 h262 groups=1 ce4ff56e411b7c33
-built/conceal/mutant29 h262 whole 16a8d6ef4e5bd2a0 bytes=309 pics=3 frames=2 findings=21 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 HDR-TRUNCATED=1 GOP-TIMECODE-CONTINUITY=1 SLICE-GAP=1 SLICE-TRUNCATED=10 MB-CONCEAL-MARKER=10
-built/conceal/mutant29 scte43 whole 20a8aecd5500a832 bytes=309 pics=3 frames=2 findings=24 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 HDR-TRUNCATED=1 GOP-TIMECODE-CONTINUITY=1 SLICE-GAP=1 SLICE-TRUNCATED=10 MB-CONCEAL-MARKER=10 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
-built/conceal/mutant29 h262 groups=2 ac39c37292e6459a
-built/base/mutant0 h262 whole 180d22cd10d2ffa0 bytes=240 pics=3 frames=3 findings=7 SEQ-END-MISSING=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 SLICE-ORDER=2 MB-ADDR-VLC=2
-built/base/mutant0 scte43 whole 423dcf18e7df8441 bytes=240 pics=3 frames=3 findings=9 SEQ-END-MISSING=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 SLICE-ORDER=2 MB-ADDR-VLC=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant0 h262 groups=1 fadb0355009f6e75
-built/base/mutant1 h262 whole 0157a5bcc4cfa4d0 bytes=240 pics=4 frames=4 findings=1 SLICE-TRUNCATED=1
-built/base/mutant1 scte43 whole 90c4adc66ddabb35 bytes=240 pics=4 frames=4 findings=3 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant1 h262 groups=1 b05bde6b33fa73ce
-built/base/mutant2 h262 whole 456aa22359abf288 bytes=240 pics=2 frames=2 findings=6 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=3
-built/base/mutant2 scte43 whole 2f653f963660cc87 bytes=240 pics=2 frames=2 findings=8 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=3 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant2 h262 groups=1 5a8775a47d26c6fe
-built/base/mutant3 h262 whole fadadb03f017cc71 bytes=43 pics=0 frames=0 findings=1 SEQ-END-MISSING=1
-built/base/mutant3 scte43 whole 45ff3ae24c3e0984 bytes=43 pics=0 frames=0 findings=3 SEQ-END-MISSING=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant3 h262 groups=1 a71411c45fd10871
-built/base/mutant4 h262 whole 8534f67e62db929f bytes=330 pics=3 frames=0 findings=6 STUFF-NONZERO=1 STREAM-START=1 SEQ-END-PLACEMENT=1 ORD-UNIT=3
-built/base/mutant4 scte43 whole 8534f67e62db929f bytes=330 pics=3 frames=0 findings=6 STUFF-NONZERO=1 STREAM-START=1 SEQ-END-PLACEMENT=1 ORD-UNIT=3
-built/base/mutant4 h262 groups=2 6387b15c46d085c9
-built/base/mutant5 h262 whole b4939497917562a4 bytes=240 pics=4 frames=0 findings=4 ORD-SEQEXT-STRAY=1 ORD-UNIT=2 ORD-EXT-PLACE=1
-built/base/mutant5 scte43 whole b4939497917562a4 bytes=240 pics=4 frames=0 findings=4 ORD-SEQEXT-STRAY=1 ORD-UNIT=2 ORD-EXT-PLACE=1
-built/base/mutant5 h262 groups=2 7aed75c2ae94fe15
-built/base/mutant6 h262 whole 96ab6ddf11226c10 bytes=240 pics=4 frames=4 findings=0
-built/base/mutant6 scte43 whole b9a87180390a22ef bytes=240 pics=4 frames=4 findings=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant6 h262 groups=1 1a11ba3b0edd703a
-built/base/mutant7 h262 whole 1325d3248ce50de6 bytes=240 pics=3 frames=3 findings=5 PIC-TEMPORAL-REF=1 SLICE-ROW-OVERRUN=1 MB-TYPE-VLC=3
-built/base/mutant7 scte43 whole 2a47b7310a1c41e3 bytes=240 pics=3 frames=3 findings=7 PIC-TEMPORAL-REF=1 SLICE-ROW-OVERRUN=1 MB-TYPE-VLC=3 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant7 h262 groups=1 55e516a44f3583a1
-built/base/mutant8 h262 whole 914b0fac2b6fecf8 bytes=71 pics=1 frames=1 findings=3 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-TRUNCATED=1
-built/base/mutant8 scte43 whole 12b5c01461fb486b bytes=71 pics=1 frames=1 findings=5 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant8 h262 groups=1 4bc0c6e11f84887d
-built/base/mutant9 h262 whole ccd7f75e68a76147 bytes=271 pics=3 frames=3 findings=7 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 HDR-TRUNCATED=1 PIC-TYPE=1 PIC-TEMPORAL-REF=2 PIC-VBV-DELAY-MIX=1
-built/base/mutant9 scte43 whole 9c8c64e0cf26a627 bytes=271 pics=3 frames=3 findings=10 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 HDR-TRUNCATED=1 PIC-TYPE=1 PIC-TEMPORAL-REF=2 PIC-VBV-DELAY-MIX=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-VBV-DELAY=1
-built/base/mutant9 h262 groups=1 b879c7a77d4c8610
-built/base/mutant10 h262 whole dc8829b9fa74344f bytes=240 pics=4 frames=4 findings=7 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 SLICE-GAP=1 SLICE-TRUNCATED=2 MB-ADDR-VLC=1 MB-SKIP-I=1
-built/base/mutant10 scte43 whole 18dce6d256e52a6a bytes=240 pics=4 frames=4 findings=9 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 SLICE-GAP=1 SLICE-TRUNCATED=2 MB-ADDR-VLC=1 MB-SKIP-I=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant10 h262 groups=1 485e2d4659472a60
-built/base/mutant11 h262 whole 6ed87d8b7e150f66 bytes=240 pics=4 frames=0 findings=5 STUFF-NONZERO=1 STREAM-START=1 ORD-SEQEXT-STRAY=1 ORD-UNIT=1 ORD-EXT-PLACE=1
-built/base/mutant11 scte43 whole 03c47e10baafe13a bytes=240 pics=4 frames=0 findings=6 STUFF-NONZERO=1 STREAM-START=1 ORD-SEQEXT-STRAY=1 ORD-UNIT=1 ORD-EXT-PLACE=1 BC-VBV-DELAY=1
-built/base/mutant11 h262 groups=2 510c22397f0c703f
-built/base/mutant12 h262 whole e0d9720c3b73ac69 bytes=240 pics=4 frames=4 findings=5 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TYPE=1 PIC-TEMPORAL-REF=1 PIC-VBV-DELAY-MIX=1
-built/base/mutant12 scte43 whole 4254d21295bd5118 bytes=240 pics=4 frames=4 findings=7 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TYPE=1 PIC-TEMPORAL-REF=1 PIC-VBV-DELAY-MIX=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant12 h262 groups=1 b847e84c89ac1632
-built/base/mutant13 h262 whole c86732a36a978147 bytes=189 pics=3 frames=3 findings=4 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=1
-built/base/mutant13 scte43 whole 9e52f090f224aba2 bytes=189 pics=3 frames=3 findings=6 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant13 h262 groups=1 f6f4561250234d5e
-built/base/mutant14 h262 whole 8954421ab94abf3e bytes=250 pics=5 frames=0 findings=9 SEQ-END-MISSING=1 ORD-SEQEXT-MISSING=1 ORD-SEQEXT-STRAY=1 ORD-PCE-MISSING=1 ORD-UNIT=2 ORD-EXT-PLACE=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1
-built/base/mutant14 scte43 whole 8954421ab94abf3e bytes=250 pics=5 frames=0 findings=9 SEQ-END-MISSING=1 ORD-SEQEXT-MISSING=1 ORD-SEQEXT-STRAY=1 ORD-PCE-MISSING=1 ORD-UNIT=2 ORD-EXT-PLACE=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1
-built/base/mutant14 h262 groups=1 4df29e2ffcd4f8cd
-built/base/mutant15 h262 whole b55be497e3888e73 bytes=240 pics=4 frames=4 findings=5 STUFF-NONZERO=1 SLICE-GAP=2 SLICE-TRUNCATED=1 MB-ADDR-VLC=1
-built/base/mutant15 scte43 whole e5f1d7d09ee70602 bytes=240 pics=4 frames=4 findings=7 STUFF-NONZERO=1 SLICE-GAP=2 SLICE-TRUNCATED=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant15 h262 groups=1 4ca9544849d0724c
-built/base/mutant16 h262 whole d8cc7fa660cfac95 bytes=240 pics=3 frames=3 findings=7 ORD-PCE-STRAY=1 SEQX-PROFILE=1 PIC-TEMPORAL-REF=1 MB-ADDR-VLC=1 MB-TYPE-VLC=3
-built/base/mutant16 scte43 whole f921d46e5d686690 bytes=240 pics=3 frames=3 findings=9 ORD-PCE-STRAY=1 SEQX-PROFILE=1 PIC-TEMPORAL-REF=1 MB-ADDR-VLC=1 MB-TYPE-VLC=3 BC-PROFILE=1 BC-FORMAT=1
-built/base/mutant16 h262 groups=1 293ded71c557331c
-built/base/mutant17 h262 whole 7f1cc617c73a79d5 bytes=240 pics=4 frames=3 findings=11 STUFF-NONZERO=1 ORD-UNIT=1 ORD-NO-SLICE=1 SEQX-PROGRESSIVE=1 GOP-FIRST-I=1 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 PCE-TFF-FIELD=1 PCE-CHROMA-420-TYPE=1 PCE-FIELD-PARITY=1 PL-INTRA-DC=1
-built/base/mutant17 scte43 whole 089ae0ac67f78d26 bytes=240 pics=4 frames=3 findings=13 STUFF-NONZERO=1 ORD-UNIT=1 ORD-NO-SLICE=1 SEQX-PROGRESSIVE=1 GOP-FIRST-I=1 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 PCE-TFF-FIELD=1 PCE-CHROMA-420-TYPE=1 PCE-FIELD-PARITY=1 PL-INTRA-DC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant17 h262 groups=1 cf51980e65e09587
-built/base/mutant18 h262 whole 39b6b09e5cd5b61e bytes=64 pics=0 frames=0 findings=4 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-UNIT=2
-built/base/mutant18 scte43 whole 58e38d7a4790b53d bytes=64 pics=0 frames=0 findings=6 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-UNIT=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant18 h262 groups=1 802fc11663549b1c
-built/base/mutant19 h262 whole 6d5895e209becce3 bytes=256 pics=4 frames=4 findings=14 SEQ-END-MISSING=1 ORD-NO-SLICE=1 PIC-TEMPORAL-REF=3 SLICE-ORDER=1 SLICE-GAP=1 SLICE-ROW-OVERRUN=3 SLICE-QSCALE-ZERO=2 SLICE-TRUNCATED=1 MV-OUTSIDE=1
-built/base/mutant19 scte43 whole 70ce023d2f153756 bytes=256 pics=4 frames=4 findings=16 SEQ-END-MISSING=1 ORD-NO-SLICE=1 PIC-TEMPORAL-REF=3 SLICE-ORDER=1 SLICE-GAP=1 SLICE-ROW-OVERRUN=3 SLICE-QSCALE-ZERO=2 SLICE-TRUNCATED=1 MV-OUTSIDE=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant19 h262 groups=1 bb54c280873cfc55
-built/base/mutant20 h262 whole 1cc0b41cbfe01fd5 bytes=240 pics=4 frames=4 findings=5 SC-EMULATION=1 STUFF-NONZERO=1 SLICE-GAP=2 MB-ADDR-VLC=1
-built/base/mutant20 scte43 whole f5f4acf80078492c bytes=240 pics=4 frames=4 findings=7 SC-EMULATION=1 STUFF-NONZERO=1 SLICE-GAP=2 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant20 h262 groups=1 7058b11f7f1b1198
-built/base/mutant21 h262 whole c24ee487d5cd18d0 bytes=240 pics=4 frames=4 findings=2 STUFF-NONZERO=1 ORD-PCE-MISSING=1
-built/base/mutant21 scte43 whole 3cca754e1d2c1b0f bytes=240 pics=4 frames=4 findings=4 STUFF-NONZERO=1 ORD-PCE-MISSING=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant21 h262 groups=1 ef5eb94a66322324
-built/base/mutant22 h262 whole 8e7f6ee75fbdb5cd bytes=240 pics=3 frames=2 findings=13 STUFF-NONZERO=1 ORD-UNIT=1 ORD-NO-SLICE=1 SEQX-PROGRESSIVE=1 PIC-TEMPORAL-REF=1 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 PCE-TFF-FIELD=1 PCE-FPFD-FIELD=1 PCE-RFF-FIELD=1 PCE-FIELD-PARITY=1 PL-INTRA-DC=1 PL-FCODE=1
-built/base/mutant22 scte43 whole 6efa7b0146318254 bytes=240 pics=3 frames=2 findings=15 STUFF-NONZERO=1 ORD-UNIT=1 ORD-NO-SLICE=1 SEQX-PROGRESSIVE=1 PIC-TEMPORAL-REF=1 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 PCE-TFF-FIELD=1 PCE-FPFD-FIELD=1 PCE-RFF-FIELD=1 PCE-FIELD-PARITY=1 PL-INTRA-DC=1 PL-FCODE=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant22 h262 groups=1 9404a12b2a411edf
-built/base/mutant23 h262 whole 04dec8f266299d89 bytes=220 pics=4 frames=4 findings=2 STUFF-NONZERO=1 ORD-PCE-MISSING=1
-built/base/mutant23 scte43 whole 8c50bcb156757cd8 bytes=220 pics=4 frames=4 findings=4 STUFF-NONZERO=1 ORD-PCE-MISSING=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant23 h262 groups=1 f86e56a8905183fc
-built/base/mutant24 h262 whole 518ebba90b1232a5 bytes=253 pics=2 frames=2 findings=4 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=1
-built/base/mutant24 scte43 whole 1eb119d0ec53303a bytes=253 pics=2 frames=2 findings=6 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant24 h262 groups=1 ffee1c81b6e4dc71
-built/base/mutant25 h262 whole eefb9abe3d860e93 bytes=240 pics=4 frames=4 findings=8 STUFF-NONZERO=1 SLICE-VPOS=1 SLICE-GAP=3 SLICE-PICTURE-ID=1 SLICE-TRUNCATED=2
-built/base/mutant25 scte43 whole a8dd09095ad90204 bytes=240 pics=4 frames=4 findings=10 STUFF-NONZERO=1 SLICE-VPOS=1 SLICE-GAP=3 SLICE-PICTURE-ID=1 SLICE-TRUNCATED=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant25 h262 groups=1 b1e95838de9493a5
-built/base/mutant26 h262 whole 9e74bc130f0313b9 bytes=240 pics=4 frames=4 findings=7 SC-EMULATION=1 STUFF-NONZERO=1 ORD-PCE-MISSING=1 SLICE-GAP=2 MB-ADDR-VLC=1 MV-OUTSIDE=1
-built/base/mutant26 scte43 whole 0b6c93eecf0d33ca bytes=240 pics=4 frames=4 findings=9 SC-EMULATION=1 STUFF-NONZERO=1 ORD-PCE-MISSING=1 SLICE-GAP=2 MB-ADDR-VLC=1 MV-OUTSIDE=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant26 h262 groups=1 9a1e52394b485c08
-built/base/mutant27 h262 whole 0cbee1ea95fff98f bytes=240 pics=3 frames=3 findings=9 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-ROW-OVERRUN=1 SLICE-PICTURE-ID=2 SLICE-TRUNCATED=2 MV-OUTSIDE=2
-built/base/mutant27 scte43 whole 1c249c37bc631406 bytes=240 pics=3 frames=3 findings=11 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-ROW-OVERRUN=1 SLICE-PICTURE-ID=2 SLICE-TRUNCATED=2 MV-OUTSIDE=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant27 h262 groups=1 05d72a8f89888cee
-built/base/mutant28 h262 whole 78a22a57e4e2e8dd bytes=180 pics=3 frames=3 findings=5 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-QSCALE-ZERO=1 SLICE-EMPTY=1
-built/base/mutant28 scte43 whole 7a7b752cffc784b4 bytes=180 pics=3 frames=3 findings=7 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-QSCALE-ZERO=1 SLICE-EMPTY=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant28 h262 groups=1 adec46ae4447039e
-built/base/mutant29 h262 whole 0c0ce8f97966a826 bytes=205 pics=1 frames=1 findings=3 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 BLK-COEF-VLC=1
-built/base/mutant29 scte43 whole 748d0a0d8aabd09f bytes=205 pics=1 frames=1 findings=5 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 BLK-COEF-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/base/mutant29 h262 groups=1 68c4b18f8ad9c183
-built/rich/mutant0 h262 whole 283e3ece6e324a82 bytes=421 pics=8 frames=6 findings=7 SC-EMULATION=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-GAP=1 MB-TYPE-VLC=1
-built/rich/mutant0 scte43 whole be666c417d54df23 bytes=421 pics=8 frames=6 findings=9 SC-EMULATION=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-GAP=1 MB-TYPE-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant0 h262 groups=1 243929064853845d
-built/rich/mutant1 h262 whole 4b9fa199e6630780 bytes=421 pics=8 frames=6 findings=6 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-GAP=1 MB-ADDR-VLC=1
-built/rich/mutant1 scte43 whole 80407a34649d6dd5 bytes=421 pics=8 frames=6 findings=8 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-GAP=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant1 h262 groups=1 bd9baa4b00eebf43
-built/rich/mutant2 h262 whole 3db6914056cdfa6c bytes=421 pics=8 frames=6 findings=8 SC-EMULATION=1 STUFF-NONZERO=1 SEQ-END-MISSING=1 ORD-NO-SLICE=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2
-built/rich/mutant2 scte43 whole b398c4e879ad5d27 bytes=421 pics=8 frames=6 findings=10 SC-EMULATION=1 STUFF-NONZERO=1 SEQ-END-MISSING=1 ORD-NO-SLICE=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant2 h262 groups=1 6ad7d6856b8c5f93
-built/rich/mutant3 h262 whole a440354f9efcbdd3 bytes=73 pics=1 frames=1 findings=3 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-TRUNCATED=1
-built/rich/mutant3 scte43 whole ac9b491e1a68cc24 bytes=73 pics=1 frames=1 findings=5 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant3 h262 groups=1 07cb2e0dacf5765f
-built/rich/mutant4 h262 whole 9c50bed161e6ed9e bytes=613 pics=10 frames=8 findings=12 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 PIC-TEMPORAL-REF=3 PCE-FCODE-UNUSED=1 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=4
-built/rich/mutant4 scte43 whole 360a1184e2ae015b bytes=613 pics=10 frames=8 findings=14 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 PIC-TEMPORAL-REF=3 PCE-FCODE-UNUSED=1 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=4 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant4 h262 groups=1 a8382610fd348034
-built/rich/mutant5 h262 whole aa9a81fdf2cf6bdb bytes=421 pics=8 frames=6 findings=8 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-GAP=2 MB-ADDR-VLC=2
-built/rich/mutant5 scte43 whole a2509ec3e97665ec bytes=421 pics=8 frames=6 findings=10 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-GAP=2 MB-ADDR-VLC=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant5 h262 groups=1 4aca79949b75db07
-built/rich/mutant6 h262 whole ba37c150720aa2dc bytes=421 pics=8 frames=6 findings=11 SC-EMULATION=1 STUFF-NONZERO=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 OUT-FIELD-PARITY=2 SLICE-GAP=2 SLICE-TRUNCATED=1 MB-ADDR-VLC=1
-built/rich/mutant6 scte43 whole 01021c6c473aa101 bytes=421 pics=8 frames=6 findings=13 SC-EMULATION=1 STUFF-NONZERO=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 OUT-FIELD-PARITY=2 SLICE-GAP=2 SLICE-TRUNCATED=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant6 h262 groups=1 debb134e6d023baa
-built/rich/mutant7 h262 whole 818a0c727afe5d41 bytes=421 pics=7 frames=5 findings=3 SEQ-END-COMPLETE=1 SLICE-ORDER=1 MB-ADDR-VLC=1
-built/rich/mutant7 scte43 whole 53ac405aba68108c bytes=421 pics=7 frames=5 findings=5 SEQ-END-COMPLETE=1 SLICE-ORDER=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant7 h262 groups=1 96b53042bd078a04
-built/rich/mutant8 h262 whole 57521f7eb7c108db bytes=250 pics=4 frames=4 findings=5 SEQ-END-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 OUT-FIELD-PARITY=2
-built/rich/mutant8 scte43 whole cf8a747a4f969faa bytes=250 pics=4 frames=4 findings=7 SEQ-END-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 OUT-FIELD-PARITY=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant8 h262 groups=1 14608f8bda6bf7ff
-built/rich/mutant9 h262 whole 69d437ac2fe6d243 bytes=489 pics=6 frames=4 findings=12 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-PCE-MISSING=1 ORD-UNIT=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 GOP-FIRST-I=1 PIC-TEMPORAL-REF=3 OUT-FIELD-PARITY=2
-built/rich/mutant9 scte43 whole 6020092100a84ed2 bytes=489 pics=6 frames=4 findings=14 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-PCE-MISSING=1 ORD-UNIT=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 GOP-FIRST-I=1 PIC-TEMPORAL-REF=3 OUT-FIELD-PARITY=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant9 h262 groups=1 3e8a40e4a1073520
-built/rich/mutant10 h262 whole dcc179e0084b80c7 bytes=421 pics=8 frames=6 findings=9 STUFF-NONZERO=2 PIC-TEMPORAL-REF=4 OUT-FIELD-PARITY=2 SLICE-GAP=1
-built/rich/mutant10 scte43 whole 52bcee3d70c384a6 bytes=421 pics=8 frames=6 findings=11 STUFF-NONZERO=2 PIC-TEMPORAL-REF=4 OUT-FIELD-PARITY=2 SLICE-GAP=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant10 h262 groups=1 5ab835bf61db9d26
-built/rich/mutant11 h262 whole e947163a6baa732f bytes=421 pics=9 frames=7 findings=12 SEQ-END-MISSING=1 ORD-PCE-MISSING=1 ORD-UNIT=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=3 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=1 MB-ADDR-VLC=1
-built/rich/mutant11 scte43 whole 0b0844aaac1dbd4e bytes=421 pics=9 frames=7 findings=14 SEQ-END-MISSING=1 ORD-PCE-MISSING=1 ORD-UNIT=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=3 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant11 h262 groups=1 97a151da262772db
-built/rich/mutant12 h262 whole db0271070b3c2277 bytes=421 pics=7 frames=5 findings=7 PIC-TEMPORAL-REF=3 OUT-FIELD-PARITY=2 SLICE-GAP=1 MB-ADDR-VLC=1
-built/rich/mutant12 scte43 whole d4a26b61d4b65628 bytes=421 pics=7 frames=5 findings=9 PIC-TEMPORAL-REF=3 OUT-FIELD-PARITY=2 SLICE-GAP=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant12 h262 groups=1 94fa49dc96b8a788
-built/rich/mutant13 h262 whole f35d34a2efdb7c1a bytes=185 pics=2 frames=2 findings=4 SEQ-END-MISSING=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1
-built/rich/mutant13 scte43 whole 6d738a793e827b35 bytes=185 pics=2 frames=2 findings=6 SEQ-END-MISSING=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant13 h262 groups=1 f1dd1a82783909b4
-built/rich/mutant14 h262 whole 80370928521e5975 bytes=451 pics=10 frames=7 findings=16 STUFF-NONZERO=1 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=3 PIC-VBV-DELAY-MIX=1 PIC-FULL-PEL=1 PIC-FCODE-111=1 OUT-FIELD-PARITY=2 SLICE-GAP=2 SLICE-TRUNCATED=2
-built/rich/mutant14 scte43 whole 33f722f99e6e5795 bytes=451 pics=10 frames=7 findings=19 STUFF-NONZERO=1 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=3 PIC-VBV-DELAY-MIX=1 PIC-FULL-PEL=1 PIC-FCODE-111=1 OUT-FIELD-PARITY=2 SLICE-GAP=2 SLICE-TRUNCATED=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-VBV-DELAY=1
-built/rich/mutant14 h262 groups=1 4385d0fab20bafce
-built/rich/mutant15 h262 whole 96c2f5c69d3b4fda bytes=421 pics=7 frames=0 findings=5 SC-EMULATION=1 STUFF-NONZERO=2 ORD-SEQEXT-MISSING=1 ORD-PCE-STRAY=1
-built/rich/mutant15 scte43 whole 96c2f5c69d3b4fda bytes=421 pics=7 frames=0 findings=5 SC-EMULATION=1 STUFF-NONZERO=2 ORD-SEQEXT-MISSING=1 ORD-PCE-STRAY=1
-built/rich/mutant15 h262 groups=1 369bf418ea59090c
-built/rich/mutant16 h262 whole fcf8ece3901bb135 bytes=421 pics=8 frames=6 findings=7 SEQ-END-COMPLETE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=1 PCE-FIELD-PARITY=1 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1
-built/rich/mutant16 scte43 whole c2162648ee3199fc bytes=421 pics=8 frames=6 findings=9 SEQ-END-COMPLETE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=1 PCE-FIELD-PARITY=1 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant16 h262 groups=1 d2e925589d77310d
-built/rich/mutant17 h262 whole f403772b40067924 bytes=421 pics=7 frames=5 findings=6 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 ORD-UNIT=1 ORD-NO-SLICE=1 OUT-FIELD-PARITY=1
-built/rich/mutant17 scte43 whole 089faf61519cde67 bytes=421 pics=7 frames=5 findings=8 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 ORD-UNIT=1 ORD-NO-SLICE=1 OUT-FIELD-PARITY=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant17 h262 groups=1 01f47937115486ac
-built/rich/mutant18 h262 whole c951c5882c653320 bytes=382 pics=7 frames=5 findings=3 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=1
-built/rich/mutant18 scte43 whole 84242e637ffdf3cf bytes=382 pics=7 frames=5 findings=5 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant18 h262 groups=1 18cc7c6650648edf
-built/rich/mutant19 h262 whole 8a1a8c89c458d5dd bytes=407 pics=6 frames=5 findings=8 SEQ-END-MISSING=1 SLICE-VPOS=2 SLICE-ROW-OVERRUN=2 SLICE-QSCALE-ZERO=1 SLICE-EMPTY=1 MV-OUTSIDE=1
-built/rich/mutant19 scte43 whole 6b036bacb30c9246 bytes=407 pics=6 frames=5 findings=10 SEQ-END-MISSING=1 SLICE-VPOS=2 SLICE-ROW-OVERRUN=2 SLICE-QSCALE-ZERO=1 SLICE-EMPTY=1 MV-OUTSIDE=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant19 h262 groups=1 341341fae6fd1d25
-built/rich/mutant20 h262 whole 033fb97e188fc991 bytes=421 pics=7 frames=5 findings=12 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 OUT-FIELD-PARITY=2 PCE-FIELD-TYPE=1 SLICE-ORDER=1 MB-ADDR-VLC=1
-built/rich/mutant20 scte43 whole 990bdd321f8d1442 bytes=421 pics=7 frames=5 findings=14 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 OUT-FIELD-PARITY=2 PCE-FIELD-TYPE=1 SLICE-ORDER=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant20 h262 groups=1 a4a1c3fddbaf769e
-built/rich/mutant21 h262 whole 11745de7887f6275 bytes=421 pics=7 frames=5 findings=23 STUFF-NONZERO=2 ORD-PCE-STRAY=1 ORD-UNIT=4 SEQ-VSIZE-ZERO=1 GOP-FIRST-I=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 OUT-FIELD-PARITY=2 SLICE-VPOS=10 SLICE-TRUNCATED=1
-built/rich/mutant21 scte43 whole 6f882df7feb0aa0c bytes=421 pics=7 frames=5 findings=25 STUFF-NONZERO=2 ORD-PCE-STRAY=1 ORD-UNIT=4 SEQ-VSIZE-ZERO=1 GOP-FIRST-I=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 OUT-FIELD-PARITY=2 SLICE-VPOS=10 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant21 h262 groups=1 407e1a8498bd3acd
-built/rich/mutant22 h262 whole 9c4385657d2a9f1e bytes=421 pics=8 frames=6 findings=6 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-GAP=1 SLICE-ROW-OVERRUN=1
-built/rich/mutant22 scte43 whole ccc5796463799b33 bytes=421 pics=8 frames=6 findings=8 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-GAP=1 SLICE-ROW-OVERRUN=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant22 h262 groups=1 98c4ab1bf34f1330
-built/rich/mutant23 h262 whole 4162033435d68c03 bytes=237 pics=3 frames=3 findings=2 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1
-built/rich/mutant23 scte43 whole 0739e0866b3ddc88 bytes=237 pics=3 frames=3 findings=4 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant23 h262 groups=1 fdcf21ae59aa149c
-built/rich/mutant24 h262 whole c6f3474bce11b840 bytes=454 pics=8 frames=6 findings=7 SEQ-END-PLACEMENT=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 MB-ADDR-VLC=1
-built/rich/mutant24 scte43 whole 0605926fc08e6c41 bytes=454 pics=8 frames=6 findings=9 SEQ-END-PLACEMENT=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant24 h262 groups=1 697d5ab910bf5896
-built/rich/mutant25 h262 whole a4dbc423bb8a18f2 bytes=421 pics=8 frames=6 findings=6 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-VPOS=1 SLICE-GAP=1
-built/rich/mutant25 scte43 whole 19f47152184477c7 bytes=421 pics=8 frames=6 findings=8 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-VPOS=1 SLICE-GAP=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant25 h262 groups=1 33bf0f537f41701f
-built/rich/mutant26 h262 whole 687ba1a299adc46e bytes=421 pics=8 frames=6 findings=9 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=4 SLICE-TRUNCATED=1
-built/rich/mutant26 scte43 whole 58205645558caf67 bytes=421 pics=8 frames=6 findings=11 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=4 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant26 h262 groups=1 6a4300da9a1f8685
-built/rich/mutant27 h262 whole a5df84332a078dd3 bytes=421 pics=8 frames=6 findings=6 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-VPOS=1 SLICE-GAP=1
-built/rich/mutant27 scte43 whole a5350e18d0cf6ca6 bytes=421 pics=8 frames=6 findings=8 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-VPOS=1 SLICE-GAP=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant27 h262 groups=1 15eb4466f149f3ab
-built/rich/mutant28 h262 whole cf22e836a4fe2849 bytes=280 pics=4 frames=4 findings=2 SEQ-END-MISSING=1 SLICE-TRUNCATED=1
-built/rich/mutant28 scte43 whole f7191d6e47f3de74 bytes=280 pics=4 frames=4 findings=4 SEQ-END-MISSING=1 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant28 h262 groups=1 17080d985a0bb199
-built/rich/mutant29 h262 whole 468c01aee99313f2 bytes=397 pics=7 frames=6 findings=7 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=2 SLICE-VPOS=1 SLICE-GAP=1 SLICE-TRUNCATED=1 MB-ADDR-VLC=1
-built/rich/mutant29 scte43 whole 136b1d2ca7a77c09 bytes=397 pics=7 frames=6 findings=9 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=2 SLICE-VPOS=1 SLICE-GAP=1 SLICE-TRUNCATED=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
-built/rich/mutant29 h262 groups=1 9b101d54eb0bc77c
-built/fields422/mutant0 h262 whole 7a91deeaa41086f6 bytes=269 pics=6 frames=0 findings=4 SC-EMULATION=1 SC-RESERVED=1 ORD-SEQEXT-STRAY=1 ORD-UNIT=1
-built/fields422/mutant0 scte43 whole 7a91deeaa41086f6 bytes=269 pics=6 frames=0 findings=4 SC-EMULATION=1 SC-RESERVED=1 ORD-SEQEXT-STRAY=1 ORD-UNIT=1
-built/fields422/mutant0 h262 groups=2 c7a8d675335e8446
-built/fields422/mutant1 h262 whole 836e9f2c733bb080 bytes=269 pics=6 frames=3 findings=10 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 SLICE-GAP=1 MB-ADDR-VLC=1 MB-PFIELD-AFTER-IFIELD=3 PL-PROFILE=1
-built/fields422/mutant1 scte43 whole 37107a409496e720 bytes=269 pics=6 frames=3 findings=14 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 SLICE-GAP=1 MB-ADDR-VLC=1 MB-PFIELD-AFTER-IFIELD=3 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant1 h262 groups=1 a6ccc3a035dc7074
-built/fields422/mutant2 h262 whole 60e13f1b15beebf1 bytes=269 pics=5 frames=3 findings=12 ORD-PCE-MISSING=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=2 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant2 scte43 whole 965bd4c0e7fc1d15 bytes=269 pics=5 frames=3 findings=16 ORD-PCE-MISSING=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=2 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant2 h262 groups=1 288babd345e4aee7
-built/fields422/mutant3 h262 whole b935ef40e2321f70 bytes=213 pics=5 frames=3 findings=13 SEQ-END-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=2 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant3 scte43 whole a4013cf457373806 bytes=213 pics=5 frames=3 findings=17 SEQ-END-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=2 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant3 h262 groups=1 a8da6cec9c0c602f
-built/fields422/mutant4 h262 whole 012b25c793cf8cb9 bytes=211 pics=5 frames=3 findings=16 SEQ-END-MISSING=1 ORD-PCE-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=2 SLICE-GAP=1 MB-ADDR-VLC=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant4 scte43 whole 17040d590f6601cf bytes=211 pics=5 frames=3 findings=20 SEQ-END-MISSING=1 ORD-PCE-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=2 SLICE-GAP=1 MB-ADDR-VLC=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant4 h262 groups=1 6a782437af35e629
-built/fields422/mutant5 h262 whole e7efc1598e7a4685 bytes=269 pics=5 frames=2 findings=16 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 SLICE-ROW-OVERRUN=2 SLICE-QSCALE-ZERO=2 SLICE-TRUNCATED=2 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant5 scte43 whole d10575b3607eed23 bytes=269 pics=5 frames=2 findings=20 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 SLICE-ROW-OVERRUN=2 SLICE-QSCALE-ZERO=2 SLICE-TRUNCATED=2 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant5 h262 groups=1 08ca1b5cb202ecbc
-built/fields422/mutant6 h262 whole abf441e6b1b116dc bytes=269 pics=6 frames=3 findings=13 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=1 SLICE-VPOS=1 SLICE-GAP=2 SLICE-ROW-OVERRUN=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant6 scte43 whole 2ce975bf837bbb0c bytes=269 pics=6 frames=3 findings=17 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=1 SLICE-VPOS=1 SLICE-GAP=2 SLICE-ROW-OVERRUN=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant6 h262 groups=1 a8f87166a1d51426
-built/fields422/mutant7 h262 whole c260170c1f557ca8 bytes=269 pics=6 frames=3 findings=10 PIC-TEMPORAL-REF=1 SLICE-VPOS=1 SLICE-GAP=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant7 scte43 whole 7a1e6f56fbcab8b2 bytes=269 pics=6 frames=3 findings=14 PIC-TEMPORAL-REF=1 SLICE-VPOS=1 SLICE-GAP=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant7 h262 groups=1 b0073899476e5ee4
-built/fields422/mutant8 h262 whole d0bbf76bbcb0f335 bytes=227 pics=5 frames=3 findings=13 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TYPE=1 PIC-TEMPORAL-REF=1 PIC-VBV-DELAY-MIX=1 OUT-FIELD-PARITY=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant8 scte43 whole b3ee9f4b6267c60d bytes=227 pics=5 frames=3 findings=17 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TYPE=1 PIC-TEMPORAL-REF=1 PIC-VBV-DELAY-MIX=1 OUT-FIELD-PARITY=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant8 h262 groups=1 7063a8f96c1fa042
-built/fields422/mutant9 h262 whole b1b71cf035dea29b bytes=376 pics=9 frames=4 findings=13 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 ORD-NO-SLICE=1 PIC-TEMPORAL-REF=3 PIC-TEMPORAL-REF-FIELDS=2 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-TRUNCATED=1 PL-PROFILE=1
-built/fields422/mutant9 scte43 whole b0a63c1faba12fd9 bytes=376 pics=9 frames=4 findings=17 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 ORD-NO-SLICE=1 PIC-TEMPORAL-REF=3 PIC-TEMPORAL-REF-FIELDS=2 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-TRUNCATED=1 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant9 h262 groups=1 494c1be5da2f17b0
-built/fields422/mutant10 h262 whole 704514af72083069 bytes=269 pics=6 frames=3 findings=11 PIC-TEMPORAL-REF=1 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 SLICE-ROW-OVERRUN=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant10 scte43 whole 69599365bc903a2f bytes=269 pics=6 frames=3 findings=15 PIC-TEMPORAL-REF=1 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 SLICE-ROW-OVERRUN=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant10 h262 groups=1 3f7adc50508684a3
-built/fields422/mutant11 h262 whole 00a90a53afb34f26 bytes=269 pics=6 frames=4 findings=10 STUFF-NONZERO=1 ORD-PCE-MISSING=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 PIC-VBV-DELAY-MIX=1 OUT-FIELD-PARITY=2 PL-PROFILE=1
-built/fields422/mutant11 scte43 whole 1b2718bc8f6ae1e7 bytes=269 pics=6 frames=4 findings=15 STUFF-NONZERO=1 ORD-PCE-MISSING=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 PIC-VBV-DELAY-MIX=1 OUT-FIELD-PARITY=2 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1 BC-VBV-DELAY=1
-built/fields422/mutant11 h262 groups=1 4c4e642fa5aeddf9
-built/fields422/mutant12 h262 whole 73bf73e60e320bb1 bytes=269 pics=6 frames=3 findings=13 STUFF-NONZERO=1 PIC-TEMPORAL-REF=1 PCE-FPFD-FIELD=1 PCE-RFF-FIELD=1 PCE-PROGRESSIVE-FRAME-FIELD=1 SLICE-GAP=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant12 scte43 whole 65172f26cb446015 bytes=269 pics=6 frames=3 findings=17 STUFF-NONZERO=1 PIC-TEMPORAL-REF=1 PCE-FPFD-FIELD=1 PCE-RFF-FIELD=1 PCE-PROGRESSIVE-FRAME-FIELD=1 SLICE-GAP=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant12 h262 groups=1 49366a81a0c24961
-built/fields422/mutant13 h262 whole 2b93e57a13e4d15f bytes=8 pics=0 frames=0 findings=2 SEQ-END-MISSING=1 HDR-TRUNCATED=1
-built/fields422/mutant13 scte43 whole 2b93e57a13e4d15f bytes=8 pics=0 frames=0 findings=2 SEQ-END-MISSING=1 HDR-TRUNCATED=1
-built/fields422/mutant13 h262 groups=1 eee08219c5d5a0cb
-built/fields422/mutant14 h262 whole 133719536bc411b7 bytes=318 pics=8 frames=4 findings=27 STUFF-NONZERO=2 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 ORD-NO-SLICE=1 PIC-TEMPORAL-REF=3 PIC-TEMPORAL-REF-FIELDS=2 PCE-FCODE-UNUSED=1 PCE-PICTURE-STRUCTURE=1 PCE-CHROMA-420-TYPE=1 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-GAP=1 SLICE-TRUNCATED=2 MB-PFIELD-AFTER-IFIELD=6 MV-OUTSIDE=1 PL-PROFILE=1
-built/fields422/mutant14 scte43 whole 20d2749d734fb64d bytes=318 pics=8 frames=4 findings=31 STUFF-NONZERO=2 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 ORD-NO-SLICE=1 PIC-TEMPORAL-REF=3 PIC-TEMPORAL-REF-FIELDS=2 PCE-FCODE-UNUSED=1 PCE-PICTURE-STRUCTURE=1 PCE-CHROMA-420-TYPE=1 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-GAP=1 SLICE-TRUNCATED=2 MB-PFIELD-AFTER-IFIELD=6 MV-OUTSIDE=1 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant14 h262 groups=1 5de1f63bb4774468
-built/fields422/mutant15 h262 whole 751201359b5aa898 bytes=269 pics=6 frames=3 findings=15 SC-SEQUENCE-ERROR=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant15 scte43 whole c4d0e6ca195b95c2 bytes=269 pics=6 frames=3 findings=19 SC-SEQUENCE-ERROR=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant15 h262 groups=1 991536251c34b4db
-built/fields422/mutant16 h262 whole bdbe878e8089a8aa bytes=269 pics=6 frames=3 findings=19 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 PIC-VBV-DELAY-MIX=1 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-TRUNCATED=2 MB-DUAL-PRIME=1 MB-QSCALE-ZERO=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant16 scte43 whole 82a8e0f0c37a8fef bytes=269 pics=6 frames=3 findings=25 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 PIC-VBV-DELAY-MIX=1 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-TRUNCATED=2 MB-DUAL-PRIME=1 MB-QSCALE-ZERO=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=2 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1 BC-VBV-DELAY=1
-built/fields422/mutant16 h262 groups=1 84d9d41d8f567b07
-built/fields422/mutant17 h262 whole 72ce09c46ea48a4b bytes=269 pics=6 frames=3 findings=11 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-VPOS=1 SLICE-GAP=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant17 scte43 whole cbd3005416066fc9 bytes=269 pics=6 frames=3 findings=15 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-VPOS=1 SLICE-GAP=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant17 h262 groups=1 75225d15212f4a19
-built/fields422/mutant18 h262 whole 427080a2cd62f304 bytes=152 pics=3 frames=2 findings=11 ORD-PCE-MISSING=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant18 scte43 whole 150c403174b4b79e bytes=152 pics=3 frames=2 findings=15 ORD-PCE-MISSING=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant18 h262 groups=1 8be2fa62a53e9910
-built/fields422/mutant19 h262 whole c923ad3352ef043f bytes=364 pics=6 frames=3 findings=11 SEQ-END-PLACEMENT=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 SLICE-ORDER=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant19 scte43 whole b6b8f0f11e029bab bytes=364 pics=6 frames=3 findings=15 SEQ-END-PLACEMENT=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 SLICE-ORDER=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant19 h262 groups=1 f2b4de97647484c7
-built/fields422/mutant20 h262 whole 97e2cb51af73bf02 bytes=269 pics=4 frames=2 findings=16 SEQ-END-MISSING=1 ORD-PCE-STRAY=2 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 SLICE-VPOS=1 SLICE-ORDER=1 SLICE-ROW-OVERRUN=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant20 scte43 whole 1045d99ff191350c bytes=269 pics=4 frames=2 findings=20 SEQ-END-MISSING=1 ORD-PCE-STRAY=2 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 SLICE-VPOS=1 SLICE-ORDER=1 SLICE-ROW-OVERRUN=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant20 h262 groups=1 a0cb6cd4a15dcf89
-built/fields422/mutant21 h262 whole 80cb562f2aec67d3 bytes=269 pics=6 frames=3 findings=8 PIC-TEMPORAL-REF=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant21 scte43 whole 8c49f25d4108ca6f bytes=269 pics=6 frames=3 findings=12 PIC-TEMPORAL-REF=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant21 h262 groups=1 123154dfd9a2d096
-built/fields422/mutant22 h262 whole 5ce453b06e8a8cff bytes=269 pics=5 frames=2 findings=16 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-ROW-OVERRUN=1 SLICE-QSCALE-ZERO=1 MB-DUAL-PRIME=1 MB-PFIELD-AFTER-IFIELD=6 MV-OUTSIDE=2 PL-PROFILE=1
-built/fields422/mutant22 scte43 whole acab1560f27fdad7 bytes=269 pics=5 frames=2 findings=20 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-ROW-OVERRUN=1 SLICE-QSCALE-ZERO=1 MB-DUAL-PRIME=1 MB-PFIELD-AFTER-IFIELD=6 MV-OUTSIDE=2 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant22 h262 groups=1 08c346376c15729f
-built/fields422/mutant23 h262 whole e742929058e3c47b bytes=231 pics=5 frames=2 findings=10 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 PIC-TEMPORAL-REF=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant23 scte43 whole 805a0063f268d69f bytes=231 pics=5 frames=2 findings=14 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 PIC-TEMPORAL-REF=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant23 h262 groups=1 c3fc01c90587b3f2
-built/fields422/mutant24 h262 whole 62b99dbfdfa9acb0 bytes=402 pics=6 frames=3 findings=10 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 HDR-TRUNCATED=1 GOP-FIRST-I=1 PIC-TEMPORAL-REF=3 PIC-TEMPORAL-REF-FIELDS=1 PCE-FIELD-TYPE=1 PL-PROFILE=1
-built/fields422/mutant24 scte43 whole 65266abd86f352d2 bytes=402 pics=6 frames=3 findings=14 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 HDR-TRUNCATED=1 GOP-FIRST-I=1 PIC-TEMPORAL-REF=3 PIC-TEMPORAL-REF-FIELDS=1 PCE-FIELD-TYPE=1 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant24 h262 groups=1 199f43d000b450a5
-built/fields422/mutant25 h262 whole 49c9568cfcc112e7 bytes=269 pics=6 frames=3 findings=18 SC-EMULATION=1 STUFF-NONZERO=2 PIC-TYPE=1 PIC-TEMPORAL-REF=1 PCE-FIELD-TYPE=1 SLICE-GAP=3 SLICE-QSCALE-ZERO=1 SLICE-TRUNCATED=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant25 scte43 whole ec6ff2b16de3987f bytes=269 pics=6 frames=3 findings=22 SC-EMULATION=1 STUFF-NONZERO=2 PIC-TYPE=1 PIC-TEMPORAL-REF=1 PCE-FIELD-TYPE=1 SLICE-GAP=3 SLICE-QSCALE-ZERO=1 SLICE-TRUNCATED=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant25 h262 groups=1 5ab67bcb3cbb6386
-built/fields422/mutant26 h262 whole 1090568a8821acfc bytes=269 pics=6 frames=3 findings=13 PIC-TEMPORAL-REF=1 SLICE-VPOS=1 SLICE-GAP=2 MB-ADDR-VLC=1 MB-MOTION-TYPE=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant26 scte43 whole 0efb10dd694b03ee bytes=269 pics=6 frames=3 findings=17 PIC-TEMPORAL-REF=1 SLICE-VPOS=1 SLICE-GAP=2 MB-ADDR-VLC=1 MB-MOTION-TYPE=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant26 h262 groups=1 6d7dbd1badc48fe1
-built/fields422/mutant27 h262 whole 0cab61069d2ab7c4 bytes=269 pics=4 frames=2 findings=11 PIC-TEMPORAL-REF=1 SLICE-TRUNCATED=2 MB-ADDR-VLC=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant27 scte43 whole b4e0d7dcf7d2e3d8 bytes=269 pics=4 frames=2 findings=15 PIC-TEMPORAL-REF=1 SLICE-TRUNCATED=2 MB-ADDR-VLC=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant27 h262 groups=1 3c2ea18e62da9b84
-built/fields422/mutant28 h262 whole fb891e4539b01b46 bytes=169 pics=4 frames=2 findings=12 SEQ-END-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant28 scte43 whole d22568403107428c bytes=169 pics=4 frames=2 findings=16 SEQ-END-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant28 h262 groups=1 0e7973f301083f08
-built/fields422/mutant29 h262 whole 66bb484f5062c1b6 bytes=262 pics=6 frames=3 findings=11 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-VPOS=1 SLICE-GAP=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
-built/fields422/mutant29 scte43 whole 2de8271498eea098 bytes=262 pics=6 frames=3 findings=15 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-VPOS=1 SLICE-GAP=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
-built/fields422/mutant29 h262 groups=1 691168b5fa3ea984
+golden/film25/s0/mutant0 h262 whole 61e3a74aa34d6b7a bytes=84257 pics=40 frames=40 findings=5 SEQ-END-MISSING=1 SLICE-ROW-OVERRUN=1 MB-ADDR-VLC=1 BLK-SATURATION=2
+golden/film25/s0/mutant0 scte43 whole 7e258ce9d939dfb2 bytes=84257 pics=40 frames=40 findings=11 SEQ-END-MISSING=1 SLICE-ROW-OVERRUN=1 MB-ADDR-VLC=1 BLK-SATURATION=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant0 h262 groups=4 2e13dd470cfbe7af
+golden/film25/s0/mutant1 h262 whole 9e77509ed49a1b29 bytes=84257 pics=40 frames=40 findings=1 SEQ-END-MISSING=1
+golden/film25/s0/mutant1 scte43 whole 747899779023b8ad bytes=84257 pics=40 frames=40 findings=7 SEQ-END-MISSING=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant1 h262 groups=4 00dfa99a7f1059c2
+golden/film25/s0/mutant2 h262 whole 93f4f483c0f723c8 bytes=84257 pics=40 frames=40 findings=2 SEQ-END-MISSING=1 BLK-OVERRUN=1
+golden/film25/s0/mutant2 scte43 whole 00e37b26968a806c bytes=84257 pics=40 frames=40 findings=8 SEQ-END-MISSING=1 BLK-OVERRUN=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant2 h262 groups=4 0ebf016eded4e554
+golden/film25/s0/mutant3 h262 whole f43d7e3c28cc765d bytes=84011 pics=40 frames=40 findings=3 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-ROW-OVERRUN=1
+golden/film25/s0/mutant3 scte43 whole 5aa929b8f396cff5 bytes=84011 pics=40 frames=40 findings=9 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-ROW-OVERRUN=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant3 h262 groups=4 4b9edf4c83bc41a9
+golden/film25/s0/mutant4 h262 whole 0b8eb5895f23b2fb bytes=64668 pics=31 frames=31 findings=4 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=1
+golden/film25/s0/mutant4 scte43 whole 796064afd93e1910 bytes=64668 pics=31 frames=31 findings=9 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=3
+golden/film25/s0/mutant4 h262 groups=3 b90f58114388efb4
+golden/film25/s0/mutant5 h262 whole 9d0a5e8fbb43cc6c bytes=84257 pics=40 frames=40 findings=2 SEQ-END-MISSING=1 BLK-OVERRUN=1
+golden/film25/s0/mutant5 scte43 whole 0d0fb9d4ec856960 bytes=84257 pics=40 frames=40 findings=8 SEQ-END-MISSING=1 BLK-OVERRUN=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant5 h262 groups=4 6c0a011053f55c7c
+golden/film25/s0/mutant6 h262 whole 09e40acf42b38c6c bytes=84257 pics=40 frames=40 findings=2 SEQ-END-MISSING=1 SLICE-TRUNCATED=1
+golden/film25/s0/mutant6 scte43 whole 9604292609ad38ba bytes=84257 pics=40 frames=40 findings=8 SEQ-END-MISSING=1 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant6 h262 groups=4 eada6eee16f1e409
+golden/film25/s0/mutant7 h262 whole 821a1af25c8f4896 bytes=84257 pics=40 frames=40 findings=2 SEQ-END-MISSING=1 SLICE-ROW-OVERRUN=1
+golden/film25/s0/mutant7 scte43 whole d2e1a48725360562 bytes=84257 pics=40 frames=40 findings=8 SEQ-END-MISSING=1 SLICE-ROW-OVERRUN=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant7 h262 groups=4 fec4abcdbda978f1
+golden/film25/s0/mutant8 h262 whole 146deb11b8444c49 bytes=84054 pics=40 frames=40 findings=3 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-ROW-OVERRUN=1
+golden/film25/s0/mutant8 scte43 whole ebc33975f41b97bf bytes=84054 pics=40 frames=40 findings=9 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-ROW-OVERRUN=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant8 h262 groups=4 56d2eacd07fdddfc
+golden/film25/s0/mutant9 h262 whole fd6b21273ea4a6d2 bytes=80806 pics=39 frames=39 findings=17 SEQ-END-MISSING=1 SLICE-ORDER=7 SLICE-GAP=2 SLICE-TRUNCATED=1 BLK-DC-RANGE=1 BLK-COEF-VLC=1 BLK-OVERRUN=1 BLK-SATURATION=3
+golden/film25/s0/mutant9 scte43 whole 2f408ca62d8dd872 bytes=80806 pics=39 frames=39 findings=23 SEQ-END-MISSING=1 SLICE-ORDER=7 SLICE-GAP=2 SLICE-TRUNCATED=1 BLK-DC-RANGE=1 BLK-COEF-VLC=1 BLK-OVERRUN=1 BLK-SATURATION=3 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant9 h262 groups=4 955ec5fa464c2bce
+golden/film25/s0/mutant10 h262 whole 30cdf2e2a4f11d52 bytes=84257 pics=40 frames=40 findings=7 SEQ-END-MISSING=1 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 SLICE-ROW-OVERRUN=1 BLK-COEF-VLC=1 BLK-SATURATION=2
+golden/film25/s0/mutant10 scte43 whole 827e840278a8f60c bytes=84257 pics=40 frames=40 findings=13 SEQ-END-MISSING=1 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 SLICE-ROW-OVERRUN=1 BLK-COEF-VLC=1 BLK-SATURATION=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant10 h262 groups=4 2027d2281ca4dc5c
+golden/film25/s0/mutant11 h262 whole 7a91fe5b47628e8c bytes=84257 pics=40 frames=40 findings=3 SEQ-END-MISSING=1 BLK-COEF-VLC=1 BLK-OVERRUN=1
+golden/film25/s0/mutant11 scte43 whole b391f5f92078b950 bytes=84257 pics=40 frames=40 findings=9 SEQ-END-MISSING=1 BLK-COEF-VLC=1 BLK-OVERRUN=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant11 h262 groups=4 d7c745f380b09130
+golden/film25/s0/mutant12 h262 whole 45355c5c4b60dc48 bytes=84257 pics=40 frames=40 findings=2 SEQ-END-MISSING=1 SLICE-ROW-OVERRUN=1
+golden/film25/s0/mutant12 scte43 whole 852ad72cfca926ce bytes=84257 pics=40 frames=40 findings=8 SEQ-END-MISSING=1 SLICE-ROW-OVERRUN=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant12 h262 groups=4 30614c4378fed3b1
+golden/film25/s0/mutant13 h262 whole 0d4f02031ed6a39b bytes=84128 pics=40 frames=40 findings=3 SEQ-END-MISSING=1 SLICE-GAP=1 MB-ADDR-VLC=1
+golden/film25/s0/mutant13 scte43 whole e0437d431030ee49 bytes=84128 pics=40 frames=40 findings=9 SEQ-END-MISSING=1 SLICE-GAP=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant13 h262 groups=4 0e5247bd34dc53cd
+golden/film25/s0/mutant14 h262 whole 46867a1aa411a102 bytes=81341 pics=39 frames=39 findings=5 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-TRUNCATED=1 BLK-OVERRUN=1 BLK-SATURATION=1
+golden/film25/s0/mutant14 scte43 whole 802eb51ca9c7ef4c bytes=81341 pics=39 frames=39 findings=11 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-TRUNCATED=1 BLK-OVERRUN=1 BLK-SATURATION=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant14 h262 groups=4 987cae89fc045b26
+golden/film25/s0/mutant15 h262 whole 9eaa9f812b5cb3f4 bytes=84257 pics=40 frames=40 findings=1 SEQ-END-MISSING=1
+golden/film25/s0/mutant15 scte43 whole c954f19fed0e220e bytes=84257 pics=40 frames=40 findings=7 SEQ-END-MISSING=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant15 h262 groups=4 00dfa99a7f1059c2
+golden/film25/s0/mutant16 h262 whole 9e77509ed49a1b29 bytes=84257 pics=40 frames=40 findings=1 SEQ-END-MISSING=1
+golden/film25/s0/mutant16 scte43 whole 747899779023b8ad bytes=84257 pics=40 frames=40 findings=7 SEQ-END-MISSING=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant16 h262 groups=4 00dfa99a7f1059c2
+golden/film25/s0/mutant17 h262 whole 9e77509ed49a1b29 bytes=84257 pics=40 frames=40 findings=1 SEQ-END-MISSING=1
+golden/film25/s0/mutant17 scte43 whole b7409f7db54b2dee bytes=84257 pics=40 frames=40 findings=8 SEQ-END-MISSING=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4 CC-MARKER=1
+golden/film25/s0/mutant17 h262 groups=4 00dfa99a7f1059c2
+golden/film25/s0/mutant18 h262 whole 47fcfd8d61e07468 bytes=84156 pics=40 frames=40 findings=3 SEQ-END-MISSING=1 SLICE-GAP=1 MB-ADDR-VLC=1
+golden/film25/s0/mutant18 scte43 whole 5115841218830e80 bytes=84156 pics=40 frames=40 findings=9 SEQ-END-MISSING=1 SLICE-GAP=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant18 h262 groups=4 597a0bc8d7693a2b
+golden/film25/s0/mutant19 h262 whole e86db281bd0a611a bytes=83181 pics=40 frames=40 findings=4 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-TRUNCATED=1 BLK-OVERRUN=1
+golden/film25/s0/mutant19 scte43 whole d17afafaeb64484a bytes=83181 pics=40 frames=40 findings=10 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-TRUNCATED=1 BLK-OVERRUN=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant19 h262 groups=4 adea4779af65ea84
+golden/film25/s0/mutant20 h262 whole e9cc9c744c517bb2 bytes=84257 pics=40 frames=40 findings=5 SEQ-END-MISSING=1 SLICE-ROW-OVERRUN=2 MV-OUTSIDE=1 BLK-OVERRUN=1
+golden/film25/s0/mutant20 scte43 whole 4b0670bad03255c6 bytes=84257 pics=40 frames=40 findings=11 SEQ-END-MISSING=1 SLICE-ROW-OVERRUN=2 MV-OUTSIDE=1 BLK-OVERRUN=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant20 h262 groups=4 e0e6f6cdb2e7a42f
+golden/film25/s0/mutant21 h262 whole 9eaa9f812b5cb3f4 bytes=84257 pics=40 frames=40 findings=1 SEQ-END-MISSING=1
+golden/film25/s0/mutant21 scte43 whole c954f19fed0e220e bytes=84257 pics=40 frames=40 findings=7 SEQ-END-MISSING=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant21 h262 groups=4 00dfa99a7f1059c2
+golden/film25/s0/mutant22 h262 whole 2be960bbfddac993 bytes=84257 pics=39 frames=39 findings=21 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 SLICE-ROW-OVERRUN=4 MB-ADDR-VLC=4 MB-TYPE-VLC=1 MV-CODE-VLC=1 MV-OUTSIDE=4 BLK-OVERRUN=1 BLK-SATURATION=2
+golden/film25/s0/mutant22 scte43 whole 06b231f70493e5ad bytes=84257 pics=39 frames=39 findings=27 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 SLICE-ROW-OVERRUN=4 MB-ADDR-VLC=4 MB-TYPE-VLC=1 MV-CODE-VLC=1 MV-OUTSIDE=4 BLK-OVERRUN=1 BLK-SATURATION=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant22 h262 groups=4 fad40c72dcdc05eb
+golden/film25/s0/mutant23 h262 whole 8d3b483f5c62cc31 bytes=83920 pics=40 frames=40 findings=3 SEQ-END-MISSING=1 SLICE-GAP=1 MB-TYPE-VLC=1
+golden/film25/s0/mutant23 scte43 whole 7c49b497b990e163 bytes=83920 pics=40 frames=40 findings=9 SEQ-END-MISSING=1 SLICE-GAP=1 MB-TYPE-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant23 h262 groups=4 ded2899ae2d10b3b
+golden/film25/s0/mutant24 h262 whole c03327a476a131a9 bytes=69976 pics=34 frames=34 findings=4 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=1
+golden/film25/s0/mutant24 scte43 whole 16f93ba83734e6f4 bytes=69976 pics=34 frames=34 findings=9 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=3
+golden/film25/s0/mutant24 h262 groups=3 7cec2b75cf4287e3
+golden/film25/s0/mutant25 h262 whole b3e3b763da03c3b2 bytes=84257 pics=40 frames=40 findings=7 SEQ-END-MISSING=1 SLICE-ROW-OVERRUN=2 MB-STUFFING=1 BLK-COEF-VLC=1 BLK-OVERRUN=1 BLK-SATURATION=1
+golden/film25/s0/mutant25 scte43 whole 8319c3189ece701a bytes=84257 pics=40 frames=40 findings=13 SEQ-END-MISSING=1 SLICE-ROW-OVERRUN=2 MB-STUFFING=1 BLK-COEF-VLC=1 BLK-OVERRUN=1 BLK-SATURATION=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant25 h262 groups=4 bf1862f132f7c8dd
+golden/film25/s0/mutant26 h262 whole 9e77509ed49a1b29 bytes=84257 pics=40 frames=40 findings=1 SEQ-END-MISSING=1
+golden/film25/s0/mutant26 scte43 whole 747899779023b8ad bytes=84257 pics=40 frames=40 findings=7 SEQ-END-MISSING=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant26 h262 groups=4 00dfa99a7f1059c2
+golden/film25/s0/mutant27 h262 whole 7eb4d21e0fe8f36f bytes=84257 pics=40 frames=40 findings=2 SEQ-END-MISSING=1 MB-ADDR-VLC=1
+golden/film25/s0/mutant27 scte43 whole 15014b124571d819 bytes=84257 pics=40 frames=40 findings=8 SEQ-END-MISSING=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant27 h262 groups=4 58290fee233b7a00
+golden/film25/s0/mutant28 h262 whole 8d1a83949b0a35b8 bytes=83951 pics=40 frames=40 findings=3 SEQ-END-MISSING=1 SLICE-GAP=1 BLK-COEF-VLC=1
+golden/film25/s0/mutant28 scte43 whole c2da78ef3c980148 bytes=83951 pics=40 frames=40 findings=9 SEQ-END-MISSING=1 SLICE-GAP=1 BLK-COEF-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=4
+golden/film25/s0/mutant28 h262 groups=4 4fef8322c842578f
+golden/film25/s0/mutant29 h262 whole 02e56fcb03069fd6 bytes=70969 pics=34 frames=34 findings=6 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=1 MB-TYPE-VLC=1 BLK-OVERRUN=1
+golden/film25/s0/mutant29 scte43 whole f3c9c314d7bdd90f bytes=70969 pics=34 frames=34 findings=11 SEQ-END-MISSING=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=1 MB-TYPE-VLC=1 BLK-OVERRUN=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=3
+golden/film25/s0/mutant29 h262 groups=3 25c7ebe993155de8
+fixture/dvd_like/mutant0 h262 whole bfd5c2c36a19b6a2 bytes=216079 pics=299 frames=299 findings=19 ORD-PCE-STRAY=1 GOP-TIMECODE-CONTINUITY=4 PIC-TEMPORAL-REF=1 SLICE-GAP=2 SLICE-TRUNCATED=30 MB-ADDR-VLC=3
+fixture/dvd_like/mutant0 scte43 whole 241ccdcea4472e26 bytes=216079 pics=299 frames=299 findings=31 ORD-PCE-STRAY=1 GOP-TIMECODE-CONTINUITY=4 PIC-TEMPORAL-REF=1 SLICE-GAP=2 SLICE-TRUNCATED=30 MB-ADDR-VLC=3 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant0 h262 groups=21 680c19d11ba4ca93
+fixture/dvd_like/mutant1 h262 whole a5a53c180bb823b0 bytes=216079 pics=300 frames=300 findings=4 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1
+fixture/dvd_like/mutant1 scte43 whole 7131e49ba18c73d8 bytes=216079 pics=300 frames=300 findings=16 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant1 h262 groups=21 81818f173c1ed6cd
+fixture/dvd_like/mutant2 h262 whole 34751e005ce513d5 bytes=216079 pics=300 frames=300 findings=5 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 SLICE-ROW-OVERRUN=1
+fixture/dvd_like/mutant2 scte43 whole 15ce9d220eab6b8f bytes=216079 pics=300 frames=300 findings=17 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 SLICE-ROW-OVERRUN=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant2 h262 groups=21 5acdf3f734638a89
+fixture/dvd_like/mutant3 h262 whole 47a1357b741ee8b1 bytes=215890 pics=299 frames=299 findings=16 GOP-TIMECODE-CONTINUITY=4 PIC-TEMPORAL-REF=3 SLICE-TRUNCATED=1 MV-CODE-VLC=11
+fixture/dvd_like/mutant3 scte43 whole d54d5228c4886ddf bytes=215890 pics=299 frames=299 findings=28 GOP-TIMECODE-CONTINUITY=4 PIC-TEMPORAL-REF=3 SLICE-TRUNCATED=1 MV-CODE-VLC=11 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant3 h262 groups=21 790aa172456fec30
+fixture/dvd_like/mutant4 h262 whole 09ac057e5f4d78ea bytes=188943 pics=265 frames=265 findings=6 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-TYPE-VLC=1
+fixture/dvd_like/mutant4 scte43 whole f4d5f75ddfa8317e bytes=188943 pics=265 frames=265 findings=18 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-TYPE-VLC=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant4 h262 groups=18 1d94b4868037002c
+fixture/dvd_like/mutant5 h262 whole 97d8185854fc92e1 bytes=216079 pics=300 frames=300 findings=13 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=2 MB-ADDR-VLC=1 MB-TYPE-VLC=4 MB-SKIP-I=2 BLK-DC-RANGE=1
+fixture/dvd_like/mutant5 scte43 whole 129da46dc15af34b bytes=216079 pics=300 frames=300 findings=25 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=2 MB-ADDR-VLC=1 MB-TYPE-VLC=4 MB-SKIP-I=2 BLK-DC-RANGE=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant5 h262 groups=21 2726cbe5a97bcc14
+fixture/dvd_like/mutant6 h262 whole 0464fcb961bc538b bytes=216079 pics=300 frames=300 findings=7 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=2 MB-ADDR-VLC=1 MB-TYPE-VLC=1
+fixture/dvd_like/mutant6 scte43 whole 34bf965578b67d17 bytes=216079 pics=300 frames=300 findings=19 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=2 MB-ADDR-VLC=1 MB-TYPE-VLC=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant6 h262 groups=21 dcd415408a70b79b
+fixture/dvd_like/mutant7 h262 whole 25d1111dc6b39d18 bytes=216079 pics=300 frames=300 findings=4 GOP-TIMECODE-CONTINUITY=3 BLK-OVERRUN=1
+fixture/dvd_like/mutant7 scte43 whole ff59c8e6707a910e bytes=216079 pics=300 frames=300 findings=16 GOP-TIMECODE-CONTINUITY=3 BLK-OVERRUN=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant7 h262 groups=21 28f6fb66d1bac610
+fixture/dvd_like/mutant8 h262 whole d4ad2bee7197d9e5 bytes=215753 pics=300 frames=300 findings=4 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1
+fixture/dvd_like/mutant8 scte43 whole a94b2361c12a9963 bytes=215753 pics=300 frames=300 findings=16 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant8 h262 groups=21 b04fdf65bfc08a4b
+fixture/dvd_like/mutant9 h262 whole 0517c9252f989d7d bytes=191543 pics=269 frames=269 findings=18 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 PIC-TEMPORAL-REF=1 SLICE-ORDER=11 SLICE-GAP=2 SLICE-TRUNCATED=1 BLK-OVERRUN=2
+fixture/dvd_like/mutant9 scte43 whole ef245c1bfeb9e093 bytes=191543 pics=269 frames=269 findings=30 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 PIC-TEMPORAL-REF=1 SLICE-ORDER=11 SLICE-GAP=2 SLICE-TRUNCATED=1 BLK-OVERRUN=2 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant9 h262 groups=19 1e128af6daaa7562
+fixture/dvd_like/mutant10 h262 whole dcc3d8f5dc493952 bytes=216079 pics=300 frames=300 findings=4 GOP-TIMECODE-CONTINUITY=3 MB-TYPE-VLC=1
+fixture/dvd_like/mutant10 scte43 whole 2296646139c61a86 bytes=216079 pics=300 frames=300 findings=16 GOP-TIMECODE-CONTINUITY=3 MB-TYPE-VLC=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant10 h262 groups=21 93b7bd3596660b45
+fixture/dvd_like/mutant11 h262 whole f973be64ba0701f2 bytes=216079 pics=300 frames=300 findings=4 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1
+fixture/dvd_like/mutant11 scte43 whole 1c2e4a1ee76f4022 bytes=216079 pics=300 frames=300 findings=16 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant11 h262 groups=21 530d7dbd638bbe07
+fixture/dvd_like/mutant12 h262 whole 91b1728333357a7b bytes=216079 pics=299 frames=299 findings=16 ORD-PCE-STRAY=1 GOP-TIMECODE-CONTINUITY=3 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=1 MB-ADDR-VLC=1 MV-CODE-VLC=30
+fixture/dvd_like/mutant12 scte43 whole 4a38ccb72582be7b bytes=216079 pics=299 frames=299 findings=28 ORD-PCE-STRAY=1 GOP-TIMECODE-CONTINUITY=3 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=1 MB-ADDR-VLC=1 MV-CODE-VLC=30 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant12 h262 groups=21 68a018ca8a939e14
+fixture/dvd_like/mutant13 h262 whole 6ba9a2348ec3c6d4 bytes=215692 pics=300 frames=300 findings=5 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-TYPE-VLC=1
+fixture/dvd_like/mutant13 scte43 whole e043fd363eb42fb4 bytes=215692 pics=300 frames=300 findings=17 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-TYPE-VLC=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant13 h262 groups=21 430f9c86174d4bda
+fixture/dvd_like/mutant14 h262 whole 3951e9dde05d9e93 bytes=211006 pics=299 frames=299 findings=18 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 PIC-TEMPORAL-REF=1 SLICE-ORDER=2 SLICE-GAP=1 SLICE-TRUNCATED=8 MB-TYPE-VLC=1 BLK-SATURATION=1
+fixture/dvd_like/mutant14 scte43 whole c5c54ab6fd7d9d93 bytes=211006 pics=299 frames=299 findings=30 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 PIC-TEMPORAL-REF=1 SLICE-ORDER=2 SLICE-GAP=1 SLICE-TRUNCATED=8 MB-TYPE-VLC=1 BLK-SATURATION=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant14 h262 groups=21 0b6977571ad984cf
+fixture/dvd_like/mutant15 h262 whole f9d32406f6bf2cc8 bytes=216079 pics=300 frames=300 findings=12 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=3 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=2 MB-SKIP-I=2 MV-OUTSIDE=1
+fixture/dvd_like/mutant15 scte43 whole 9ff805e04dbec73e bytes=216079 pics=300 frames=300 findings=24 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=3 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=2 MB-SKIP-I=2 MV-OUTSIDE=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant15 h262 groups=21 8247509d27368f45
+fixture/dvd_like/mutant16 h262 whole 6bdab7fac02537ca bytes=216079 pics=300 frames=300 findings=6 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-TYPE-VLC=2
+fixture/dvd_like/mutant16 scte43 whole 7bb59f8d830d919a bytes=216079 pics=300 frames=300 findings=18 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 MB-TYPE-VLC=2 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant16 h262 groups=21 88c313aa41bbcaba
+fixture/dvd_like/mutant17 h262 whole 36dbbd42f44c4f74 bytes=216079 pics=300 frames=300 findings=5 GOP-TIMECODE-CONTINUITY=3 MB-TYPE-VLC=1 BLK-SATURATION=1
+fixture/dvd_like/mutant17 scte43 whole 0aa68e457b5b5692 bytes=216079 pics=300 frames=300 findings=17 GOP-TIMECODE-CONTINUITY=3 MB-TYPE-VLC=1 BLK-SATURATION=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant17 h262 groups=21 6f18c14b8c7bfb6b
+fixture/dvd_like/mutant18 h262 whole 1abfe2d05441536c bytes=215911 pics=300 frames=300 findings=5 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 SLICE-ROW-OVERRUN=1
+fixture/dvd_like/mutant18 scte43 whole 6855c4f010b3ac1b bytes=215911 pics=300 frames=300 findings=17 GOP-TIMECODE-CONTINUITY=3 SLICE-GAP=1 SLICE-ROW-OVERRUN=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant18 h262 groups=21 7d9b3088d37fb12c
+fixture/dvd_like/mutant19 h262 whole 907b958adae35218 bytes=193283 pics=269 frames=269 findings=7 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=1
+fixture/dvd_like/mutant19 scte43 whole f1a99fb6333cc1a6 bytes=193283 pics=269 frames=269 findings=19 SEQ-END-MISSING=1 GOP-TIMECODE-CONTINUITY=3 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=1 BC-COLOR-PREFERRED=7 BC-SEQ-INTERVAL=5
+fixture/dvd_like/mutant19 h262 groups=19 edce7c3c66d8dd1d
+built/conceal/mutant0 h262 whole 3efacfa3f8431b1e bytes=192 pics=2 frames=1 findings=15 SC-EMULATION=1 STUFF-NONZERO=1 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 SLICE-GAP=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=5 BLK-COEF-VLC=1
+built/conceal/mutant0 scte43 whole 243e482cf6fa915e bytes=192 pics=2 frames=1 findings=18 SC-EMULATION=1 STUFF-NONZERO=1 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 SLICE-GAP=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=5 BLK-COEF-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant0 h262 groups=1 fa7aa9bfc7326142
+built/conceal/mutant1 h262 whole c4c5f2e56bf70c17 bytes=192 pics=2 frames=1 findings=14 SEQ-END-COMPLETE=1 PIC-VBV-DELAY-MIX=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6
+built/conceal/mutant1 scte43 whole b1a710a85cc2565f bytes=192 pics=2 frames=1 findings=18 SEQ-END-COMPLETE=1 PIC-VBV-DELAY-MIX=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1 BC-VBV-DELAY=1
+built/conceal/mutant1 h262 groups=1 429babef06a02b1d
+built/conceal/mutant2 h262 whole c69ca8241bb8a5ed bytes=192 pics=1 frames=1 findings=8 SLICE-GAP=1 SLICE-TRUNCATED=3 MB-CONCEAL-MARKER=3 MV-CODE-VLC=1
+built/conceal/mutant2 scte43 whole 0626a50df4581e0f bytes=192 pics=1 frames=1 findings=11 SLICE-GAP=1 SLICE-TRUNCATED=3 MB-CONCEAL-MARKER=3 MV-CODE-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant2 h262 groups=1 55a965e2563e3cbc
+built/conceal/mutant3 h262 whole 261ecc280e710b59 bytes=139 pics=2 frames=2 findings=11 SEQ-END-MISSING=1 ORD-NO-SLICE=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4
+built/conceal/mutant3 scte43 whole a36eb42d76ddace9 bytes=139 pics=2 frames=2 findings=14 SEQ-END-MISSING=1 ORD-NO-SLICE=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant3 h262 groups=1 bea127a3ae6fe550
+built/conceal/mutant4 h262 whole 28dbbcb65e00cbec bytes=194 pics=1 frames=1 findings=8 SC-EMULATION=1 STUFF-NONZERO=2 SEQ-END-PLACEMENT=1 SLICE-GAP=2 SLICE-TRUNCATED=1 MB-CONCEAL-MARKER=1
+built/conceal/mutant4 scte43 whole 732068e1e43980d8 bytes=194 pics=1 frames=1 findings=11 SC-EMULATION=1 STUFF-NONZERO=2 SEQ-END-PLACEMENT=1 SLICE-GAP=2 SLICE-TRUNCATED=1 MB-CONCEAL-MARKER=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant4 h262 groups=1 3aa9aeaf325448c5
+built/conceal/mutant5 h262 whole 49f8b3675209a785 bytes=192 pics=2 frames=1 findings=13 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6
+built/conceal/mutant5 scte43 whole 48ccb142cb2a6259 bytes=192 pics=2 frames=1 findings=16 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant5 h262 groups=1 7910eaef624056bc
+built/conceal/mutant6 h262 whole 33c1e207e23c3ff1 bytes=192 pics=2 frames=1 findings=15 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-SKIP-I=1 MB-CONCEAL-MARKER=7
+built/conceal/mutant6 scte43 whole 3653844cb5f45de5 bytes=192 pics=2 frames=1 findings=18 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-SKIP-I=1 MB-CONCEAL-MARKER=7 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant6 h262 groups=1 606097b640a89507
+built/conceal/mutant7 h262 whole f03400433f57b25b bytes=192 pics=1 frames=1 findings=10 ORD-PCE-STRAY=1 SLICE-GAP=1 SLICE-TRUNCATED=3 MB-TYPE-VLC=1 MB-CONCEAL-MARKER=4
+built/conceal/mutant7 scte43 whole f17271ff4974f6d5 bytes=192 pics=1 frames=1 findings=13 ORD-PCE-STRAY=1 SLICE-GAP=1 SLICE-TRUNCATED=3 MB-TYPE-VLC=1 MB-CONCEAL-MARKER=4 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant7 h262 groups=1 1edf0cb9b2a32040
+built/conceal/mutant8 h262 whole ca381c16acfd6fea bytes=23 pics=0 frames=0 findings=1 SEQ-END-MISSING=1
+built/conceal/mutant8 scte43 whole 8965d1eee02dbc97 bytes=23 pics=0 frames=0 findings=3 SEQ-END-MISSING=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/conceal/mutant8 h262 groups=1 0eb57922d92a23ee
+built/conceal/mutant9 h262 whole 12182d5a18ccef84 bytes=247 pics=2 frames=1 findings=15 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=5 MB-TYPE-VLC=1 MB-CONCEAL-MARKER=6
+built/conceal/mutant9 scte43 whole f7a1f4632ae9cefa bytes=247 pics=2 frames=1 findings=18 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=5 MB-TYPE-VLC=1 MB-CONCEAL-MARKER=6 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant9 h262 groups=1 afe8b1e0768a0fe2
+built/conceal/mutant10 h262 whole f9ced338de8caadd bytes=192 pics=2 frames=1 findings=13 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 PCE-FCODE-RESERVED=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4 MV-FCODE-15=2
+built/conceal/mutant10 scte43 whole c3dafc4d29efb2dd bytes=192 pics=2 frames=1 findings=16 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 PCE-FCODE-RESERVED=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4 MV-FCODE-15=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant10 h262 groups=1 da8a294f310faac3
+built/conceal/mutant11 h262 whole d9f3675fc4a9373c bytes=192 pics=2 frames=1 findings=14 SEQ-END-COMPLETE=1 PIC-VBV-DELAY-MIX=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6
+built/conceal/mutant11 scte43 whole ffbd1f4ec8af3898 bytes=192 pics=2 frames=1 findings=18 SEQ-END-COMPLETE=1 PIC-VBV-DELAY-MIX=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1 BC-VBV-DELAY=1
+built/conceal/mutant11 h262 groups=1 30a3b77ee6ef1712
+built/conceal/mutant12 h262 whole 08cecad459c929b6 bytes=192 pics=1 frames=0 findings=11 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-UNIT=3 GOP-MARKER=1 GOP-BROKEN-LINK=1 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2
+built/conceal/mutant12 scte43 whole e2f8acd877bc1840 bytes=192 pics=1 frames=0 findings=14 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-UNIT=3 GOP-MARKER=1 GOP-BROKEN-LINK=1 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant12 h262 groups=1 9860589af151c7d7
+built/conceal/mutant13 h262 whole 078f78c38be0a283 bytes=93 pics=1 frames=1 findings=8 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-QSCALE-ZERO=1 SLICE-EMPTY=1 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2
+built/conceal/mutant13 scte43 whole 386d3c557e747919 bytes=93 pics=1 frames=1 findings=11 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-QSCALE-ZERO=1 SLICE-EMPTY=1 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant13 h262 groups=1 f6d1f241a30aead9
+built/conceal/mutant14 h262 whole 97d574bf88288b17 bytes=202 pics=3 frames=2 findings=19 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-SEQEXT-STRAY=1 ORD-PCE-MISSING=1 ORD-UNIT=1 ORD-EXT-RESERVED=1 ORD-NO-SLICE=1 GOP-TIMECODE-CONTINUITY=1 OUT-FIELD-PARITY=1 SLICE-GAP=2 SLICE-TRUNCATED=3 MB-CONCEAL-MARKER=4 BLK-COEF-VLC=1
+built/conceal/mutant14 scte43 whole fbabaa96dce8460f bytes=202 pics=3 frames=2 findings=22 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-SEQEXT-STRAY=1 ORD-PCE-MISSING=1 ORD-UNIT=1 ORD-EXT-RESERVED=1 ORD-NO-SLICE=1 GOP-TIMECODE-CONTINUITY=1 OUT-FIELD-PARITY=1 SLICE-GAP=2 SLICE-TRUNCATED=3 MB-CONCEAL-MARKER=4 BLK-COEF-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant14 h262 groups=1 93cd6d325d1443c9
+built/conceal/mutant15 h262 whole da4f2cbd9863cc17 bytes=192 pics=2 frames=2 findings=11 SC-RESERVED=1 ORD-PCE-MISSING=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=3 MB-TYPE-VLC=1 MB-CONCEAL-MARKER=4
+built/conceal/mutant15 scte43 whole 769190b0fb5519bf bytes=192 pics=2 frames=2 findings=14 SC-RESERVED=1 ORD-PCE-MISSING=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=3 MB-TYPE-VLC=1 MB-CONCEAL-MARKER=4 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant15 h262 groups=1 3678d7e765088786
+built/conceal/mutant16 h262 whole abc2de709833bd44 bytes=192 pics=2 frames=1 findings=13 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6
+built/conceal/mutant16 scte43 whole a55dc88daba95594 bytes=192 pics=2 frames=1 findings=16 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant16 h262 groups=1 7910eaef624056bc
+built/conceal/mutant17 h262 whole 8a3c3535cd34005c bytes=192 pics=1 frames=1 findings=12 SLICE-GAP=1 SLICE-TRUNCATED=3 MB-TYPE-VLC=1 MB-SKIP-I=1 MB-CONCEAL-MARKER=4 BLK-DC-RANGE=1 BLK-SATURATION=1
+built/conceal/mutant17 scte43 whole 2f41814621832d46 bytes=192 pics=1 frames=1 findings=15 SLICE-GAP=1 SLICE-TRUNCATED=3 MB-TYPE-VLC=1 MB-SKIP-I=1 MB-CONCEAL-MARKER=4 BLK-DC-RANGE=1 BLK-SATURATION=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant17 h262 groups=1 e528002b8f1177d5
+built/conceal/mutant18 h262 whole a991c7004f900849 bytes=88 pics=1 frames=1 findings=6 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2
+built/conceal/mutant18 scte43 whole 058cb1065f582543 bytes=88 pics=1 frames=1 findings=9 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant18 h262 groups=1 793ec2c4da7fd265
+built/conceal/mutant19 h262 whole 4d85fa7596056cde bytes=226 pics=3 frames=3 findings=19 STUFF-NONZERO=1 SEQ-END-MISSING=1 ORD-PCE-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=5 MB-TYPE-VLC=1 MB-CONCEAL-MARKER=6
+built/conceal/mutant19 scte43 whole e5caea52e3a1c88e bytes=226 pics=3 frames=3 findings=22 STUFF-NONZERO=1 SEQ-END-MISSING=1 ORD-PCE-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=5 MB-TYPE-VLC=1 MB-CONCEAL-MARKER=6 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant19 h262 groups=1 094870edb8d8f296
+built/conceal/mutant20 h262 whole 780306ef9e825ba9 bytes=192 pics=1 frames=1 findings=3 STUFF-NONZERO=1 ORD-PCE-MISSING=1 ORD-PCE-STRAY=1
+built/conceal/mutant20 scte43 whole 81c799495d985d11 bytes=192 pics=1 frames=1 findings=6 STUFF-NONZERO=1 ORD-PCE-MISSING=1 ORD-PCE-STRAY=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant20 h262 groups=1 e0e4a38a6fbc819a
+built/conceal/mutant21 h262 whole 380fefd75087c33c bytes=192 pics=2 frames=0 findings=2 ORD-SEQEXT-MISSING=1 ORD-EXT-PLACE=1
+built/conceal/mutant21 scte43 whole 380fefd75087c33c bytes=192 pics=2 frames=0 findings=2 ORD-SEQEXT-MISSING=1 ORD-EXT-PLACE=1
+built/conceal/mutant21 h262 groups=1 2ce0362f22e0b0ed
+built/conceal/mutant22 h262 whole fe39947d1c2a9db2 bytes=192 pics=2 frames=1 findings=15 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-SKIP-I=1 MB-CONCEAL-MARKER=6
+built/conceal/mutant22 scte43 whole 094f17650af88bb8 bytes=192 pics=2 frames=1 findings=18 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-SKIP-I=1 MB-CONCEAL-MARKER=6 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant22 h262 groups=1 08feb3174fcf5872
+built/conceal/mutant23 h262 whole 4f2e28ee1d9a294e bytes=136 pics=2 frames=2 findings=13 SEQ-END-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4
+built/conceal/mutant23 scte43 whole 7f7c733af64f6ad2 bytes=136 pics=2 frames=2 findings=16 SEQ-END-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 OUT-FIELD-PARITY=1 SLICE-TRUNCATED=4 MB-CONCEAL-MARKER=4 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant23 h262 groups=1 679391652966cda3
+built/conceal/mutant24 h262 whole 2ba74f886465dcc8 bytes=203 pics=0 frames=0 findings=4 STUFF-NONZERO=1 SEQ-END-PLACEMENT=2 ORD-UNIT=1
+built/conceal/mutant24 scte43 whole 2ba74f886465dcc8 bytes=203 pics=0 frames=0 findings=4 STUFF-NONZERO=1 SEQ-END-PLACEMENT=2 ORD-UNIT=1
+built/conceal/mutant24 h262 groups=2 2e7fc38d25f791e4
+built/conceal/mutant25 h262 whole 8f571ebfb6119e54 bytes=192 pics=2 frames=0 findings=5 STREAM-START=1 ORD-SEQEXT-STRAY=1 ORD-UNIT=1 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1
+built/conceal/mutant25 scte43 whole 8f571ebfb6119e54 bytes=192 pics=2 frames=0 findings=5 STREAM-START=1 ORD-SEQEXT-STRAY=1 ORD-UNIT=1 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1
+built/conceal/mutant25 h262 groups=2 d8b2b7e0bc849a18
+built/conceal/mutant26 h262 whole 49f8b3675209a785 bytes=192 pics=2 frames=1 findings=13 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6
+built/conceal/mutant26 scte43 whole 48ccb142cb2a6259 bytes=192 pics=2 frames=1 findings=16 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=6 MB-CONCEAL-MARKER=6 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant26 h262 groups=1 7910eaef624056bc
+built/conceal/mutant27 h262 whole ff0ec69c8543e235 bytes=192 pics=1 frames=0 findings=7 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2
+built/conceal/mutant27 scte43 whole 852465c906779d5d bytes=192 pics=1 frames=0 findings=10 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 SLICE-TRUNCATED=2 MB-CONCEAL-MARKER=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant27 h262 groups=1 4eb9dba0919f39ae
+built/conceal/mutant28 h262 whole d58381d54ea924e8 bytes=17 pics=0 frames=0 findings=2 SEQ-END-MISSING=1 HDR-TRUNCATED=1
+built/conceal/mutant28 scte43 whole d58381d54ea924e8 bytes=17 pics=0 frames=0 findings=2 SEQ-END-MISSING=1 HDR-TRUNCATED=1
+built/conceal/mutant28 h262 groups=1 d7654bb39235d675
+built/conceal/mutant29 h262 whole 1d47c9b93d0c67a8 bytes=329 pics=3 frames=2 findings=23 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 SEQ-END-COMPLETE=1 ORD-SEQEXT-STRAY=1 HDR-TRUNCATED=1 GOP-TIMECODE-CONTINUITY=1 SLICE-TRUNCATED=10 MB-CONCEAL-MARKER=10 BLK-SATURATION=1
+built/conceal/mutant29 scte43 whole 56acb0a96b53c47a bytes=329 pics=3 frames=2 findings=26 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 SEQ-END-COMPLETE=1 ORD-SEQEXT-STRAY=1 HDR-TRUNCATED=1 GOP-TIMECODE-CONTINUITY=1 SLICE-TRUNCATED=10 MB-CONCEAL-MARKER=10 BLK-SATURATION=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/conceal/mutant29 h262 groups=1 019969164dc9bf34
+built/base/mutant0 h262 whole e5f48088f15459a7 bytes=240 pics=4 frames=4 findings=3 STUFF-NONZERO=1 PCE-FCODE-RESERVED=1 SLICE-GAP=1
+built/base/mutant0 scte43 whole 2b6850c90539cd36 bytes=240 pics=4 frames=4 findings=5 STUFF-NONZERO=1 PCE-FCODE-RESERVED=1 SLICE-GAP=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant0 h262 groups=1 71356409999a3985
+built/base/mutant1 h262 whole cf3d00f8772ec03b bytes=240 pics=4 frames=4 findings=1 PIC-VBV-DELAY-MIX=1
+built/base/mutant1 scte43 whole 7e76169895a998ab bytes=240 pics=4 frames=4 findings=4 PIC-VBV-DELAY-MIX=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-VBV-DELAY=1
+built/base/mutant1 h262 groups=1 5dd1724e8e685d5e
+built/base/mutant2 h262 whole 06598e78c9a41390 bytes=240 pics=4 frames=0 findings=2 ORD-SEQEXT-MISSING=1 HDR-TRUNCATED=1
+built/base/mutant2 scte43 whole 06598e78c9a41390 bytes=240 pics=4 frames=0 findings=2 ORD-SEQEXT-MISSING=1 HDR-TRUNCATED=1
+built/base/mutant2 h262 groups=1 e1ce05898a96dea6
+built/base/mutant3 h262 whole 8fe9ff6d54604fed bytes=29 pics=0 frames=0 findings=2 SEQ-END-MISSING=1 HDR-TRUNCATED=1
+built/base/mutant3 scte43 whole 1d41107302b92f3c bytes=29 pics=0 frames=0 findings=4 SEQ-END-MISSING=1 HDR-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant3 h262 groups=1 2efcd60d30ed97f0
+built/base/mutant4 h262 whole 0bbb13732f276399 bytes=316 pics=3 frames=3 findings=6 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-UNIT=2 HDR-TRUNCATED=1 GOP-FIRST-I=1
+built/base/mutant4 scte43 whole 4eb9973c5f559484 bytes=316 pics=3 frames=3 findings=8 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-UNIT=2 HDR-TRUNCATED=1 GOP-FIRST-I=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant4 h262 groups=1 3f561cd220d69b90
+built/base/mutant5 h262 whole bc8ee8672dd006e7 bytes=240 pics=4 frames=4 findings=5 SLICE-VPOS=1 SLICE-GAP=2 SLICE-TRUNCATED=1 MB-ADDR-VLC=1
+built/base/mutant5 scte43 whole ca01825e258940de bytes=240 pics=4 frames=4 findings=7 SLICE-VPOS=1 SLICE-GAP=2 SLICE-TRUNCATED=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant5 h262 groups=1 5ffbf7040110ac4c
+built/base/mutant6 h262 whole 430e4d11152dfa15 bytes=240 pics=4 frames=4 findings=4 SC-EMULATION=1 STUFF-NONZERO=1 SLICE-GAP=1 MB-ADDR-VLC=1
+built/base/mutant6 scte43 whole 14c9b19b43c9eb70 bytes=240 pics=4 frames=4 findings=6 SC-EMULATION=1 STUFF-NONZERO=1 SLICE-GAP=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-COLOR-EXPLICIT=1
+built/base/mutant6 h262 groups=1 b471ef98162ab9db
+built/base/mutant7 h262 whole e3581fee5dd050f7 bytes=240 pics=4 frames=4 findings=2 STUFF-NONZERO=1 ORD-PCE-MISSING=1
+built/base/mutant7 scte43 whole 58cdef5b40b1ab98 bytes=240 pics=4 frames=4 findings=4 STUFF-NONZERO=1 ORD-PCE-MISSING=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant7 h262 groups=1 a5941d6d22b17d76
+built/base/mutant8 h262 whole 4da16a5724598cdd bytes=223 pics=4 frames=4 findings=2 SEQ-END-MISSING=1 SLICE-GAP=1
+built/base/mutant8 scte43 whole 50f862943d013fca bytes=223 pics=4 frames=4 findings=4 SEQ-END-MISSING=1 SLICE-GAP=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant8 h262 groups=1 0325cc06fe6f4f19
+built/base/mutant9 h262 whole 585c41f089ccb302 bytes=326 pics=3 frames=0 findings=7 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-SEQEXT-MISSING=1 ORD-UNIT=2 HDR-TRUNCATED=2
+built/base/mutant9 scte43 whole 585c41f089ccb302 bytes=326 pics=3 frames=0 findings=7 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-SEQEXT-MISSING=1 ORD-UNIT=2 HDR-TRUNCATED=2
+built/base/mutant9 h262 groups=2 5e2bb194d264c8c0
+built/base/mutant10 h262 whole fbbfe480b9ff8cce bytes=240 pics=4 frames=4 findings=2 SLICE-GAP=1 MB-ADDR-VLC=1
+built/base/mutant10 scte43 whole c74c5741096019a7 bytes=240 pics=4 frames=4 findings=4 SLICE-GAP=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant10 h262 groups=1 e9e7df7a4253b746
+built/base/mutant11 h262 whole c7704c1a74384d44 bytes=240 pics=4 frames=4 findings=3 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-VBV-DELAY-MIX=1
+built/base/mutant11 scte43 whole cc9f1a788dabf94d bytes=240 pics=4 frames=4 findings=6 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-VBV-DELAY-MIX=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-VBV-DELAY=1
+built/base/mutant11 h262 groups=1 f5a797c100ca98b4
+built/base/mutant12 h262 whole b323338fbec91b18 bytes=240 pics=3 frames=3 findings=4 STUFF-NONZERO=1 ORD-UNIT=2 SDE-MARKER=1
+built/base/mutant12 scte43 whole e0dbdf6cbe7a660f bytes=240 pics=3 frames=3 findings=6 STUFF-NONZERO=1 ORD-UNIT=2 SDE-MARKER=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant12 h262 groups=1 d68696e933200430
+built/base/mutant13 h262 whole 4fbb0bb5cd6fc74d bytes=175 pics=3 frames=3 findings=4 SEQ-END-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1
+built/base/mutant13 scte43 whole 72c56107922271ea bytes=175 pics=3 frames=3 findings=6 SEQ-END-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 PIC-TEMPORAL-REF=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant13 h262 groups=1 80ce4f35e4f7d94c
+built/base/mutant14 h262 whole e1a79143522a6b12 bytes=281 pics=1 frames=0 findings=3 SEQ-END-PLACEMENT=1 ORD-UNIT=1 HDR-TRUNCATED=1
+built/base/mutant14 scte43 whole e1a79143522a6b12 bytes=281 pics=1 frames=0 findings=3 SEQ-END-PLACEMENT=1 ORD-UNIT=1 HDR-TRUNCATED=1
+built/base/mutant14 h262 groups=1 b6f877f56aed2da6
+built/base/mutant15 h262 whole ff04ebd2e416f5ed bytes=240 pics=3 frames=0 findings=5 STREAM-START=1 ORD-SEQEXT-STRAY=1 ORD-PCE-STRAY=1 ORD-UNIT=1 ORD-EXT-PLACE=1
+built/base/mutant15 scte43 whole ff04ebd2e416f5ed bytes=240 pics=3 frames=0 findings=5 STREAM-START=1 ORD-SEQEXT-STRAY=1 ORD-PCE-STRAY=1 ORD-UNIT=1 ORD-EXT-PLACE=1
+built/base/mutant15 h262 groups=2 6fd84f458e709297
+built/base/mutant16 h262 whole a9349f6ebe123537 bytes=240 pics=3 frames=3 findings=7 STUFF-NONZERO=1 ORD-PCE-STRAY=1 ORD-UNIT=3 SEQX-PROFILE=1 GOP-FIRST-I=1
+built/base/mutant16 scte43 whole 26a4de2275381d84 bytes=240 pics=3 frames=3 findings=9 STUFF-NONZERO=1 ORD-PCE-STRAY=1 ORD-UNIT=3 SEQX-PROFILE=1 GOP-FIRST-I=1 BC-PROFILE=1 BC-FORMAT=1
+built/base/mutant16 h262 groups=1 8b30f547ad88241a
+built/base/mutant17 h262 whole 221a21d5fa7236a0 bytes=240 pics=3 frames=3 findings=6 PIC-TEMPORAL-REF=1 MB-TYPE-VLC=3 BLK-OVERRUN=1 BLK-SATURATION=1
+built/base/mutant17 scte43 whole 1c37084675ba90cd bytes=240 pics=3 frames=3 findings=8 PIC-TEMPORAL-REF=1 MB-TYPE-VLC=3 BLK-OVERRUN=1 BLK-SATURATION=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant17 h262 groups=1 0ce6da5eff0cf75c
+built/base/mutant18 h262 whole 0fbc39d8eaa540f7 bytes=30 pics=0 frames=0 findings=2 SEQ-END-MISSING=1 HDR-TRUNCATED=1
+built/base/mutant18 scte43 whole 31db1915857b39b6 bytes=30 pics=0 frames=0 findings=4 SEQ-END-MISSING=1 HDR-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant18 h262 groups=1 77a1c2697d36d6c5
+built/base/mutant19 h262 whole 4f25b42e8ee2e743 bytes=301 pics=4 frames=4 findings=7 SC-SYSTEM=1 SEQ-END-MISSING=1 ORD-SEQEXT-STRAY=1 ORD-EXT-PLACE=1 GOP-TIMECODE-CONTINUITY=1 PIC-TEMPORAL-REF=1 BLK-COEF-VLC=1
+built/base/mutant19 scte43 whole 6263c72cb382bc28 bytes=301 pics=4 frames=4 findings=9 SC-SYSTEM=1 SEQ-END-MISSING=1 ORD-SEQEXT-STRAY=1 ORD-EXT-PLACE=1 GOP-TIMECODE-CONTINUITY=1 PIC-TEMPORAL-REF=1 BLK-COEF-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant19 h262 groups=2 a19b4027d4fa4623
+built/base/mutant20 h262 whole d6f2e1fa6732e41c bytes=240 pics=4 frames=4 findings=3 SC-EMULATION=1 SLICE-GAP=1 MB-ADDR-VLC=1
+built/base/mutant20 scte43 whole fa3812be9ea074d3 bytes=240 pics=4 frames=4 findings=5 SC-EMULATION=1 SLICE-GAP=1 MB-ADDR-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant20 h262 groups=1 e4ce644ba2fc0b78
+built/base/mutant21 h262 whole 64cc4413dcf91905 bytes=240 pics=4 frames=0 findings=3 SC-EMULATION=1 STUFF-NONZERO=1 ORD-SEQEXT-MISSING=1
+built/base/mutant21 scte43 whole 64cc4413dcf91905 bytes=240 pics=4 frames=0 findings=3 SC-EMULATION=1 STUFF-NONZERO=1 ORD-SEQEXT-MISSING=1
+built/base/mutant21 h262 groups=1 0de2f00690bf3719
+built/base/mutant22 h262 whole 892fdb0540e87f2c bytes=240 pics=4 frames=4 findings=7 STUFF-NONZERO=1 ORD-PCE-MISSING=1 ORD-NO-SLICE=1 PIC-VBV-DELAY-MIX=1 PIC-FULL-PEL=1 PIC-FCODE-111=1 PIC-EXTRA-INFO=1
+built/base/mutant22 scte43 whole b11fa33fdd225ad6 bytes=240 pics=4 frames=4 findings=10 STUFF-NONZERO=1 ORD-PCE-MISSING=1 ORD-NO-SLICE=1 PIC-VBV-DELAY-MIX=1 PIC-FULL-PEL=1 PIC-FCODE-111=1 PIC-EXTRA-INFO=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-VBV-DELAY=1
+built/base/mutant22 h262 groups=1 9dfa3e3b1169c636
+built/base/mutant23 h262 whole 8cb9c1f4aebba0b1 bytes=89 pics=1 frames=1 findings=3 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-TRUNCATED=1
+built/base/mutant23 scte43 whole d13cc054dac77f0e bytes=89 pics=1 frames=1 findings=5 SEQ-END-MISSING=1 SLICE-GAP=1 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant23 h262 groups=1 57e378398debb82f
+built/base/mutant24 h262 whole ee1dcb93b09b6c62 bytes=199 pics=2 frames=2 findings=5 SEQ-END-PLACEMENT=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=2
+built/base/mutant24 scte43 whole 52610964b6cd3109 bytes=199 pics=2 frames=2 findings=7 SEQ-END-PLACEMENT=1 PIC-TEMPORAL-REF=1 SLICE-GAP=1 SLICE-TRUNCATED=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant24 h262 groups=1 a68bfa0987e7668c
+built/base/mutant25 h262 whole 96ab6ddf11226c10 bytes=240 pics=4 frames=4 findings=0
+built/base/mutant25 scte43 whole b9a87180390a22ef bytes=240 pics=4 frames=4 findings=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant25 h262 groups=1 1a11ba3b0edd703a
+built/base/mutant26 h262 whole 8561cdc4a4cbd8e4 bytes=240 pics=4 frames=4 findings=2 SLICE-TRUNCATED=2
+built/base/mutant26 scte43 whole 72fb56c85a686d59 bytes=240 pics=4 frames=4 findings=4 SLICE-TRUNCATED=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant26 h262 groups=1 fcba05b9a6f25af6
+built/base/mutant27 h262 whole d8a548cd4cbc1fb3 bytes=240 pics=4 frames=4 findings=7 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TYPE=1 PIC-TEMPORAL-REF=3 PIC-VBV-DELAY-MIX=1
+built/base/mutant27 scte43 whole 277aab44ba7ae1b4 bytes=240 pics=4 frames=4 findings=9 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TYPE=1 PIC-TEMPORAL-REF=3 PIC-VBV-DELAY-MIX=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant27 h262 groups=1 78508616586de816
+built/base/mutant28 h262 whole 2a2654645de568a7 bytes=68 pics=1 frames=1 findings=3 SC-EMULATION=1 STUFF-NONZERO=1 ORD-NO-SLICE=1
+built/base/mutant28 scte43 whole 0d33f7e2a446dcfa bytes=68 pics=1 frames=1 findings=5 SC-EMULATION=1 STUFF-NONZERO=1 ORD-NO-SLICE=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant28 h262 groups=1 da7eac1f67dc5693
+built/base/mutant29 h262 whole 3d91f3c962e727b5 bytes=227 pics=5 frames=5 findings=12 STUFF-NONZERO=1 SEQ-END-MISSING=1 ORD-PCE-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=2 GOP-FIRST-I=1 PIC-TEMPORAL-REF=2 MV-FCODE-15=3
+built/base/mutant29 scte43 whole 8d6fa47a9f078e82 bytes=227 pics=5 frames=5 findings=14 STUFF-NONZERO=1 SEQ-END-MISSING=1 ORD-PCE-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=2 GOP-FIRST-I=1 PIC-TEMPORAL-REF=2 MV-FCODE-15=3 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/base/mutant29 h262 groups=1 773ef51b52d11159
+built/rich/mutant0 h262 whole 360b914e9e9d2d4d bytes=421 pics=8 frames=6 findings=15 STUFF-NONZERO=2 PIC-TEMPORAL-REF=2 PCE-FCODE-UNUSED=1 OUT-FIELD-PARITY=2 PCE-FIELD-TYPE=1 SLICE-GAP=2 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=2 MB-ADDR-VLC=2
+built/rich/mutant0 scte43 whole 9ef320a1adf21928 bytes=421 pics=8 frames=6 findings=17 STUFF-NONZERO=2 PIC-TEMPORAL-REF=2 PCE-FCODE-UNUSED=1 OUT-FIELD-PARITY=2 PCE-FIELD-TYPE=1 SLICE-GAP=2 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=2 MB-ADDR-VLC=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant0 h262 groups=1 12626d0a4466a307
+built/rich/mutant1 h262 whole a6d644deaed47edf bytes=421 pics=7 frames=5 findings=7 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 SLICE-VPOS=1 SLICE-ORDER=1 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=1
+built/rich/mutant1 scte43 whole 78c92a254e865c00 bytes=421 pics=7 frames=5 findings=9 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 SLICE-VPOS=1 SLICE-ORDER=1 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant1 h262 groups=1 a00efac9b529c630
+built/rich/mutant2 h262 whole 8cc891b7f3429d66 bytes=421 pics=8 frames=6 findings=8 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=4
+built/rich/mutant2 scte43 whole 544892bbc9837717 bytes=421 pics=8 frames=6 findings=10 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=4 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant2 h262 groups=1 6e7a997370d3b388
+built/rich/mutant3 h262 whole 9579dcca16a18718 bytes=268 pics=4 frames=4 findings=2 SEQ-END-MISSING=1 SLICE-GAP=1
+built/rich/mutant3 scte43 whole bd9ed6ec19252b5f bytes=268 pics=4 frames=4 findings=4 SEQ-END-MISSING=1 SLICE-GAP=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant3 h262 groups=1 fcba2b0effb60cc4
+built/rich/mutant4 h262 whole f3b2b3f57a714460 bytes=490 pics=5 frames=3 findings=8 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=1
+built/rich/mutant4 scte43 whole 7b04269a498406f5 bytes=490 pics=5 frames=3 findings=10 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant4 h262 groups=1 fa6f47881c776b7d
+built/rich/mutant5 h262 whole 337c13f4acda83d1 bytes=421 pics=8 frames=6 findings=8 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 PIC-VBV-DELAY-MIX=1 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=1
+built/rich/mutant5 scte43 whole f04db2a1bfcd2649 bytes=421 pics=8 frames=6 findings=11 STUFF-NONZERO=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 PIC-VBV-DELAY-MIX=1 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-VBV-DELAY=1
+built/rich/mutant5 h262 groups=1 d7075d31cd4da3ad
+built/rich/mutant6 h262 whole 9189f911dc9d0a11 bytes=421 pics=8 frames=6 findings=12 SC-EMULATION=1 STUFF-NONZERO=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 OUT-FIELD-PARITY=2 SLICE-ORDER=1 SLICE-GAP=2 SLICE-TRUNCATED=2
+built/rich/mutant6 scte43 whole 457b5f4dac7da6e0 bytes=421 pics=8 frames=6 findings=14 SC-EMULATION=1 STUFF-NONZERO=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 OUT-FIELD-PARITY=2 SLICE-ORDER=1 SLICE-GAP=2 SLICE-TRUNCATED=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant6 h262 groups=1 7a1708e7a8db1a47
+built/rich/mutant7 h262 whole 2820c1e1b3b12463 bytes=421 pics=7 frames=5 findings=8 SEQ-END-COMPLETE=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 PCE-FIELD-TYPE=1 SLICE-ROW-OVERRUN=1 MB-DUAL-PRIME-B-BETWEEN=1 MV-OUTSIDE=1
+built/rich/mutant7 scte43 whole 9af3c37ae491e980 bytes=421 pics=7 frames=5 findings=10 SEQ-END-COMPLETE=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 PCE-FIELD-TYPE=1 SLICE-ROW-OVERRUN=1 MB-DUAL-PRIME-B-BETWEEN=1 MV-OUTSIDE=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant7 h262 groups=1 b3cb57cba46b211a
+built/rich/mutant8 h262 whole 33d8f5d62b5d89af bytes=379 pics=7 frames=6 findings=5 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2
+built/rich/mutant8 scte43 whole 379f602955b3e940 bytes=379 pics=7 frames=6 findings=7 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant8 h262 groups=1 7d330fed7cf7bf43
+built/rich/mutant9 h262 whole bba97aa406efb34b bytes=452 pics=8 frames=6 findings=11 STUFF-NONZERO=1 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=1 SLICE-ORDER=1 SLICE-QSCALE-ZERO=1 SLICE-EMPTY=1
+built/rich/mutant9 scte43 whole d51ce3e1e3214dce bytes=452 pics=8 frames=6 findings=13 STUFF-NONZERO=1 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=1 SLICE-ORDER=1 SLICE-QSCALE-ZERO=1 SLICE-EMPTY=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant9 h262 groups=1 c1077af8010030fd
+built/rich/mutant10 h262 whole a9f107e8b58b872d bytes=421 pics=8 frames=6 findings=8 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-GAP=2 MB-ADDR-VLC=2
+built/rich/mutant10 scte43 whole f3acf42c99b2f180 bytes=421 pics=8 frames=6 findings=10 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-GAP=2 MB-ADDR-VLC=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant10 h262 groups=1 d6ddd88ffac3f6c0
+built/rich/mutant11 h262 whole 30a2bf0aa1e6144c bytes=421 pics=8 frames=6 findings=10 SC-RESERVED=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 ORD-EXT-RESERVED=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=1 MB-DUAL-PRIME=1
+built/rich/mutant11 scte43 whole e2567180ed3a8e95 bytes=421 pics=8 frames=6 findings=13 SC-RESERVED=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 ORD-EXT-RESERVED=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=1 MB-DUAL-PRIME=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/rich/mutant11 h262 groups=1 74d7e2eccc02073e
+built/rich/mutant12 h262 whole 7a58ebec289fc432 bytes=421 pics=8 frames=6 findings=7 STUFF-NONZERO=1 SDE-COLOR=1 SDE-MARKER=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2
+built/rich/mutant12 scte43 whole c2a7eae2c9efd8df bytes=421 pics=8 frames=6 findings=10 STUFF-NONZERO=1 SDE-COLOR=1 SDE-MARKER=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=1
+built/rich/mutant12 h262 groups=1 4ae87db90d380d41
+built/rich/mutant13 h262 whole d792a95705b791d3 bytes=151 pics=3 frames=2 findings=3 ORD-PCE-MISSING=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1
+built/rich/mutant13 scte43 whole c3d6ad72fd751e68 bytes=151 pics=3 frames=2 findings=5 ORD-PCE-MISSING=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant13 h262 groups=1 a72c39444f0e0473
+built/rich/mutant14 h262 whole e09737377f948563 bytes=321 pics=5 frames=4 findings=9 STUFF-NONZERO=1 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 HDR-TRUNCATED=1 VBV-PICTURE-SIZE=5
+built/rich/mutant14 scte43 whole 9831337fd6911ae6 bytes=321 pics=5 frames=4 findings=16 STUFF-NONZERO=1 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 HDR-TRUNCATED=1 VBV-PICTURE-SIZE=5 VBV-OPERATING-MODEL=5 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant14 h262 groups=1 77fd28ca6564afed
+built/rich/mutant15 h262 whole 369e3f5c37fc6734 bytes=421 pics=8 frames=6 findings=5 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=1
+built/rich/mutant15 scte43 whole 72a7eae7b303ee2b bytes=421 pics=8 frames=6 findings=7 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant15 h262 groups=1 9d88edec617fad8f
+built/rich/mutant16 h262 whole 358193cb005355fc bytes=421 pics=8 frames=6 findings=12 STUFF-NONZERO=1 SEQ-END-MISSING=1 SDE-COLOR=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-GAP=2 MB-ADDR-VLC=2 PL-FCODE=1
+built/rich/mutant16 scte43 whole 631cd5390c0d271f bytes=421 pics=8 frames=6 findings=15 STUFF-NONZERO=1 SEQ-END-MISSING=1 SDE-COLOR=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 SLICE-GAP=2 MB-ADDR-VLC=2 PL-FCODE=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-PREFERRED=1
+built/rich/mutant16 h262 groups=1 f87d9a3aee48cd48
+built/rich/mutant17 h262 whole 16f7744a883264ef bytes=421 pics=7 frames=5 findings=7 ORD-UNIT=3 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2
+built/rich/mutant17 scte43 whole b58d9264bf168655 bytes=421 pics=7 frames=5 findings=10 ORD-UNIT=3 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-COLOR-EXPLICIT=1
+built/rich/mutant17 h262 groups=1 55a9bbffef4b7420
+built/rich/mutant18 h262 whole d955c69c047e6990 bytes=376 pics=7 frames=5 findings=6 STUFF-NONZERO=1 PIC-TEMPORAL-REF=3 OUT-FIELD-PARITY=2
+built/rich/mutant18 scte43 whole dd49d7180394861f bytes=376 pics=7 frames=5 findings=8 STUFF-NONZERO=1 PIC-TEMPORAL-REF=3 OUT-FIELD-PARITY=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant18 h262 groups=1 df155bf8eab6f834
+built/rich/mutant19 h262 whole 590edaa9c654e38a bytes=385 pics=6 frames=5 findings=5 SC-EMULATION=1 SEQ-END-MISSING=1 SLICE-GAP=1 MB-ADDR-VLC=1 MB-TYPE-VLC=1
+built/rich/mutant19 scte43 whole a79eefff9cf2a24f bytes=385 pics=6 frames=5 findings=7 SC-EMULATION=1 SEQ-END-MISSING=1 SLICE-GAP=1 MB-ADDR-VLC=1 MB-TYPE-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant19 h262 groups=1 fa86530889295366
+built/rich/mutant20 h262 whole d089213f1f4aa94e bytes=421 pics=8 frames=0 findings=4 SC-SYSTEM=1 ORD-SEQEXT-STRAY=1 ORD-UNIT=1 ORD-EXT-PLACE=1
+built/rich/mutant20 scte43 whole d089213f1f4aa94e bytes=421 pics=8 frames=0 findings=4 SC-SYSTEM=1 ORD-SEQEXT-STRAY=1 ORD-UNIT=1 ORD-EXT-PLACE=1
+built/rich/mutant20 h262 groups=2 1aedb1ed5ee7da04
+built/rich/mutant21 h262 whole f29716733d31f5d7 bytes=421 pics=7 frames=5 findings=14 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=3 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=4 MB-ADDR-VLC=1 MB-TYPE-VLC=1
+built/rich/mutant21 scte43 whole 0c522dc417d0dd9e bytes=421 pics=7 frames=5 findings=16 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=3 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=4 MB-ADDR-VLC=1 MB-TYPE-VLC=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant21 h262 groups=1 f90547f7ddb588e6
+built/rich/mutant22 h262 whole 7ce281159a03eb44 bytes=421 pics=7 frames=5 findings=8 STUFF-NONZERO=1 ORD-UNIT=2 SDE-MARKER=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2
+built/rich/mutant22 scte43 whole c6803d788040a087 bytes=421 pics=7 frames=5 findings=10 STUFF-NONZERO=1 ORD-UNIT=2 SDE-MARKER=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant22 h262 groups=1 68c146e54ef7b203
+built/rich/mutant23 h262 whole c951c5882c653320 bytes=382 pics=7 frames=5 findings=3 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=1
+built/rich/mutant23 scte43 whole 84242e637ffdf3cf bytes=382 pics=7 frames=5 findings=5 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 SLICE-TRUNCATED=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant23 h262 groups=1 18cc7c6650648edf
+built/rich/mutant24 h262 whole 00e2bc3244fcbada bytes=392 pics=8 frames=6 findings=6 SEQ-END-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 OUT-FIELD-PARITY=1 SLICE-ROW-OVERRUN=1 MV-OUTSIDE=1
+built/rich/mutant24 scte43 whole 5219ff9d54c90611 bytes=392 pics=8 frames=6 findings=8 SEQ-END-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=1 OUT-FIELD-PARITY=1 SLICE-ROW-OVERRUN=1 MV-OUTSIDE=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant24 h262 groups=1 5999f921bf412393
+built/rich/mutant25 h262 whole 5445dd9a7aa6f6b0 bytes=421 pics=8 frames=6 findings=8 STUFF-NONZERO=1 PIC-TEMPORAL-REF=2 PIC-VBV-DELAY-MIX=1 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=1 MB-MOTION-TYPE=1
+built/rich/mutant25 scte43 whole 33a706e70d856f12 bytes=421 pics=8 frames=6 findings=11 STUFF-NONZERO=1 PIC-TEMPORAL-REF=2 PIC-VBV-DELAY-MIX=1 OUT-FIELD-PARITY=2 SLICE-TRUNCATED=1 MB-MOTION-TYPE=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1 BC-VBV-DELAY=1
+built/rich/mutant25 h262 groups=1 b46169cb6c2629ea
+built/rich/mutant26 h262 whole ebe96bc19b310b3e bytes=421 pics=8 frames=6 findings=7 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 SEQX-PROFILE=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2
+built/rich/mutant26 scte43 whole 0dd012269eba3d23 bytes=421 pics=8 frames=6 findings=10 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 SEQX-PROFILE=1 PIC-TEMPORAL-REF=2 OUT-FIELD-PARITY=2 BC-PROFILE=2 BC-FORMAT=1
+built/rich/mutant26 h262 groups=1 7eb43bb20fce6ce2
+built/rich/mutant27 h262 whole 676ed54b20b7a76b bytes=421 pics=7 frames=5 findings=5 SEQ-END-COMPLETE=1 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=2 MV-OUTSIDE=1
+built/rich/mutant27 scte43 whole 8b9582c9ce9c017a bytes=421 pics=7 frames=5 findings=7 SEQ-END-COMPLETE=1 SLICE-ROW-OVERRUN=1 SLICE-TRUNCATED=2 MV-OUTSIDE=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant27 h262 groups=1 13549e245af8937a
+built/rich/mutant28 h262 whole 1095ae493b134acb bytes=135 pics=3 frames=0 findings=3 ORD-SEQEXT-MISSING=1 ORD-UNIT=2
+built/rich/mutant28 scte43 whole 1095ae493b134acb bytes=135 pics=3 frames=0 findings=3 ORD-SEQEXT-MISSING=1 ORD-UNIT=2
+built/rich/mutant28 h262 groups=1 e4e3747cd8755cb9
+built/rich/mutant29 h262 whole 00358d512032ba96 bytes=341 pics=6 frames=5 findings=4 STUFF-NONZERO=1 SEQ-END-MISSING=1 PIC-FCODE-111=1 SLICE-GAP=1
+built/rich/mutant29 scte43 whole 4d99b0001eebcf21 bytes=341 pics=6 frames=5 findings=6 STUFF-NONZERO=1 SEQ-END-MISSING=1 PIC-FCODE-111=1 SLICE-GAP=1 BC-FORMAT=1 BC-LEVEL-LOWEST=1
+built/rich/mutant29 h262 groups=1 30eab4dc4fe68a66
+built/fields422/mutant0 h262 whole d10652b12478340b bytes=269 pics=6 frames=0 findings=4 STUFF-NONZERO=1 STREAM-START=1 ORD-UNIT=1 PCE-FCODE-RESERVED=1
+built/fields422/mutant0 scte43 whole fdab1c4129606ae8 bytes=269 pics=6 frames=0 findings=5 STUFF-NONZERO=1 STREAM-START=1 ORD-UNIT=1 PCE-FCODE-RESERVED=1 BC-VBV-DELAY=1
+built/fields422/mutant0 h262 groups=2 8ddacbfea8b206b5
+built/fields422/mutant1 h262 whole 95cefde1fc8f209b bytes=269 pics=5 frames=2 findings=20 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=1 PCE-FIELD-PARITY=1 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-VPOS=1 SLICE-ORDER=1 SLICE-EXTRA-INFO=1 SLICE-PICTURE-ID=1 SLICE-EMPTY=1 SLICE-TRUNCATED=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
+built/fields422/mutant1 scte43 whole 1ae1e742de9f8ba7 bytes=269 pics=5 frames=2 findings=24 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=1 PCE-FIELD-PARITY=1 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-VPOS=1 SLICE-ORDER=1 SLICE-EXTRA-INFO=1 SLICE-PICTURE-ID=1 SLICE-EMPTY=1 SLICE-TRUNCATED=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant1 h262 groups=1 b5b6f4dd030eb3c5
+built/fields422/mutant2 h262 whole 6acfcc0f6405222c bytes=269 pics=5 frames=2 findings=18 SEQ-END-COMPLETE=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-TRUNCATED=1 MB-TYPE-VLC=2 MB-SKIP-I=1 MB-PFIELD-AFTER-IFIELD=6 BLK-SATURATION=1 PL-PROFILE=1
+built/fields422/mutant2 scte43 whole bc832c6fa21bb778 bytes=269 pics=5 frames=2 findings=22 SEQ-END-COMPLETE=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-TRUNCATED=1 MB-TYPE-VLC=2 MB-SKIP-I=1 MB-PFIELD-AFTER-IFIELD=6 BLK-SATURATION=1 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant2 h262 groups=1 2adcc388a2974c3b
+built/fields422/mutant3 h262 whole c5b850d5e12d8f8a bytes=90 pics=1 frames=0 findings=4 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 SLICE-GAP=1 PL-PROFILE=1
+built/fields422/mutant3 scte43 whole 0ad4bafaf1e262ee bytes=90 pics=1 frames=0 findings=8 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 SLICE-GAP=1 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant3 h262 groups=1 c2fa407a5a824966
+built/fields422/mutant4 h262 whole 284dd0819219522d bytes=272 pics=2 frames=1 findings=9 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 GOP-FIRST-I=1 PIC-TEMPORAL-REF-FIELDS=1 PCE-FIELD-TYPE=1 SLICE-TRUNCATED=3 PL-PROFILE=1
+built/fields422/mutant4 scte43 whole 53954fb5c4c98d9b bytes=272 pics=2 frames=1 findings=13 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 GOP-FIRST-I=1 PIC-TEMPORAL-REF-FIELDS=1 PCE-FIELD-TYPE=1 SLICE-TRUNCATED=3 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant4 h262 groups=1 0eddb7dd12ee7dfe
+built/fields422/mutant5 h262 whole 5b177325bc30f21e bytes=269 pics=6 frames=0 findings=2 STUFF-NONZERO=1 ORD-SEQEXT-MISSING=1
+built/fields422/mutant5 scte43 whole 5b177325bc30f21e bytes=269 pics=6 frames=0 findings=2 STUFF-NONZERO=1 ORD-SEQEXT-MISSING=1
+built/fields422/mutant5 h262 groups=1 19652ee2afa96c23
+built/fields422/mutant6 h262 whole ec36ec6456c22b88 bytes=269 pics=6 frames=3 findings=15 SC-EMULATION=1 STUFF-NONZERO=2 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-TYPE=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-TYPE=2 SLICE-GAP=1 SLICE-TRUNCATED=1 PL-PROFILE=1
+built/fields422/mutant6 scte43 whole 397d3fc1f5761930 bytes=269 pics=6 frames=3 findings=19 SC-EMULATION=1 STUFF-NONZERO=2 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-TYPE=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-TYPE=2 SLICE-GAP=1 SLICE-TRUNCATED=1 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant6 h262 groups=1 90574260e4333e86
+built/fields422/mutant7 h262 whole 34956b9b2eee3fbb bytes=269 pics=5 frames=2 findings=11 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 GOP-TIMECODE-PICTURES=1 GOP-FIRST-I=1 GOP-BROKEN-LINK=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-TYPE=1 PL-PROFILE=1
+built/fields422/mutant7 scte43 whole 49c73a34a7127cdf bytes=269 pics=5 frames=2 findings=15 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 GOP-TIMECODE-PICTURES=1 GOP-FIRST-I=1 GOP-BROKEN-LINK=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-TYPE=1 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant7 h262 groups=1 872068b1ae582b88
+built/fields422/mutant8 h262 whole de5aa8defea8ce33 bytes=81 pics=1 frames=0 findings=6 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 SEQ-FIRST-PIC-B=1 GOP-FIRST-I=1 PL-PROFILE=1
+built/fields422/mutant8 scte43 whole 1454be8b3ba38143 bytes=81 pics=1 frames=0 findings=10 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 SEQ-FIRST-PIC-B=1 GOP-FIRST-I=1 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant8 h262 groups=1 cc0935426109b8b0
+built/fields422/mutant9 h262 whole 1f58749db3173958 bytes=290 pics=7 frames=5 findings=14 SEQ-END-MISSING=1 ORD-PCE-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=3 PIC-TEMPORAL-REF=4 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-TYPE=1 PL-PROFILE=1
+built/fields422/mutant9 scte43 whole 9f16542983f2af78 bytes=290 pics=7 frames=5 findings=18 SEQ-END-MISSING=1 ORD-PCE-MISSING=1 ORD-NO-SLICE=1 HDR-TRUNCATED=3 PIC-TEMPORAL-REF=4 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-TYPE=1 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant9 h262 groups=1 4ba687bdeafc3f6d
+built/fields422/mutant10 h262 whole 45d6b8fa981a1805 bytes=269 pics=6 frames=3 findings=10 PIC-TEMPORAL-REF=1 SLICE-GAP=1 MB-ADDR-VLC=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
+built/fields422/mutant10 scte43 whole ef6e393adc2b3351 bytes=269 pics=6 frames=3 findings=14 PIC-TEMPORAL-REF=1 SLICE-GAP=1 MB-ADDR-VLC=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant10 h262 groups=1 44808e61752e41f8
+built/fields422/mutant11 h262 whole 5167dfeaf88f657d bytes=269 pics=6 frames=3 findings=13 PIC-TEMPORAL-REF=1 SLICE-VPOS=1 SLICE-GAP=2 SLICE-TRUNCATED=1 MB-ADDR-VLC=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
+built/fields422/mutant11 scte43 whole c39cad9383d44361 bytes=269 pics=6 frames=3 findings=17 PIC-TEMPORAL-REF=1 SLICE-VPOS=1 SLICE-GAP=2 SLICE-TRUNCATED=1 MB-ADDR-VLC=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant11 h262 groups=1 660a70fa53a074ec
+built/fields422/mutant12 h262 whole 86694989dd62057f bytes=269 pics=6 frames=3 findings=17 STUFF-NONZERO=1 PIC-TEMPORAL-REF=1 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 PCE-TFF-FIELD=1 PCE-FPFD-FIELD=1 PCE-RFF-FIELD=1 PCE-CHROMA-420-TYPE=1 SLICE-GAP=1 SLICE-TRUNCATED=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
+built/fields422/mutant12 scte43 whole 4bd187a442573381 bytes=269 pics=6 frames=3 findings=21 STUFF-NONZERO=1 PIC-TEMPORAL-REF=1 PCE-FCODE-RESERVED=1 PCE-FCODE-UNUSED=1 PCE-TFF-FIELD=1 PCE-FPFD-FIELD=1 PCE-RFF-FIELD=1 PCE-CHROMA-420-TYPE=1 SLICE-GAP=1 SLICE-TRUNCATED=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant12 h262 groups=1 f056d35a4009ec9a
+built/fields422/mutant13 h262 whole c6043e70cbde9892 bytes=91 pics=1 frames=0 findings=7 SC-SYSTEM=1 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 ORD-UNIT=2 SEQ-FIRST-PIC-B=1 PL-PROFILE=1
+built/fields422/mutant13 scte43 whole ade17d0bc27591a7 bytes=91 pics=1 frames=0 findings=11 SC-SYSTEM=1 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 ORD-UNIT=2 SEQ-FIRST-PIC-B=1 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant13 h262 groups=1 c004e5a0b70bb8a8
+built/fields422/mutant14 h262 whole 864b3d335f0d05e2 bytes=267 pics=3 frames=1 findings=13 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 SEQ-END-COMPLETE=1 HDR-TRUNCATED=1 SLICE-VPOS=1 SLICE-TRUNCATED=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
+built/fields422/mutant14 scte43 whole 5d86414a079fe7cc bytes=267 pics=3 frames=1 findings=17 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 SEQ-END-COMPLETE=1 HDR-TRUNCATED=1 SLICE-VPOS=1 SLICE-TRUNCATED=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant14 h262 groups=1 05cc576508d8c2d9
+built/fields422/mutant15 h262 whole 67c3fca051d8143d bytes=269 pics=6 frames=3 findings=16 STUFF-NONZERO=1 PIC-TEMPORAL-REF=1 SLICE-VPOS=1 SLICE-GAP=2 SLICE-TRUNCATED=2 MB-DUAL-PRIME=1 MB-QSCALE-ZERO=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
+built/fields422/mutant15 scte43 whole c23530933c7dcd25 bytes=269 pics=6 frames=3 findings=20 STUFF-NONZERO=1 PIC-TEMPORAL-REF=1 SLICE-VPOS=1 SLICE-GAP=2 SLICE-TRUNCATED=2 MB-DUAL-PRIME=1 MB-QSCALE-ZERO=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant15 h262 groups=1 f17fc8022816fb07
+built/fields422/mutant16 h262 whole d617c926148122e6 bytes=269 pics=6 frames=3 findings=9 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-TYPE=1 PL-PROFILE=1
+built/fields422/mutant16 scte43 whole b3e898da94cbf564 bytes=269 pics=6 frames=3 findings=13 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-TYPE=1 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant16 h262 groups=1 504544f9baa00738
+built/fields422/mutant17 h262 whole 4fdc87fb6a481306 bytes=269 pics=5 frames=2 findings=19 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-ROW-OVERRUN=1 MB-TYPE-VLC=2 MB-PFIELD-AFTER-IFIELD=6 BLK-SATURATION=2 PL-PROFILE=1
+built/fields422/mutant17 scte43 whole 0d986efb9b92d77c bytes=269 pics=5 frames=2 findings=23 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-ROW-OVERRUN=1 MB-TYPE-VLC=2 MB-PFIELD-AFTER-IFIELD=6 BLK-SATURATION=2 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant17 h262 groups=1 57d4c557fea0b70e
+built/fields422/mutant18 h262 whole 2df6f180ae7f4a33 bytes=207 pics=4 frames=2 findings=10 PIC-TEMPORAL-REF=1 SLICE-ORDER=1 SLICE-TRUNCATED=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
+built/fields422/mutant18 scte43 whole e1738aba85927fa7 bytes=207 pics=4 frames=2 findings=14 PIC-TEMPORAL-REF=1 SLICE-ORDER=1 SLICE-TRUNCATED=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant18 h262 groups=1 de09f7733148cec9
+built/fields422/mutant19 h262 whole 59ce1a0dea741adf bytes=305 pics=1 frames=0 findings=7 STUFF-NONZERO=1 STREAM-START=1 SEQ-END-PLACEMENT=1 ORD-PCE-STRAY=1 ORD-UNIT=3
+built/fields422/mutant19 scte43 whole 59ce1a0dea741adf bytes=305 pics=1 frames=0 findings=7 STUFF-NONZERO=1 STREAM-START=1 SEQ-END-PLACEMENT=1 ORD-PCE-STRAY=1 ORD-UNIT=3
+built/fields422/mutant19 h262 groups=2 56a26fd750100eb0
+built/fields422/mutant20 h262 whole a3332a690c753fe4 bytes=269 pics=4 frames=2 findings=13 STUFF-NONZERO=2 ORD-PCE-MISSING=2 ORD-PCE-STRAY=2 ORD-UNIT=2 GOP-FIRST-I=2 PIC-TYPE=1 PIC-TEMPORAL-REF=1 PL-PROFILE=1
+built/fields422/mutant20 scte43 whole 095319665becdcf4 bytes=269 pics=4 frames=2 findings=18 STUFF-NONZERO=2 ORD-PCE-MISSING=2 ORD-PCE-STRAY=2 ORD-UNIT=2 GOP-FIRST-I=2 PIC-TYPE=1 PIC-TEMPORAL-REF=1 PL-PROFILE=1 BC-PROFILE=2 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant20 h262 groups=1 1e56c9fb6515a591
+built/fields422/mutant21 h262 whole 39f11b0b5b9fd297 bytes=269 pics=6 frames=3 findings=20 SC-EMULATION=2 STUFF-NONZERO=2 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-TRUNCATED=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
+built/fields422/mutant21 scte43 whole cbf36fe8ab449c25 bytes=269 pics=6 frames=3 findings=24 SC-EMULATION=2 STUFF-NONZERO=2 SEQ-END-MISSING=1 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 PIC-TEMPORAL-REF=2 PIC-TEMPORAL-REF-FIELDS=1 OUT-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-TRUNCATED=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant21 h262 groups=1 00209d77204756d0
+built/fields422/mutant22 h262 whole 6842ab17daef0a24 bytes=269 pics=5 frames=2 findings=17 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 SEQX-PROFILE=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-TYPE=1 SLICE-GAP=10 PL-PROFILE=1
+built/fields422/mutant22 scte43 whole 64d28e31d73d5311 bytes=269 pics=5 frames=2 findings=21 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 ORD-UNIT=1 SEQX-PROFILE=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-TYPE=1 SLICE-GAP=10 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant22 h262 groups=1 4d3eae75d96db4ee
+built/fields422/mutant23 h262 whole 6e7633e089c5649f bytes=228 pics=5 frames=2 findings=10 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 GOP-FIRST-I=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=1 PIC-VBV-DELAY-MIX=1 PIC-FULL-PEL=1 PIC-EXTRA-INFO=1 PCE-FIELD-TYPE=1 PL-PROFILE=1
+built/fields422/mutant23 scte43 whole 877cbce3f49ac8dc bytes=228 pics=5 frames=2 findings=15 SEQ-END-COMPLETE=1 ORD-PCE-MISSING=1 GOP-FIRST-I=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=1 PIC-VBV-DELAY-MIX=1 PIC-FULL-PEL=1 PIC-EXTRA-INFO=1 PCE-FIELD-TYPE=1 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1 BC-VBV-DELAY=1
+built/fields422/mutant23 h262 groups=1 fb0a3dce0596d623
+built/fields422/mutant24 h262 whole 14b41bd03ec78afe bytes=348 pics=2 frames=0 findings=6 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-SEQEXT-MISSING=1 ORD-UNIT=2 SEQ-ASPECT=1
+built/fields422/mutant24 scte43 whole 14b41bd03ec78afe bytes=348 pics=2 frames=0 findings=6 STUFF-NONZERO=1 SEQ-END-PLACEMENT=1 ORD-SEQEXT-MISSING=1 ORD-UNIT=2 SEQ-ASPECT=1
+built/fields422/mutant24 h262 groups=1 3c88342331cedd15
+built/fields422/mutant25 h262 whole 048952a3e44637c9 bytes=269 pics=6 frames=3 findings=12 SEQ-END-MISSING=1 SEQ-FRAME-RATE=1 PIC-TEMPORAL-REF=1 PIC-VBV-DELAY-MIX=1 SLICE-TRUNCATED=1 MB-ADDR-VLC=1 MB-PFIELD-AFTER-IFIELD=5 PL-PROFILE=1
+built/fields422/mutant25 scte43 whole 4a7133712ffa4590 bytes=269 pics=6 frames=3 findings=17 SEQ-END-MISSING=1 SEQ-FRAME-RATE=1 PIC-TEMPORAL-REF=1 PIC-VBV-DELAY-MIX=1 SLICE-TRUNCATED=1 MB-ADDR-VLC=1 MB-PFIELD-AFTER-IFIELD=5 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1 BC-VBV-DELAY=1
+built/fields422/mutant25 h262 groups=1 56e201c2fd07f949
+built/fields422/mutant26 h262 whole e59f34c7cb640847 bytes=269 pics=5 frames=2 findings=19 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-ROW-OVERRUN=1 SLICE-QSCALE-ZERO=1 SLICE-TRUNCATED=1 MB-TYPE-VLC=2 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
+built/fields422/mutant26 scte43 whole 1c20df20cbe3c0d5 bytes=269 pics=5 frames=2 findings=23 SEQ-END-COMPLETE=1 ORD-PCE-STRAY=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=2 PCE-FIELD-PARITY=1 PCE-FIELD-TYPE=1 SLICE-ROW-OVERRUN=1 SLICE-QSCALE-ZERO=1 SLICE-TRUNCATED=1 MB-TYPE-VLC=2 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant26 h262 groups=1 80dd34a46896344c
+built/fields422/mutant27 h262 whole dda5bb9726f9bd60 bytes=269 pics=5 frames=2 findings=17 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=1 PIC-VBV-DELAY-MIX=1 PIC-FULL-PEL=1 PIC-FCODE-111=1 PIC-EXTRA-INFO=1 PCE-FIELD-PARITY=1 PCE-FIELD-TYPE=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
+built/fields422/mutant27 scte43 whole f985b506367a60e7 bytes=269 pics=5 frames=2 findings=22 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=1 PIC-VBV-DELAY-MIX=1 PIC-FULL-PEL=1 PIC-FCODE-111=1 PIC-EXTRA-INFO=1 PCE-FIELD-PARITY=1 PCE-FIELD-TYPE=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1 BC-VBV-DELAY=1
+built/fields422/mutant27 h262 groups=1 d20a489b51450894
+built/fields422/mutant28 h262 whole 59dc86c419ed4738 bytes=243 pics=5 frames=2 findings=13 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=1 PCE-FIELD-PARITY=1 PCE-FIELD-TYPE=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1
+built/fields422/mutant28 scte43 whole 2b97a8c95a67ff8a bytes=243 pics=5 frames=2 findings=17 STUFF-NONZERO=1 SEQ-END-COMPLETE=1 PIC-TEMPORAL-REF=1 PIC-TEMPORAL-REF-FIELDS=1 PCE-FIELD-PARITY=1 PCE-FIELD-TYPE=1 MB-PFIELD-AFTER-IFIELD=6 PL-PROFILE=1 BC-PROFILE=1 BC-FORMAT=1 BC-SEQEXT-FIELDS=1 BC-COLOR-EXPLICIT=1
+built/fields422/mutant28 h262 groups=1 00ab10ab00f29681
+built/fields422/mutant29 h262 whole 3cfaa8d8dfe434fc bytes=251 pics=0 frames=0 findings=5 STUFF-NONZERO=1 SEQ-END-PLACEMENT=2 ORD-UNIT=2
+built/fields422/mutant29 scte43 whole 3cfaa8d8dfe434fc bytes=251 pics=0 frames=0 findings=5 STUFF-NONZERO=1 SEQ-END-PLACEMENT=2 ORD-UNIT=2
+built/fields422/mutant29 h262 groups=2 cf0ad8ac84fd25be

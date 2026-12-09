@@ -48,6 +48,7 @@ const CASES: &[(&str, &str)] = &[
     ("twofmt", include_str!("../vectors/twofmt.jsonl")),
     ("film", include_str!("../vectors/film.jsonl")),
     ("film60", include_str!("../vectors/film60.jsonl")),
+    ("film25", include_str!("../vectors/film25.jsonl")),
     ("taps", include_str!("../vectors/taps.jsonl")),
 ];
 
@@ -65,6 +66,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("twofmt", include_str!("../vectors/twofmt.sha256")),
     ("film", include_str!("../vectors/film.sha256")),
     ("film60", include_str!("../vectors/film60.sha256")),
+    ("film25", include_str!("../vectors/film25.sha256")),
 ];
 
 /// The SHA-256 digests (lowercase hex) of a case's coded streams, in the order of

@@ -23,6 +23,7 @@ regenerates them (below) and the diff of the vectors is part of the change's rev
 | `twofmt.jsonl` | Two formats in one encoder (176x144 progressive with captions, 176x144 interlaced): two batches in every phase |
 | `film.jsonl` | Film mode on a 176x144 interlaced session (`--film 3,2,3,2,3,2,2,i,i,3,3,2`): frames shown for three and two fields with a cut in the cadence, video pictures and a still in between; captions of 30 and 20 constructs; a rate change; four frames held. Some ticks have no picture |
 | `film60.jsonl` | Film mode on a 176x144 progressive session at 59.94 Hz (`--film 3,2,3,2,3,2,1,1,2,3`): frames shown one, two and three times, pictures given up at random, overlapped upload |
+| `film25.jsonl` | Film mode on a 176x144 interlaced session with the cadence of a 25 frames/s source (`tb_timeline::pulldown`, R = 2400/1001: `--film 2,2,3,2,2,3,2,3,…`): pictures of two and three fields in that order, B pictures between them |
 | `<case>.sha256` | SHA-256 of the coded stream of each written session of the case |
 
 Every stream of every case is also checked on its own merits by `tools/gate/gate_small.py` (strict

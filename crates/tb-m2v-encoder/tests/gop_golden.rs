@@ -219,7 +219,7 @@ fn shed_has_missed_off_grid_and_staggered_key_frames() {
 #[test]
 fn cases_of_the_rust_recorder() {
     for name in [
-        "skip", "deadline", "churn", "devin", "twofmt", "film", "film60",
+        "skip", "deadline", "churn", "devin", "twofmt", "film", "film60", "film25",
     ] {
         let seen = replay(name);
         assert!(

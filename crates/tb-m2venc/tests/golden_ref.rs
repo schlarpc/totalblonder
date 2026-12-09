@@ -143,6 +143,7 @@ fn shed_is_byte_identical_on_the_reference_adapter() {
 fn film_is_byte_identical_on_the_reference_adapter() {
     run_case("film");
     run_case("film60");
+    run_case("film25");
 }
 
 /// The table record the kernels read, as `tb-m2venc --golden-tables` writes it, is the

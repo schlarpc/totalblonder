@@ -118,7 +118,7 @@ fn shed() {
 #[test]
 fn cases_of_the_rust_recorder() {
     for name in [
-        "skip", "deadline", "churn", "devin", "twofmt", "film", "film60",
+        "skip", "deadline", "churn", "devin", "twofmt", "film", "film60", "film25",
     ] {
         assert!(replay(name).unwrap() > 20, "{name}");
     }

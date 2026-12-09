@@ -117,6 +117,12 @@ case_ film qcif --size 176x144 --interlaced --gop 15 --bframes 2 --bitrate 40000
 # up at random, the overlapped upload.
 case_ film60 qcif --size 176x144 --fps 60000/1001 --gop 30 --bframes 2 --bitrate 400000 --max-bitrate 600000 \
   --frames 40 --cc --film 3,2,3,2,3,2,1,1,2,3 --force-shed 0.2:3 --overlap
+# A 25 frames/s source on an interlaced session: the cadence of frame-rate conversion
+# (tb_timeline::pulldown, R = 2400/1001 from phase 0), pictures of two and three fields in the
+# order it gives them, with B pictures between (the intervals of H.262 Annex C.11 after
+# anchors of either length: tb_m2v_rate::DecodeClock).
+case_ film25 qcif --size 176x144 --interlaced --gop 15 --bframes 2 --bitrate 400000 --max-bitrate 600000 \
+  --frames 40 --cc --film 2,2,3,2,2,3,2,3,2,2,3,2,3,2,2,3,2,3,2,2,3,2,3,2,2,3,2,3,2,2
 
 if [ -n "$check" ]; then
   status=0

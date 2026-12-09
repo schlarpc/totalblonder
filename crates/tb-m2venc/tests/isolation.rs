@@ -81,7 +81,9 @@ fn no_foreign_byte_reaches_a_result_in_the_golden_cases() {
 /// and film mode.
 #[test]
 fn no_foreign_byte_reaches_a_result_in_the_later_golden_cases() {
-    for case in ["deadline", "churn", "devin", "twofmt", "film", "film60"] {
+    for case in [
+        "deadline", "churn", "devin", "twofmt", "film", "film60", "film25",
+    ] {
         golden(case);
     }
 }

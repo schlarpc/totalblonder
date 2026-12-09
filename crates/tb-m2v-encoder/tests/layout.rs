@@ -110,7 +110,7 @@ fn batch_records_match() {
     }
     // one per golden case, the two-format case two, the churn case four (batches made and
     // given back at run time)
-    assert_eq!(checked, 16);
+    assert_eq!(checked, 17);
 }
 
 fn cfg(w: u32, h: u32, interlaced: bool) -> SessionConfig {

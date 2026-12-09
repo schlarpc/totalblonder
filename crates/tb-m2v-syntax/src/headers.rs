@@ -477,6 +477,7 @@ mod tests {
             "twofmt",
             "film",
             "film60",
+            "film25",
         ] {
             let c = Case::load(name);
             let mut n = 0;
