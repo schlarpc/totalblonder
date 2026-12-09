@@ -61,6 +61,8 @@ pub struct Passthrough {
     ctx: tracing::Span,
     /// Access units handed.
     handed: u64,
+    /// The latest presentation time of the access units handed (`None`: none yet).
+    presented: Option<i64>,
     /// MPEG-2: what the stream's headers said, for repeats of its last picture
     /// ([`Passthrough::fill`]).
     tail: tb_m2v_syntax::tail::Tail,
@@ -83,6 +85,7 @@ impl Passthrough {
             stats,
             ctx,
             handed: 0,
+            presented: None,
             tail: tb_m2v_syntax::tail::Tail::new(),
         }
     }
@@ -216,6 +219,51 @@ impl Passthrough {
         Some(self.coded(au))
     }
 
+    /// The end of the run at process time `end` (27 MHz), where every other stream of the run
+    /// ends (the video hub codes no picture presented at or after it, the audio no frame): the
+    /// passed stream ends there too, and its carrier with all its streams together (TR 101
+    /// 290 §5.2.1 item 1.6, §5.2.2 item 2.5: none of them silent before the carrier's last
+    /// packet). Of the access units its gate released ahead of the hub's clock it keeps the
+    /// longest run, in decoding order, whose pictures are all presented before `end` and
+    /// before every picture it leaves out (with those handed already): its last picture
+    /// presented is whole and none before it is missing (H.262 §6.1.1.11; H.264 §C.4.5.3,
+    /// the output order). The last one kept ends the stream. Until 2026-12-09 every access
+    /// unit released went, now, at the end of the run: a passed stream went on up to a couple
+    /// of seconds after the carrier's other streams (nixark's carrier 13 at a restart).
+    pub fn end_by(&mut self, end: u64) {
+        let end = i64::try_from(end).unwrap_or(i64::MAX);
+        let n = self.queue.len();
+        // (the earliest presentation of the access units from each place on)
+        let mut after = vec![i64::MAX; n + 1];
+        for i in (0..n).rev() {
+            after[i] = after[i + 1].min(self.queue[i].pts.0);
+        }
+        let mut latest = self.presented.unwrap_or(i64::MIN);
+        // (none kept but those handed: closed if they are presented before the rest)
+        let mut keep = (latest < after[0]).then_some(0);
+        for (j, au) in self.queue.iter().enumerate() {
+            latest = latest.max(au.pts.0);
+            if latest >= end {
+                break;
+            }
+            if latest < after[j + 1] {
+                keep = Some(j + 1);
+            }
+        }
+        // (no such run before `end`: the shortest one that closes, a little later)
+        let keep = keep.unwrap_or_else(|| {
+            let mut latest = self.presented.unwrap_or(i64::MIN);
+            (0..n)
+                .find(|&j| {
+                    latest = latest.max(self.queue[j].pts.0);
+                    latest < after[j + 1]
+                })
+                .map_or(n, |j| j + 1)
+        });
+        self.queue.truncate(keep);
+        self.end_stream();
+    }
+
     /// No more access units come: the last one queued ends the stream.
     fn end_stream(&mut self) {
         self.closing = true;
@@ -240,6 +288,7 @@ impl Passthrough {
         if au.ends_stream {
             self.ended = true;
         }
+        self.presented = Some(self.presented.map_or(au.pts.0, |p| p.max(au.pts.0)));
         self.handed += 1;
         self.stats.aus.inc();
         Coded {
@@ -412,5 +461,69 @@ mod tests {
         p.now = u64::MAX;
         assert!(p.next_au().is_some() && p.next_au().is_some());
         assert!(p.ended && p.queue.is_empty());
+    }
+
+    /// An access unit of an MPEG-2 stream with B pictures, by frame: decoded at `dts`,
+    /// presented at `pts` (frame periods).
+    fn frame(dts: i64, pts: i64) -> ReleasedAu {
+        let f = 900_900;
+        ReleasedAu {
+            pts: Ticks27(10 * HZ as i64 + pts * f),
+            dts: Ticks27(10 * HZ as i64 + dts * f),
+            ..au(0, false)
+        }
+    }
+
+    /// The end of the run cuts a passed stream at the end of the others (TR 101 290 items
+    /// 1.6 and 2.5 at a stop: every stream of a carrier ends together), where its pictures
+    /// presented are whole: the longest run in decoding order presented before the end and
+    /// before everything left out, the last of it carrying the end of sequence. Decoding
+    /// order I0 P3 B1 B2 P6 B4 B5 P9 B7 B8 (presented 0 to 9), an end at frame 7.5: I0 to B5
+    /// go (presented 0 to 6); P9 and its B pictures stay out. Before 2026-12-09 everything
+    /// went (nixark's carrier 13 at a restart: dvd's video 1.6 s after the rest).
+    #[test]
+    fn the_end_of_the_run_cuts_the_passed_stream_where_it_is_whole() {
+        let order = [
+            (0, 0),
+            (1, 3),
+            (2, 1),
+            (3, 2),
+            (4, 6),
+            (5, 4),
+            (6, 5),
+            (7, 9),
+            (8, 7),
+            (9, 8),
+        ];
+        let mut p = Passthrough::new(Codec::Mpeg2, PassStats::default(), tracing::Span::none());
+        p.push(order.iter().map(|&(d, s)| frame(d, s)).collect());
+        // (the first two handed already, in the run)
+        p.set_grant(10 * HZ, None);
+        assert!(p.next_au().is_some() && p.next_au().is_some());
+        let end = 10 * HZ + 7 * 900_900 + 450_450;
+        p.end_by(end);
+        p.set_grant(u64::MAX, None);
+        let mut got = Vec::new();
+        while let Some(c) = p.next_au() {
+            got.push(c);
+        }
+        let presented: Vec<i64> = got
+            .iter()
+            .map(|c| (c.pts * 300 - 10 * HZ as i64) / 900_900)
+            .collect();
+        assert_eq!(presented, [1, 2, 6, 4, 5]);
+        assert!(got.last().unwrap().data.ends_with(&M2V_END));
+        assert!(p.ended && p.queue.is_empty());
+        // an end before every picture left: nothing more, the stream ends with what went
+        let mut p = Passthrough::new(Codec::Mpeg2, PassStats::default(), tracing::Span::none());
+        p.push(order.iter().map(|&(d, s)| frame(d, s)).collect());
+        p.end_by(10 * HZ);
+        assert!(p.queue.is_empty());
+        // an end after them all: everything, the last ending it
+        let mut p = Passthrough::new(Codec::Mpeg2, PassStats::default(), tracing::Span::none());
+        p.push(order.iter().map(|&(d, s)| frame(d, s)).collect());
+        p.end_by(20 * HZ);
+        assert_eq!(p.queue.len(), order.len());
+        assert!(p.queue.back().unwrap().ends_stream);
     }
 }

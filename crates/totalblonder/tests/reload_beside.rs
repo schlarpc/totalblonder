@@ -1645,7 +1645,7 @@ fn a_program_a_reload_adds_has_its_source_control() {
 /// Here: carrier 1's program p passes a file of the server's own MPEG-2 (made offline here,
 /// and compliant), a beside it is encoded; the server is stopped while p passes.
 #[test]
-#[ignore = "finding: a passing program's stream goes on past the others' at a stop (TR 101 290 1.6, 2.5)"]
+#[ignore = "a real-time server: run by hand, see the module documentation"]
 fn a_stop_ends_a_passing_program_with_the_others() {
     let worker = Path::new(env!("CARGO_BIN_EXE_totalblonder")).with_file_name("tb-avworker");
     if !worker.is_file() {

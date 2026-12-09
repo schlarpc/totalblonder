@@ -1191,17 +1191,20 @@ fn deliver(s: &HubSession, c: Coded, reconfig: Option<VideoReconfig>) {
     }
 }
 
-/// The end of the run: every encoder closed, its last pictures coded and delivered, each
-/// stream ended.
+/// The end of the run at `end`, the presentation time of the tick not coded (process time):
+/// every encoder closed, its last pictures coded and delivered, each stream ended. A passed
+/// stream ends with them: what it holds that is presented before `end`, now
+/// ([`crate::encode::pass::Passthrough::end_by`]).
 fn finish<D: SurfaceDevice>(
     eng: &mut Engine<D>,
     sessions: &mut [HubSession],
     encs: &mut [Box<dyn ProgramEncoder<D>>],
+    end: u64,
 ) -> Result<(), String> {
     let mut cx = Cx { eng, dc: None };
     for e in encs.iter_mut() {
         if let Some(p) = e.as_pass() {
-            // everything it holds, now
+            p.end_by(end);
             p.set_grant(u64::MAX, None);
         }
         e.close(&mut cx)?;
@@ -2951,7 +2954,7 @@ pub fn run<D: SurfaceDevice>(
         }
         marks.clear();
         if !clock.sleep_until(wake) || timing.end.is_some_and(|e| t >= e) {
-            return finish(&mut eng, &mut sessions, &mut encs);
+            return finish(&mut eng, &mut sessions, &mut encs, t);
         }
         marks.push(("sleep", Instant::now()));
         // The extents the memory thread has ready; one asked for, or given back (never a
