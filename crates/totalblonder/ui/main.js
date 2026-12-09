@@ -7,7 +7,7 @@
 // stream need none.
 
 import { Polled, call, token, saveToken, forgetToken, onRefused } from './api.js';
-import { esc, clock, duration } from './fmt.js';
+import { esc, clock, duration, iso } from './fmt.js';
 import * as overview from './overview.js';
 import * as lineup from './lineup.js';
 import * as modulator from './modulator.js';
@@ -56,6 +56,7 @@ addEventListener('hashchange', () => { if (!signedOut) show(location.hash.slice(
 function header(d, stale) {
   $('m-up').textContent = duration(Math.round((d.at_unix_ms - d.started_at_unix_ms) / 1000));
   $('m-at').textContent = clock(d.at_unix_ms);
+  $('m-at').title = iso(d.at_unix_ms);
   // (health is said only when it is not ok)
   const reasons = d.health.reasons.map((r) => `<span><span class="sq a" aria-hidden="true"></span>Degraded: <b class="is-warn">${esc(r)}</b></span>`).join('');
   if ($('health').innerHTML !== reasons) $('health').innerHTML = reasons;
@@ -98,9 +99,12 @@ function alarms(a) {
     setText(tr.querySelector('.sw'), word);
     setText(tr.querySelector('.tt'), x.title);
     setText(tr.querySelector('.d'), x.detail);
-    setText(tr.querySelector('.when'), `${clock(x.raised_at_unix_ms)}${x.count > 1 ? ` ×${x.count}` : ''}`);
+    const when = tr.querySelector('.when');
+    setText(when, `${clock(x.raised_at_unix_ms)}${x.count > 1 ? ` ×${x.count}` : ''}`);
+    when.title = iso(x.raised_at_unix_ms);
     const st = tr.querySelector('.st');
     setText(st, `${STATE[x.state] ?? x.state}${x.cleared_at_unix_ms ? ` ${clock(x.cleared_at_unix_ms)}` : ''}`);
+    st.title = x.cleared_at_unix_ms ? iso(x.cleared_at_unix_ms) : '';
     st.className = `st${x.state === 'acknowledged' ? ' dim' : ''}`;
     const b = tr.querySelector('button');
     b.hidden = x.state === 'acknowledged';
@@ -136,7 +140,8 @@ $('alarm-btn').addEventListener('click', (e) => {
 });
 
 // ---------------------------------------------------------------- the event log
-const evRow = (tm, cls, text) => `<tr><td>${tm}</td><td class="${cls}">${esc(text)}</td></tr>`;
+/** An event's row: its time (`ms`; null: none known), the UTC time in ISO 8601 on hover. */
+const evRow = (ms, cls, text) => `<tr><td${ms == null ? '' : ` title="${iso(ms)}"`}>${ms == null ? '…' : clock(ms)}</td><td class="${cls}">${esc(text)}</td></tr>`;
 function logPut(html) {
   $('log').insertAdjacentHTML('afterbegin', html);
   $('log-recent').insertAdjacentHTML('afterbegin', html);
@@ -146,8 +151,8 @@ function logPut(html) {
 async function events() {
   const a = await call('GET', `/api/events?since=${lastEvent}`);
   if (!a.ok) return;
-  if (a.body.lost && lastEvent > 0) logPut(evRow('…', 'sev-minor', 'Events missed.'));
-  for (const e of a.body.events) logPut(evRow(clock(e.at_unix_ms), `sev-${e.level}`, e.text));
+  if (a.body.lost && lastEvent > 0) logPut(evRow(null, 'sev-minor', 'Events missed.'));
+  for (const e of a.body.events) logPut(evRow(e.at_unix_ms, `sev-${e.level}`, e.text));
   lastEvent = a.body.last;
 }
 
@@ -244,7 +249,7 @@ async function tick() {
     }
     if (d.events_last < lastEvent || (started && d.started_at_unix_ms !== started)) {
       // (the ids start again with the server: it restarted)
-      logPut(evRow(clock(d.at_unix_ms), 'sev-minor', 'Server restarted.'));
+      logPut(evRow(d.at_unix_ms, 'sev-minor', 'Server restarted.'));
       lastEvent = 0;
     }
     // (what can be watched follows the plan that runs: read again when it changes)
