@@ -15,11 +15,23 @@ fn run(programs: u16, es_bps: u64, seconds: u64, dump: Option<&str>) -> (tb_mux:
 
 /// Feeds `m` synthetic encoders for `seconds` and checks its output, which is returned too.
 fn run_mux(
+    m: tb_mux::Mux,
+    programs: u16,
+    es_bps: u64,
+    seconds: u64,
+    dump: Option<&str>,
+) -> (tb_mux::Mux, Report, Vec<(u64, tb_ts::Packet)>) {
+    run_mux_with(m, programs, es_bps, seconds, dump, |_, _| {})
+}
+
+/// [`run_mux`], with `each` called before every slot with the mux and the slot's STC.
+fn run_mux_with(
     mut m: tb_mux::Mux,
     programs: u16,
     es_bps: u64,
     seconds: u64,
     dump: Option<&str>,
+    mut each: impl FnMut(&mut tb_mux::Mux, u64),
 ) -> (tb_mux::Mux, Report, Vec<(u64, tb_ts::Packet)>) {
     let t0 = m.clock().stc(0).0 + 600 * MS;
     let mut vids: Vec<FakeVideo> = (0..programs)
@@ -36,6 +48,7 @@ fn run_mux(
     let mut file = dump.map(|p| std::fs::File::create(p).unwrap());
     for _ in 0..slots {
         let now = m.clock().stc(m.slot()).0;
+        each(&mut m, now);
         // Encoders deliver about one frame period ahead of D (their output is "on time").
         for (i, v) in vids.iter_mut().enumerate() {
             loop {
@@ -222,6 +235,166 @@ fn eit0_keeps_its_interval_when_the_later_eits_fall_due() {
         "{}",
         report.details()
     );
+}
+
+/// A rating system of our own whose RRT is about a kilobyte (A/65 §6.4: one section of at
+/// most 1,024 bytes): six transport packets of base tables at once, every 10 s.
+fn big_ratings() -> Vec<tb_psip::rating::RatingSystem> {
+    use tb_psip::rating::{RatingDimension, RatingSystem, RatingValue};
+    let dim = |name: &str| RatingDimension {
+        name: name.into(),
+        graduated: true,
+        values: (1..=6)
+            .map(|v| RatingValue {
+                abbrev: format!("{name}{v}"),
+                text: format!("{name} rating {v}, as defined"),
+            })
+            .collect(),
+    };
+    vec![RatingSystem::new(0x10, "Plant ratings", vec![dim("A"), dim("B"), dim("C")]).unwrap()]
+}
+
+/// The tables of four programs whose sources `busy` have a busy guide (an event every 3
+/// minutes with a description, as an HLS VOD playlist's), the others none, with the RRT of
+/// [`big_ratings`]. The first busy source's current event's title is `title`: EIT-0
+/// changes with it.
+fn busy_tables(
+    title: &str,
+    busy: &[u16],
+    versions: &mut tb_psip::version::Versions,
+) -> tb_psip::build::TableSet {
+    use tb_psip::gps::{GpsSeconds, LeapSeconds};
+    use tb_psip::guide::{Event, Schedule};
+    use tb_psip::tables::{EventId, EventLength};
+    use tb_psip::text::{Description, Title};
+    let carrier = tb_psip::lineup::Carrier::new(0x0102, (1..=4).map(program).collect()).unwrap();
+    let leap = LeapSeconds(18);
+    let now = GpsSeconds::from_unix(UNIX0, leap).unwrap();
+    let schedules: Vec<Schedule> = busy
+        .iter()
+        .map(|&src| {
+            let events = (0..120u32)
+                .map(|i| Event {
+                    id: EventId::wrapping(i),
+                    start: GpsSeconds(now.0 - 3600 + i * 180),
+                    length: EventLength::clamped(180),
+                    title: Title::new(&if i == 20 && src == busy[0] {
+                        title.to_owned()
+                    } else {
+                        format!("Episode {i} of the series")
+                    }),
+                    description: Some(Description::new(
+                        "An episode of the series, as the playlist says.",
+                    )),
+                    descriptors: vec![],
+                })
+                .collect();
+            Schedule::new(
+                tb_psip::lineup::SourceId::new(src).unwrap(),
+                "VOD",
+                events,
+                leap,
+            )
+            .0
+        })
+        .collect();
+    tb_psip::build::build_with_ratings(
+        &carrier,
+        &schedules,
+        &tb_psip::build::GuideConfig::default(),
+        &big_ratings(),
+        now,
+        leap,
+        versions,
+    )
+    .unwrap()
+}
+
+/// Four programs for `seconds` with [`busy_tables`] of `busy`, a new set every 10 s (and
+/// 37 ms, off EIT-0's grid) with the current event's title changed, as `tb-ts-verify` reads
+/// the output: the EIT-0 sections' intervals over 500 ms (the count, and the first lines),
+/// the table overruns, the base tables' interval findings (PAT, PMT, MGT, CVCT, STT, RRT, the
+/// PSIP rate and smoothing buffer), and EIT-0's longest interval, ms.
+fn eit0_run(busy: &[u16], seconds: u64) -> (u64, String, u64, u64, u64) {
+    let programs = 4;
+    let mut versions = tb_psip::version::Versions::new();
+    let mut m = mux(programs, 5_400_000);
+    m.set_tables(&busy_tables("Episode 20", busy, &mut versions));
+    let t0 = m.clock().stc(0).0;
+    let mut next = t0 + 10 * 1000 * MS;
+    let mut k = 0;
+    let (m, r, out) = run_mux_with(m, programs, 5_400_000, seconds, None, |m, now| {
+        if now >= next {
+            k += 1;
+            let t = format!("Episode 20, part {k}");
+            m.set_tables(&busy_tables(&t, busy, &mut versions));
+            next += 10 * 1000 * MS + 37 * MS;
+        }
+    });
+    let bytes: Vec<u8> = out.iter().flat_map(|(_, p)| p.0).collect();
+    let report = tb_ts_verify::check(
+        &bytes,
+        &tb_ts_verify::Options {
+            rate: Some(38_800_000.0),
+            ..tb_ts_verify::Options::default()
+        },
+    );
+    let lines: String = report
+        .details()
+        .lines()
+        .filter(|l| l.contains("EIT0-INTERVAL"))
+        .take(8)
+        .collect::<Vec<_>>()
+        .join("\n");
+    use tb_ts_verify::Rule as R;
+    let base: u64 = [
+        R::PatInterval,
+        R::PatIntervalTr,
+        R::PmtInterval,
+        R::PmtIntervalTr,
+        R::MgtInterval,
+        R::VctInterval,
+        R::SttInterval,
+        R::RrtInterval,
+        R::PsipRate,
+        R::PsipSbOverflow,
+    ]
+    .into_iter()
+    .map(|x| report.count(x))
+    .sum();
+    let eit0 = busy_tables("x", busy, &mut tb_psip::version::Versions::new())
+        .tables
+        .iter()
+        .find(|t| t.kind == tb_psip::build::TableKind::Eit(0))
+        .map(|t| t.pid.get())
+        .unwrap();
+    let gap = r.table_max_gap.get(&(0xCB, eit0)).copied().unwrap_or(0) / MS;
+    (
+        report.count(R::Eit0Interval),
+        lines,
+        m.table_overruns(),
+        base,
+        gap,
+    )
+}
+
+/// Each section of EIT-0 comes round within 500 ms (A/65 §7.1, recommended; SCTE 54
+/// §7.8.1.2), with room to spare, read by `tb-ts-verify` from the real output, on a carrier
+/// whose tables keep every period (no overrun): four programs, one with an event every three
+/// minutes (an EIT-0 of several packets), a kilobyte RRT every 10 s, a new table set every
+/// 10 s that changes EIT-0. Production on nixark, 2026-12-09, a carrier of 4 programs, one of
+/// them on an HLS VOD playlist with an event every 3 minutes, `table_overruns=0`: `S4
+/// EIT0-INTERVAL ... EIT-0 source 20 section 0: 502.632 ms since the previous one`, every
+/// 90 s or so (the RRT's 10 s and EIT-0's 450 ms meet every 90 s). Here, before the fix: 506,
+/// 503 and 510 ms in 185 s.
+#[test]
+#[ignore = "finding: EIT-0 goes over 500 ms after the instance before when base tables have just spent the budget (A/65 §7.1; SCTE 54 §7.8.1.2)"]
+fn eit0_keeps_its_interval_beside_a_busy_carousel() {
+    let (late, lines, overruns, base, gap) = eit0_run(&[4], 185);
+    assert_eq!(overruns, 0, "the tables keep their periods");
+    assert_eq!(base, 0, "the base tables keep their intervals");
+    assert_eq!(late, 0, "{lines}");
+    assert!(gap <= 490, "EIT-0's longest interval: {gap} ms");
 }
 
 #[test]
