@@ -2391,6 +2391,36 @@ fn captions_from_an_input_subtitle_track() {
     assert!(err(&other).contains("input_subtitles"), "{}", err(&other));
 }
 
+/// CTA-708-E §4.5: "There shall be at most one CEA-608 datastream signaled" (A/65 §6.9.2's
+/// entries are its metadata): one `digital_cc` 0 entry whichever fields carry CEA-608, its
+/// `line21_field` 0 when field 1 is among them, then one entry per CEA-708 service.
+#[test]
+fn one_cea608_entry_for_both_fields() {
+    use tb_captions::switch::Services;
+    use tb_psip::descriptor::CaptionKind;
+    let kinds = |field: [bool; 2], dtvcc: u8| -> Vec<CaptionKind> {
+        crate::config::caption_services(Services { field, dtvcc }, Lang::ENG)
+            .into_iter()
+            .map(|c| c.kind)
+            .collect()
+    };
+    let n = |k| CaptionKind::Digital(tb_psip::descriptor::ServiceNumber::new(k).unwrap());
+    assert_eq!(
+        kinds([true, true], 0b11),
+        [CaptionKind::Line21 { field2: false }, n(1), n(2)]
+    );
+    assert_eq!(
+        kinds([true, false], 0),
+        [CaptionKind::Line21 { field2: false }]
+    );
+    assert_eq!(
+        kinds([false, true], 0),
+        [CaptionKind::Line21 { field2: true }]
+    );
+    assert_eq!(kinds([false, false], 0b1), [n(1)]);
+    assert!(kinds([false, false], 0).is_empty());
+}
+
 /// GUIDE §5 "Files": a subtitle file is given to its file input (`[[input.file]]
 /// subtitles`), where it is a text subtitle track of that input, before the input's own; a
 /// program whose live input it is takes it as any text track. A program's `captions.file`

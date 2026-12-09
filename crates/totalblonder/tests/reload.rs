@@ -936,10 +936,7 @@ fn captions_change_in_the_running_stream() {
     let back = &pics[last_on + runs[1].1];
     assert_eq!(
         back.announced,
-        [
-            common::CaptionSvc::Line21(false),
-            common::CaptionSvc::Digital(1)
-        ]
+        [common::CaptionSvc::Cea608, common::CaptionSvc::Digital(1)]
     );
     let gap_ms = gap.len() as f64 * 1001.0 / 30.0;
     eprintln!("captions off for {gap_ms:.0} ms of pictures; PMT versions {v:?}");

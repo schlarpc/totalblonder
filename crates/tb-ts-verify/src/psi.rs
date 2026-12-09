@@ -764,6 +764,14 @@ pub(crate) fn caption_desc(b: &[u8], pid: u16, sink: &mut Sink) {
         });
         return;
     }
+    // (CTA-708-E §4.5: "There shall be at most one CEA-608 datastream signaled. The CEA-608
+    // data itself signals the individual CEA-608 caption channels.")
+    let line21 = (0..n).filter(|k| b[1 + 6 * k + 3] & 0x80 == 0).count();
+    if line21 > 1 {
+        sink.emit(Rule::DescCaption, p, || {
+            format!("caption_service_descriptor: {line21} CEA-608 entries (at most one)")
+        });
+    }
     for k in 0..n {
         let s = &b[1 + 6 * k..1 + 6 * (k + 1)];
         let digital = s[3] & 0x80 != 0;

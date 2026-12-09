@@ -1391,8 +1391,11 @@ turn with the rest of the guide, which it would otherwise hold back for good.
     (`tb_captions::switch::Relay`): a service it begins later is announced first. An EIT
     event keeps a service that stopped after it began (A/65 §6.9.2). Every DTVCC packet of a
     program takes the next `sequence_number` whichever source made it (§5.1). The lineup's
-    caption entry is the most a program may announce, which its PMT is sized for: eight
-    services (CC1, CC3, services 1 to 6) with `auto` and `input`. Not done: an input's
+    caption entry is the most a program may announce, which its PMT is sized for: seven
+    entries (the CEA-608 data stream, services 1 to 6) with `auto` and `input`. The CEA-608
+    data stream is one entry whichever fields carry it (CTA-708-E §4.5: "at most one CEA-608
+    datastream signaled"; until 2026-12-08 an entry per field; `tb-ts-verify`'s
+    `DESC-CAPTION` checks it). Not done: an input's
     extended DTVCC services (7 to 63) are not passed; CEA-608 Text mode is not erased by
     EDM; while a program's video passes its input through, the PMT keeps what the feed last
     announced.

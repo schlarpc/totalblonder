@@ -349,6 +349,14 @@ impl Feed {
         if want == self.announced {
             return;
         }
+        // (the same entries, a field of CEA-608 more or less: the data stream is one entry,
+        // `config::caption_services`; nothing to send)
+        if crate::config::caption_services(want.0, want.1)
+            == crate::config::caption_services(self.announced.0, self.announced.1)
+        {
+            self.announced = want;
+            return;
+        }
         // (a service withdrawn: once every picture with bytes has come out of the encoder)
         let withdraws = !want.0.contains(self.announced.0);
         if withdraws && (!self.in_flight.is_empty() || !self.sp.is_idle()) {

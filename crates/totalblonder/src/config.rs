@@ -1134,24 +1134,32 @@ impl CaptionsFrom {
     }
 }
 
-/// The caption_service_descriptor entries of `services` in `lang` (A/65 §6.9.2): CEA-608 by
-/// field, then the DTVCC services. `wide_aspect_ratio` is set, as the program's captions have
+/// The caption_service_descriptor entries of `services` in `lang` (A/65 §6.9.2): one CEA-608
+/// entry, then the DTVCC services. `wide_aspect_ratio` is set, as the program's captions have
 /// always been announced.
+///
+/// One CEA-608 entry whichever fields carry CEA-608: "There shall be at most one CEA-608
+/// datastream signaled. The CEA-608 data itself signals the individual CEA-608 caption
+/// channels" (CTA-708-E §4.5, whose metadata A/65 §6.9.2 encodes: "Each iteration ... defines
+/// one CEA-708 digital closed caption service or one 608 data stream"). Its `line21_field` is
+/// 0 where field 1 is in it ("not expected to be used by receivers"), and its language "has
+/// no meaning" (A/65 §6.9.2). Until 2026-12-08 a program sending CEA-608 on both fields
+/// announced an entry per field.
 pub fn caption_services(
     services: tb_captions::switch::Services,
     lang: tb_psip::text::Lang,
 ) -> Vec<tb_psip::descriptor::CaptionService> {
     use tb_psip::descriptor::{CaptionKind, CaptionService, ServiceNumber};
     let mut v = Vec::new();
-    for (i, on) in services.field.iter().enumerate() {
-        if *on {
-            v.push(CaptionService {
-                lang,
-                kind: CaptionKind::Line21 { field2: i == 1 },
-                easy_reader: false,
-                wide: true,
-            });
-        }
+    if services.field[0] || services.field[1] {
+        v.push(CaptionService {
+            lang,
+            kind: CaptionKind::Line21 {
+                field2: !services.field[0],
+            },
+            easy_reader: false,
+            wide: true,
+        });
     }
     for n in services.dtvcc_services() {
         if let Some(sn) = ServiceNumber::new(n) {

@@ -959,6 +959,18 @@ static CASES: &[Case] = &[
             std(&spec)
         },
     },
+    Case {
+        name: "caption_service_descriptor with a CEA-608 entry per field",
+        rules: &["DESC-CAPTION"],
+        make: || {
+            let mut spec = Spec::default();
+            spec.programs[0].video_desc.extend_from_slice(&[
+                0x86, 0x0D, 0xE2, b'e', b'n', b'g', 0x7E, 0x3F, 0xFF, b's', b'p', b'a', 0x7F, 0x3F,
+                0xFF,
+            ]);
+            std(&spec)
+        },
+    },
     // ------------------------------------------------------------------ PES
     Case {
         name: "audio PES without start code",

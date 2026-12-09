@@ -331,7 +331,7 @@ rules! {
     DescGenre, "DESC-GENRE", Descriptor, S3, Yes, "A/65 §6.9.13, Table 6.38; §6.7.2, Table 6.20", "78-79; 58-59",
         "genre_descriptor: reserved '111'; attribute_count 1 to 31 and descriptor_length 1 + attribute_count; each attribute 0x01 to 0xFE; with no DCC Selection Code Table on the stream, each attribute is a code Table 6.20 assigns (0x20 to 0xAD).";
     DescCaption, "DESC-CAPTION", Descriptor, S3, Yes, "A/65 §6.9.2, Table 6.26", "68-70",
-        "caption_service_descriptor: length 1 + 6 x number_of_services; number_of_services 1 to 16; caption_service_number 1 to 63 when digital_cc is 1.";
+        "caption_service_descriptor: length 1 + 6 x number_of_services; number_of_services 1 to 16; caption_service_number 1 to 63 when digital_cc is 1; at most one digital_cc 0 entry (CTA-708-E §4.5: \"at most one CEA-608 datastream signaled\").";
 
     // ------------------------------------------------------------------ PES
     PesStart, "PES-START", Pes, S1, Yes, "H.222.0 §2.4.3.3, §2.4.3.6", "21, 33",

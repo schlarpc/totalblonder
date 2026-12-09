@@ -356,11 +356,13 @@ pub fn check_h264(pes: &[Pes]) -> H264Report {
     r
 }
 
-/// A caption service, as a PMT announces it and as a picture carries it: CEA-608 by field
-/// (`Line21(false)` field 1, `Line21(true)` field 2), or a CEA-708 service number.
+/// A caption service, as a PMT announces it and as a picture carries it: the CEA-608 data
+/// stream, one whatever fields carry it (CTA-708-E §4.5: "at most one CEA-608 datastream
+/// signaled. The CEA-608 data itself signals the individual CEA-608 caption channels"), or a
+/// CEA-708 service number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CaptionSvc {
-    Line21(bool),
+    Cea608,
     Digital(u8),
 }
 
@@ -417,7 +419,7 @@ fn pmt_captions(sec: &[u8], video_pid: u16) -> Option<(u8, Vec<CaptionSvc>)> {
                         out.push(if e[3] & 0x80 != 0 {
                             CaptionSvc::Digital(e[3] & 0x3F)
                         } else {
-                            CaptionSvc::Line21(e[3] & 0x01 != 0)
+                            CaptionSvc::Cea608
                         });
                     }
                 }
@@ -491,7 +493,7 @@ pub fn captions_on_air(ts: &[u8], pmt_pid: u16, video_pid: u16) -> Vec<Captioned
             for c in cc.iter().flatten() {
                 if c[0] & 0x04 != 0 && c[0] & 0x03 < 2 {
                     let f2 = c[0] & 0x03 == 1;
-                    sent.push(CaptionSvc::Line21(f2));
+                    sent.push(CaptionSvc::Cea608);
                     pairs.push((f2, [c[1], c[2]]));
                 }
             }

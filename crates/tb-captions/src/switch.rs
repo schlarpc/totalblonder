@@ -33,7 +33,8 @@
 //!
 //! **Services.** [`Services`]: CEA-608 field 1 and field 2, and DTVCC services 1 to 6. A
 //! source's extended services (7 to 63) are not passed: the PMT's descriptor is sized for the
-//! eight entries at most a program announces (A/65 §6.9.2 allows 16).
+//! seven entries at most a program announces, the CEA-608 data stream and services 1 to 6
+//! (A/65 §6.9.2 allows 16).
 //!
 //! **Passing a source** ([`Relay`]). CEA-608 constructs of a field not announced become
 //! padding. DTVCC packets are reassembled, cut down to the announced services (the blocks of
