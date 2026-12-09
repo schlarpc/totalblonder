@@ -2760,7 +2760,7 @@ What DVD video has, against the gate's rules and the standards:
 | Property | Standard | The gate |
 |---|---|---|
 | 720×480, 4:3 or 16:9, MP@ML | SCTE 43 Table 3 | Passes (§9.4.1) |
-| 3:2 soft telecine: repeat_first_field, top_field_first on progressive_frame 1 pictures | H.262 §6.3.10, Table 6-18; §7.12 (fields alternate) | Passes; each picture is stamped at the end of the one before by its 2 or 3 fields (H.262 Annex C), across cadence changes; `OUT-FIELD-PARITY` and the PCE rules checked by the verifier |
+| 3:2 soft telecine: repeat_first_field, top_field_first on progressive_frame 1 pictures | H.262 §6.3.10; §7.12 (fields alternate) | Passes; in display order each picture's PTS is where the one before ends, by its 2 or 3 fields, across cadence changes; in coding order each DTS follows the one before by the interval of H.262 Annex C.9 or C.11 (a B picture's own fields, else the previous I or P picture's); `OUT-FIELD-PARITY` and the PCE rules checked by the verifier |
 | Open GOPs after the first, closed_gop 0, leading B pictures | H.262 §6.3.8 | Pass inside a run; a run starts and passthrough enters only at a closed group (`PT-ENTRY-OPEN`), since after a switch the decoder has no earlier picture |
 | broken_link 1 | H.262 §6.3.8 (an edit; a decoder may skip the leading B pictures) | Legal: passes inside a run (`GOP-BROKEN-LINK` is S4); not an entry point (its leading B pictures cannot be decoded) |
 | GOPs of up to 18 pictures, 45 fields with repeats (0.75 s) | DVD-Video; no MPEG-2 rule (SCTE 54 §9.2 informative) | Within `max_group_ms` (1 s). Before a run, repeat_first_field was counted as a progressive sequence's frame tripling and an 18-picture film GOP was refused `PT-GROUP-DURATION`; fixed |

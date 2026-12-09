@@ -472,7 +472,7 @@ pub(crate) fn parse(au: &[u8]) -> AuInfo {
 }
 
 /// The display duration of a frame picture in field periods (half frame periods for a
-/// progressive sequence): H.262 §6.3.10 and Table 6-18 (repeat_first_field).
+/// progressive sequence): H.262 §6.3.10 and §7.12 (repeat_first_field).
 pub(crate) fn fields(p: &PicInfo, progressive_sequence: bool) -> i64 {
     match (progressive_sequence, p.rff, p.tff) {
         (true, false, _) => 2,
