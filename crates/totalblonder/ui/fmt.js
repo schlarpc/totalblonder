@@ -8,6 +8,16 @@ export const clock = (ms) => {
   const p = (n) => String(n).padStart(2, '0');
   return `${p(t.getHours())}:${p(t.getMinutes())}:${p(t.getSeconds())}`;
 };
+/** A time in UTC, ISO 8601, for a timestamp's hover (`2026-12-08T23:35:39Z`). */
+export const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+/**
+ * A state word as every page shows it (owner, 2026-12-08: "'delivering' now looks very silly
+ * next to BOLD AND COLOR TAGGED 'away'"): every state in the same weight and size; a fault
+ * (`level` `warn` or `bad`) in its color with its lamp, a normal state plain.
+ */
+export const stateWord = (word, level = '') => (level
+  ? `<span class="is-${level}"><span class="sq ${level === 'bad' ? 'r' : 'a'}" aria-hidden="true"></span>${esc(word)}</span>`
+  : esc(word));
 export const duration = (s) => {
   if (s == null) return '—';
   if (s < 120) return `${s} s`;

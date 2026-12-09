@@ -95,8 +95,10 @@ table.kv { width: 100%; border-collapse: collapse; }
 .log td:first-child { width: 6em; font: 11px var(--f-num); white-space: nowrap; }
 .dim, .sub { color: var(--dim); }
 .sub { display: block; font-size: 11px; }
-.is-warn, .sev-minor, .sev-warn { color: var(--warn); font-weight: bold; }
-.is-bad, .sev-major { color: var(--bad); font-weight: bold; }
+/* a state in the same weight and size as every other: a fault in its color (with its lamp,
+   fmt.js stateWord), never bold */
+.is-warn, .sev-minor, .sev-warn { color: var(--warn); }
+.is-bad, .sev-major { color: var(--bad); }
 .sev-ok { color: var(--ok); }
 /* the alarms: the title a fair share of the width beside its detail (which wraps, a long word
    too), the severity on one line */
@@ -234,23 +236,23 @@ table.pend { table-layout: fixed; min-width: 520px; }
 .slots-t col.c-mod { width: 7em; } .slots-t col.c-slot, .slots-t col.c-rf { width: 4em; } .slots-t col.c-in { width: 7em; }
 .slots-t th.mod { background: var(--th); color: var(--title); vertical-align: top; text-align: left; font-size: 12px;
   border-right: 1px solid var(--line-2); border-bottom: 0; }
-.slots-t th.mod .tag { display: block; font-weight: bold; }
+.slots-t th.mod .tag { display: block; font-weight: normal; }
 .slots-t tbody + tbody td, .slots-t tbody + tbody th.mod { border-top: 2px solid var(--line-2); }
 .slots-t tbody + tbody tr + tr td { border-top: 0; }
-.slots-t td.is-diff, #dev-halt-t td.is-diff { color: var(--bad); font-weight: bold; }
-.slots-t tr.st-drift td.state, .slots-t tr.st-held td.state { color: var(--warn); font-weight: bold; }
-.slots-t tr.st-drift td.state::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 5px;
-  border: 1px solid #4a5560; background: var(--lamp-warn); animation: flash .5s steps(1) infinite; }
+.slots-t td.is-diff, #dev-halt-t td.is-diff { color: var(--bad); }
+.slots-t tr.st-drift td.state, .slots-t tr.st-held td.state { color: var(--warn); }
+.slots-t tr.st-drift td.state::before, .slots-t tr.st-held td.state::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 5px;
+  border: 1px solid #4a5560; background: var(--lamp-warn); }
+.slots-t tr.st-drift td.state::before { animation: flash .5s steps(1) infinite; }
 .slots-t tr.st-not_read td.state { color: var(--dim); }
-.tag { font-size: 11px; font-weight: bold; color: var(--warn); }
-.tag.bad { color: var(--bad); }
+.tag { font-size: 11px; }
 /* the plan: a row per RF module, its settings in columns */
 table.plan-t { width: auto; margin: 0 0 6px; border-top: 1px solid var(--rule); }
 .plan-t tbody th { font-size: 12px; font-weight: bold; color: var(--title); }
 .plan-t input { width: 5em; }
 #dev-plan .rows { padding: 2px 0 4px; }
 #drift details { padding: 4px 8px; }
-#drift summary { cursor: pointer; color: var(--warn); font-weight: bold; }
+#drift summary { cursor: pointer; }
 .drift-list { margin: 4px 0 0; padding-left: 20px; }
 
 /* ---- Watch: the picture in a console window, the readouts and the program beside it */

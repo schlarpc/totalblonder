@@ -8,7 +8,7 @@
 // server that does not serve viewing has none.
 
 import { call } from './api.js';
-import { captionsWord, esc, mbps } from './fmt.js';
+import { captionsWord, esc, mbps, stateWord } from './fmt.js';
 
 const $ = (id) => document.getElementById(id);
 let channels = null;   // [{id, carrier, number, url, …}], or null: viewing is not served
@@ -142,7 +142,7 @@ function draw() {
   const src = p.forced !== 'auto' ? `${p.source}, forced` : p.source === 'none' ? '—' : p.source;
   // (the input the source on the air comes from, when it is one)
   const input = p.source === 'live' ? p.live_input : p.source === 'standby' ? p.standby_input : null;
-  setHTML('w-src', `<span class="${p.source === 'slate' ? 'is-bad' : p.source === 'standby' || p.forced !== 'auto' ? 'is-warn' : ''}">${esc(src)}</span>${input ? ` <span class="dim">(${esc(input)})</span>` : ''}`);
+  setHTML('w-src', `${stateWord(src, p.source === 'slate' ? 'bad' : p.source === 'standby' || p.forced !== 'auto' ? 'warn' : '')}${input ? ` <span class="dim">(${esc(input)})</span>` : ''}`);
   setHTML('w-rate', `${mbps(p.produced_bps ?? p.granted_bps)} of ${mbps(p.max_bps)} Mb/s`);
   setHTML('w-csrc', esc(captionsWord(p)));
   const f = $('w-force');
@@ -151,7 +151,7 @@ function draw() {
   const rows = c.programs.map((q) => {
     const on = q.id === id;
     const qf = q.rung > 0 ? `<span class="is-warn">${esc(q.format)}</span> <span class="dim">(${esc(q.formats[0])})</span>` : esc(q.format);
-    const qs = q.source === 'live' ? 'live' : `<span class="${q.source === 'slate' ? 'is-bad' : 'is-warn'}">${esc(q.source)}</span>`;
+    const qs = stateWord(q.source, q.source === 'live' ? '' : q.source === 'slate' ? 'bad' : 'warn');
     return `<tr${on ? ' class="on"' : ''}><td>${esc(q.virtual_channel)}</td><td>${esc(q.short_name)}</td><td>${qf}</td><td>${qs}</td><td class="n">${mbps(q.produced_bps ?? q.granted_bps)}</td><td>${on ? 'Watching' : urlOf(q.id) ? `<a class="btn watch" href="#watch/${encodeURIComponent(q.id)}">Watch</a>` : ''}</td></tr>`;
   }).join('');
   setHTML('w-car', rows);

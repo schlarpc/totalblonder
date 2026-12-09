@@ -2,7 +2,7 @@
 // list is inherited whole): up to three tracks, each a language, a layout and a codec; the
 // keys the page does not edit (a rate, a label, passthrough) are kept as they are.
 
-import { esc } from './fmt.js';
+import { esc, stateWord } from './fmt.js';
 import { q } from './help.js';
 
 const LAYOUTS = [['auto', 'as input'], ['stereo', 'stereo'], ['mono', 'mono'], ['5.1', '5.1'], ['7.1', '7.1']];
@@ -35,7 +35,7 @@ export function editor(cur, inherited) {
         ? 'As input'
         : inherited.list.length
         ? `${esc(summary(inherited.list))} (from ${esc(fromName(inherited.from))})`
-        : '<span class="is-warn">No sound</span>';
+        : stateWord('No sound', 'warn');
       return `<div class="aud"><div class="row"><span class="lbl">Tracks${q('audio')}</span><span class="val"><span class="dim">${said}</span>
         <button type="button" class="btn" data-audio-own>Set tracks here</button></span></div></div>`;
     }

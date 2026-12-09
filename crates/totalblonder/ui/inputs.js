@@ -5,7 +5,7 @@
 // line-up's pending changes (lineup.js): one Check, one Apply, one reload.
 
 import { call } from './api.js';
-import { esc } from './fmt.js';
+import { esc, stateWord } from './fmt.js';
 import * as L from './lineup.js';
 import { q, aside } from './help.js';
 
@@ -158,7 +158,7 @@ export function stateOf(x, live = L.S.live) {
 }
 
 /** A state as the page shows it: away marked (the one fault), every other plain. */
-export const stateHtml = (st) => (st === 'away' ? '<span class="is-warn"><span class="sq a" aria-hidden="true"></span>away</span>' : esc(st));
+export const stateHtml = (st) => stateWord(st, st === 'away' ? 'warn' : '');
 
 const usedHtml = (used) => used.map((u) => (u.href ? `<a href="${esc(u.href)}">${esc(u.label)}</a>` : esc(u.label))).join(', ');
 

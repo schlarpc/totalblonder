@@ -7,7 +7,7 @@
 // source force is on the Watch page (viewer.js).
 
 import { call, seg, quoted } from './api.js';
-import { esc, clock } from './fmt.js';
+import { esc, clock, stateWord } from './fmt.js';
 import * as viewer from './viewer.js';
 import * as inputsView from './inputs.js';
 import * as carriersView from './carriers.js';
@@ -806,7 +806,7 @@ function drawTable() {
       ${cell(isChangedHere('max_kbps'), `<input id="${fid('mk')}" aria-label="${esc(id)} max rate, Mb/s" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}" data-f="max_kbps" class="f-num">`)}
       ${cell(isChangedHere('live_input'), `<select id="${fid('li')}" aria-label="${esc(id)} live input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
       ${cell(isChangedHere('standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOptions(v('standby_input'), `${standbyName(inh('standby_input'))} (${inheritedFrom(id, 'standby_input')})`)}</select>`)}
-      <td class="c-now"><span class="${nowClass(lp)}">${esc(isNew ? 'new' : nowWord(lp))}</span>${quiet ? ' <span class="is-warn">no sound</span>' : ''}</td>
+      <td class="c-now"><span class="src">${isNew ? 'new' : nowHtml(lp)}</span>${quiet ? ` ${stateWord('no sound', 'warn')}` : ''}</td>
       <td class="c-act"><a class="btn" href="#lineup/${encodeURIComponent(id)}">Edit</a> ${isNew ? '' : watchOf(id)} <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove ${esc(id)}">Remove</button>${dirty && !isNew ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
     </tr>`;
   }).join('');
@@ -928,7 +928,8 @@ function updateNow() {
   host.querySelectorAll('tr[data-id]').forEach((tr) => {
     const lp = liveProgram(tr.dataset.id);
     const el = tr.querySelector('.src');
-    if (lp && el && el.textContent !== nowWord(lp)) { el.className = nowClass(lp); el.textContent = nowWord(lp); }
+    const html = lp ? nowHtml(lp) : null;
+    if (el && html != null && el.innerHTML !== html) el.innerHTML = html;
   });
   if (view.page === 'inputs') inputsView.updateNow();
 }
@@ -942,7 +943,9 @@ export const nowWord = (lp) => {
   return lp.forced && lp.forced !== 'auto' ? `${w}, forced` : w;
 };
 /** Its mark: the slate red (off the air in effect), standby or a force amber, live plain. */
-export const nowClass = (lp) => `src${lp?.source === 'slate' ? ' is-bad' : lp?.source === 'standby' || (lp?.forced && lp.forced !== 'auto') ? ' is-warn' : ''}`;
+export const nowLevel = (lp) => (lp?.source === 'slate' ? 'bad' : lp?.source === 'standby' || (lp?.forced && lp.forced !== 'auto') ? 'warn' : '');
+/** The word with its mark, as the On air column shows it. */
+export const nowHtml = (lp) => stateWord(nowWord(lp), nowLevel(lp));
 
 const FIELD_NAME = {
   virtual_channel: 'Channel', short_name: 'Name', carrier: 'Carrier', format: 'Format',

@@ -1,7 +1,7 @@
 // The Status page: the plant, the encoder, each carrier with its programs, the inputs
 // (GET /api/live). The alarms and the events are main.js's.
 
-import { captionsWord, esc, mbps, pct } from './fmt.js';
+import { captionsWord, esc, mbps, pct, stateWord } from './fmt.js';
 import * as viewer from './viewer.js';
 
 /** An input's kind as the Inputs page names it (the live document's names are the server's). */
@@ -78,11 +78,13 @@ function meter(id, frac, warn, bad) {
   el.setAttribute('aria-label', frac == null ? 'not known' : pct(frac));
 }
 
-/** Says a value, marked as not normal or not. */
+/** Says a value, marked as not normal (`is-warn`, `is-bad`: its color and lamp) or not. */
 function say(id, text, cls = '') {
   const el = $(id);
-  if (el.textContent !== text) el.textContent = text;
-  if (el.className !== cls) el.className = cls;
+  const html = stateWord(text, cls === 'is-warn' ? 'warn' : cls === 'is-bad' ? 'bad' : '');
+  if (el.innerHTML !== html) el.innerHTML = html;
+  const c = cls === 'is-warn' || cls === 'is-bad' ? '' : cls;
+  if (el.className !== c) el.className = c;
 }
 
 /** The modulator's word on the Status page (modulator.js's summary). */
@@ -140,9 +142,8 @@ export function draw(live) {
       if (fmt.innerHTML !== f) fmt.innerHTML = f;
       const src = r.tr.querySelector('.src');
       const word = p.forced !== 'auto' ? `${p.source}, forced` : p.source === 'live' || p.source === 'none' ? (p.source === 'none' ? '—' : 'live') : p.source;
-      const cls = `src${p.source === 'slate' ? ' is-bad' : p.source === 'standby' || p.forced !== 'auto' ? ' is-warn' : ''}`;
-      if (src.textContent !== word) src.textContent = word;
-      if (src.className !== cls) src.className = cls;
+      const html = stateWord(word, p.source === 'slate' ? 'bad' : p.source === 'standby' || p.forced !== 'auto' ? 'warn' : '');
+      if (src.innerHTML !== html) src.innerHTML = html;
       const cc = r.tr.querySelector('.cc');
       const cw = captionsWord(p);
       if (cc.textContent !== cw) cc.textContent = cw;
@@ -157,10 +158,8 @@ export function draw(live) {
   // (the Inputs page's words: an input no program uses does not run)
   const named = (id) => progs.some((p) => p.live_input === id || p.standby_input === id);
   const ins = live.inputs.map((i) => {
-    const st = !named(i.id) ? '<td>unused</td>'
-      : i.present === false ? '<td class="is-warn"><span class="sq a" aria-hidden="true"></span>away</td>'
-        : i.present == null ? '<td>starting</td>' : '<td>delivering</td>';
-    return `<tr><td>${esc(i.id)}</td><td>${esc(KIND[i.kind] ?? i.kind)}</td>${st}</tr>`;
+    const st = !named(i.id) ? 'unused' : i.present === false ? stateWord('away', 'warn') : i.present == null ? 'starting' : 'delivering';
+    return `<tr><td>${esc(i.id)}</td><td>${esc(KIND[i.kind] ?? i.kind)}</td><td>${st}</td></tr>`;
   }).join('');
   if ($('inputs').innerHTML !== ins) $('inputs').innerHTML = ins;
 }

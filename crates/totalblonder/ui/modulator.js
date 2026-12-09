@@ -4,7 +4,7 @@
 // meant against what the box read back, and their resume (POST /api/modulator/writes/resume).
 
 import { call, Polled } from './api.js';
-import { esc, mbps, duration, clock } from './fmt.js';
+import { esc, mbps, duration, clock, stateWord } from './fmt.js';
 import { stageMode, stagedMode, stagePlan, stagedPlan, S, load, carriers } from './lineup.js';
 
 const $ = (id) => document.getElementById(id);
@@ -121,15 +121,16 @@ const STATE = { in_sync: '', drift: 'drift', held: 'drift, not written', not_rea
 function draw(d) {
   if (!d) return;
   const sup = $('dev-sup');
-  sup.textContent = !d.reachable ? 'unreachable' : d.paused ? `paused ${duration(d.paused_left_s)}` : d.halted ? `${d.mode}, writes halted` : d.mode;
-  sup.className = !d.reachable || d.halted ? 'is-bad' : d.paused ? 'is-warn' : '';
+  const supHtml = stateWord(!d.reachable ? 'unreachable' : d.paused ? `paused ${duration(d.paused_left_s)}` : d.halted ? `${d.mode}, writes halted` : d.mode,
+    !d.reachable || d.halted ? 'bad' : d.paused ? 'warn' : '');
+  if (sup.innerHTML !== supHtml) sup.innerHTML = supHtml;
   drawHalt(d.halted, d.resume_asked);
   $('dev-drift-ro').hidden = d.drift.length === 0;
-  $('dev-drift').textContent = `${d.drift.length} item${d.drift.length === 1 ? '' : 's'}`;
+  $('dev-drift').innerHTML = stateWord(`${d.drift.length} item${d.drift.length === 1 ? '' : 's'}`, 'warn');
   // (the last read's age only when it is late: the status page is read every 30 s)
   const late = d.read_age_s == null || d.read_age_s > 120;
   $('dev-age-ro').hidden = !late || d.paused;
-  $('dev-age').textContent = d.read_age_s == null ? 'never' : `${duration(d.read_age_s)} ago`;
+  $('dev-age').innerHTML = stateWord(d.read_age_s == null ? 'never' : `${duration(d.read_age_s)} ago`, 'bad');
   const staged = stagedMode();
   for (const m of ['report', 'apply']) {
     const b = $(`mode-${m}`);
@@ -149,7 +150,7 @@ function draw(d) {
   // not in a row between them)
   const rows = d.rf_modules.map((m) => {
     const slots = d.slots.filter((s) => Math.ceil(s.slot / 4) === m.module);
-    const lock = m.locked === false ? '<span class="tag bad">not locked</span>' : '';
+    const lock = m.locked === false ? `<span class="tag">${stateWord('not locked', 'bad')}</span>` : '';
     const mod = `<th class="mod" rowspan="${slots.length}" scope="rowgroup">${m.module}${lock}</th>`;
     return `<tbody>${slots.map((s, i) => {
       const say = (x) => `${x.name || x.url ? `${x.name} ${url(x.url)}`.trim() : 'empty'}${x.on ? '' : ' (carrier off)'}`;
@@ -172,7 +173,7 @@ function draw(d) {
   // (the drift not of one slot: the RF modules' settings)
   const other = d.drift.filter((x) => !/^slot \d+ /.test(x.what));
   const items = other.map((x) => `<li>${esc(x.what)}: the box has ${esc(x.observed || 'nothing')}, the plan says ${esc(x.expected || 'nothing')}</li>`).join('');
-  const folded = !other.length ? '' : `<details><summary>${other.length} RF setting${other.length === 1 ? '' : 's'} differ</summary><ul class="drift-list">${items}</ul></details>`;
+  const folded = !other.length ? '' : `<details><summary>${stateWord(`${other.length} RF setting${other.length === 1 ? '' : 's'} differ`, 'warn')}</summary><ul class="drift-list">${items}</ul></details>`;
   if (lastDrift !== folded) { lastDrift = folded; $('drift').innerHTML = folded; }
 }
 
