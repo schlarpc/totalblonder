@@ -49,7 +49,7 @@ code { font: 11px var(--f-num); }
 
 /* ---- the frame: the tree of pages, then the page */
 .wrap { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px; padding: 12px; max-width: 1440px; margin: 0 auto; }
-.nav { flex: 1 1 170px; background: var(--panel); border: 1px solid var(--line); }
+.nav { flex: 1 1 150px; background: var(--panel); border: 1px solid var(--line); }
 .nav h3 { margin: 0; background: var(--navh); color: var(--band-ink); font-size: 11px; padding: 3px 8px; }
 .nav ul { list-style: none; margin: 0; padding: 2px 0 5px; }
 .nav a { display: block; padding: 2px 8px 2px 18px; text-decoration: none; }
@@ -141,19 +141,22 @@ table.car { table-layout: fixed; min-width: 600px; }
 .seg .btn + .btn { border-left: 0; }
 .watch { font-size: 11px; }
 
-/* ---- the line-up */
-.lineup { min-width: 1080px; }
+/* ---- the line-up: as narrow as its fields, so On air and the actions stay on the screen
+   beside the tree; a rule where the next carrier's programs start */
 .lineup td { white-space: nowrap; }
-.lineup input, .lineup select, .form input, .form select { font: 12px var(--f-ui); padding: 1px 3px; border: 1px solid #7d8996; background: var(--panel); color: var(--ink); border-radius: 0; }
-.lineup input::placeholder, .form input::placeholder { color: #8c96a0; }
-.lineup .f-vc { width: 5em; } .lineup .f-sn { width: 7em; } .lineup .f-num { width: 5.5em; }
+.lineup th, .lineup td { padding-left: 3px; padding-right: 3px; }
+.lineup th:first-child, .lineup td:first-child { padding-left: 8px; }
+.lineup tbody tr.grp td { border-top: 2px solid var(--line-2); }
+.t .btn { padding: 0 5px; }
+.lineup .f-vc { width: 4.5em; } .lineup .f-sn { width: 6.5em; } .lineup .f-num { width: 4.5em; }
 .lineup tbody tr td.is-changed, .row.is-changed { background: var(--chg); }
 .lineup .c-id code { font-size: 11px; }
-.inputs, .carriers { min-width: 860px; }
 .inputs td, .carriers td { white-space: nowrap; }
 .inputs td.c-used, .carriers td.c-used { white-space: normal; }
-.inputs input, .carriers input, .carriers select, .addrow input, .addrow select { font: 12px var(--f-ui); padding: 1px 3px; border: 1px solid #7d8996; background: var(--panel); color: var(--ink); border-radius: 0; }
-.inputs .f-src { width: 22em; } .carriers .f-dst { width: 16em; } .carriers .f-num { width: 6em; }
+/* a source fills its column (a long path shows whole where there is room); a TSID shows its hex */
+.inputs .f-src { width: 100%; min-width: 22em; } .carriers .f-dst { width: 16em; } .carriers .f-num { width: 9em; }
+/* a program or a user named whole on one line: a list breaks between them */
+td.c-used a { white-space: nowrap; }
 .inputs tbody tr td.is-changed, .carriers tbody tr td.is-changed { background: var(--chg); }
 tr.is-removed td { text-decoration: line-through; }
 tr.is-removed td.c-act { text-decoration: none; }

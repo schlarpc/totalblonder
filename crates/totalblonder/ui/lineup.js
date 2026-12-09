@@ -733,12 +733,16 @@ function drawTable() {
   const pend = pending();
   const isChanged = (id, f) => pend.some((x) => x.what === 'program' && x.id === id && x.field === f);
   const carrierOpts = (cur) => carriers().filter((k) => !k.removed || k.id === cur).map((k) => opt(k.id, cur, k.id)).join('');
+  // (the rows come by carrier: the first of each carrier's after the first carrier is ruled off)
+  let prevCarrier = null;
   const rows = programs().map(({ c, p, isNew, removed }) => {
     const id = p.id;
     const v = (f) => shown(f, value(c, p, f));
     const dirty = pend.some((x) => x.what === 'program' && x.id === id && !x.field.startsWith('@'));
+    const grp = prevCarrier != null && c.id !== prevCarrier ? ' grp' : '';
+    prevCarrier = c.id;
     if (removed) {
-      return `<tr data-what="program" data-id="${esc(id)}" class="is-removed">
+      return `<tr data-what="program" data-id="${esc(id)}" class="is-removed${grp}">
         ${['virtual_channel', 'short_name', 'carrier', 'format', 'max_kbps', 'live_input', 'standby_input'].map((f) => cell(true, esc(v(f)))).join('')}
         <td></td><td class="c-act"><button type="button" class="btn" data-restore="${esc(id)}" aria-label="Keep ${esc(id)}">Keep</button></td></tr>`;
     }
@@ -747,7 +751,7 @@ function drawTable() {
     const fid = (f) => `f-${f}-${id}`.replace(/[^A-Za-z0-9_-]/g, '_');
     const inh = (f) => shown(f, inherited(id, f));
     const lp = liveProgram(id);
-    return `<tr data-what="program" data-id="${esc(id)}">
+    return `<tr data-what="program" data-id="${esc(id)}"${grp ? ' class="grp"' : ''}>
       ${cell(isChangedHere('virtual_channel'), `<input id="${fid('vc')}" class="f-vc" aria-label="${esc(id)} virtual channel" value="${esc(v('virtual_channel'))}" data-f="virtual_channel">`)}
       ${cell(isChangedHere('short_name'), `<input id="${fid('sn')}" class="f-sn" aria-label="${esc(id)} short name" value="${esc(v('short_name'))}" data-f="short_name" maxlength="7">`)}
       ${cell(isChangedHere('carrier'), `<select id="${fid('ca')}" aria-label="${esc(id)} carrier" data-f="carrier">${carrierOpts(value(c, p, 'carrier'))}</select>`)}
@@ -761,7 +765,7 @@ function drawTable() {
   }).join('');
   keepFocus(host, () => {
     host.innerHTML = `<table class="t lineup"><thead><tr>
-      <th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Carrier</th><th scope="col">Format</th><th scope="col">Max Mb/s</th><th scope="col">Live input</th><th scope="col">Standby</th><th scope="col">On air</th><th scope="col"><span class="vh">Actions</span></th>
+      <th scope="col">Channel</th><th scope="col">Name</th><th scope="col">Carrier</th><th scope="col">Format</th><th scope="col" class="n">Max Mb/s</th><th scope="col">Live input</th><th scope="col">Standby</th><th scope="col">On air</th><th scope="col"><span class="vh">Actions</span></th>
       </tr></thead><tbody>${rows || '<tr><td colspan="9">No programs.</td></tr>'}</tbody></table>`;
   });
   drawAddProgram();
