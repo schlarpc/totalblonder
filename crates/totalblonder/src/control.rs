@@ -1024,6 +1024,35 @@ impl Registry {
             .and_then(|l| l.iter().find(|i| i["id"] == id))
             .cloned();
         let Some(i) = input.filter(|i| matches!(i["kind"].as_str(), Some("rtmp" | "srt"))) else {
+            // (an input not applied yet whose key a check made, `crate::secrets`: the review
+            // before Apply says where to send, so the sender can be set up first)
+            let pending = self
+                .running_keys()
+                .ok()
+                .and_then(|(_, p)| crate::secrets::read_pending(&p).ok())
+                .and_then(|k| k.get(id).cloned());
+            if let Some(p) = pending {
+                let port = cfg["listen"][p.kind.as_str()]
+                    .as_str()
+                    .and_then(|b| b.parse::<std::net::SocketAddr>().ok())
+                    .map(|a| a.port());
+                return answer(
+                    "200 OK",
+                    "application/json",
+                    format!(
+                        "{}\n",
+                        serde_json::json!({
+                            "id": id,
+                            "kind": p.kind,
+                            "port": port,
+                            "app": null,
+                            "stream_id": if p.kind == "srt" { serde_json::json!(id) } else { serde_json::Value::Null },
+                            "key": p.key,
+                            "key_from": "server",
+                        })
+                    ),
+                );
+            }
             return json_error(
                 "404 Not Found",
                 "not_found",

@@ -2361,6 +2361,80 @@ mod tests {
         std::fs::write(&s.file, text).unwrap();
     }
 
+    /// A new input's key exists before Apply (owner, 2026-12-08: "Made when applied" was no
+    /// use to someone setting up the sender): the check (a dry run) makes it and keeps it
+    /// pending, out of the lineup and the patch; the publish route says it with where to
+    /// send; the apply takes the same key into the store; a later check without the input
+    /// drops a pending key.
+    #[test]
+    fn a_new_input_s_key_is_made_at_its_check_and_kept_by_its_apply() {
+        let s = server_with(OPTS);
+        let store = s.dir.path().join(crate::secrets::FILE_NAME);
+        let pending = crate::secrets::pending_path(&store);
+        let add =
+            |id: &str| format!(r#"[{{"op":"add","path":"/input/srt","value":[{{"id":"{id}"}}]}}]"#);
+        let patch = [("Content-Type", "application/json-patch+json")];
+        // the check: a key made, pending, and said; nothing in the lineup or the store
+        let g = s.ask("PATCH", "/api/lineup?dry_run=1", &patch, &add("cam"));
+        assert_eq!(g.code, 200, "{}", g.body);
+        assert_eq!(g.json()["report"]["result"], "planned", "{}", g.body);
+        let made = crate::secrets::read_pending(&store).unwrap();
+        let key = made["cam"].key.clone();
+        assert_eq!((made["cam"].kind.as_str(), key.len()), ("srt", 32));
+        assert!(!crate::secrets::read(&store).unwrap().contains_key("cam"));
+        assert!(
+            !s.file().contains(&key) && !g.body.contains(&key),
+            "{}",
+            g.body
+        );
+        let p = s.ask("GET", "/api/inputs/cam/publish", &[], "");
+        assert_eq!(p.code, 200, "{}", p.body);
+        let j = p.json();
+        assert_eq!(
+            (
+                j["kind"].as_str(),
+                j["key"].as_str(),
+                j["key_from"].as_str(),
+                j["stream_id"].as_str()
+            ),
+            (Some("srt"), Some(key.as_str()), Some("server"), Some("cam"))
+        );
+        // a second check keeps the same key
+        s.ask("PATCH", "/api/lineup?dry_run=1", &patch, &add("cam"));
+        assert_eq!(
+            crate::secrets::read_pending(&store).unwrap()["cam"].key,
+            key
+        );
+        // the apply takes it unchanged; nothing is pending after it
+        let g = s.ask("PATCH", "/api/lineup", &patch, &add("cam"));
+        assert_eq!(g.code, 200, "{}", g.body);
+        assert_eq!(g.json()["report"]["result"], "applied", "{}", g.body);
+        assert_eq!(crate::secrets::read(&store).unwrap()["cam"], key);
+        assert!(!pending.exists());
+        // (the publish route of a running input reads the store: the test above)
+        // a check of another new input, then one without it: its pending key is dropped
+        let other = r#"[{"op":"add","path":"/input/srt/-","value":{"id":"van"}}]"#;
+        let g = s.ask("PATCH", "/api/lineup?dry_run=1", &patch, other);
+        assert_eq!(g.code, 200, "{}", g.body);
+        assert!(
+            crate::secrets::read_pending(&store)
+                .unwrap()
+                .contains_key("van")
+        );
+        let g = s.json(
+            "PATCH",
+            "/api/lineup/carrier/1/program/a?dry_run=1",
+            &serde_json::json!({ "short_name": "NEWS" }),
+            &[],
+        );
+        assert_eq!(g.code, 200, "{}", g.body);
+        assert!(!pending.exists());
+        assert_eq!(
+            code_of(&s.ask("GET", "/api/inputs/van/publish", &[], "")),
+            (404, Some("not_found".into()))
+        );
+    }
+
     /// A new element's tables as a person writes them (SPEC §13.5.5): a carrier added with
     /// its `video`, and a program moved onto it, in one JSON Patch (the web UI's Carriers
     /// page). The new `video` is an inline table among the carrier's keys, as the example

@@ -1157,14 +1157,16 @@ impl Reloader {
     }
 
     /// The host a plan of `text` is loaded for: with the keys the server keeps for its RTMP
-    /// and SRT inputs (`crate::secrets`), made for those that have none; a dry run makes
-    /// none, and has a stand-in for each.
+    /// and SRT inputs (`crate::secrets`), made for those that have none. A dry run (the
+    /// review before Apply) makes them pending, so the review can say a new input's key and
+    /// the reload that applies it takes the same one; until 2026-12-08 a dry run had a
+    /// stand-in, and the key existed only once the input was applied.
     fn host_for(&self, text: &str) -> Result<Host, Fail> {
         let mut host = self.host_now();
         let make = if self.current_id.is_some() {
             crate::secrets::Make::Keep
         } else {
-            crate::secrets::Make::StandIn
+            crate::secrets::Make::Review
         };
         host.made_secrets = crate::secrets::fill(text, make)
             .map_err(|e| Fail::from(format!("the inputs' keys: {e}")))?;

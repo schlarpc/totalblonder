@@ -6255,8 +6255,15 @@ allows breaking the format; no aliases):
   base64url (32 characters, within SRT's 10 to 79), kept in `input-secrets.toml` in the
   lineup file's directory (mode 0600, written atomically), made before each load of the plan
   (a start, a reload: `Host::made_secrets`), and dropped when the input goes or the host file
-  gives one (whose key wins). A dry run and `--check` make none: each input that would need
-  one has a stand-in that names it, never written. In the single-file mode there is no store,
+  gives one (whose key wins). A dry run of the control API (the review before Apply) makes
+  the key of each new input [built 2026-12-08: until then it had a stand-in, and the web UI
+  could say the key only after Apply]: kept pending in `input-secrets-pending.toml` beside
+  the store (mode 0600, kind and key by input id), said by `GET /api/inputs/{id}/publish`
+  for the input not applied yet, and taken unchanged into the store by the reload that
+  applies the input. Each dry run writes the pending file anew with its own new inputs'
+  keys; each reload and start empties it (taking the keys it applies). `--check` makes
+  none: each input that would need one has a stand-in that names it, never written. In the
+  single-file mode there is no store,
   and every key is the host file's, as before. The key is said to whoever holds the API's
   token (one token has every right, §13.5.7): `GET /api/inputs/{id}/publish` answers the
   listener's port, the RTMP application or the SRT stream id, and the key when the server

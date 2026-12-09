@@ -423,7 +423,7 @@
    "get": {
     "operationId": "inputPublish",
     "summary": "Where a producer sends an RTMP or SRT input",
-    "description": "The server's RTMP or SRT listener's port (the host is the server's), the RTMP application, the SRT stream id (the input's id), and the key: a stream key or passphrase the server made for the input (SPEC \u00a713.5.1, crate::secrets), said only to whoever holds the token. A key the host file's [input_secrets] gives is not said (`key_from` `host`); an SRT input with neither has `none`.",
+    "description": "The server's RTMP or SRT listener's port (the host is the server's), the RTMP application, the SRT stream id (the input's id), and the key: a stream key or passphrase the server made for the input (SPEC \u00a713.5.1, crate::secrets), said only to whoever holds the token. A key the host file's [input_secrets] gives is not said (`key_from` `host`); an SRT input with neither has `none`. An input not applied yet whose key a dry run made (the review before Apply) is answered too: its kind, the listener's port, its key (`app` null).",
     "parameters": [
      {
       "name": "id",
@@ -450,7 +450,7 @@
       "$ref": "#/components/responses/Unauthorized"
      },
      "404": {
-      "description": "`not_found`: no RTMP or SRT input of that id runs.",
+      "description": "`not_found`: no RTMP or SRT input of that id runs, and no dry run made a key for one.",
       "content": {
        "application/json": {
         "schema": {

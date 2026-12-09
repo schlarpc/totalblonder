@@ -268,7 +268,8 @@ captions file, the schedule file, a carrier's `file:` destination) must be insid
 of `file_dirs`; with none given, the lineup file names no path. With `[listen]`, an input may
 listen only on a port listed there (on NixOS, the ports the firewall opens). Credentials are
 never in the lineup: an input's stream key or passphrase is the server's own (it makes one
-when the input is added, and keeps it in `input-secrets.toml` beside the lineup file), or
+when the change that adds the input is first checked, before it is applied, and keeps it in
+`input-secrets.toml` beside the lineup file), or
 the host file's `[input_secrets]`, which wins. The API says the server's (`GET
 /api/inputs/ID/publish`) and makes a new one (`POST /api/inputs/ID/key`); it never says or
 sets the host file's.
@@ -517,8 +518,11 @@ studio = "wall"   # the stream key, by the input's id
 
 The stream key is a credential, so it is kept apart from the input. When the lineup has its
 own file (§15.1), the server makes a key for an RTMP input that has none and keeps it beside
-the lineup file; the web UI's Inputs page shows it in the address to publish to, with New
-key. To choose the key yourself, put it in the host file's `[input_secrets]` under the input's
+the lineup file. It makes it when the change that adds the input is first reviewed (a dry
+run), so the review and the input's page show the full address to publish to before you
+apply, and Apply keeps that key. A key made for an input that is never applied is dropped
+at the next review without it, or at the next reload or start. The web UI's Inputs page
+shows the address with the key, and New key. To choose the key yourself, put it in the host file's `[input_secrets]` under the input's
 id, as above: it wins, and the API neither says nor sets it. In the single-file mode an RTMP
 input with no key there is refused. Two RTMP inputs may not have the same application and
 key. The producer publishes to `rtmp://HOST:1935/live/wall`. In OBS, set the server to
