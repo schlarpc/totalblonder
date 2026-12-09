@@ -283,7 +283,7 @@ pub fn offline(plant: &crate::config::Plant, mode: Offline) -> Result<String, St
     }
     let cfgs = formats(plant);
     if cfgs.is_empty() {
-        return skip("no MPEG-2 program (the timed kernels code MPEG-2 only)");
+        return skip("no MPEG-2 program");
     }
     let Some(path) = &plant.state else {
         return skip("no state file ([state]): a choice could not be kept");
@@ -293,8 +293,8 @@ pub fn offline(plant: &crate::config::Plant, mode: Offline) -> Result<String, St
             .is_ok()
     {
         return Err(format!(
-            "a server answers on {addr}: timing beside it would disturb its output. Stop it \
-             first, or ask it (POST /api/gpu/calibrate), which disturbs its output too"
+            "a server answers on {addr}: stop it first, or POST /api/gpu/calibrate to it \
+             (which disturbs its output)"
         ));
     }
     let file = StateFile::new(path.clone());

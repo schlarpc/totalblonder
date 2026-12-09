@@ -177,10 +177,8 @@ fn realtime(limits: Option<&str>, status: Option<&str>) -> Finding {
             Finding::ok(format!("real-time scheduling: allowed (RLIMIT_RTPRIO {n})"))
         }
         Some(n) => Finding::ok(format!(
-            "real-time scheduling: not allowed (RLIMIT_RTPRIO {n}; it needs {RT_WANTED}): the \
-             threads that keep the stream's time run all the same, and wake late when the \
-             decoders load the machine (gaps on the wire). systemd: LimitRTPRIO=50; a shell: \
-             ulimit -r 50 where the hard limit allows it (limits.conf rtprio)"
+            "real-time scheduling: not allowed (RLIMIT_RTPRIO {n}; it needs {RT_WANTED}): \
+             set LimitRTPRIO=50 (systemd) or ulimit -r 50 (a shell)"
         )),
         None => Finding::ok("real-time scheduling: not known (no /proc/self/limits)"),
     }
@@ -394,8 +392,7 @@ fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
                     .map_or_else(|_| "?".into(), |p| p.display().to_string())
             )),
             Err(e) => Finding::fail(format!(
-                "{e:#}: the {h264} H.264 programs would have no picture (the server runs, and \
-                 keeps trying to start the encoder workers)"
+                "{e:#}: the {h264} H.264 programs would have no picture"
             )),
         });
     }

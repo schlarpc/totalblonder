@@ -129,8 +129,7 @@ impl Way {
 /// What `--reload` says when the server that runs the file refused this user.
 fn refused(why: &str) -> String {
     format!(
-        "the server that runs this file refused this user on its reload socket: {why} \
-         (nothing was asked elsewhere, and nothing was applied by this request)"
+        "the server's reload socket refused this user: {why}"
     )
 }
 
@@ -153,8 +152,8 @@ fn control_of(text: &str) -> anyhow::Result<ControlAt> {
         == Some(false)
     {
         bail!(
-            "no server answers on this file's reload socket, and [control] is off in the \
-             file: send the server SIGHUP to reload instead"
+            "no server answers on this file's reload socket and [control] is off: send the \
+             server SIGHUP"
         );
     }
     let bind = control
@@ -174,8 +173,8 @@ fn control_of(text: &str) -> anyhow::Result<ControlAt> {
         let bytes = std::fs::read(&f)
             .map_err(|e| {
                 eprintln!(
-                    "totalblonder: the control API's token file {}: {e}; asking without the \
-                     token (the server will refuse: run this as the server's user, or with sudo)",
+                    "totalblonder: the control API's token file {}: {e}; run this as the \
+                     server's user, or with sudo",
                     f.display()
                 );
             })
@@ -480,7 +479,7 @@ fn real_main() -> anyhow::Result<()> {
         );
         if let Some(e) = &plant.experiment {
             println!(
-                "experiment for {}: valid (GUIDE §13; not for production)",
+                "experiment for {}: valid (not for production)",
                 e.services.join(", ")
             );
         }
