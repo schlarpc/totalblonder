@@ -1,5 +1,5 @@
 // The carriers page (SPEC §13.8; the lineup's `carrier[]`, each by its id, the modulator's input
-// slot, SPEC §13.5.2; GUIDE §4): every carrier in a table (its destination, interface, TSID and
+// slot, SPEC §13.5.2; GUIDE §4): every carrier in a table (its destination, modulator port, TSID and
 // programs), one carrier's form (#carriers/<id>: also what its programs inherit), a carrier
 // added on a free slot, a carrier removed once no program is on it. The changes are the
 // line-up's pending changes (lineup.js): one Check, one Apply, one reload.
@@ -12,21 +12,10 @@ import { q, aside } from './help.js';
 const $ = (id) => document.getElementById(id);
 
 const liveCarrier = (id) => L.S.live?.carriers.find((c) => String(c.id) === id);
-/** The host's interfaces that carrier `id` may leave on: the modulator takes slot N only on
- * its own port (GIGE1 slots 1-8, GIGE2 9-16; GUIDE §9.1), so an interface of the other port
- * is not offered. */
-const interfaces = (id) => {
-  const port = Number(id) <= 8 ? 1 : 2;
-  return (L.S.config?.output?.interfaces ?? []).filter((i) => i.modulator_port == null || i.modulator_port === port);
-};
-
-/** The interface select: Default, then the interfaces carrier `id` may take (and the value
- * set, if it is none of them). */
-function interfaceOptions(id, cur) {
-  const list = interfaces(id).map((i) => [i.address, i.modulator_port ? `${i.address} (GIGE${i.modulator_port})` : i.address]);
-  if (cur && !list.some(([a]) => a === cur)) list.push([cur, cur]);
-  return L.opt('', cur, 'Default') + list.map(([a, n]) => L.opt(a, cur, n)).join('');
-}
+/** The modulator port a carrier reaches the box on: the slot decides it (GIGE1 takes slots 1 to
+ * 8, GIGE2 9 to 16; GUIDE §9.1), so it is said, not chosen. Until 2026-12-08 the page offered an
+ * interface per carrier (`interface_address`), a choice the slot had already made. */
+export const portOf = (id) => (Number(id) <= 8 ? 'GIGE1' : 'GIGE2');
 
 const programsHtml = (id) => L.programsOn(id).map(({ p }) => `<a href="#lineup/${encodeURIComponent(p.id)}">${esc(L.programLabel(p.id))}</a>`).join(', ');
 
@@ -54,7 +43,7 @@ export function drawTable(add = null) {
       ${L.cell(k.isNew || gone, esc(id))}
       <td class="n">${esc(lc?.rf_channel ?? '')}</td>
       ${L.cell(gone || changed(id, 'destination'), gone ? esc(L.caOwn(k, 'destination')) : `<input id="${fid('dst')}" class="f-dst" aria-label="Carrier ${esc(id)} destination" data-f="destination" spellcheck="false" placeholder="udp://address:port" value="${esc(v('destination'))}">`)}
-      ${L.cell(gone || changed(id, 'interface_address'), gone ? esc(L.caOwn(k, 'interface_address')) : `<select id="${fid('if')}" aria-label="Carrier ${esc(id)} interface" data-f="interface_address">${interfaceOptions(id, v('interface_address'))}</select>`)}
+      <td>${portOf(id)}</td>
       ${L.cell(gone || changed(id, 'tsid'), gone ? esc(L.caOwn(k, 'tsid')) : `<input id="${fid('ts')}" class="f-num" aria-label="Carrier ${esc(id)} TSID" data-f="tsid" type="number" min="0" max="65535" step="1" placeholder="${esc(L.tsidName(L.carrierDefault(id, 'tsid')))}" value="${esc(v('tsid'))}">`)}
       ${L.cell(gone, held ? programsHtml(id) : '<span class="dim">none</span>', 'c-used')}
       <td class="c-act">${act}</td>
@@ -62,7 +51,7 @@ export function drawTable(add = null) {
   }).join('');
   L.keepFocus(host, () => {
     host.innerHTML = `<table class="t carriers"><thead><tr>
-      <th scope="col">Carrier</th><th scope="col" class="n">RF</th><th scope="col">Destination</th><th scope="col">Interface</th><th scope="col">TSID</th><th scope="col">Programs</th><th scope="col"><span class="vh">Actions</span></th>
+      <th scope="col">Carrier</th><th scope="col" class="n">RF</th><th scope="col">Destination</th><th scope="col">Port</th><th scope="col">TSID</th><th scope="col">Programs</th><th scope="col"><span class="vh">Actions</span></th>
       </tr></thead><tbody>${rows || '<tr><td colspan="7">No carriers.</td></tr>'}</tbody></table>`;
   });
   drawAdd(add);
@@ -110,7 +99,7 @@ export function drawForm(k) {
         </div></div>
         <div class="sec"><h3>Output</h3><div class="rows">
           ${row('destination', 'Destination', `<input id="pf-destination" data-f="destination" spellcheck="false" placeholder="udp://address:port" value="${esc(v('destination'))}">`)}
-          ${row('interface_address', 'Interface', `<select id="pf-interface_address" data-f="interface_address">${interfaceOptions(id, v('interface_address'))}</select>`)}
+          <div class="row"><span class="lbl">Modulator port</span><span>${portOf(id)}</span></div>
         </div></div>
         <div class="sec"><h3>Programs</h3><div class="rows">
           ${row('format', 'Format', `<select id="pf-format" data-f="format">${L.inheritOptions(v('format'), dflt('format'), from('format'), L.FORMATS.map((f) => [f, f]))}</select>`)}

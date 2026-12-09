@@ -48,7 +48,7 @@ export const MAIN_FIELD = { udp: 'bind', hls: 'url', file: 'path' };
 /** What an input takes when it does not set a key (the loader's defaults). */
 export const INPUT_DEFAULT = { sender: 'any', app: 'live', decode: 'gpu', clock: 'follow', srt_buffer_ms: '200' };
 /** The fields a carrier's row and form edit. */
-export const CARRIER_FIELDS = ['destination', 'interface_address', 'tsid', 'format', 'max_kbps', 'standby_input'];
+export const CARRIER_FIELDS = ['destination', 'tsid', 'format', 'max_kbps', 'standby_input'];
 const NUMBER = new Set(['max_kbps', 'min_kbps', 'weight', 'max_variant_kbps', 'tsid', 'srt_buffer_ms', 'number', 'source_id']);
 /** Fields whose draft is JSON (a whole list). */
 const JSON_FIELDS = new Set(['audio']);
@@ -61,7 +61,7 @@ export const S = {
   lineup: null,   // GET /api/lineup's body
   etag: null,     // its ETag (the If-Match of Apply)
   generation: null, // the server's start and the generation it was read at (`started:generation`)
-  config: null,   // GET /api/config's body: the host's ports, file directories, interfaces
+  config: null,   // GET /api/config's body: the host's ports and file directories
   // "p:<program>|field", "i:<input>|field", "c:<carrier>|field", "@mode", "@decode", "@clock"
   // → value ('' = not set there)
   drafts: new Map(),
@@ -949,7 +949,7 @@ const FIELD_NAME = {
   max_kbps: 'Max rate', live_input: 'Live input', standby_input: 'Standby input',
   min_kbps: 'Floor rate', long_name: 'Long name', source_id: 'Source id', number: 'Program number',
   bind: 'Address', sender: 'Sender', app: 'Application', srt_buffer_ms: 'SRT latency', url: 'URL',
-  max_variant_kbps: 'Max variant', path: 'Path', destination: 'Destination', interface_address: 'Interface',
+  max_variant_kbps: 'Max variant', path: 'Path', destination: 'Destination',
   tsid: 'TSID', plan: 'Plan', codec: 'Codec', weight: 'Weight', raster: 'Raster', aspect: 'Aspect', passthrough: 'Passthrough', captions_from: 'Captions from', captions_file: 'Captions file', captions_language: 'Captions language', statmux: 'Statmux', level_dbmv: 'Output level', rf_module: 'RF module', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
 };
 const UNIT = { srt_buffer_ms: ' ms' };
