@@ -136,6 +136,8 @@ pub struct Sources {
     pub files: Option<Health>,
     /// The modulator's supervisor as it last saw the box: its conditions and its writes.
     pub modulator: Option<crate::device::view::ModulatorView>,
+    /// What each carrier's self-check found lately, which its alarm names.
+    pub selfcheck: Option<crate::selfcheck::Notes>,
 }
 
 /// The live document as the watcher last made it: its body and its tag.
@@ -305,7 +307,12 @@ impl Watch {
             && now.saturating_duration_since(self.generation.1) >= self.settle;
         let gpu = self.gpu(&plant, (settled, now), &mut standing);
         self.reload_events(src, op, &mut standing);
-        self.selfcheck(&plant, (settled, now), &mut standing);
+        self.selfcheck(
+            &plant,
+            src.selfcheck.as_ref(),
+            (settled, now),
+            &mut standing,
+        );
         self.output(&plant, (settled, now), &mut standing);
         if let Some(r) = &src.ready
             && let Some(why) = r.health()
@@ -910,6 +917,7 @@ impl Watch {
     fn selfcheck(
         &mut self,
         plant: &Plant,
+        notes: Option<&crate::selfcheck::Notes>,
         (settled, now): (bool, Instant),
         standing: &mut Vec<Condition>,
     ) {
@@ -945,6 +953,24 @@ impl Watch {
                 }
             }
             if let Some((worst, _)) = rose.first() {
+                // (which checks failed, on which PIDs, and their clauses; the counts by
+                // severity when the findings themselves are not at hand)
+                let found = notes
+                    .zip(now.checked_sub(SELFCHECK_HOLD))
+                    .map(|(n, since)| n.since(c.id, since))
+                    .unwrap_or_default();
+                let detail = if found.is_empty() {
+                    format!(
+                        "findings in the last {} s; since the start: {}",
+                        SELFCHECK_HOLD.as_secs(),
+                        rose.iter()
+                            .map(|(s, n)| format!("{s} {n}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                } else {
+                    crate::selfcheck::describe(&found)
+                };
                 standing.push(Condition {
                     key: format!("selfcheck:{cid}"),
                     severity: if matches!(*worst, "S1" | "S2") {
@@ -954,14 +980,7 @@ impl Watch {
                     },
                     origin: "selfcheck",
                     title: format!("Carrier {cid}: self-check faults"),
-                    detail: format!(
-                        "findings in the last {} s; since the start: {}",
-                        SELFCHECK_HOLD.as_secs(),
-                        rose.iter()
-                            .map(|(s, n)| format!("{s} {n}"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
+                    detail,
                 });
             }
         }
@@ -1052,6 +1071,7 @@ video = { format = "720p", max_kbps = 12000 }
                 ready: None,
                 files: None,
                 modulator: None,
+                selfcheck: None,
             },
             source,
             forced,
@@ -1371,5 +1391,44 @@ video = { format = "720p", max_kbps = 12000 }
         assert!(alarm(&doc, "selfcheck:1").is_none(), "no finding since");
         doc = look(&mut w, 9);
         assert_eq!(alarm(&doc, "selfcheck:1").unwrap()["severity"], "major");
+    }
+
+    /// The self-check's alarm says what failed: the check in words, its PIDs and its clause
+    /// (production, 2026-12-09: "counts since the start: S1 8" told the operator nothing).
+    #[test]
+    fn the_self_check_alarm_names_what_failed() {
+        let mut b = bench();
+        let notes = crate::selfcheck::Notes::default();
+        b.src.selfcheck = Some(notes.clone());
+        let op = Operator::default();
+        let t0 = Instant::now();
+        let mut w = Watch::new(t0);
+        let mut t = t0;
+        for _ in 0..=(SETTLE.as_millis() / PERIOD.as_millis()) {
+            b.s1.set(0);
+            t += PERIOD;
+            w.step(&b.src, &op, t, vec![]);
+        }
+        for pid in [0x0044u16, 0x0034] {
+            let f = tb_ts_verify::Finding {
+                rule: tb_ts_verify::Rule::PidMissing,
+                position: tb_ts_verify::Position {
+                    byte: 0,
+                    packet: 0,
+                    pid: Some(pid),
+                },
+                time: None,
+                message: "no packet for 1.03 s on a PID the tables reference (limit 1 s)".into(),
+            };
+            notes.record(crate::ids::CarrierId::new(1), &f, t);
+        }
+        b.s1.set(2);
+        t += PERIOD;
+        let doc = w.step(&b.src, &op, t, vec![]);
+        let a = alarm(&doc, "selfcheck:1").unwrap();
+        assert_eq!(
+            a["detail"], "PIDs 0x0034 and 0x0044 named in the tables but not sent (TR 101 290 1.6)",
+            "{a}"
+        );
     }
 }

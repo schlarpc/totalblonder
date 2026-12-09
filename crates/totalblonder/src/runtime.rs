@@ -2111,6 +2111,8 @@ struct RtShared {
     /// reload can turn viewing on; without a viewer a tap costs its mux a look at an empty
     /// queue per pump.
     taps: Option<crate::tuner::Taps>,
+    /// What each carrier's self-check found lately, for the watcher's alarm.
+    notes: crate::selfcheck::Notes,
 }
 
 impl RtShared {
@@ -2263,9 +2265,11 @@ impl crate::reload::CarrierFactory for RtCarriers {
             * 1e3;
         let gauges = {
             let (series, empty, stats) = (self.series.clone(), empty.clone(), stats.clone());
+            let notes = self.shared.notes.clone();
             Box::new(move || {
                 let mut g = CarrierGauges::register_in(&series, &empty);
                 g.tx = Some(stats);
+                g.notes = Some(notes);
                 let mut reg = Registry::default();
                 g.start = Some(carrier::StartLine::register(&mut reg, &empty, epoch_ms));
                 series.add(reg.series());
@@ -3405,6 +3409,7 @@ pub fn run_with(
                 .zip(&flags)
             {
                 g.tx = Some(txs.clone());
+                g.notes = Some(shared.notes.clone());
                 let drained2 = Arc::new(AtomicBool::new(false));
                 locked(&shared.drained).push(drained2.clone());
                 let tsid = plant
@@ -3502,6 +3507,7 @@ pub fn run_with(
                         reloads.path.clone(),
                     )),
                     modulator: Some(modulator_view),
+                    selfcheck: Some(shared.notes.clone()),
                 };
                 operator.event(
                     crate::alarms::Kind::Server,

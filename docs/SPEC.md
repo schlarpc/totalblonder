@@ -7506,7 +7506,7 @@ The server raises them from conditions it already knows (`watch.rs`), evaluated 
 | `decoder:workers` | major | no decoder worker can be started (`ready::ReadyWorkers::health`, §13.4) |
 | `config:files` | minor | the files on disk are not what runs (`lineup::health`, §13.5.3), on two looks in a row: an API write replaces the file a moment before the lineup that runs follows it, and one look caught that moment on bagel |
 | `reload` | minor | the newest reload of the files (`SIGHUP`, `POST /api/reload`) was refused, invalid or failed, and no reload after it applied. A write of the API that is refused is not an alarm: its writer has the answer, and it changed nothing (§13.5.3); it is an event |
-| `selfcheck:{carrier}` | major for S1 or S2, minor for S3 or S4 | the carrier's self-check (§11.2) found faults within the last 60 s |
+| `selfcheck:{carrier}` | major for S1 or S2, minor for S3 or S4 | the carrier's self-check (§11.2) found faults within the last 60 s; the detail names each check failed (the worst three), its PIDs or what it is about, and its clause |
 | `output:{carrier}` | major | the carrier's sender lost datagrams within the last 60 s (`skipped_datagrams_total`: sent too late and skipped; `send_errors_total`), not counted while the plant settles: the stream on the cable has gaps the self-check does not see (it reads the mux's output before it is sent). Added 2026-12-08: the end-to-end walkthrough saw about 3,000 skipped per carrier and captures failing `tb-ts-verify`, with no alarm (`watch::tests::a_carrier_whose_stream_has_gaps`) |
 | `modulator:…` | §13.7.1 | the modulator's supervisor's conditions |
 

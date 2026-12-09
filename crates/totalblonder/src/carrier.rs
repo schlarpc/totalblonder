@@ -357,6 +357,9 @@ pub struct CarrierGauges {
     pub tx: Option<std::sync::Arc<tb_output::pacer::TxStats>>,
     /// Self-check findings by severity S1–S4 (SPEC §11.2).
     pub findings: [Gauge; 4],
+    /// Where the self-check's findings are recorded for the watcher's alarm, which names
+    /// them (`crate::selfcheck`).
+    pub notes: Option<crate::selfcheck::Notes>,
     /// The start's time line ([`StartLine`]): a carrier of the start, or one a reload adds.
     pub start: Option<StartLine>,
     /// Where the programs' series are: a program a reload adds gets its own there, one it
@@ -679,6 +682,7 @@ impl CarrierGauges {
             programs,
             tx: None,
             start: None,
+            notes: None,
             findings: ["S1", "S2", "S3", "S4"].map(|sev| {
                 reg.gauge(
                     "selfcheck_findings_total",
@@ -898,6 +902,9 @@ pub fn run_realtime(
                     logged_in_window = 0;
                 }
                 for f in k.drain_events() {
+                    if let Some(n) = &gauges.notes {
+                        n.record(c.id, &f, std::time::Instant::now());
+                    }
                     if logged_in_window < 20 {
                         tracing::warn!(carrier = c.id.get(), "self-check: {}", f.line());
                         logged_in_window += 1;
@@ -914,6 +921,9 @@ pub fn run_realtime(
             gauges.update(&mut c);
             if let Some(k) = checker.as_mut() {
                 for f in k.drain_events() {
+                    if let Some(n) = &gauges.notes {
+                        n.record(c.id, &f, std::time::Instant::now());
+                    }
                     tracing::warn!(carrier = c.id.get(), "self-check: {}", f.line());
                 }
             }
