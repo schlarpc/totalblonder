@@ -267,7 +267,16 @@ fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
     // files read
     for i in &plant.inputs {
         match i {
-            InputPlan::File { id, path } => v.push(readable(&format!("input {id:?}"), path)),
+            InputPlan::File {
+                id,
+                path,
+                subtitles,
+            } => {
+                v.push(readable(&format!("input {id:?}"), path));
+                for s in subtitles {
+                    v.push(readable(&format!("input {id:?} subtitles"), &s.path));
+                }
+            }
             InputPlan::Rtmp { id, bind, .. } => {
                 v.push(free_or_held(&format!("input {id:?}"), *bind, true, held));
             }
@@ -275,11 +284,6 @@ fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
                 v.push(free_or_held(&format!("input {id:?}"), *bind, false, held));
             }
             InputPlan::Hls { .. } => {}
-        }
-    }
-    for p in plant.carriers.iter().flat_map(|c| &c.programs) {
-        if let Some(s) = &p.subtitles {
-            v.push(readable(&format!("service {:?} subtitles", p.service), s));
         }
     }
     if let Some(path) = &plant.schedule {

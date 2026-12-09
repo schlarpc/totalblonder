@@ -8,6 +8,7 @@ import { call } from './api.js';
 import { esc, stateWord } from './fmt.js';
 import * as L from './lineup.js';
 import { q, aside } from './help.js';
+import * as subtitles from './subtitles.js';
 
 // (not taken from lineup.js: the two modules import each other, and this runs first)
 const $ = (id) => document.getElementById(id);
@@ -229,13 +230,17 @@ function drawAll() {
 }
 
 /** One input's settings: its id and kind, where its stream comes from, who uses it. */
-export function drawForm(x) {
-  const host = $('lineup-form');
+export function formHtml(x) {
   const pend = L.pending();
   const ch = (f) => pend.find((p) => p.what === 'input' && p.id === x.id && p.field === f);
   const used = L.usedBy(x.id);
   const st = stateOf(x);
   const fields = L.INPUT_FIELDS[x.kind].map((f) => {
+    if (f === 'subtitles') {
+      // (a list: its own rows, each file's path as the input's own path is given)
+      if (x.removed) return '';
+      return `<div class="rows${ch(f) ? ' is-changed' : ''}">${subtitles.editor(L.inValue(x, f))}</div>`;
+    }
     const label = LABEL[f];
     const c = x.removed ? `<span>${esc(L.inOwn(x, f) || '—')}</span>` : control(x, f, `pf-${f}`);
     return L.formRow(ch(f), f, label, c, UNIT[f] ?? '');
@@ -243,11 +248,7 @@ export function drawForm(x) {
   // (what the page cannot change here, said where the person looks for it: help names only
   // controls this page has; owner, 2026-12-08, on a Remove entry beside no Remove button)
   const intro = `<p>The ID and kind are set when the input is added. To change them, add a new input and move its programs to it.</p>${allowed(x.kind)}<p>Press <b>?</b> beside a field for its help.</p>`;
-  $('lineup-crumb').innerHTML = `<a href="#inputs">Inputs</a> › ${esc(x.id)}`;
-  host.dataset.what = 'input';
-  host.dataset.id = x.id;
-  L.keepFocus(host, () => {
-    host.innerHTML = `<div class="form">
+  return `<div class="form">
       <div class="fields">
         <div class="sec"><h3>Identity</h3><div class="rows">
           <div class="row${x.isNew || x.removed ? ' is-changed' : ''}"><span class="lbl">Input ID</span><code>${esc(x.id)}</code>${x.isNew ? '<span class="was">new</span>' : x.removed ? '<span class="was">removed</span>' : ''}</div>
@@ -259,6 +260,16 @@ export function drawForm(x) {
       </div>
       ${aside(intro)}
     </div>`;
+}
+
+/** Draws input `x`'s form. */
+export function drawForm(x) {
+  const host = $('lineup-form');
+  $('lineup-crumb').innerHTML = `<a href="#inputs">Inputs</a> › ${esc(x.id)}`;
+  host.dataset.what = 'input';
+  host.dataset.id = x.id;
+  L.keepFocus(host, () => {
+    host.innerHTML = formHtml(x);
   });
 }
 

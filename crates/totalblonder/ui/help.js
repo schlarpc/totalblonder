@@ -59,11 +59,9 @@ export const HELP = {
   captions_from: ['Captions', opts([
     ['Automatic', 'The input’s closed captions; if it has none, its subtitles.'],
     ['Input captions', 'The input’s closed captions only.'],
-    ['Input subtitles', 'The input’s subtitles only, sent as captions.'],
-    ['File', 'A captions file.'],
+    ['Input subtitles', 'The input’s subtitles only, sent as captions. A file input’s subtitle files are its subtitles: add them on the <a href="#inputs">Inputs</a> page.'],
     ['None', 'No captions.'],
   ])],
-  captions_file: ['Captions file', '<p>An SRT, WebVTT, SCC or MCC file on the server.</p>'],
   captions_language: ['Captions language', '<p>A three-letter language code, for example <code>eng</code> or <code>spa</code>. TVs list the captions by it.</p>'],
   audio: ['Audio', '<p>Up to three audio tracks, each picked from the input by language. As input: the input’s main audio, in its own channel layout.</p>'],
   // a carrier's page: what its programs use when they do not set it
@@ -91,6 +89,7 @@ export const HELP = {
   url: ['URL', '<p>The HLS playlist URL: a master playlist or a media playlist.</p>'],
   max_variant_kbps: ['Max variant bitrate', '<p>The highest-bitrate variant to use from a master playlist, in Mb/s. Empty: the highest available.</p>'],
   path: ['Path', '<p>MPEG-TS, MKV/WebM or MP4/MOV, played in a loop.</p>'],
+  subtitles: ['Subtitles', '<p>SRT, WebVTT, ASS, SCC or MCC files made for this file, each with its language. Channels with this input live use them as the input’s first subtitle tracks. Their times must match this file.</p>'],
   publish_rtmp: ['Publish URL', '<p>Set the encoder to publish to this URL. In OBS, Server is the URL up to the application name, and Stream Key is the rest.</p>'],
   publish_srt: ['Publish URL', '<p>Set the encoder to connect to this URL in caller mode. It includes the stream ID and the passphrase. One sender at a time: a new connection replaces the current one.</p>'],
   key: ['Stream key', '<p>New key replaces the key at once. An encoder still using the old key is disconnected.</p>'],

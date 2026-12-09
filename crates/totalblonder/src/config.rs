@@ -1060,11 +1060,13 @@ pub struct ProgramPlan {
     pub audio_follows: bool,
     /// The live input feeding it, if any.
     pub live: Option<String>,
-    /// Timed text to caption, if any.
-    pub subtitles: Option<PathBuf>,
-    /// A text subtitle track of the live input to caption, if any (`captions.from =
-    /// "input_subtitles"`, and `"auto"` where the input's pictures carry no captions).
-    pub input_subtitles: Option<SubtitlePick>,
+    /// The subtitle files of its live input, when that is a file input (`[[input.file]]
+    /// subtitles`): the input's first text subtitle tracks, before those inside the file.
+    pub subtitle_files: Vec<SubtitleFile>,
+    /// The caption services the server makes from the live input's text subtitle tracks,
+    /// in order, each with the track it takes (`captions.from = "input_subtitles"`, and
+    /// `"auto"` where the input's pictures carry no captions); none with `off` and `input`.
+    pub caption_services: Vec<SubtitlePick>,
     /// Where its captions come from (`captions.from`): the source decided, or one source.
     pub captions_from: CaptionsFrom,
     /// Film mode (`film = "auto"`).
@@ -1096,14 +1098,11 @@ impl ProgramPlan {
         self.passthrough.is_some() || self.audio.iter().any(|a| a.passthrough.is_some())
     }
 
-    /// Whether the server makes its captions whenever it has any (from a subtitle file, or a
-    /// subtitle track of its input), as opposed to none, the input's own, or `auto`, which
-    /// makes them only where the input has none (`crate::captions`).
+    /// Whether the server makes its captions whenever it has any (from a subtitle track of
+    /// its input, a subtitle file of it among them), as opposed to none, the input's own, or
+    /// `auto`, which makes them only where the input has none (`crate::captions`).
     pub fn captioned(&self) -> bool {
-        matches!(
-            self.captions_from,
-            CaptionsFrom::File | CaptionsFrom::InputSubtitles
-        )
+        self.captions_from == CaptionsFrom::InputSubtitles
     }
 }
 
@@ -1119,10 +1118,8 @@ pub enum CaptionsFrom {
     Off,
     /// The live input's own CEA-608/708, while it carries them.
     Input,
-    /// A text subtitle track of the live input.
+    /// A text subtitle track of the live input (one of its subtitle files among them).
     InputSubtitles,
-    /// A caption file.
-    File,
 }
 
 impl CaptionsFrom {
@@ -1133,7 +1130,6 @@ impl CaptionsFrom {
             CaptionsFrom::Off => "off",
             CaptionsFrom::Input => "input",
             CaptionsFrom::InputSubtitles => "input_subtitles",
-            CaptionsFrom::File => "file",
         }
     }
 }
@@ -1188,13 +1184,36 @@ impl SubtitlePick {
         if tracks.is_empty() {
             return None;
         }
-        let found = match self.input_track {
+        Some(self.find(tracks).map_or((0, true), |k| (k, false)))
+    }
+
+    /// The track of `tracks` it names: the `input_track`-th, else the first in its language.
+    fn find(&self, tracks: &[Option<[u8; 3]>]) -> Option<usize> {
+        match self.input_track {
             Some(n) => tracks
                 .get(usize::from(n).wrapping_sub(1))
                 .map(|_| usize::from(n) - 1),
             None => tracks.iter().position(|l| *l == Some(self.language)),
-        };
-        Some(found.map_or((0, true), |k| (k, false)))
+        }
+    }
+}
+
+/// The track each of a program's caption `services` takes of `tracks`, the live input's text
+/// subtitle tracks in order (its subtitle files first, then those inside it), each with its
+/// language (GUIDE "Captions"): its position in `tracks`, and whether it was the fallback.
+/// A service takes the track it names ([`SubtitlePick::find`]). A program's only service
+/// takes the first track when there is none of its number or language; with several, such a
+/// service has none (two services would show one track under two languages).
+pub fn resolve(
+    services: &[SubtitlePick],
+    tracks: &[Option<[u8; 3]>],
+) -> Vec<Option<(usize, bool)>> {
+    match services {
+        [one] => vec![one.choose(tracks)],
+        _ => services
+            .iter()
+            .map(|s| s.find(tracks).map(|k| (k, false)))
+            .collect(),
     }
 }
 
@@ -1718,7 +1737,22 @@ pub enum InputPlan {
         id: String,
         /// The file.
         path: PathBuf,
+        /// Its subtitle files (`subtitles`): the input's first text subtitle tracks, before
+        /// those inside the file (GUIDE §5 "Files"). Read by the captioner of a program that
+        /// has the input live (`ProgramPlan::subtitle_files`), not by the input's reader.
+        subtitles: Vec<SubtitleFile>,
     },
+}
+
+/// A subtitle file of a file input (`[[input.file]] subtitles`, GUIDE §5 "Files"): a text
+/// subtitle track of that input. Its times are the input's own: it lines up with the input
+/// because it is a file of the same media.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleFile {
+    /// SubRip, WebVTT or ASS/SSA text, or SCC or MCC caption bytes (told by the content).
+    pub path: PathBuf,
+    /// Its language (ISO 639-2), by which a program's caption service takes it.
+    pub language: Option<[u8; 3]>,
 }
 
 impl InputPlan {
@@ -1730,6 +1764,20 @@ impl InputPlan {
             InputPlan::Srt { .. } => "srt",
             InputPlan::Hls { .. } => "hls",
             InputPlan::File { .. } => "file",
+        }
+    }
+
+    /// The plan as its reader needs it: a file input's subtitle files are read by the
+    /// captioners of the programs that have it live, so a change of them leaves the reader
+    /// running (`crate::inputs`).
+    pub fn for_reader(&self) -> InputPlan {
+        match self {
+            InputPlan::File { id, path, .. } => InputPlan::File {
+                id: id.clone(),
+                path: path.clone(),
+                subtitles: Vec::new(),
+            },
+            other => other.clone(),
         }
     }
 

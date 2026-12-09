@@ -488,8 +488,23 @@ mod tests {
             "file:/var/lib/totalblonder/state.json",
         );
         assert!(load("file_dirs = [\"/srv/media\"]\n", &dest).is_err());
-        let capt = format!("{PROGRAM}captions = {{ file = \"/etc/shadow\" }}\n");
-        assert!(load("file_dirs = [\"/srv/media\"]\n", &capt).is_err());
+        // a file input's subtitle files: inside, as its own path is
+        let subs = |p: &str| format!("{file}subtitles = [ {{ path = \"{p}\" }} ]\n");
+        let e = load("file_dirs = [\"/srv/media\"]\n", &subs("/etc/shadow"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("input.file.f.subtitles[1].path") && e.contains("not inside"),
+            "{e}"
+        );
+        assert!(
+            load(
+                "file_dirs = [\"/srv/media\"]\n",
+                &subs("/srv/media/../x.srt")
+            )
+            .is_err()
+        );
+        load("file_dirs = [\"/srv/media\"]\n", &subs("/srv/media/x.srt")).unwrap();
         // the single-file mode: the one file is the host's
         crate::config::load(file).unwrap();
         // the ports: a UDP input's among udp_ports, one input each, not the SRT listener's

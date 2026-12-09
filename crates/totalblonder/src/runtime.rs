@@ -1281,7 +1281,7 @@ fn hub_session(
         },
         None => Box::new(SlateProvider(slate)),
     };
-    let captions = crate::captions::Feed::new(p, video::captioner(p), provider.cues());
+    let captions = crate::captions::Feed::new(p, crate::captioner::captioner(p), provider.cues());
     HubSession {
         p0,
         carrier,

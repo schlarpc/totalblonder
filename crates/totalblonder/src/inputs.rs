@@ -358,7 +358,7 @@ impl InputSet {
                     }
                     None => out.push(Want {
                         key,
-                        input: input.clone(),
+                        input: input.for_reader(),
                         taps: vec![tap],
                         pass,
                         pass_setup: setup,

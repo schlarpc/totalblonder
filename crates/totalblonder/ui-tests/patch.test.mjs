@@ -6,7 +6,9 @@
 // - SPEC §13.5.2: a path segment after an array of tables names an element by its id where
 //   the elements have one, else by its place, from 1 (`audio`, `rf_module`).
 // - GUIDE §4 (Captions): a program's captions are one table,
-//   `captions = { from, file, language }`, inherited key by key as `video` is.
+//   `captions = { from, language }`, inherited key by key as `video` is; it names no file.
+// - GUIDE §5 (Files): a subtitle file is its file input's, `subtitles = [ { path, language } ]`,
+//   a list replaced whole.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -49,12 +51,11 @@ function noFlatCaptions(ops) {
 
 test("an existing program's captions are set in its captions table (GUIDE §4)", () => {
   reset(PLANT);
-  S.drafts.set(pk("news", "captions_from"), "file");
-  S.drafts.set(pk("news", "captions_file"), "/srv/a.srt");
+  S.drafts.set(pk("news", "captions_from"), "input_subtitles");
   S.drafts.set(pk("news", "captions_language"), "eng");
   const { ops } = patch();
   noFlatCaptions(ops);
-  assert.deepEqual(ops, [{ op: "add", path: "/carrier/1/program/news/captions", value: { from: "file", file: "/srv/a.srt", language: "eng" } }]);
+  assert.deepEqual(ops, [{ op: "add", path: "/carrier/1/program/news/captions", value: { from: "input_subtitles", language: "eng" } }]);
 });
 
 test("a new program's captions are set in its captions table (GUIDE §4)", () => {
@@ -62,14 +63,53 @@ test("a new program's captions are set in its captions table (GUIDE §4)", () =>
   const err = L.addProgram("1", "movies");
   assert.equal(err, null);
   S.drafts.set(pk("movies", "live_input"), "f");
-  S.drafts.set(pk("movies", "captions_from"), "file");
-  S.drafts.set(pk("movies", "captions_file"), "/srv/a.srt");
+  S.drafts.set(pk("movies", "captions_from"), "input_subtitles");
   S.drafts.set(pk("movies", "captions_language"), "spa");
   const { ops } = patch();
   noFlatCaptions(ops);
   const add = ops.find((o) => o.op === "add" && o.path === "/carrier/1/program/movies");
   assert.ok(add, JSON.stringify(ops));
-  assert.deepEqual(add.value.captions, { from: "file", file: "/srv/a.srt", language: "spa" });
+  assert.deepEqual(add.value.captions, { from: "input_subtitles", language: "spa" });
+});
+
+test("a program's captions offer no file: the From choices are the loader's (GUIDE §4)", () => {
+  reset(PLANT);
+  const html = L.programFormHtml("news");
+  assert.ok(html.includes('data-f="captions_from"'), html);
+  assert.ok(!/value="file"/.test(html), "a From choice of a file");
+  assert.ok(!html.includes("captions_file"), "a captions file field");
+});
+
+test("a file input's subtitle files are sent as its list, each path and language (GUIDE §5)", () => {
+  reset(PLANT);
+  S.drafts.set(L.ik("f", "subtitles"), JSON.stringify([{ path: "/srv/a.en.srt", language: "eng" }, { path: "/srv/a.es.srt" }]));
+  assert.deepEqual(patch().ops, [
+    { op: "add", path: "/input/file/f/subtitles", value: [{ path: "/srv/a.en.srt", language: "eng" }, { path: "/srv/a.es.srt" }] },
+  ]);
+  // a list it has: replaced whole; none left: removed
+  reset({ ...PLANT, input: { file: [{ id: "f", path: "/srv/a.ts", subtitles: [{ path: "/srv/a.en.srt" }] }] } });
+  S.drafts.set(L.ik("f", "subtitles"), JSON.stringify([{ path: "/srv/b.en.srt", language: "eng" }]));
+  assert.deepEqual(patch().ops, [{ op: "replace", path: "/input/file/f/subtitles", value: [{ path: "/srv/b.en.srt", language: "eng" }] }]);
+  S.drafts.set(L.ik("f", "subtitles"), "");
+  assert.deepEqual(patch().ops, [{ op: "remove", path: "/input/file/f/subtitles" }]);
+  // a new file input with its subtitle file
+  reset(PLANT);
+  assert.equal(L.addInput("file", "g"), null);
+  S.drafts.set(L.ik("g", "path"), "/srv/g.mkv");
+  S.drafts.set(L.ik("g", "subtitles"), JSON.stringify([{ path: "/srv/g.srt", language: "spa" }]));
+  assert.deepEqual(patch().ops, [
+    { op: "add", path: "/input/file/g", value: { id: "g", path: "/srv/g.mkv", subtitles: [{ path: "/srv/g.srt", language: "spa" }] } },
+  ]);
+});
+
+test("the file input's form edits its subtitle files with path fields as its own path's (GUIDE §5)", () => {
+  reset({ ...PLANT, input: { file: [{ id: "f", path: "/srv/a.ts", subtitles: [{ path: "/srv/a.en.srt", language: "eng" }] }] } });
+  const html = L.inputFormHtml("f");
+  // the input's own path, and each subtitle file's: a text field with the path placeholder
+  assert.ok(/id="pf-path"[^>]*spellcheck="false"/.test(html), html);
+  assert.ok(/data-sub-k="path"[^>]*spellcheck="false"[^>]*value="\/srv\/a.en.srt"/.test(html), html);
+  assert.ok(/data-sub-k="language"[^>]*value="eng"/.test(html), html);
+  assert.ok(html.includes("data-sub-add"), html);
 });
 
 const WITH_PLAN = {

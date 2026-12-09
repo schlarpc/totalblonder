@@ -290,7 +290,6 @@ pub(super) struct AudioKeys {
 #[serde(deny_unknown_fields, default)]
 pub(super) struct CaptionsKeys {
     pub from: O<String>,
-    pub file: O<String>,
     pub language: O<String>,
     pub input_track: O<u8>,
 }
@@ -351,6 +350,16 @@ pub(super) struct HlsKeys {
 pub(super) struct FileKeys {
     pub id: S<String>,
     pub path: S<String>,
+    /// Its subtitle files: text subtitle tracks of the input, before those in the file.
+    pub subtitles: Option<Vec<S<SubtitleFileKeys>>>,
+}
+
+/// One subtitle file of a file input (`[[input.file]] subtitles`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SubtitleFileKeys {
+    pub path: S<String>,
+    pub language: O<String>,
 }
 
 /// `[tuning]`: internal tuning, restated standards, values measured on one machine. Every key

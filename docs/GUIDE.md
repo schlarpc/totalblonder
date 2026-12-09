@@ -263,8 +263,8 @@ in the lineup file, is an error that says which file it belongs in. An error in 
 file names that file and its own line.
 
 **The fences.** Whoever reaches the control API can change the lineup, so the host file
-bounds what the lineup can make the server do. A path in the lineup file (a file input, a
-captions file, the schedule file, a carrier's `file:` destination) must be inside a directory
+bounds what the lineup can make the server do. A path in the lineup file (a file input and its
+subtitle files, the schedule file, a carrier's `file:` destination) must be inside a directory
 of `file_dirs`; with none given, the lineup file names no path. With `[listen]`, an input may
 listen only on a port listed there (on NixOS, the ports the firewall opens). Credentials are
 never in the lineup: an input's stream key or passphrase is the server's own (it makes one
@@ -408,7 +408,6 @@ captions = { from = "auto", language = "spa" }                     # the default
 captions = { from = "input" }                                      # the input's own captions
 captions = { from = "input_subtitles", language = "spa" }          # the input's Spanish subtitles
 captions = { from = "input_subtitles", input_track = 2 }           # its second subtitle track
-captions = { from = "file", file = "/srv/subs/show.srt", language = "eng" }
 captions = { from = "off" }                                        # none
 ```
 
@@ -444,35 +443,39 @@ has none to give (not an alarm).
   `language`; `input_track = N` takes its *N*-th text subtitle track instead, whatever its
   language. Without such a track the first one is taken, and the server logs it. The program
   must have a `live_input`.
-- `from = "file"`: a SubRip, WebVTT or ASS/SSA file (told by its content, not its name),
-  sent as CEA-608 (CC1) and CEA-708 (service 1) captions. Of ASS, the styles' colors,
-  italics, underline, alignment and margins are kept, and the override tags for color,
-  italics, underline, alignment, `\pos` and `\r`; drawings, karaoke timing and animation
-  (`\t`, `\move`, `\fad`) are dropped, and the server logs how many events had them.
-  Fonts, sizes, outlines, shadows and rotation have no counterpart in captions.
-  The file may also be caption bytes already: an SCC file (Scenarist, CEA-608 byte pairs)
-  or an MCC file (MacCaption, CEA-708 caption data with its CEA-608). These are sent as they
-  are, not laid out again: SCC on CC1 (the program announces CC1 only), MCC on whatever
-  services it carries (CC1, CC3, CEA-708 service 1 and others). Their time codes count
-  frames at 29.97 Hz (SCC; a `;` before the frames is drop-frame, which reads as the clock)
-  or at MCC's `Time Code Rate`, and they are on the live input's clock like any caption
-  file's times.
 - `language` is an ISO 639-2 code (default `eng`): the caption service's, as the PMT
   announces it.
 
-Text subtitle tracks are read from file inputs (§5, "Files"): SubRip, WebVTT and ASS/SSA tracks
-in Matroska (`.mkv`, `.webm`), and `mov_text` (3GPP timed text) and WebVTT tracks in MP4. An
-MPEG-TS input carries no text subtitles that the server reads. **Bitmap subtitles are not
-read**: PGS (Blu-ray), VobSub (DVD) and DVB subtitles are pictures, and captions are text. A
-file input logs each bitmap track it leaves out, and a program whose input has no text
-subtitle track logs that it has no captions.
+A live input's text subtitle tracks are, in order:
+- its **subtitle files**, when it is a file input (§5, "Files": `subtitles`): SubRip, WebVTT
+  or ASS/SSA files, told by their content, not their names;
+- then the text subtitle tracks inside it: SubRip, WebVTT and ASS/SSA tracks in Matroska
+  (`.mkv`, `.webm`), and `mov_text` (3GPP timed text) and WebVTT tracks in MP4. An MPEG-TS
+  input carries no text subtitles that the server reads.
+
+So a subtitle file in `language` is taken before a track inside the file, and `input_track =
+1` is the first subtitle file. **Bitmap subtitles are not read**: PGS (Blu-ray), VobSub (DVD)
+and DVB subtitles are pictures, and captions are text. A file input logs each bitmap track it
+leaves out, and a program whose input has no text subtitle track logs that it has no
+captions.
+
+Of ASS, the styles' colors, italics, underline, alignment and margins are kept, and the
+override tags for color, italics, underline, alignment, `\pos` and `\r`; drawings, karaoke
+timing and animation (`\t`, `\move`, `\fad`) are dropped, and the server logs how many events
+had them. Fonts, sizes, outlines, shadows and rotation have no counterpart in captions.
+
+A subtitle file may also be caption bytes already: an SCC file (Scenarist, CEA-608 byte
+pairs) or an MCC file (MacCaption, CEA-708 caption data with its CEA-608). These are sent as
+they are, not laid out again: SCC on CC1, MCC on whatever services it carries (CC1, CC3,
+CEA-708 service 1 and others). Their time codes count frames at 29.97 Hz (SCC; a `;` before
+the frames is drop-frame, which reads as the clock) or at MCC's `Time Code Rate`.
 
 The times in a subtitle file are the live input's own: a cue at 10 s appears with the picture
-10 s after the input's first one, and again each time a file input plays from its start. So
-the text stays with its pictures when the input starts late or stalls. Nothing is shown over
-the standby input or the slate. A program without a live input counts the times from its own
-start. A subtitle track's cues are on the same clock: each is shown with the picture of its
-time in the input.
+10 s after the input's first one, and again each time the file input plays from its start. So
+the text stays with its pictures when the input starts late or stalls. This is why a subtitle
+file belongs to a file input: its times match that media only. Nothing is shown over the
+standby input or the slate. A subtitle track's cues are on the same clock: each is shown with
+the picture of its time in the input.
 
 ## 5. Inputs
 
@@ -638,6 +641,11 @@ The `EXT-X-DATERANGE` lines become the program guide (§7.2).
 [[input.file]]
 id = "loop"
 path = "/srv/totalblonder/standby.ts"
+
+[[input.file]]
+id = "movie"
+path = "/srv/films/show.mkv"
+subtitles = [ { path = "/srv/films/show.en.srt", language = "eng" } ]
 ```
 
 A file is played in a loop, paced by its own time stamps. This is useful as a standby source,
@@ -646,9 +654,14 @@ and one file may be the standby input of every program. The file may be MPEG-TS,
 bytes, not by the name. Matroska and MP4 are read by the server itself, in Rust: H.264, HEVC,
 MPEG-2 video, AV1 and VP9; AAC, AC-3, E-AC-3, MPEG audio and Opus; and their text subtitle
 tracks, which a program may caption ("Captions" in §4). Other tracks are left out and logged.
+`subtitles` gives the file's subtitle files: SubRip, WebVTT, ASS/SSA, SCC or MCC, each with
+its `language` (ISO 639-2; optional). They are the input's first text subtitle tracks, before
+those inside the file, and a program whose live input it is captions them as any text track
+(§4, "Captions"). Their times are the file's own, so they line up only with this file.
 Like every input its pictures and sound are decoded by the decoder worker (`TB_AVWORKER`,
 §2). With a lineup file (§3.1) the path must
-be inside a directory of the host file's `[lineup] file_dirs` (none by default):
+be inside a directory of the host file's `[lineup] file_dirs` (none by default), and so must
+its subtitle files:
 
 ```toml
 # the host file
@@ -2348,7 +2361,7 @@ server makes it in steps and does the waiting:
 | A program's `virtual_channel`, `source_id` or `service_type` (the program stays on its carrier at its `number`) | Picture and sound go on: only the tables change (the channel's entry in the table of channels, and with a new `source_id` its guide). The TV shows the new number once it reads the table: some at once, most when the viewer tunes again or after a scan. A program on its slate shows the new number on it. A new `source_id` starts the channel's guide anew in the TV, and the old `source_id` is never given to another service. If the tracks change in the same reload and the service type with them, the server makes two steps: the tracks, then the type (or the other way where the rules need it) |
 | `video.min_kbps`, `video.weight`, `[tuning.statmux]` | Nothing. The statmux takes them at its next allocation; a higher floor is given only once the other programs have been lowered |
 | `importance`, `[overload]`, `[tuning.overload]` | Nothing. They count from the next decision of the overload governor and the decoders' placement |
-| `captions.file`, `captions.from`, `captions.language`, `captions.input_track` | No freeze: the picture and sound go on. The old captions are cleared from the screen, the program's tables say the new caption services, then the new captions start (or none). A TV showing captions shows the new ones; some TVs need the viewer to select captions again for a new caption service |
+| `captions.from`, `captions.language`, `captions.input_track`, a file input's `subtitles` | No freeze: the picture and sound go on. The old captions are cleared from the screen, the program's tables say the new caption services, then the new captions start (or none). A TV showing captions shows the new ones; some TVs need the viewer to select captions again for a new caption service |
 | `video.format`, `max_kbps`, `film`, `raster`, `aspect`, `ladder`, `preset`, `threads` | That program freezes or goes black for about a second (the TV re-syncs to the new stream), as when the overload governor steps it down. Other programs are not touched. Programs change one at a time |
 | `video.codec` (MPEG-2 to H.264 or back), a format change that changes an H.264 program's level | As above, and the program's PMT names the new codec from the new stream's first picture. The TV restarts its video decoder there: expect it to re-acquire the picture (a second or two of black or a frozen picture on some sets). No rescan: the channel, its PIDs and its number stay. A TV that cannot decode H.264 loses the picture of that channel (MPEG-2-only sets) |
 | A program's `live_input` or `standby_input`; an input's settings (`[[input.*]]`: its address, port, key, URL, path); an input added or removed | The programs whose input changes: a freeze of about a second, then their standby input (or the slate, with silence) at the next GOP, then the new input once it has run cleanly for 3 seconds (a cut at a GOP, picture and sound together). A standby input that changes while the program is on its live input shows nothing. Programs whose input does not change are not touched, also when another program is attached to or detached from the input they share. A listener that moves frees its old port first; a port that cannot be bound refuses the reload (as `--check --env` would). No rescan |

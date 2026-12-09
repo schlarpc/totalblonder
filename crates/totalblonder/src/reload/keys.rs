@@ -236,7 +236,6 @@ pub const KEYS: &[KeyRule] = &[
     r("defaults.audio[].trusted_dialnorm", Gates),
     r("defaults.standby_input", Input),
     r("defaults.captions.from", InPlace),
-    r("defaults.captions.file", InPlace),
     r("defaults.captions.language", InPlace),
     r("defaults.captions.input_track", InPlace),
     r("defaults.passthrough", Gates),
@@ -259,6 +258,12 @@ pub const KEYS: &[KeyRule] = &[
     r("carrier[].program[].service_type", Tables),
     r("carrier[].program[].live_input", Input),
     // [input]
+    // (a file input's subtitle files: read by the captioners of the programs that have it
+    // live, `crate::captioner`; the input's reader goes on)
+    r("input.file[].subtitles", InPlace),
+    r("input.file[].subtitles[]", InPlace),
+    r("input.file[].subtitles[].path", InPlace),
+    r("input.file[].subtitles[].language", InPlace),
     r("input.decode", DECODE),
     r("input.clock", Input),
     r("input.*", Input),

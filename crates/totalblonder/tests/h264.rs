@@ -32,10 +32,15 @@ fn is_h264(pes: &[Pes]) -> bool {
     })
 }
 
-const SUBS: &str = "1\n00:00:00,800 --> 00:00:01,700\nHello from the first caption\n";
+/// The caption, on the input's clock: after the 3 s a live input runs before it is cut to
+/// (`source::FallbackTimes::promote_after`).
+const SUBS: &str = "1\n00:00:04,000 --> 00:00:04,900\nHello from the first caption\n";
 
-/// Two H.264 programs on one carrier with the statmux on, captions from a subtitle file on
-/// one: the carrier passes `tb-ts-verify` with nothing at S1-S3, each H.264 stream passes the
+/// The run, s.
+const RUN_S: f64 = 8.0;
+
+/// Two H.264 programs on one carrier with the statmux on, captions from the subtitle file of
+/// one's live file input (a synthetic input, offline): the carrier passes `tb-ts-verify` with nothing at S1-S3, each H.264 stream passes the
 /// cable verifier with no blocking finding, every picture is there with an IDR picture every
 /// half second, every picture carries AFD and the captioned one cc_data(), the caption reads
 /// back, and the streams end their sequence.
@@ -69,10 +74,12 @@ fn h264_programs_offline() {
     let out = dir.path().join("out");
     let text = format!(
         "[tuning.gpu]\nkind = \"ref\"\n[control]\nbind = \"127.0.0.1:0\"\n[statmux]\nenabled = true\n\
+         [[input.file]]\nid = \"f\"\npath = \"{d}/f.ts\"\nsubtitles = [ {{ path = \"{s}\" }} ]\n\
          [[carrier]]\nid = 1\ndestination = \"file:{d}/c1.ts\"\n\
          [[carrier.program]]\nnumber = 1\nid = \"a\"\nshort_name = \"A\"\nvirtual_channel = \"20.1\"\nsource_id = 1\n\
+         live_input = \"f\"\n\
          video = {{ format = \"480i\", codec = \"h264\", max_kbps = 4000 }}\naudio = [ {{ rate_kbps = 192 }} ]\n\
-         captions = {{ from = \"file\", file = \"{s}\" }}\n\
+         captions = {{ from = \"input_subtitles\" }}\n\
          [[carrier.program]]\nnumber = 2\nid = \"b\"\nshort_name = \"B\"\nvirtual_channel = \"20.2\"\nsource_id = 2\n\
          video = {{ format = \"720p\", codec = \"h264\", max_kbps = 6000 }}\naudio = [ {{ rate_kbps = 192 }} ]\n",
         d = dir.path().display(),
@@ -84,10 +91,10 @@ fn h264_programs_offline() {
     totalblonder::runtime::run(
         plant,
         totalblonder::runtime::Mode::Offline {
-            duration: Duration::from_secs(3),
+            duration: Duration::from_secs_f64(RUN_S),
             dir: out.clone(),
             unix0: None,
-            synthetic_inputs: false,
+            synthetic_inputs: true,
         },
         &tel,
     )
@@ -95,7 +102,7 @@ fn h264_programs_offline() {
     let ts = std::fs::read(out.join("carrier-1.ts")).unwrap();
     let (n, rules) = ts_findings(&ts, 38_600_000);
     assert_eq!(n, 0, "tb-ts-verify: {rules:?}");
-    // frames presented from frame 0 (after the start's preamble, SPEC §5.6) to the end at 3 s
+    // frames presented from frame 0 (after the start's preamble, SPEC §5.6) to the end
     for (pid, per_s, captions) in [
         (0x31, 30_000.0 / 1001.0, true),
         (0x41, 60_000.0 / 1001.0, false),
@@ -104,7 +111,7 @@ fn h264_programs_offline() {
         assert!(is_h264(&pes), "PID {pid:#x}");
         let r = check_h264(&pes);
         assert!(r.bad.is_empty(), "PID {pid:#x}:\n{}", r.bad.join("\n"));
-        let want = ((3.0 - p0_s) * per_s) as usize;
+        let want = ((RUN_S - p0_s) * per_s) as usize;
         assert!(
             r.access_units.abs_diff(want) <= 1,
             "PID {pid:#x}: {} pictures, {want} wanted",

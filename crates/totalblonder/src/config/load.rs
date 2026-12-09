@@ -145,6 +145,64 @@ fn rung_of(loc: &Loc, s: &str) -> Result<Format, ConfigError> {
     })
 }
 
+/// A program's `captions.file`, which is now a file input's (GUIDE §5 "Files": a subtitle
+/// file is matched to its input's own time, so it is given to that input): said in those
+/// words, at its place, before the schema's "unknown field".
+fn moved_keys(text: &str, lines: &Lines) -> Result<(), ConfigError> {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Probe {
+        defaults: Level,
+        carrier: Vec<Carrier>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Level {
+        captions: Option<Captions>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Carrier {
+        id: Option<toml::Value>,
+        captions: Option<Captions>,
+        program: Vec<Program>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Program {
+        id: Option<String>,
+        captions: Option<Captions>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Captions {
+        file: Option<S<toml::Value>>,
+    }
+    // (a file the probe cannot read is the schema's to refuse)
+    let Ok(p) = toml::from_str::<Probe>(text) else {
+        return Ok(());
+    };
+    let root = Loc::root(lines.clone());
+    let refuse = |loc: Loc, c: &Option<Captions>| match c.as_ref().and_then(|c| c.file.as_ref()) {
+        Some(v) => Err(loc.key("captions").key("file").at(v.span()).err(
+            "a subtitle file is given to its file input: [[input.file]] subtitles = [ { path = \
+             \"...\" } ]",
+        )),
+        None => Ok(()),
+    };
+    refuse(root.key("defaults"), &p.defaults.captions)?;
+    for c in &p.carrier {
+        let id = c.id.as_ref().map_or_else(String::new, ToString::to_string);
+        let lc = root.key("carrier").key(id);
+        refuse(lc.clone(), &c.captions)?;
+        for q in &c.program {
+            let id = q.id.clone().unwrap_or_default();
+            refuse(lc.key("program").key(&id).service(&id), &q.captions)?;
+        }
+    }
+    Ok(())
+}
+
 /// Parses and validates a configuration into the plan the server runs: a function of the text
 /// and of what [`Host`] says, nothing else.
 pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
@@ -158,6 +216,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
              own and start the server with --experiment FILE",
         ));
     }
+    moved_keys(text, &lines)?;
     let f: File = toml::from_str(text).map_err(|e| parse_error(&lines, &e))?;
     let root = Loc::root(lines);
     let mut cx = Cx {
@@ -562,11 +621,25 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
             });
         }
         for x in &i.file {
-            add(li.key("file"), &x.get_ref().id, "file")?;
+            let loc = add(li.key("file"), &x.get_ref().id, "file")?;
             let x = x.get_ref();
+            let mut subtitles = Vec::new();
+            for (k, s) in x.subtitles.iter().flatten().enumerate() {
+                let sl = loc.key("subtitles").nth(k + 1);
+                let s = s.get_ref();
+                let language = match &s.language {
+                    Some(l) => Some(language(&sl.of("language", l), l.get_ref())?.bytes()),
+                    None => None,
+                };
+                subtitles.push(crate::config::SubtitleFile {
+                    path: PathBuf::from(s.path.get_ref()),
+                    language,
+                });
+            }
             inputs.push(InputPlan::File {
                 id: x.id.get_ref().clone(),
                 path: PathBuf::from(x.path.get_ref()),
+                subtitles,
             });
         }
     }
@@ -735,6 +808,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                 interfaces: &interfaces,
                 ports: &ports,
                 inputs: &input_kind,
+                input_plans: &inputs,
             },
             &mut seen,
             &mut users,
@@ -1048,35 +1122,28 @@ fn lineup_plan(root: &Loc, f: &File, inputs: &[InputPlan]) -> Result<LineupPlan,
                 }
             )))
         };
-        let captions = |loc: Loc, c: &Option<schema::CaptionsKeys>| -> Result<(), ConfigError> {
-            match c.as_ref().and_then(|c| c.file.as_ref()) {
-                Some(v) => fence(loc.key("captions").key("file"), v, v.get_ref()),
-                None => Ok(()),
-            }
-        };
         let li = root.key("input").key("file");
         for x in &f.input.file {
             let x = x.get_ref();
-            fence(
-                li.key(x.id.get_ref()).key("path"),
-                &x.path,
-                x.path.get_ref(),
-            )?;
+            let lx = li.key(x.id.get_ref());
+            fence(lx.key("path"), &x.path, x.path.get_ref())?;
+            for (k, s) in x.subtitles.iter().flatten().enumerate() {
+                let s = s.get_ref();
+                fence(
+                    lx.key("subtitles").nth(k + 1).key("path"),
+                    &s.path,
+                    s.path.get_ref(),
+                )?;
+            }
         }
         if let Some(v) = &f.guide.schedule_file {
             fence(root.key("guide").key("schedule_file"), v, v.get_ref())?;
         }
-        captions(root.key("defaults"), &f.defaults.captions)?;
         for c in &f.carrier {
             let c = c.get_ref();
             let lc = root.key("carrier").key(c.id.get_ref());
             if let Some(p) = c.destination.get_ref().strip_prefix("file:") {
                 fence(lc.key("destination"), &c.destination, p)?;
-            }
-            captions(lc.clone(), &c.captions)?;
-            for p in &c.program {
-                let p = p.get_ref();
-                captions(lc.key("program").key(p.id.get_ref()), &p.captions)?;
             }
         }
     }
@@ -1141,6 +1208,8 @@ struct Cfg<'a> {
     interfaces: &'a [InterfacePlan],
     ports: &'a HashMap<u8, usize>,
     inputs: &'a HashMap<String, (&'static str, Loc)>,
+    /// The inputs, planned.
+    input_plans: &'a [InputPlan],
 }
 
 /// Uniqueness across the plant.
@@ -1789,10 +1858,16 @@ fn program(
     let cfrom = lv.captions(|c| &c.from);
     let cloc = inherited(ploc, "captions.from", cfrom);
     let from = match cfrom {
+        Some((s, _)) if s.get_ref() == "file" => {
+            return Err(cloc.err(
+                "\"file\" is not a source: give the subtitle file to its file input \
+                 ([[input.file]] subtitles) and use \"auto\" or \"input_subtitles\"",
+            ));
+        }
         Some((s, _)) => one_of(
             &cloc,
             s.get_ref(),
-            &["auto", "off", "input", "input_subtitles", "file"],
+            &["auto", "off", "input", "input_subtitles"],
         )?,
         None => "auto",
     };
@@ -1800,31 +1875,24 @@ fn program(
         "off" => CaptionsFrom::Off,
         "input" => CaptionsFrom::Input,
         "input_subtitles" => CaptionsFrom::InputSubtitles,
-        "file" => CaptionsFrom::File,
         _ => CaptionsFrom::Auto,
     };
-    let cfile = lv.captions(|c| &c.file);
-    let subtitles = match (from, cfile) {
-        ("file", Some((s, _))) => Some(PathBuf::from(s.get_ref())),
-        ("file", None) => {
-            return Err(
-                cloc.err("\"file\" needs captions.file: SubRip, WebVTT, ASS/SSA, SCC or MCC")
-            );
-        }
-        (_, Some(_)) => {
-            return Err(inherited(ploc, "captions.file", cfile).err(format!(
-                "a caption file with captions.from = {from:?}: set captions.from = \"file\""
-            )));
-        }
-        _ => None,
-    };
+    // (the live input's subtitle files: text subtitle tracks of it, GUIDE §5 "Files")
+    let subtitle_files: Vec<crate::config::SubtitleFile> = live
+        .as_ref()
+        .and_then(|(id, _)| cfg.input_plans.iter().find(|i| i.id() == id))
+        .map(|i| match i {
+            InputPlan::File { subtitles, .. } => subtitles.clone(),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
     let clang = lv.captions(|c| &c.language);
     let caption_lang = match clang {
         Some((s, _)) => language(&inherited(ploc, "captions.language", clang), s.get_ref())?,
         None => Lang::ENG,
     };
     let ctrack = lv.captions(|c| &c.input_track);
-    let input_subtitles = match (from, ctrack) {
+    let caption_services = match (from, ctrack) {
         ("input_subtitles" | "auto", t) => {
             if live.is_none() && from == "input_subtitles" {
                 return Err(cloc.err("\"input_subtitles\" needs a live_input"));
@@ -1837,10 +1905,10 @@ fn program(
                 Some((n, _)) => Some(*n.get_ref()),
                 None => None,
             };
-            Some(crate::config::SubtitlePick {
+            vec![crate::config::SubtitlePick {
                 language: caption_lang.bytes(),
                 input_track,
-            })
+            }]
         }
         (_, Some(_)) => {
             return Err(inherited(ploc, "captions.input_track", ctrack).err(format!(
@@ -1848,26 +1916,28 @@ fn program(
                  \"input_subtitles\" or \"auto\""
             )));
         }
-        _ => None,
+        _ => Vec::new(),
     };
     // The caption services the program may announce: its PMT is held to its size with them
     // (`tb_psip::lineup::Carrier::new`), and it announces those it sends as it sends them
-    // (`tb_psip::build::OnAir::captions`, `crate::captions`). A caption file's are what it
-    // sends, told by its content as the captioner tells it (an SCC file is CEA-608 alone); a
-    // file not readable now is announced as any subtitle file (the check of the paths says
-    // it cannot be read).
+    // (`tb_psip::build::OnAir::captions`, `crate::captions`). The services it makes from a
+    // text track: CC1 and service 1. A subtitle file of caption bytes sends what it carries,
+    // told by its content as the captioner tells it (an SCC file is CEA-608 alone); a file
+    // not readable now is announced as any subtitle file (the check of the paths says it
+    // cannot be read). The input's own: both fields and the standard services.
     use tb_captions::switch::Services;
-    let primary = Services::NONE
+    let made = Services::NONE
         .with_608(tb_captions::cea608::Field::One)
         .with_dtvcc(1);
+    let bytes: Vec<Services> = subtitle_files
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(&f.path).ok())
+        .filter_map(|t| tb_captions::bytes::parse(&t))
+        .map(|b| b.sent().services)
+        .collect();
     let services = match captions_from {
         CaptionsFrom::Off => Services::NONE,
-        CaptionsFrom::File => subtitles
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| tb_captions::bytes::parse(&t))
-            .map_or(primary, |b| b.sent().services),
-        CaptionsFrom::InputSubtitles => primary,
+        CaptionsFrom::InputSubtitles => bytes.iter().fold(made, |a, b| a.union(*b)),
         // (the input's own: both fields and the standard services; with auto, its text
         // track's are among them)
         CaptionsFrom::Input | CaptionsFrom::Auto => Services {
@@ -1875,7 +1945,7 @@ fn program(
             dtvcc: 0x3F,
         },
     };
-    let captions = caption_services(services, caption_lang);
+    let captions = crate::config::caption_services(services, caption_lang);
     let psip = Program {
         number,
         pmt_pid: EsPid::new(base).map_err(|e| ploc.wrap(e))?,
@@ -2046,8 +2116,8 @@ fn program(
         priority: imp.map_or(0, |(s, _)| *s.get_ref()),
         audio,
         live: live.map(|(s, _)| s),
-        subtitles,
-        input_subtitles,
+        subtitle_files,
+        caption_services,
         captions_from,
         standby: standby.map(|(s, _)| s),
         ladder,

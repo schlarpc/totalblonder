@@ -1074,10 +1074,17 @@ fn passthrough_keys() {
         INPUTS,
     ))
     .unwrap();
-    // a caption file with video passthrough loads: a reason in the log, not an error
-    let subs = "live_input = \"in2\"\ncaptions = { from = \"file\", file = \"/nonexistent.srt\" }\n\
+    // a subtitle file with video passthrough loads: a reason in the log, not an error
+    let subs = "live_input = \"f\"\ncaptions = { from = \"input_subtitles\" }\n\
                 video = { format = \"480i\", max_kbps = 4000, passthrough = true }";
-    load(&plant("", &[&live("", "{}"), subs], INPUTS)).unwrap();
+    let file = "[[input.file]]\nid = \"f\"\npath = \"/x.ts\"\n\
+                subtitles = [ { path = \"/nonexistent.srt\" } ]\n";
+    load(&plant(
+        "",
+        &[&live("", "{}"), subs],
+        &format!("{INPUTS}{file}"),
+    ))
+    .unwrap();
 }
 
 /// A program's floor is a rate its sessions can start with: the first picture of a session,
@@ -1909,15 +1916,15 @@ fn the_modulator() {
 #[test]
 fn silent_changes_are_errors_or_warnings() {
     let v = "video = { format = \"480i\", max_kbps = 4000 }";
-    // captions: one setting; a file with from = "input" is refused
+    // captions: a track with from = "input" is refused
     let e = err(&plant(
         "",
         &[&format!(
-            "{v}\ncaptions = {{ from = \"input\", file = \"/x.srt\" }}"
+            "{v}\ncaptions = {{ from = \"input\", input_track = 1 }}"
         )],
         "",
     ));
-    assert!(e.contains("captions.file"), "{e}");
+    assert!(e.contains("captions.input_track"), "{e}");
     // a language that is not ISO 639-2
     let e = err(&audio_one("{ language = \"xyz\" }", ""));
     assert!(e.contains("ISO 639-2") && e.contains("\"xyz\""), "{e}");
@@ -2327,22 +2334,22 @@ fn captions_from_an_input_subtitle_track() {
     .unwrap();
     let (a, b) = (&p.carriers[0].programs[0], &p.carriers[0].programs[1]);
     assert_eq!(
-        a.input_subtitles,
-        Some(SubtitlePick {
+        a.caption_services,
+        [SubtitlePick {
             language: *b"spa",
             input_track: None
-        })
+        }]
     );
     assert_eq!(
-        b.input_subtitles,
-        Some(SubtitlePick {
+        b.caption_services,
+        [SubtitlePick {
             language: *b"eng",
             input_track: Some(2)
-        })
+        }]
     );
     assert!(
         a.captioned()
-            && a.subtitles.is_none()
+            && a.subtitle_files.is_empty()
             && a.captions_from == crate::config::CaptionsFrom::InputSubtitles
     );
     assert_eq!(a.psip.video.captions.len(), 2);
@@ -2382,6 +2389,89 @@ fn captions_from_an_input_subtitle_track() {
         "",
     );
     assert!(err(&other).contains("input_subtitles"), "{}", err(&other));
+}
+
+/// GUIDE §5 "Files": a subtitle file is given to its file input (`[[input.file]]
+/// subtitles`), where it is a text subtitle track of that input, before the input's own; a
+/// program whose live input it is takes it as any text track. A program's `captions.file`
+/// and `captions.from = "file"` are refused, each naming the input's key.
+#[test]
+fn a_subtitle_file_is_its_file_input_s() {
+    let file = "[[input.file]]\nid = \"movie\"\npath = \"/srv/m.mkv\"\n\
+                subtitles = [ { path = \"/srv/m.en.srt\", language = \"eng\" }, \
+                { path = \"/srv/m.es.srt\" } ]\n";
+    let prog = |captions: &str| {
+        format!(
+            "live_input = \"movie\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\n\
+             captions = {captions}"
+        )
+    };
+    let p = load(&plant(
+        file,
+        &[
+            &prog("{ from = \"auto\" }"),
+            &prog("{ from = \"input_subtitles\", input_track = 2 }"),
+            &prog("{ from = \"off\" }"),
+        ],
+        "",
+    ))
+    .unwrap();
+    let want = [
+        crate::config::SubtitleFile {
+            path: "/srv/m.en.srt".into(),
+            language: Some(*b"eng"),
+        },
+        crate::config::SubtitleFile {
+            path: "/srv/m.es.srt".into(),
+            language: None,
+        },
+    ];
+    match &p.inputs[0] {
+        crate::config::InputPlan::File { subtitles, .. } => assert_eq!(subtitles, &want),
+        i => panic!("{i:?}"),
+    }
+    let progs = &p.carriers[0].programs;
+    // every program on the input has its files; those that make captions take a track of them
+    for q in progs {
+        assert_eq!(q.subtitle_files, want);
+    }
+    assert_eq!(
+        progs[1].caption_services,
+        [SubtitlePick {
+            language: *b"eng",
+            input_track: Some(2)
+        }]
+    );
+    assert!(progs[2].caption_services.is_empty());
+    // a file input's subtitle language is an ISO 639-2 code
+    let bad = file.replace("\"eng\"", "\"english\"");
+    let e = err(&plant(bad.as_str(), &[&prog("{ from = \"auto\" }")], ""));
+    assert!(
+        e.contains("input.file.movie.subtitles[1].language") && e.contains("ISO 639-2"),
+        "{e}"
+    );
+    // refused on a program: captions.file (at any level), and from = "file"
+    for (head, body) in [
+        (
+            "",
+            prog("{ from = \"input_subtitles\", file = \"/srv/m.srt\" }"),
+        ),
+        (
+            "[defaults]\ncaptions = { file = \"/srv/m.srt\" }\n",
+            prog("{ from = \"auto\" }"),
+        ),
+    ] {
+        let e = err(&plant(&format!("{head}{file}"), &[&body], ""));
+        assert!(
+            e.contains("captions.file") && e.contains("[[input.file]] subtitles"),
+            "{e}"
+        );
+    }
+    let e = err(&plant(file, &[&prog("{ from = \"file\" }")], ""));
+    assert!(
+        e.contains("captions.from") && e.contains("[[input.file]] subtitles"),
+        "{e}"
+    );
 }
 
 /// A program no level sets `audio` for follows its input (SPEC §8.3): one track, the input's

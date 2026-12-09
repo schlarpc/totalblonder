@@ -644,15 +644,15 @@ fn program(
     let captions = |p: &ProgramPlan| {
         (
             p.captions_from,
-            p.subtitles.clone(),
-            p.input_subtitles,
+            p.subtitle_files.clone(),
+            p.caption_services.clone(),
             p.psip.video.captions.clone(),
         )
     };
     if captions(old) != captions(new) {
         m.captions_from = new.captions_from;
-        m.subtitles = new.subtitles.clone();
-        m.input_subtitles = new.input_subtitles;
+        m.subtitle_files = new.subtitle_files.clone();
+        m.caption_services = new.caption_services.clone();
         m.psip.video.captions = new.psip.video.captions.clone();
         c.captions = true;
     }
@@ -1003,7 +1003,15 @@ pub fn plan(old: &Plant, new: &Plant, limits: &Limits) -> Result<Plan, Vec<Refus
     // the inputs: the input set makes and ends them (`crate::inputs`)
     if old.inputs != new.inputs {
         m.inputs = new.inputs.clone();
-        out.inputs = true;
+        // (a file input's subtitle files alone: its programs' captions, above)
+        let reader = |v: &[crate::config::InputPlan]| {
+            v.iter()
+                .map(crate::config::InputPlan::for_reader)
+                .collect::<Vec<_>>()
+        };
+        if reader(&old.inputs) != reader(&new.inputs) {
+            out.inputs = true;
+        }
     }
     if out.programs.iter().any(|c| c.inputs) {
         out.inputs = true;
@@ -1444,7 +1452,7 @@ mod tests {
             &[
                 &format!(
                     "live_input = \"in\"\nvideo = {{ {} }}\n\
-                     captions = {{ from = \"file\", file = \"/x.srt\" }}\n\
+                     captions = {{ from = \"input_subtitles\" }}\n\
                      audio = [ {{ language = \"eng\", label = \"Main\" }} ]",
                     v(a)
                 ),
@@ -1533,7 +1541,14 @@ mod tests {
         )
         .unwrap();
         assert!(p.programs[0].priority);
-        let p = run(&a, &a.replace("/x.srt", "/y.srt")).unwrap();
+        let p = run(
+            &a,
+            &a.replace(
+                "from = \"input_subtitles\"",
+                "from = \"input_subtitles\", language = \"spa\"",
+            ),
+        )
+        .unwrap();
         assert!(p.programs[0].captions);
         let p = run(&a, &base("", ", film = true")).unwrap();
         assert!(p.programs[0].video);
@@ -2276,7 +2291,10 @@ mod tests {
         let c = &p.programs[0];
         assert_eq!(c.service, "t");
         assert!(c.video && c.pmt_video, "{p:?}");
-        let off = a.replace("captions = { from = \"file\", file = \"/x.srt\" }\n", "");
+        let off = a.replace(
+            "captions = { from = \"input_subtitles\" }",
+            "captions = { from = \"off\" }",
+        );
         let p = run(&a, &off).unwrap();
         let c = &p.programs[0];
         assert!(!c.video && c.captions && !c.pmt_video, "{p:?}");

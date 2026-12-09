@@ -60,8 +60,24 @@ fn input(i: &InputPlan) -> Value {
             "id": id, "kind": "hls", "url": url.as_str(),
             "max_variant_kbps": max_bandwidth.map(|b| b / 1000),
         }),
-        InputPlan::File { id, path } => {
-            json!({ "id": id, "kind": "file", "path": path.display().to_string() })
+        InputPlan::File {
+            id,
+            path,
+            subtitles,
+        } => {
+            let subs: Vec<Value> = subtitles
+                .iter()
+                .map(|s| {
+                    json!({
+                        "path": s.path.display().to_string(),
+                        "language": s.language.map(|l| String::from_utf8_lossy(&l).into_owned()),
+                    })
+                })
+                .collect();
+            json!({
+                "id": id, "kind": "file", "path": path.display().to_string(),
+                "subtitles": subs,
+            })
         }
     }
 }
@@ -141,11 +157,14 @@ fn program(p: &ProgramPlan, pcr_ms: u64) -> Value {
             .captions
             .first()
             .map(|c| String::from_utf8_lossy(&c.lang.bytes()).into_owned()),
-        "caption_file": p.subtitles.as_ref().map(|s| s.display().to_string()),
-        "caption_track": p.input_subtitles.map(|s| json!({
+        "caption_services": p.caption_services.iter().map(|s| json!({
             "language": String::from_utf8_lossy(&s.language).into_owned(),
             "input_track": s.input_track,
-            "reads": "text subtitle tracks: SubRip, WebVTT, ASS/SSA, mov_text (MP4 tx3g)",
+        })).collect::<Vec<_>>(),
+        "caption_tracks": (!p.caption_services.is_empty()).then(|| json!({
+            "files": p.subtitle_files.iter().map(|s| s.path.display().to_string()).collect::<Vec<_>>(),
+            "reads": "the live input's subtitle files, then its text subtitle tracks: SubRip, \
+                      WebVTT, ASS/SSA, mov_text (MP4 tx3g); SCC and MCC files as caption bytes",
             "not_read": "bitmap subtitles (PGS, VobSub, DVB): the program then has no captions",
         })),
         "live_input": p.live,

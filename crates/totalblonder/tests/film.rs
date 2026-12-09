@@ -1,14 +1,16 @@
 //! Film-mode programs through encoder session switches, offline: the server's own switches
 //! (the experiment's `switch_every_s`, the step-down machinery) on a film-mode MPEG-2 program and,
-//! where the encoder worker is built, a film-mode H.264 program, with captions from a file.
+//! where the encoder worker is built, a film-mode H.264 program, with captions from the
+//! subtitle file of their live file input.
 //! The carrier is read back: pictures go on to the end of the run, every presentation time is
 //! on the field grid, the fields alternate in display order through every switch (H.262
 //! §7.12, H.264 §D.2.3), and a caption cued after the switches reads back.
 //!
-//! Offline the live inputs are not opened, so the programs show the slate, which film mode
-//! codes as pictures of three fields (a still): the switches fall on either field parity. A
-//! film source's 3:2 cadence at every kind of switch is covered by the hub's unit tests
-//! (`totalblonder::video` `film_tests`) and `tb_timeline::film`'s.
+//! Offline the live input is a synthetic film source (23.976 pictures a second, as an input
+//! whose id ends in `24p` plays, `live::run_synthetic`): the programs show the slate, which film mode codes as pictures of three fields (a still), until the input is cut
+//! to 3 s after it starts; the switches fall on either field parity, on the slate and on the
+//! input. A film source's 3:2 cadence at every kind of switch is covered by the hub's unit
+//! tests (`totalblonder::video` `film_tests`) and `tb_timeline::film`'s.
 //!
 //! Until 2026-12-01 a film-mode program's new session gave its pictures the presentation times
 //! of the program's start: the mux refused them, and the program showed nothing after its
@@ -191,10 +193,12 @@ fn h264(pes: &[Pes]) -> (Vec<Shown>, usize, String) {
     (pics, idr, text)
 }
 
-const SUBS: &str = "1\n00:00:00,800 --> 00:00:01,700\nBefore\n\n\
-                    2\n00:00:05,000 --> 00:00:06,200\nAfter the switches\n";
+/// The captions, on the live input's clock: it is cut to 3 s after it starts
+/// (`source::FallbackTimes::promote_after`).
+const SUBS: &str = "1\n00:00:04,300 --> 00:00:05,100\nBefore\n\n\
+                    2\n00:00:05,600 --> 00:00:06,600\nAfter the switches\n";
 
-/// Film-mode programs switched every 1.5 s for 8 s: their pictures go on to the end, on the
+/// Film-mode programs switched every 1.5 s for 9 s: their pictures go on to the end, on the
 /// field grid, with the fields alternating through every switch, and the captions go on.
 #[test]
 #[ignore = "slow on the reference kernels (3 minutes): run by hand, see the module documentation"]
@@ -228,11 +232,11 @@ fn film_programs_keep_going_through_switches() {
     let program = |n: u16, id: &str, codec: &str| {
         format!(
             "[[carrier.program]]\nnumber = {n}\nid = \"{id}\"\nshort_name = \"{id}\"\n\
-             virtual_channel = \"20.{n}\"\nsource_id = {n}\n\
-             video = {{ format = \"480i\", codec = \"{codec}\", max_kbps = 4000, film = true }}\n\
+             virtual_channel = \"20.{n}\"\nsource_id = {n}\nlive_input = \"f24p\"\n\
+             video = {{ format = \"480i\", codec = \"{codec}\", max_kbps = 4000, film = true, \
+             raster = \"format\", aspect = \"4:3\" }}\n\
              audio = [ {{ rate_kbps = 192 }} ]\n\
-             captions = {{ from = \"file\", file = \"{s}\" }}\n",
-            s = subs.display()
+             captions = {{ from = \"input_subtitles\" }}\n"
         )
     };
     let gpu = std::env::var("TB_FILM_TEST_GPU").unwrap_or_else(|_| "ref".into());
@@ -240,8 +244,10 @@ fn film_programs_keep_going_through_switches() {
     let _card = common::card(gpu != "ref");
     let mut text = format!(
         "[tuning.gpu]\nkind = \"{gpu}\"\n[control]\nbind = \"127.0.0.1:0\"\n[statmux]\nenabled = false\n\
+         [[input.file]]\nid = \"f24p\"\npath = \"{d}/f.ts\"\nsubtitles = [ {{ path = \"{s}\" }} ]\n\
          [[carrier]]\nid = 1\ndestination = \"file:{d}/c1.ts\"\n{m}",
         d = dir.path().display(),
+        s = subs.display(),
         m = program(1, "m", "mpeg2"),
     );
     let mut services = vec!["\"m\""];
@@ -262,14 +268,14 @@ fn film_programs_keep_going_through_switches() {
     // (frame 0 is presented after the start's preamble, SPEC §5.6)
     let p0_s = totalblonder::runtime::StartTimes::of(&plant).p0 as f64 / 27e6;
     let tel = tb_telemetry::init(&tb_telemetry::Config::default()).unwrap();
-    let seconds = 8.0;
+    let seconds = 9.0;
     totalblonder::runtime::run(
         plant,
         totalblonder::runtime::Mode::Offline {
             duration: Duration::from_secs_f64(seconds),
             dir: out.clone(),
             unix0: None,
-            synthetic_inputs: false,
+            synthetic_inputs: true,
         },
         &tel,
     )

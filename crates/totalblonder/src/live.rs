@@ -1841,7 +1841,7 @@ fn synthetic_streams() -> Vec<tb_media::StreamInfo> {
 
 /// Picture `k` of the synthetic input whose name gives `seed`: an NV12 picture of
 /// [`SYN_SIZE`], a gradient that moves a little every picture, tinted by the input.
-fn synthetic_picture(seed: u32, k: u64) -> Option<DevicePicture> {
+fn synthetic_picture(seed: u32, k: u64, rate: Rational) -> Option<DevicePicture> {
     let (w, h) = SYN_SIZE;
     let desc = tb_media::VideoFrameDesc {
         stream: StreamIndex(0),
@@ -1872,7 +1872,7 @@ fn synthetic_picture(seed: u32, k: u64) -> Option<DevicePicture> {
             height: h,
             interlaced: false,
             ten_bit: false,
-            frame_rate: Some(Rational::new(30_000, 1001).ok()?),
+            frame_rate: Some(rate),
             decoded_on: DecodeOn::Host,
         },
     };
@@ -1893,13 +1893,16 @@ fn synthetic_picture(seed: u32, k: u64) -> Option<DevicePicture> {
 }
 
 /// Offline only (`runtime::Mode::Offline` with synthetic inputs, for tests): an input played
-/// as a synthetic source on the virtual clock, deterministic: 720×480 pictures at 29.97 Hz
-/// (a moving gradient tinted by the input's name) and an English stereo tone (its pitch by the
-/// name), from when it starts until `own` is set. It feeds its taps as a decoder thread does:
-/// each program's own mapper session and audio routes, attached and detached by a reload
-/// ([`Taps`]), and tells each program the input closed when it ends. So an offline run plays
-/// what a reload does to inputs on the program side (the fallback chain, the audio routes,
-/// the hub, the mux) byte for byte; the socket and the decoder are not in it.
+/// as a synthetic source on the virtual clock, deterministic: 720×480 pictures at 29.97 Hz, or
+/// at 23.976 Hz (a film source) for an input whose id ends in `24p` (a moving gradient tinted
+/// by the input's name), and an English stereo tone (its pitch by the name), from when it
+/// starts until `own` is set. Its pictures say their place in it as a file input's do (run 1,
+/// from its first picture), and it says it has no text subtitle track: a file input's
+/// subtitle files caption it as they would the file. It feeds its taps as a decoder thread
+/// does: each program's own mapper session and audio routes, attached and detached by a
+/// reload ([`Taps`]), and tells each program the input closed when it ends. So an offline run
+/// plays what a reload does to inputs on the program side (the fallback chain, the audio
+/// routes, the hub, the mux) byte for byte; the socket and the decoder are not in it.
 pub fn run_synthetic(
     name: &str,
     taps: &Taps,
@@ -1907,7 +1910,13 @@ pub fn run_synthetic(
     stats: &LiveStats,
     clock: &dyn Clock,
 ) {
-    const PERIOD: u64 = 900_900;
+    // (27 MHz: 1001/30 ms, or 1001/24 ms)
+    let (period, rate) = if name.ends_with("24p") {
+        (1_126_125, Rational::new(24_000, 1001))
+    } else {
+        (900_900, Rational::new(30_000, 1001))
+    };
+    let Ok(rate) = rate else { return };
     let seed = name
         .bytes()
         .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
@@ -1919,7 +1928,7 @@ pub fn run_synthetic(
     let mut k: u64 = 0;
     let fmt = input_format(2, 48_000);
     loop {
-        if !clock.sleep_until(t0 + k * PERIOD) || own.load(Ordering::Relaxed) {
+        if !clock.sleep_until(t0 + k * period) || own.load(Ordering::Relaxed) {
             break;
         }
         if taps.generation() != taps_gen {
@@ -1932,6 +1941,7 @@ pub fn run_synthetic(
                     None => {
                         let mut tap = Tap::new(t);
                         tap.routes = routes_of(&streams, &tap.wants).0;
+                        tap.subs.streams(&streams, tap.t.cues.as_ref());
                         next.push(tap);
                     }
                 }
@@ -1947,11 +1957,17 @@ pub fn run_synthetic(
             }
         }
         let now = clock.now();
-        let ticks = (k * PERIOD) as i64;
-        let pic = synthetic_picture(seed, k).map(Arc::new);
+        let ticks = (k * period) as i64;
+        let pic = synthetic_picture(seed, k, rate).map(|mut p| {
+            p.media = Some(crate::surface::MediaAt {
+                run: 1,
+                ms: (k * period / 27_000) as i64,
+            });
+            Arc::new(p)
+        });
         // the sound of this picture period, 48 kHz
-        let s0 = k * PERIOD * 48_000 / 27_000_000;
-        let s1 = (k + 1) * PERIOD * 48_000 / 27_000_000;
+        let s0 = k * period * 48_000 / 27_000_000;
+        let s1 = (k + 1) * period * 48_000 / 27_000_000;
         let plane: Vec<f32> = (s0..s1)
             .map(|n| (0.1 * (n as f64 * tone * std::f64::consts::TAU / 48_000.0).sin()) as f32)
             .collect();

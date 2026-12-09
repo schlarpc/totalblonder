@@ -1365,8 +1365,8 @@ turn with the rest of the guide, which it would otherwise hold back for good.
   "downloadable" or "open V-chip" ratings (47 CFR §15.120(d): receivers respond to changes in
   the rating system). `tb-ts-verify` checks the RRT's syntax and that every region an advisory
   uses has its RRT with the values used.
-- Captions **[built]**: a program's subtitle file (`captions = { from = "file", file }`,
-  SubRip or WebVTT) is translated by `tb-captions` into pop-on captions on CEA-608 CC1 and
+- Captions **[built]**: a text subtitle track of a program's live input (a subtitle file of
+  a file input among them, below) is translated by `tb-captions` into pop-on captions on CEA-608 CC1 and
   CEA-708 service 1, laid out on CEA-608's 15 rows of 32 columns (at most four rows on the
   screen, CTA-608-E B.3) and scheduled into each picture's `cc_data()` at the fixed counts
   per frame rate (CTA-708-E §4.3.6); a source's own captions are passed through;
@@ -1375,8 +1375,8 @@ turn with the rest of the guide, which it would otherwise hold back for good.
   - **The source decided, and changed in the running stream** (2026-12-07,
     `totalblonder::captions`, `tb_captions::switch`). `captions.from = "auto"` (the default)
     takes the live input's own CEA-608/708 while its pictures carry captions, else its text
-    subtitle track (in `captions.language`, else its first), else none; `off`, `input`,
-    `input_subtitles` and `file` name one. "Carries captions": caption data (a parity-valid
+    subtitle track (in `captions.language`, else its first), else none; `off`, `input` and
+    `input_subtitles` name one. "Carries captions": caption data (a parity-valid
     pair that is not the null pair and not XDS, CTA-608-E §9; a DTVCC block of a service 1 to
     6 with a byte other than NUL) in 2 frames within 1 s; it stops after 30 s with no
     construct with `cc_valid` 1, or 5 min of padding only (`tb_captions::switch::Presence`
@@ -1424,6 +1424,20 @@ turn with the rest of the guide, which it would otherwise hold back for good.
     logged ("subtitle cue sent without its colors"). Plain files (no colors, no alignment
     other than centered, no position) give the bytes they gave before styling was carried
     (`tb-captions/tests/plain_bytes.rs`).
+  - **Subtitle files are a file input's** (2026-12-08, `[[input.file]] subtitles = [ { path,
+    language } ]`; until then a program's `captions = { from = "file", file }`). A subtitle
+    file's times are its media's own, so it lines up only with that media: a library file
+    with its `.srt` beside it. On a program it could name any live input, a network one
+    among them, with which it can never be in time; on the file input it cannot. Each file
+    is a text subtitle track of the input, before the tracks inside the file (their numbers
+    for `input_track` count the files first), chosen as any track is
+    (`config::resolve`). The captioner reads the files when it is made
+    (`captioner::captioner`; `crate::captioner` is the server's captioner), not the input's
+    reader, so a change of them is in place and leaves the input running
+    (`InputPlan::for_reader`). `[lineup] file_dirs` fences each file's path as it does the
+    input's. A program's `captions.file` and `captions.from = "file"` are refused, naming
+    the input's key (`config::load`'s `moved_keys`). A program without a live input has no
+    captions (it had, counted from its own start, with a file).
   - **Subtitle tracks of the input** (`captions = { from = "input_subtitles", language,
     input_track }`, 2026-12-06). The file input reads Matroska and MP4 as well as MPEG-TS, in
     pure Rust (`tb-container`: RFC 9559 Matroska with its codec mappings; ISO/IEC 14496-12
@@ -1443,7 +1457,7 @@ turn with the rest of the guide, which it would otherwise hold back for good.
     WebVTT cue settings in Matroska `BlockAdditions` and MP4 `sttg` (cues are placed by
     their text alone); text subtitles inside MPEG-TS (none is standard there); HLS WebVTT
     subtitle renditions (§9.2).
-  - **ASS and SSA** (2026-12-06), files (`captions.file`, told by `[Script Info]`) and the
+  - **ASS and SSA** (2026-12-06), files (subtitle files, told by `[Script Info]`) and the
     events of ASS tracks (`tb_subtitles::ass`, from the "Sub Station Alpha v4.00+ Script
     Format" specification and the Aegisub manual's "ASS Override Tags"). Read: `PlayResX`,
     `PlayResY` (one made from the other at 4:3, both absent 384 × 288, as libass),
@@ -1460,7 +1474,7 @@ turn with the rest of the guide, which it would otherwise hold back for good.
     `\ko`), animation (`\t`, `\move`, `\fad`, `\fade`, `Effect`). Dropped silently:
     fonts, sizes, spacing, scaling, rotation, outline, shadow, blur, the other colors,
     alpha, `\org`, `\clip`, `\b`, `\s`, `Layer`.
-  - **SCC and MCC** (2026-12-06), `captions.file` told by its first line
+  - **SCC and MCC** (2026-12-06), subtitle files told by their first line
     (`Scenarist_SCC`, `File Format=MacCaption_MCC`): caption bytes, sent as they are by
     `tb_captions::bytes`, bypassing the layout. SCC: each line's hex words are field-1 pairs
     with their parity bits, one a frame from its time code (pairs of even parity reported
@@ -1475,8 +1489,10 @@ turn with the rest of the guide, which it would otherwise hold back for good.
     free slot of its field from the time's slot (one pair a field a frame), `add_dtvcc` each
     packet in the first free run of DTVCC slots from the time's field period (nine a field
     period): the per-field budget of CTA-708-E §4.3.6 holds and every picture is what
-    `validate_shown` accepts. The program's `caption_service_descriptor` names CC1 alone for
-    an SCC file (read at load from its first line), CC1 and service 1 for MCC as for text.
+    `validate_shown` accepts. The program's `caption_service_descriptor` names what the
+    file sends when it sends it (`Parsed::sent`): CC1 alone for an SCC file. A file of
+    caption bytes carries its own channels and services: only a program's one caption
+    service takes it.
     Not done: a translation of SCC's CEA-608 into a CEA-708 service; MCC services other
     than 1 and CC3 are sent but not announced; `tb-m2venc --cc-text` takes text formats only.
 - Multi-audio: SAP and described-video signaling per standards-digest §4.3, including the
@@ -4561,7 +4577,8 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   inelastic need is, others lowered first, so `Σ mux rates ≤ pool` holds at every command), the
   statmux's tuning (`set_tuning`), the overload governor's settings, a program's importance
   (the MPEG-2 session's shed priority, the governor, the decoder placement through a shared
-  `decode::Priority`) and its subtitle file: in place.
+  `decode::Priority`) and its captions, its live file input's subtitle files among them:
+  in place.
 - A program's format, ceiling, film mode, raster, ladder and x264 preset and threads: a switch.
   Nothing of the start bounds it **[changed 2026-12-03]**: a format of any frame period will
   do ("The hub's tick", below), the MPEG-2 programs take as many extents as the card has
@@ -6148,7 +6165,6 @@ inherited keys are named under `defaults`.
 | `defaults.audio[].trusted_dialnorm` | gates |  |
 | `defaults.standby_input` | input |  |
 | `defaults.captions.from` | in place |  |
-| `defaults.captions.file` | in place |  |
 | `defaults.captions.language` | in place |  |
 | `defaults.captions.input_track` | in place |  |
 | `defaults.passthrough` | gates |  |
@@ -6168,6 +6184,10 @@ inherited keys are named under `defaults`.
 | `carrier[].program[].source_id` | tables |  |
 | `carrier[].program[].service_type` | tables |  |
 | `carrier[].program[].live_input` | input |  |
+| `input.file[].subtitles` | in place |  |
+| `input.file[].subtitles[]` | in place |  |
+| `input.file[].subtitles[].path` | in place |  |
+| `input.file[].subtitles[].language` | in place |  |
 | `input.decode` | restart | the decoder pool and its placement are set up at start |
 | `input.clock` | input |  |
 | `input.*` | input |  |
@@ -6323,7 +6343,7 @@ with no change.
   the API adds them).
 - `file_dirs`: the directories the lineup's paths may name. A lineup file is written by
   whoever reaches the API, and its paths make the server read files and put them on the air
-  (`[[input.file]] path`, a program's `captions.file`, `[guide] schedule_file`) or write
+  (`[[input.file]] path` and `subtitles[].path`, `[guide] schedule_file`) or write
   them (a carrier's `file://` destination). Each such path in the lineup file must be
   absolute, without `..`, and inside one of these directories; the default is none, so a
   lineup file names no path until the host allows one. (Without the fence an API client
@@ -6430,9 +6450,9 @@ resolved with its default and why, in `GET /api/config` (the explained plan, §1
 |---|---|---|
 | `carrier[]` (`id`, `destination`, `tsid`) | lineup | the lineup; the interface is the one of the carrier's modulator port (removed 2026-12-09: `interface_address`, a choice whose only other values left the slot dark) |
 | `carrier[].program[]` (`number`, `id`, `short_name`, `long_name`, `virtual_channel`, `source_id`, `service_type`, `live_input`) | lineup | the services |
-| inherited keys at each level: `video.*` (`format`, `codec`, `max_kbps`, `min_kbps`, `weight`, `preset`, `threads`, `raster`, `aspect`, `film`, `ladder`, `passthrough`, `vbv_delay`), `audio[]` (`language`, `codec`, `layout`, `rate_kbps`, `label`, `input_track`, `passthrough`, `trusted_dialnorm`), `standby_input`, `captions.*` (`from`, `file`, `language`), `passthrough`, `importance` | lineup, under `defaults`, `carrier/{id}` and `…/program/{id}` | resolution, format, rates, sources and standby; `captions.file` within `[lineup] file_dirs` |
+| inherited keys at each level: `video.*` (`format`, `codec`, `max_kbps`, `min_kbps`, `weight`, `preset`, `threads`, `raster`, `aspect`, `film`, `ladder`, `passthrough`, `vbv_delay`), `audio[]` (`language`, `codec`, `layout`, `rate_kbps`, `label`, `input_track`, `passthrough`, `trusted_dialnorm`), `standby_input`, `captions.*` (`from`, `language`, `input_track`), `passthrough`, `importance` | lineup, under `defaults`, `carrier/{id}` and `…/program/{id}` | resolution, format, rates, sources and standby |
 | `input.decode`, `input.clock`, `input.srt_buffer_ms` | lineup | the operator's choice (`decode` needs a restart, and is refused live as in §13.4) |
-| `input.rtmp[]` (`id`, `app`), `input.udp[]` (`id`, `bind`, `sender`), `input.srt[]` (`id`), `input.hls[]` (`id`, `url`, `max_variant_kbps`), `input.file[]` (`id`, `path`) | lineup | the sources; a UDP port within `[listen] udp_ports`, a path within `file_dirs` (RTMP and SRT inputs are on the host's one listener of their kind) |
+| `input.rtmp[]` (`id`, `app`), `input.udp[]` (`id`, `bind`, `sender`), `input.srt[]` (`id`), `input.hls[]` (`id`, `url`, `max_variant_kbps`), `input.file[]` (`id`, `path`, `subtitles[]`: `path`, `language`) | lineup | the sources; a UDP port within `[listen] udp_ports`, a path within `file_dirs` (RTMP and SRT inputs are on the host's one listener of their kind) |
 | `guide.*` (`schedule_file`, `length_h`, `daylight_saving`), `rating_system[]` (`region`, `name`, `dimension[]`: `name`, `graduated`, `values[]`: `abbrev`, `text`) | lineup | guide data |
 | `statmux.enabled`, `overload.*` (`enabled`, `recover_s`, `ladder_1440`) | lineup | statmux and overload settings |
 | `modulator_plan.*` (`mode`, `level_dbmv`, `rf_module[]`: `first_rf_channel`, `modulation`, `channel_plan`, `carriers_on`) | lineup | the modulator's lineup sync |

@@ -237,7 +237,7 @@ in
         example = [ "/srv/totalblonder" ];
         description = ''
           `[lineup] file_dirs`: the only directories a path of the lineup may name (a file
-          input, a captions file, the schedule file, a carrier's file destination). Whoever
+          input and its subtitle files, the schedule file, a carrier's file destination). Whoever
           reaches the control API can change the lineup; this bounds what it can make the
           server read or write. With none, the lineup names no path.
         '';

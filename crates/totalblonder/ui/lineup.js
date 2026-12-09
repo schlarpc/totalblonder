@@ -14,11 +14,12 @@ import * as carriersView from './carriers.js';
 import * as audio from './audio.js';
 import * as help from './help.js';
 import { q, helpKey } from './help.js';
+import * as subtitles from './subtitles.js';
 
 export const $ = (id) => document.getElementById(id);
 
 /** The fields a program's row and form edit (`number` and `source_id` while it is new). */
-const FIELDS = ['virtual_channel', 'short_name', 'long_name', 'carrier', 'format', 'codec', 'max_kbps', 'min_kbps', 'weight', 'live_input', 'standby_input', 'audio', 'raster', 'aspect', 'passthrough', 'captions_from', 'captions_file', 'captions_language', 'number', 'source_id'];
+const FIELDS = ['virtual_channel', 'short_name', 'long_name', 'carrier', 'format', 'codec', 'max_kbps', 'min_kbps', 'weight', 'live_input', 'standby_input', 'audio', 'raster', 'aspect', 'passthrough', 'captions_from', 'captions_language', 'number', 'source_id'];
 /** The plant's defaults the Line-up page edits (`[defaults]`). */
 export const DEFAULT_FIELDS = ['format', 'max_kbps', 'standby_input', 'audio'];
 export const dk = (f) => `d:|${f}`;
@@ -34,14 +35,14 @@ export const CODEC_NAME = { mpeg2: 'MPEG-2', h264: 'H.264' };
 export const statmuxOn = () => (S.drafts.has('@statmux') ? S.drafts.get('@statmux') === 'true' : S.lineup?.statmux?.enabled !== false);
 
 /** The fields kept in a `captions` table (inherited key by key, as `video`). */
-export const CAPTIONS = { captions_from: 'from', captions_file: 'file', captions_language: 'language' };
+export const CAPTIONS = { captions_from: 'from', captions_language: 'language' };
 /** The captions' sources, as the loader names them, and as the pages say them. */
-const CAPTIONS_FROM = [['auto', 'Automatic'], ['input', 'Input captions'], ['input_subtitles', 'Input subtitles'], ['file', 'File'], ['off', 'None']];
+const CAPTIONS_FROM = [['auto', 'Automatic'], ['input', 'Input captions'], ['input_subtitles', 'Input subtitles'], ['off', 'None']];
 export const FORMATS = ['1080i', '1080p', '720p', '480i'];
 /** The input kinds, as the lineup names them (`input.KIND[]`), and each one's keys. */
 export const KINDS = ['udp', 'srt', 'rtmp', 'hls', 'file'];
 export const KIND_NAME = { udp: 'UDP/RTP', srt: 'SRT', rtmp: 'RTMP', hls: 'HLS', file: 'File' };
-export const INPUT_FIELDS = { udp: ['bind', 'sender'], srt: [], rtmp: ['app'], hls: ['url', 'max_variant_kbps'], file: ['path'] };
+export const INPUT_FIELDS = { udp: ['bind', 'sender'], srt: [], rtmp: ['app'], hls: ['url', 'max_variant_kbps'], file: ['path', 'subtitles'] };
 /** The key that says where a kind's stream comes from (required); RTMP and SRT inputs are on
  * the host's one listener of their kind (`[listen]`), and have none. */
 export const MAIN_FIELD = { udp: 'bind', hls: 'url', file: 'path' };
@@ -51,7 +52,7 @@ export const INPUT_DEFAULT = { sender: 'any', app: 'live', decode: 'gpu', clock:
 export const CARRIER_FIELDS = ['destination', 'tsid', 'format', 'max_kbps', 'standby_input'];
 const NUMBER = new Set(['max_kbps', 'min_kbps', 'weight', 'max_variant_kbps', 'tsid', 'srt_buffer_ms', 'number', 'source_id']);
 /** Fields whose draft is JSON (a whole list). */
-const JSON_FIELDS = new Set(['audio']);
+const JSON_FIELDS = new Set(['audio', 'subtitles']);
 /** Fields the lineup keeps as true or false (GUIDE §12: `passthrough`). */
 const BOOL = new Set(['passthrough']);
 /** Rates the line-up keeps in kbit/s and the page shows in Mb/s. */
@@ -173,7 +174,7 @@ export function loaderDefault(f, format) {
   if (f === 'passthrough') return 'false';
   if (f === 'captions_from') return 'auto';
   if (f === 'captions_language') return 'eng';
-  if (f === 'min_kbps' || f === 'captions_file') return '';
+  if (f === 'min_kbps') return '';
   if (f === 'max_kbps') return String(format.startsWith('1080') ? 15000 : format.startsWith('720') ? 10000 : 4000);
   return '';
 }
@@ -245,7 +246,7 @@ export function inputs() {
   for (const [id, kind] of S.added.input) out.push({ id, kind, e: null, isNew: true, removed: false });
   return out;
 }
-export const inOwn = (x, f) => (x.e?.[f] != null ? String(x.e[f]) : '');
+export const inOwn = (x, f) => (x.e?.[f] == null ? '' : JSON_FIELDS.has(f) ? JSON.stringify(x.e[f]) : String(x.e[f]));
 export const inValue = (x, f) => (S.drafts.has(ik(x.id, f)) ? S.drafts.get(ik(x.id, f)) : inOwn(x, f));
 
 /** Every carrier, by id (a string): the lineup's, marked when removed, and the new ones. */
@@ -865,9 +866,8 @@ export function formRow(x, f, label, control, unit = '', pre = 'pf', help = f) {
 /** The help column's intro on a form whose empty fields inherit. */
 export const INHERIT_INTRO = '<p>A field left empty uses the value shown in gray.</p><p>Press <b>?</b> beside a field for its help.</p>';
 
-/** One program's settings, WRT-style: sections with their labels, a help column. */
-function drawForm(c, p) {
-  const host = $('lineup-form');
+/** One program's form, as `drawForm` draws it. */
+function formHtml(c, p) {
   const id = p.id;
   const pend = pending();
   const ch = (f) => pend.find((x) => x.what === 'program' && x.id === id && x.field === f);
@@ -882,11 +882,7 @@ function drawForm(c, p) {
   // (a new program: its number among those free on its carrier, and its source id, are its own to set)
   const taken = new Set(programsOn(cur).filter((x) => x.p.id !== id).map((x) => Number(value(x.c, x.p, 'number') || x.p.number)));
   const numbers = [1, 2, 3, 4, 5, 6].filter((n) => !taken.has(n) || String(n) === v('number'));
-  $('lineup-crumb').innerHTML = `<a href="#lineup">Line-up</a> › Carrier ${esc(cur)} › ${esc(v('virtual_channel') || id)}`;
-  host.dataset.what = 'program';
-  host.dataset.id = id;
-  keepFocus(host, () => {
-    host.innerHTML = `<div class="form">
+  return `<div class="form">
       <div class="fields">
         <div class="sec"><h3>Identity</h3><div class="rows">
           ${row('virtual_channel', 'Virtual channel', `<input id="pf-virtual_channel" data-f="virtual_channel" value="${esc(v('virtual_channel'))}">`)}
@@ -917,7 +913,6 @@ function drawForm(c, p) {
         </div></div>
         <div class="sec"><h3>Captions</h3><div class="rows">
           ${row('captions_from', 'From', `<select id="pf-captions_from" data-f="captions_from">${inheritOptions(v('captions_from'), named('captions_from', inh('captions_from')), from('captions_from'), CAPTIONS_FROM)}</select>`)}
-          ${(v('captions_from') || inh('captions_from')) === 'file' ? row('captions_file', 'File', `<input id="pf-captions_file" data-f="captions_file" spellcheck="false" placeholder="${esc(inh('captions_file') || '/path/file.srt')}" value="${esc(v('captions_file'))}">`) : ''}
           ${row('captions_language', 'Language', `<input id="pf-captions_language" data-f="captions_language" class="f-lang" maxlength="3" spellcheck="false" placeholder="${esc(inh('captions_language'))}" value="${esc(v('captions_language'))}">`)}
         </div></div>
         <div class="sec"><h3>Audio</h3><div class="rows${ch('audio') ? ' is-changed' : ''}">
@@ -926,6 +921,17 @@ function drawForm(c, p) {
       </div>
       ${help.aside(INHERIT_INTRO)}
     </div>`;
+}
+
+/** One program's settings, WRT-style: sections with their labels, a help column. */
+function drawForm(c, p) {
+  const host = $('lineup-form');
+  const id = p.id;
+  $('lineup-crumb').innerHTML = `<a href="#lineup">Line-up</a> › Carrier ${esc(value(c, p, 'carrier'))} › ${esc(shown('virtual_channel', value(c, p, 'virtual_channel')) || id)}`;
+  host.dataset.what = 'program';
+  host.dataset.id = id;
+  keepFocus(host, () => {
+    host.innerHTML = formHtml(c, p);
   });
 }
 
@@ -959,7 +965,7 @@ const FIELD_NAME = {
   min_kbps: 'Minimum bitrate', long_name: 'Long name', source_id: 'Source ID', number: 'Program number',
   bind: 'Address', sender: 'Sender', app: 'Application', srt_buffer_ms: 'SRT latency', url: 'URL',
   max_variant_kbps: 'Max variant bitrate', path: 'Path', destination: 'Destination',
-  tsid: 'TSID', plan: 'Plan', codec: 'Codec', weight: 'Weight', raster: 'Raster', aspect: 'Aspect', passthrough: 'Passthrough', captions_from: 'Captions from', captions_file: 'Captions file', captions_language: 'Captions language', statmux: 'Statmux', level_dbmv: 'Output level', rf_module: 'RF module', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
+  tsid: 'TSID', plan: 'Plan', codec: 'Codec', weight: 'Weight', raster: 'Raster', aspect: 'Aspect', passthrough: 'Passthrough', captions_from: 'Captions from', captions_language: 'Captions language', subtitles: 'Subtitles', statmux: 'Statmux', level_dbmv: 'Output level', rf_module: 'RF module', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
 };
 const UNIT = { srt_buffer_ms: ' ms' };
 
@@ -971,6 +977,7 @@ export function showValue(x, v, side = 'to') {
   if (x.what === 'statmux') return v === 'true' ? 'On' : 'Off';
   if (x.field === '@added' || x.field === '@removed') return v === '' ? '—' : v;
   // (a value not set there is said as what it takes instead; the pending list shows it gray)
+  if (x.field === 'subtitles') return v === '' ? 'none' : subtitles.summary(JSON.parse(v));
   if (x.field === 'audio') {
     if (v !== '') return audio.summary(JSON.parse(v));
     if (x.what === 'defaults') return 'as input';
@@ -1402,10 +1409,27 @@ export function bind() {
       drawKeepingFocus();
       return;
     }
+    if (t.dataset.subK) {
+      // (a subtitle file's field: the whole list is the value)
+      const list = subtitles.read(t.closest('.subs'));
+      stage(host.dataset.what, host.dataset.id, 'subtitles', list.length ? JSON.stringify(list) : '');
+      drawKeepingFocus();
+      return;
+    }
     const f = t.dataset.f;
     if (!f) return;
     stage(host.dataset.what, host.dataset.id, f, t.value);
     drawKeepingFocus();
+  });
+  page.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-sub-add], [data-sub-del]');
+    if (!b) return;
+    const host = b.closest('[data-what]');
+    let list = subtitles.read(b.closest('.subs'));
+    if (b.dataset.subAdd != null) list = [...list, { path: '' }];
+    else list = list.filter((_, i) => i !== Number(b.dataset.subDel));
+    stage(host.dataset.what, host.dataset.id, 'subtitles', list.length ? JSON.stringify(list) : '');
+    draw();
   });
   page.addEventListener('click', (e) => {
     const b = e.target.closest('[data-audio-own], [data-audio-add], [data-audio-del], [data-audio-inherit]');
@@ -1473,3 +1497,14 @@ export function bind() {
 }
 
 export function hasLineup() { return S.lineup != null; }
+
+/** The form of program `id` as it is drawn (the editor's tests read it). */
+export function programFormHtml(id) {
+  const e = programs().find((x) => x.p.id === id);
+  return formHtml(e.c, e.p);
+}
+
+/** The form of input `id` as it is drawn (the editor's tests read it). */
+export function inputFormHtml(id) {
+  return inputsView.formHtml(inputs().find((x) => x.id === id));
+}

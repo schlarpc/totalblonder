@@ -6599,10 +6599,6 @@
     "type": "object",
     "additionalProperties": false,
     "properties": {
-     "file": {
-      "type": "string",
-      "description": "A subtitle file (with from = \"file\"), inside [lineup] file_dirs."
-     },
      "input_track": {
       "type": "integer",
       "minimum": 1,
@@ -6615,10 +6611,9 @@
        "auto",
        "off",
        "input",
-       "input_subtitles",
-       "file"
+       "input_subtitles"
       ],
-      "description": "Where the captions come from: auto (the default: the input's own CEA-608/708 while its pictures carry captions, else its text subtitle track in the caption language, else its first, else none), none, the input's own, a text subtitle track of the input, or a file. A change takes effect in the running stream."
+      "description": "Where the captions come from: auto (the default: the input's own CEA-608/708 while its pictures carry captions, else its text subtitle track in the caption language, else its first, else none), none, the input's own, or a text subtitle track of the input (a file input's subtitle files are its first). A change takes effect in the running stream."
      },
      "language": {
       "type": "string",
@@ -6635,13 +6630,6 @@
     ],
     "additionalProperties": false,
     "properties": {
-     "file": {
-      "type": [
-       "string",
-       "null"
-      ],
-      "description": "A subtitle file (with from = \"file\"), inside [lineup] file_dirs."
-     },
      "input_track": {
       "type": [
        "integer",
@@ -6660,10 +6648,9 @@
        "auto",
        "off",
        "input",
-       "input_subtitles",
-       "file"
+       "input_subtitles"
       ],
-      "description": "Where the captions come from: auto (the default: the input's own CEA-608/708 while its pictures carry captions, else its text subtitle track in the caption language, else its first, else none), none, the input's own, a text subtitle track of the input, or a file. A change takes effect in the running stream."
+      "description": "Where the captions come from: auto (the default: the input's own CEA-608/708 while its pictures carry captions, else its text subtitle track in the caption language, else its first, else none), none, the input's own, or a text subtitle track of the input (a file input's subtitle files are its first). A change takes effect in the running stream."
      },
      "language": {
       "type": [
@@ -7636,9 +7623,16 @@
      "path": {
       "type": "string",
       "description": "An absolute path inside [lineup] file_dirs."
+     },
+     "subtitles": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/InputSubtitleFile"
+      },
+      "description": "Its subtitle files, in order: the input's first text subtitle tracks (GUIDE \u00a75 \"Files\")."
      }
     },
-    "description": "An MPEG-TS file played in a loop.",
+    "description": "A file played in a loop, with its subtitle files.",
     "required": [
      "id",
      "path"
@@ -9298,10 +9292,9 @@
       "enum": [
        "input",
        "input_subtitles",
-       "file",
        null
       ],
-      "description": "The caption source whose bytes the program sends now: the input's own CEA-608/708, a text subtitle track of the input, or a caption file; null: no captions are sent (none set, none to be had now, or a change of source in progress)."
+      "description": "The caption source whose bytes the program sends now: the input's own CEA-608/708, or text subtitle tracks of the input (a file input's subtitle files among them); null: no captions are sent (none set, none to be had now, or a change of source in progress)."
      },
      "captions_language": {
       "type": [
@@ -9316,8 +9309,7 @@
        "auto",
        "off",
        "input",
-       "input_subtitles",
-       "file"
+       "input_subtitles"
       ],
       "description": "The setting (captions.from)."
      },
@@ -10102,6 +10094,25 @@
      }
     },
     "description": "Where a producer sends an RTMP or SRT input's stream (GET /api/inputs/{id}/publish)."
+   },
+   "InputSubtitleFile": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "An absolute path inside [lineup] file_dirs: SubRip, WebVTT, ASS/SSA, SCC or MCC, its times on the input's own clock."
+     },
+     "language": {
+      "type": "string",
+      "pattern": "^[a-z]{3}$",
+      "description": "Its ISO 639-2 language, by which a caption service takes it."
+     }
+    },
+    "description": "A subtitle file of a file input: a text subtitle track of the input, before those inside the file.",
+    "required": [
+     "path"
+    ]
    }
   },
   "responses": {

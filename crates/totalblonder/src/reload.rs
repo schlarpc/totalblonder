@@ -2562,7 +2562,7 @@ impl Reloader {
                     .zip(&m.plan.psip.audio)
                     .map(|(a, la)| crate::on_air::mode_codec(a, &la.codec, 2))
                     .collect(),
-                captions: Some(crate::captions::initial(&m.plan)),
+                captions: Some(Vec::new()),
                 ..Default::default()
             };
             tables(m.carrier)?.hold_add(m.plan.psip.number, on);
@@ -3037,7 +3037,7 @@ impl Reloader {
                     .map(|c| {
                         let capt = c
                             .captions
-                            .then(|| crate::video::captioner(&c.plan))
+                            .then(|| crate::captioner::captioner(&c.plan))
                             .flatten();
                         (c.clone(), capt)
                     })

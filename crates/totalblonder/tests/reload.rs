@@ -736,22 +736,29 @@ fn the_video_entry_switches_at_a_frame() {
         eprintln!("{name}: largest gap between pictures {gap:.1} ms; PMT {after:?}; CVCT {c:?}");
     }
     // Captions turned on: in b's running stream (no new stream), its PMT announcing them
-    // before their first byte.
+    // before their first byte. b's live input is a file input (synthetic, offline) with a
+    // subtitle file.
     let srt = d.join("b.srt");
     std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:05,000\nHello\n").unwrap();
-    let base = plant(&gpu, false, "", "A", B480);
-    let none = run(d, "captions-none", &base, &[], secs);
-    let on = plant(
-        &gpu,
-        false,
-        "",
-        "A",
-        &format!(
-            "{B480} }}\ncaptions = {{ from = \"file\", file = \"{}\"",
-            srt.display()
-        ),
+    let file = subtitled_input(d, &srt);
+    let with = |from: &str| {
+        plant(
+            &gpu,
+            false,
+            &file,
+            "A",
+            &format!("{B480} }}\nlive_input = \"f\"\ncaptions = {{ from = \"{from}\""),
+        )
+    };
+    let base = with("off");
+    let none = run_inputs(d, "captions-none", &base, &[], secs);
+    let r = run_inputs(
+        d,
+        "captions-on",
+        &base,
+        &[(at, with("input_subtitles"))],
+        secs,
     );
-    let r = run(d, "captions-on", &base, &[(at, on)], secs);
     assert_eq!(r.results, vec!["applied"], "captions on");
     let diff = differing(&pids(&none.ts[0]), &pids(&r.ts[0]));
     // (and the guide: the EIT describes each event's caption services, A/65 §6.9.2)
@@ -778,6 +785,17 @@ fn the_video_entry_switches_at_a_frame() {
         vec![before[0], (before[0] + 1) % 32],
         "captions: PMT versions"
     );
+}
+
+/// A file input `f` with the subtitle file `srt` (played as a synthetic input offline:
+/// `run_inputs`).
+fn subtitled_input(d: &Path, srt: &Path) -> String {
+    std::fs::write(d.join("f.ts"), []).unwrap();
+    format!(
+        "[[input.file]]\nid = \"f\"\npath = \"{}\"\nsubtitles = [ {{ path = \"{}\" }} ]\n",
+        d.join("f.ts").display(),
+        srt.display()
+    )
 }
 
 /// The MPEG-2 stream of `pid` is one encoder session: no sequence_end_code before its last
@@ -842,19 +860,24 @@ fn captions_change_in_the_running_stream() {
         })
         .collect();
     std::fs::write(&srt, cues).unwrap();
+    let file = subtitled_input(d, &srt);
     let with = |captions: &str| {
         plant(
             &gpu,
             false,
-            "",
+            &file,
             "A",
-            &format!("{B480} }}\ncaptions = {{ {captions}"),
+            // (the format's raster and aspect: no encoder switch when the input comes on)
+            &format!(
+                "{B480}, raster = \"format\", aspect = \"4:3\" }}\nlive_input = \"f\"\n\
+                 captions = {{ {captions}"
+            ),
         )
     };
-    let on = with(&format!("from = \"file\", file = \"{}\"", srt.display()));
+    let on = with("from = \"input_subtitles\"");
     let off = with("from = \"off\"");
-    let none = run(d, "cc-none", &on, &[], 8.0);
-    let r = run(d, "cc-off-on", &on, &[(2.5, off), (5.0, on.clone())], 8.0);
+    let none = run_inputs(d, "cc-none", &on, &[], 8.0);
+    let r = run_inputs(d, "cc-off-on", &on, &[(2.5, off), (5.0, on.clone())], 8.0);
     assert_eq!(r.results, vec!["applied", "applied"]);
     clean(&r.ts[0], "captions off and on");
     m2v_clean(&r.ts[0], 0x41, 1);
@@ -870,9 +893,9 @@ fn captions_change_in_the_running_stream() {
         differing(&pids(&none.ts[1]), &pids(&r.ts[1])),
         Vec::<u16>::new()
     );
-    // b's PMT: three versions (with, without, with)
+    // b's PMT: four versions (none until its input says its tracks, with, without, with)
     let v = pmt_versions(&r.ts[0], 0x40);
-    assert_eq!(v.len(), 3, "PMT versions {v:?}");
+    assert_eq!(v.len(), 4, "PMT versions {v:?}");
     let pics = captions_announced(&r.ts[0], 0x40, 0x41, "captions off and on");
     // captions, then none (no cc_data at all), then captions
     let mut runs: Vec<(bool, usize)> = Vec::new();

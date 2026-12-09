@@ -2,17 +2,19 @@
 //! `cc_data()` of its pictures, decided picture by picture, and every change of source made in
 //! the running encoder session, with what the program announces following what it sends.
 //!
-//! **Sources.** The live input's own CEA-608/708 ([`Source::Input`]), a text subtitle track of
-//! the live input translated by the captioner ([`Source::InputSubtitles`]), a caption file
-//! ([`Source::File`]). `captions.from` names one, `off` none, and `auto` (the default) decides:
-//! the input's own while it carries captions ([`tb_captions::switch::Presence`]: caption
-//! data, not padding, with the thresholds and reasons given there), else its text track in
-//! `captions.language` (else its first: `config::SubtitlePick`), else none. Only the live
-//! input counts: over the standby input or the slate no captions are passed or made (the
-//! captioner of a track or a file shows nothing there, as before).
+//! **Sources.** The live input's own CEA-608/708 ([`Source::Input`]), or its text subtitle
+//! tracks translated by the captioner ([`Source::InputSubtitles`]: a subtitle file of a file
+//! input is one, `crate::captioner`). `captions.from` names one, `off` none, and `auto` (the
+//! default) decides: the input's own while it carries captions
+//! ([`tb_captions::switch::Presence`]: caption data, not padding, with the thresholds and
+//! reasons given there), else the services made from its text tracks (each in its language,
+//! `config::resolve`), else none. Only the live input counts: over the standby input or the
+//! slate no captions are passed or made (the captioner shows nothing there).
 //!
 //! **A change of source** (`auto` deciding, the input's captions starting or stopping, a reload
 //! of `captions.*`) is made in the running stream, the encoder session untouched:
+//! The services made from text tracks change as the tracks the input has change (a file
+//! input's new run with other tracks): that is a change of source too.
 //! 1. The outgoing source stops: the DTVCC packet it is writing is finished, its other bytes
 //!    are not sent, and what it may have left on a screen is erased (EDM and ENM on each
 //!    CEA-608 data channel it used, DeleteWindows on each DTVCC service:
@@ -23,8 +25,8 @@
 //!    with bytes of the outgoing source (its erase among them) has gone to the carrier, so the
 //!    mux sends the new PMT after their last byte (`tb_mux::Mux::pmt_at`).
 //! 3. The incoming source starts, its first picture after that PMT in the carrier's queue:
-//!    a service is announced before its first byte. The captioner of a track or a file starts
-//!    anew with its own erase ([`crate::video::Subtitles::restart_now`]); the input's
+//!    a service is announced before its first byte. The captioner starts anew with its own
+//!    erase ([`crate::captioner::Subtitles::start`]); the input's
 //!    captions pass with only the services announced ([`tb_captions::switch::Relay`]), and a
 //!    service it begins to send later is announced (a PMT that adds it) before its bytes pass.
 //!
@@ -36,19 +38,18 @@ use std::collections::VecDeque;
 use tb_captions::switch::{self, Dtvcc, Presence, PresenceCfg, Relay, Sent, Services, Splicer};
 use tb_psip::text::Lang;
 
-use crate::config::{CaptionsFrom, Format, ProgramPlan, SubtitlePick};
+use crate::captioner::Subtitles;
+use crate::config::{CaptionsFrom, Format, ProgramPlan};
 use crate::subtitles::CueInbox;
-use crate::video::{Scene, Subtitles};
+use crate::video::Scene;
 
 /// Where a program's captions come from now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     /// The live input's own CEA-608/708.
     Input,
-    /// A text subtitle track of the live input.
+    /// Text subtitle tracks of the live input (its subtitle files among them).
     InputSubtitles,
-    /// A caption file.
-    File,
 }
 
 impl Source {
@@ -57,7 +58,6 @@ impl Source {
         match self {
             Source::Input => "input",
             Source::InputSubtitles => "input_subtitles",
-            Source::File => "file",
         }
     }
 
@@ -66,7 +66,6 @@ impl Source {
         match self {
             Source::Input => 1,
             Source::InputSubtitles => 2,
-            Source::File => 3,
         }
     }
 
@@ -75,21 +74,8 @@ impl Source {
         match code {
             1 => Some(Source::Input),
             2 => Some(Source::InputSubtitles),
-            3 => Some(Source::File),
             _ => None,
         }
-    }
-}
-
-/// The caption services a program announces at its start (`tb_psip::build::OnAir::captions`,
-/// before its first picture): a caption file's, which it sends from its first picture (blank
-/// over the slate, as ever); none for the others, which it announces when it begins to send
-/// them.
-pub fn initial(p: &ProgramPlan) -> Vec<tb_psip::descriptor::CaptionService> {
-    if p.captions_from == CaptionsFrom::File && p.subtitles.is_some() {
-        p.psip.video.captions.clone()
-    } else {
-        Vec::new()
     }
 }
 
@@ -146,14 +132,13 @@ pub struct Feed {
     lang: Lang,
     service: String,
     format: Format,
-    /// The captioner of a track or a file.
+    /// The captioner of the input's text tracks.
     ours: Option<Subtitles>,
     /// A captioner replaced by a reload while it was sending: its last packet is finished
     /// from it.
     old_ours: Option<Subtitles>,
-    /// The live input's text tracks, and the one to translate.
+    /// Where the live input's decoder thread leaves the cues of its own text tracks.
     inbox: Option<CueInbox>,
-    pick: Option<SubtitlePick>,
     /// The live input's captions on their way into the program.
     carrier: Option<tb_timeline::captions::CaptionCarrier>,
     presence: Presence,
@@ -180,27 +165,10 @@ pub struct Feed {
 }
 
 impl Feed {
-    /// The feed of program `p`, with its captioner (`video::captioner`), announcing at its
-    /// start what [`initial`] says.
+    /// The feed of program `p`, with its captioner (`captioner::captioner`), announcing no
+    /// service until it sends one.
     pub fn new(p: &ProgramPlan, ours: Option<Subtitles>, inbox: Option<CueInbox>) -> Self {
         let lang = p.psip.video.captions.first().map_or(Lang::ENG, |c| c.lang);
-        let first = initial(p);
-        let announced = Services {
-            field: [
-                first
-                    .iter()
-                    .any(|c| c.kind == tb_psip::descriptor::CaptionKind::Line21 { field2: false }),
-                first
-                    .iter()
-                    .any(|c| c.kind == tb_psip::descriptor::CaptionKind::Line21 { field2: true }),
-            ],
-            dtvcc: first.iter().fold(0, |m, c| match c.kind {
-                tb_psip::descriptor::CaptionKind::Digital(n) if n.get() <= switch::MAX_SERVICE => {
-                    m | 1 << (n.get() - 1)
-                }
-                _ => m,
-            }),
-        };
         let mut f = Feed {
             from: p.captions_from,
             lang,
@@ -209,13 +177,12 @@ impl Feed {
             ours: None,
             old_ours: None,
             inbox: inbox.clone(),
-            pick: p.input_subtitles,
             carrier: None,
             presence: Presence::new(PresenceCfg::default()),
             relay: Relay::new(),
             sp: Splicer::new(),
             phase: Phase::Idle,
-            announced: (announced, lang),
+            announced: (Services::NONE, lang),
             sent: Sent::default(),
             live: false,
             was_live: false,
@@ -238,13 +205,12 @@ impl Feed {
     }
 
     /// A reload changed the program's captions (`reload::ProgramChange::captions`): its
-    /// source setting, language, track or file, with the new captioner. Made in place: the
+    /// source setting, services, or its live input's subtitle files, with the new captioner. Made in place: the
     /// source sending ends (its erase) when it is not the one the new setting wants, or its
     /// captioner is replaced, and the next starts as any change of source does.
     pub fn reconfigure(&mut self, p: &ProgramPlan, ours: Option<Subtitles>) {
         self.from = p.captions_from;
         self.lang = p.psip.video.captions.first().map_or(self.lang, |c| c.lang);
-        self.pick = p.input_subtitles;
         self.format = p.format;
         // (the old captioner finishes its packet; the new one starts clean)
         match self.phase {
@@ -322,34 +288,44 @@ impl Feed {
         }
     }
 
-    /// Whether the input has a text subtitle track to translate.
+    /// Whether the input has text subtitle tracks for some of the services.
     fn track(&self) -> bool {
-        let (Some(i), Some(pick)) = (&self.inbox, self.pick) else {
-            return false;
-        };
-        i.tracks().is_some_and(|t| pick.choose(&t).is_some())
+        self.ours
+            .as_ref()
+            .and_then(Subtitles::planned)
+            .is_some_and(|p| !p.is_empty())
     }
 
     /// The source wanted now.
     fn want(&self) -> Option<Source> {
         let input = self.presence.carrying();
-        let track = self.ours.is_some() && self.track();
+        let track = self.track();
         match self.from {
             CaptionsFrom::Off => None,
             CaptionsFrom::Input => input.then_some(Source::Input),
             CaptionsFrom::InputSubtitles => track.then_some(Source::InputSubtitles),
-            CaptionsFrom::File => self.ours.is_some().then_some(Source::File),
             CaptionsFrom::Auto if input => Some(Source::Input),
             CaptionsFrom::Auto => track.then_some(Source::InputSubtitles),
         }
     }
 
-    /// What source `s` sends (and its erase needs).
+    /// What source `s` would send now (and its erase needs).
     fn sent_by(&self, s: Source) -> Sent {
         match s {
             Source::Input => self.presence.sent(),
-            _ => self.ours.as_ref().map(Subtitles::sent).unwrap_or_default(),
+            Source::InputSubtitles => self
+                .ours
+                .as_ref()
+                .map(|o| o.planned().map_or_else(Sent::default, |p| o.sent_by(&p)))
+                .unwrap_or_default(),
         }
+    }
+
+    /// The captioner's tracks are no longer those it sends (the input's tracks changed).
+    fn replanned(&self) -> bool {
+        self.ours
+            .as_ref()
+            .is_some_and(|o| o.planned().is_some_and(|p| &p != o.in_use()))
     }
 
     /// Source `s` stops: its last packet, then its erase.
@@ -431,6 +407,7 @@ impl Feed {
         // the phase
         match self.phase {
             Phase::Sending(s) if want != Some(s) => self.end(s),
+            Phase::Sending(s @ Source::InputSubtitles) if self.replanned() => self.end(s),
             Phase::Sending(Source::Input) => {
                 // over the slate or the standby input: what the input left is erased
                 if !self.live && self.was_live {
@@ -455,26 +432,30 @@ impl Feed {
             self.sent = Sent::default();
         }
         if self.phase == Phase::Idle {
-            let target = match want {
-                Some(s) => self.sent_by(s).services,
-                None => Services::NONE,
+            // (one look at the input's tracks: what is announced is what starts)
+            let plan = self.ours.as_ref().and_then(Subtitles::planned);
+            let sent = match (want, &plan, &self.ours) {
+                (Some(Source::InputSubtitles), Some(plan), Some(o)) => o.sent_by(plan),
+                (Some(s), _, _) => self.sent_by(s),
+                (None, _, _) => Sent::default(),
             };
+            let target = sent.services;
             self.announce((target, self.lang), announce);
             if let Some(s) = want
                 && self.announced == (target, self.lang)
             {
-                self.sent = self.sent_by(s);
+                self.sent = sent;
                 self.phase = Phase::Sending(s);
                 tracing::info!(
                     program = self.service,
                     source = s.name(),
                     "captions: source starts"
                 );
-                if s != Source::Input
-                    && let Some(o) = self.ours.as_mut()
+                if s == Source::InputSubtitles
+                    && let (Some(o), Some(plan)) = (self.ours.as_mut(), plan)
                 {
                     // (clean: its own erase first, then its cues from the picture's time)
-                    o.restart_now();
+                    o.start(plan);
                     ours_cc.clear();
                     o.picture(p.media, fields, p.top_first, p.wide, &mut ours_cc);
                 }
@@ -581,8 +562,13 @@ mod tests {
 
     /// A program of 480i with `captions` (a TOML table), on a live file input.
     fn plan(captions: &str) -> ProgramPlan {
+        plan_with("", captions)
+    }
+
+    /// [`plan`], the file input with `input` (its other keys).
+    fn plan_with(input: &str, captions: &str) -> ProgramPlan {
         let text = format!(
-            "[[input.file]]\nid = \"in\"\npath = \"/x.ts\"\n\
+            "[[input.file]]\nid = \"in\"\npath = \"/x.ts\"\n{input}\
              [[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n\
              [[carrier.program]]\nnumber = 1\nid = \"p\"\nshort_name = \"P\"\n\
              virtual_channel = \"20.1\"\nsource_id = 1\nlive_input = \"in\"\n\
@@ -640,7 +626,7 @@ mod tests {
 
     impl Run {
         fn new(p: &ProgramPlan, inbox: Option<CueInbox>) -> Self {
-            let feed = Feed::new(p, crate::video::captioner(p), inbox);
+            let feed = Feed::new(p, crate::captioner::captioner(p), inbox);
             let announced = feed.announced.0;
             Run {
                 feed,
@@ -922,25 +908,27 @@ mod tests {
         assert_eq!(r.log.len(), 1);
     }
 
-    /// A reload turning captions off and on again: the file's erase, the PMT without them,
-    /// then with them, and the file's bytes again; the feed is the same (no new session).
+    /// A reload turning captions off and on again: the erase of the input's subtitle file,
+    /// the PMT without them, then with them, and the file's bytes again; the feed is the
+    /// same (no new session). The file's services are announced at its first picture, before
+    /// its first byte.
     #[test]
     fn a_reload_turns_captions_off_and_on_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let srt = dir.path().join("a.srt");
         std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:30,000\nhello\n").unwrap();
-        let on = plan(&format!(
-            "{{ from = \"file\", file = \"{}\" }}",
-            srt.display()
-        ));
-        let off = plan("{ from = \"off\" }");
-        let mut r = Run::new(&on, None);
-        assert_eq!(r.announced, cc1_svc1(), "a file's services from the start");
+        let subs = format!("subtitles = [ {{ path = \"{}\" }} ]\n", srt.display());
+        let on = plan_with(&subs, "{ from = \"input_subtitles\" }");
+        let off = plan_with(&subs, "{ from = \"off\" }");
+        let mut r = Run::new(&on, Some(inbox_with(Vec::new())));
+        assert_eq!(r.announced, Services::NONE);
+        r.picture(true, None);
+        assert_eq!(r.log, [(0, cc1_svc1())], "announced with the first picture");
         for _ in 0..60 {
             r.picture(true, None);
         }
-        assert_eq!(r.feed.status().0, Some(Source::File));
-        r.feed.reconfigure(&off, crate::video::captioner(&off));
+        assert_eq!(r.feed.status().0, Some(Source::InputSubtitles));
+        r.feed.reconfigure(&off, crate::captioner::captioner(&off));
         let k0 = r.k;
         while !r.log.last().is_some_and(|(_, s)| s.is_empty()) {
             r.picture(true, None);
@@ -954,9 +942,9 @@ mod tests {
                 .any(|cc| ccdata::constructs(cc).any(|c| c.valid && c.ty == 0 && c.data == edm))
         );
         assert!(r.out.last().unwrap().is_empty());
-        r.feed.reconfigure(&on, crate::video::captioner(&on));
+        r.feed.reconfigure(&on, crate::captioner::captioner(&on));
         r.picture(true, None);
-        assert_eq!(r.feed.status().0, Some(Source::File));
+        assert_eq!(r.feed.status().0, Some(Source::InputSubtitles));
         assert_eq!(r.log.last().unwrap().1, cc1_svc1());
         assert!(!r.out.last().unwrap().is_empty());
     }

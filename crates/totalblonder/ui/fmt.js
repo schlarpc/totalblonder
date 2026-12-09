@@ -34,7 +34,6 @@ export const captionsWord = (p) => {
   switch (p.captions) {
     case 'input': return `input${lang}`;
     case 'input_subtitles': return `subtitles${lang}`;
-    case 'file': return `file${lang}`;
     default: return p.captions_from === 'off' ? 'off' : 'none';
   }
 };

@@ -28,12 +28,13 @@
 video = { format = "480i", max_kbps = 4000 }
 audio = [ { language = "eng", layout = "stereo" } ]
 standby_input = "loop"        # an input shown while a program's live input is away (live, standby, slate)
-# captions = { from = "file", file = "/srv/subs/x.srt", language = "eng" }   # from: "off" (the
-                              # default), "input" (the input's own captions), "input_subtitles" (a
-                              # text subtitle track of the live input: SubRip, WebVTT, ASS/SSA,
-                              # mov_text; not bitmap ones) or "file" (SubRip, WebVTT or ASS/SSA),
-                              # sent as CEA-608 CC1 and CEA-708 service 1; language: ISO 639-2, the
-                              # service's and the track's taken
+# captions = { from = "auto", language = "eng" }   # from: "auto" (the default: the input's own
+                              # captions, else its text subtitle track), "off", "input" (the input's
+                              # own captions) or "input_subtitles" (a text subtitle track of the live
+                              # input: a file input's subtitle files, then its SubRip, WebVTT,
+                              # ASS/SSA, mov_text tracks; not bitmap ones), sent as CEA-608 CC1 and
+                              # CEA-708 service 1; language: ISO 639-2, the service's and the track's
+                              # taken
 # captions = { from = "input_subtitles", language = "spa", input_track = 2 }   # input_track: the
                               # input's 2nd text subtitle track, whatever its language
 # passthrough = false         # the live input's own video and sound go on air while they are compliant
@@ -134,6 +135,9 @@ srt_buffer_ms = 200           # SRT's receive buffer (its "latency") for every S
 [[input.file]]
 id = "loop"                   # an MPEG-TS file, looped, paced by its own time stamps
 path = "/srv/totalblonder/standby.ts"
+# subtitles = [ { path = "/srv/totalblonder/standby.srt", language = "eng" } ]   # its subtitle
+                              # files (SubRip, WebVTT, ASS/SSA, SCC, MCC; times on the file's own
+                              # clock): text subtitle tracks of the input, before those inside it
 
 [[input.rtmp]]
 id = "studio"                 # an RTMP publisher, on the host's one RTMP listener ([listen] rtmp):

@@ -28,9 +28,9 @@ use crate::reload::keys::{Effect, effect_of};
 use crate::video::HubReload;
 
 /// The files of a server: a host file with a lineup file, the modulator's supervisor on in
-/// report mode, statmux on, one carrier of one program with a subtitle file. The keys a
-/// program inherits (its floor and weight, importance, subtitle file) are given at `level`
-/// alone (0: `[defaults]`, 1: the carrier, 2: the program).
+/// report mode, statmux on, one carrier of one program captioned from the subtitle file of its
+/// live file input. The keys a program inherits (its floor and weight, importance, captions)
+/// are given at `level` alone (0: `[defaults]`, 1: the carrier, 2: the program).
 struct Files {
     dir: tempfile::TempDir,
     host: String,
@@ -47,6 +47,7 @@ impl Files {
         for f in ["files/a.srt", "files/b.srt", "files2/c.srt"] {
             std::fs::write(d.join(f), "1\n00:00:01,000 --> 00:00:02,000\nx\n").unwrap();
         }
+        std::fs::write(d.join("files/f.ts"), []).unwrap();
 
         std::fs::write(d.join("eqam"), "Admin\npw\nGuest\npw\n").unwrap();
         let p = d.display();
@@ -68,10 +69,7 @@ impl Files {
         let limits = "min_kbps = 1000, weight = 1.0";
         let given = |l: usize| {
             if l == level {
-                format!(
-                    "importance = 0\n\
-                     captions = {{ from = \"file\", file = \"{p}/files/a.srt\" }}\n"
-                )
+                "importance = 0\ncaptions = { from = \"input_subtitles\" }\n".to_owned()
             } else {
                 String::new()
             }
@@ -81,7 +79,9 @@ impl Files {
             "[statmux]\nenabled = true\n\
              [overload]\nenabled = true\nrecover_s = 300.0\n\
              [defaults]\n{}video = {{ {} }}\n\
-             [modulator_plan]\nmode = \"report\"\nlevel_dbmv = 40\n",
+             [modulator_plan]\nmode = \"report\"\nlevel_dbmv = 40\n\
+             [[input.file]]\nid = \"f\"\npath = \"{p}/files/f.ts\"\n\
+             subtitles = [ {{ path = \"{p}/files/a.srt\" }} ]\n",
             given(0),
             video(0)
         );
@@ -92,7 +92,7 @@ impl Files {
             "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n{}\
              video = {{ {} }}\n\
              [[carrier.program]]\nnumber = 1\nid = \"s\"\nshort_name = \"S\"\n\
-             virtual_channel = \"20.1\"\nsource_id = 1\n{}\
+             virtual_channel = \"20.1\"\nsource_id = 1\nlive_input = \"f\"\n{}\
              video = {{ format = \"480i\", max_kbps = 4000{}{} }}\n",
             given(1),
             video(1),
@@ -219,7 +219,16 @@ impl Server {
                     pass_busy: std::collections::HashMap::new(),
                     removed: Vec::new(),
                 }),
-                inputs: None,
+                // (synthetic: no decoder worker is looked for; no program's ends are given
+                // it, so it runs no input)
+                inputs: Some(Arc::new(Mutex::new(crate::inputs::InputSet::new(
+                    crate::inputs::Backend::Synthetic(crate::time::VirtualClock::new(0)),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    (0, 0, None),
+                    plant.passthrough.clone(),
+                    Vec::new(),
+                    crate::control::SeriesGroup::default(),
+                )))),
                 factory: None,
                 services: None,
                 device: Some(crate::device::Supervision::new(Some(job))),
@@ -303,17 +312,33 @@ fn importance(s: &Server, _: &Report, hub: &[HubReload]) {
 }
 
 fn captions(s: &Server, _: &Report, hub: &[HubReload]) {
-    program_change(hub, |c| c.captions);
-    assert_eq!(
-        s.running().carriers[0].programs[0].subtitles.as_deref(),
-        Some(s.files.path("files/b.srt").as_path())
+    program_change(hub, |c| c.captions && !c.video);
+    let p = &s.running().carriers[0].programs[0];
+    assert_eq!(p.subtitle_files[0].path, s.files.path("files/b.srt"));
+}
+
+fn caption_file_language(s: &Server, _: &Report, hub: &[HubReload]) {
+    program_change(hub, |c| c.captions && !c.video);
+    let p = &s.running().carriers[0].programs[0];
+    assert_eq!(p.subtitle_files[0].language, Some(*b"spa"));
+}
+
+fn no_caption_files(s: &Server, _: &Report, hub: &[HubReload]) {
+    program_change(hub, |c| c.captions && !c.video);
+    assert!(
+        s.running().carriers[0].programs[0]
+            .subtitle_files
+            .is_empty()
     );
 }
 
-/// The program's captions line (`captions = { from = "file", ... }`, at whichever level) made
-/// `to`.
+/// The program's captions line (`captions = { from = "input_subtitles" }`, at whichever
+/// level) made `to`.
 fn set_captions(f: &mut Files, to: &str) {
-    let a = f.lineup.find("captions = { from = \"file\"").unwrap();
+    let a = f
+        .lineup
+        .find("captions = { from = \"input_subtitles\"")
+        .unwrap();
     let b = a + f.lineup[a..].find('}').unwrap() + 1;
     f.lineup.replace_range(a..b, to);
 }
@@ -322,7 +347,7 @@ fn captions_from(s: &Server, _: &Report, hub: &[HubReload]) {
     program_change(hub, |c| c.captions && !c.video);
     let p = &s.running().carriers[0].programs[0];
     assert_eq!(p.captions_from, crate::config::CaptionsFrom::Input);
-    assert_eq!(p.subtitles, None);
+    assert!(p.caption_services.is_empty());
 }
 
 fn captions_language(s: &Server, _: &Report, hub: &[HubReload]) {
@@ -341,11 +366,11 @@ fn captions_track(s: &Server, _: &Report, hub: &[HubReload]) {
     program_change(hub, |c| c.captions && !c.video);
     let p = &s.running().carriers[0].programs[0];
     assert_eq!(
-        p.input_subtitles,
-        Some(crate::config::SubtitlePick {
+        p.caption_services,
+        [crate::config::SubtitlePick {
             language: *b"eng",
             input_track: Some(2)
-        })
+        }]
     );
 }
 
@@ -480,17 +505,38 @@ fn cases() -> Vec<Case> {
         importance
     ));
     v.extend(at_levels!(
-        "captions.file",
-        "files/a.srt",
-        "files/b.srt",
-        captions
-    ));
-    v.extend(at_levels!(
         "captions.language",
-        "from = \"file\", ",
-        "from = \"file\", language = \"spa\", ",
+        "from = \"input_subtitles\" ",
+        "from = \"input_subtitles\", language = \"spa\" ",
         captions_language
     ));
+    v.extend([
+        Case {
+            level: 2,
+            key: "input.file[].subtitles[].path",
+            change: |f| edit(&mut f.lineup, "files/a.srt", "files/b.srt"),
+            taken: captions,
+        },
+        Case {
+            level: 2,
+            key: "input.file[].subtitles[].language",
+            change: |f| edit(&mut f.lineup, "a.srt\" }", "a.srt\", language = \"spa\" }"),
+            taken: caption_file_language,
+        },
+        Case {
+            level: 2,
+            key: "input.file[].subtitles[]",
+            change: |f| {
+                let a = f.path("files/a.srt").display().to_string();
+                edit(
+                    &mut f.lineup,
+                    &format!("subtitles = [ {{ path = \"{a}\" }} ]\n"),
+                    "",
+                );
+            },
+            taken: no_caption_files,
+        },
+    ]);
     for (level, from, track) in [
         (0, "defaults.captions.from", "defaults.captions.input_track"),
         (
@@ -705,13 +751,14 @@ fn cases() -> Vec<Case> {
 /// The keys the schema walk names that a reload takes in place.
 fn in_place_keys() -> Vec<String> {
     let schema: Vec<String> = crate::config::typed_keys().into_keys().collect();
+    // (a list of tables is its elements, added or taken out, `input.file[].subtitles[]`, and
+    // their keys; a list of values is one key, `lineup.file_dirs`, not its elements)
+    let tables = |k: &str| schema.iter().any(|s| s.starts_with(&format!("{k}[].")));
     schema
         .iter()
-        .filter(|k| !schema.iter().any(|s| s.starts_with(&format!("{k}."))))
-        // (a list of values is one key: `lineup.file_dirs`, not its elements)
-        .filter(|k| {
-            !k.strip_suffix("[]")
-                .is_some_and(|l| schema.iter().any(|s| s == l))
+        .filter(|k| match k.strip_suffix("[]") {
+            Some(l) => tables(l) || !schema.iter().any(|s| s == l),
+            None => !schema.iter().any(|s| s.starts_with(&format!("{k}."))) && !tables(k),
         })
         .filter(|k| effect_of(k) == Effect::InPlace)
         .cloned()
@@ -837,8 +884,8 @@ fn the_fence_is_the_new_files() {
     let r = s.reload();
     assert_eq!(r.result, Outcome::Applied, "{r:?}");
     assert_eq!(
-        s.running().carriers[0].programs[0].subtitles.as_deref(),
-        Some(Path::new(&p))
+        s.running().carriers[0].programs[0].subtitle_files[0].path,
+        Path::new(&p)
     );
 }
 

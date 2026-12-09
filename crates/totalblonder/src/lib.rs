@@ -44,6 +44,7 @@ pub mod audio_routes;
 pub mod bench;
 pub mod beside;
 pub mod calibration;
+pub mod captioner;
 pub mod captions;
 pub mod carrier;
 pub mod check;

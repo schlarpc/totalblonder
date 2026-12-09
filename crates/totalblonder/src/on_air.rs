@@ -273,7 +273,7 @@ impl CarrierTables {
                     .zip(&lp.audio)
                     .map(|(a, la)| mode_codec(a, &la.codec, 2))
                     .collect(),
-                captions: Some(crate::captions::initial(p)),
+                captions: Some(Vec::new()),
                 ..OnAir::default()
             })
             .collect();
