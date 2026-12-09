@@ -134,17 +134,25 @@ fn mpeg2(pes: &[Pes]) -> (Vec<Shown>, usize, String) {
         }
     }
     cc.sort_by_key(|c| c.0);
-    let text = printable(cc.iter().map(|c| c.1));
+    let text = shown_cc1(cc.iter().map(|c| c.1));
     (pics, sequences, text)
 }
 
-/// CEA-608 bytes as text: the printable characters, parity stripped.
-fn printable(bytes: impl Iterator<Item = u8>) -> String {
-    bytes
-        .map(|b| b & 0x7F)
-        .filter(|b| (0x20..0x7F).contains(b))
-        .map(char::from)
-        .collect()
+/// CEA-608 field 1 bytes (in pairs, display order) read as a receiver reads CC1: each text it
+/// shows, a line each. (Not the printable bytes run together: a pop-on load may carry the
+/// caption before's EDM between its characters, since EDM acts on displayed memory and the
+/// load on non-displayed memory, CTA-608-E B.8.3, and the captioner places fixed codes first
+/// and the load around them, `tb_captions::schedule`.)
+fn shown_cc1(bytes: impl Iterator<Item = u8>) -> String {
+    let bytes: Vec<u8> = bytes.collect();
+    let mut d = tb_captions::cea608::decode::Decoder::new(tb_captions::cea608::Channel::Cc1);
+    let mut shown = Vec::new();
+    for p in bytes.as_chunks::<2>().0 {
+        if d.feed(*p) {
+            shown.push(d.text().trim().to_owned());
+        }
+    }
+    shown.join("\n")
 }
 
 /// The H.264 pictures of a PID (pic_struct of the picture timing SEI, H.264 Table D-1), the
@@ -189,7 +197,7 @@ fn h264(pes: &[Pes]) -> (Vec<Shown>, usize, String) {
         }
     }
     cc.sort_by_key(|c| c.0);
-    let text = printable(cc.iter().map(|c| c.1));
+    let text = shown_cc1(cc.iter().map(|c| c.1));
     (pics, idr, text)
 }
 

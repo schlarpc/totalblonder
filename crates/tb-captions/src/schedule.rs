@@ -979,8 +979,10 @@ impl Captioner {
     /// is not given (an encoder switch's gap, where the outgoing encoder shows its last
     /// picture again without `cc_data()`). Its clock goes on by them, so every cue keeps its
     /// time and what is on the screen stays; what was to be sent in them goes from the next
-    /// picture on, in its order and before what was to follow it (late by at most the gap),
-    /// and a DTVCC packet begun before them goes on from its next byte.
+    /// picture on, in its order and before what was to follow it, which it may push back as
+    /// far (each late by at most the gap; a load placed before a timed code of another screen
+    /// keeps its place before it), and a DTVCC packet begun before them goes on from its next
+    /// byte.
     pub fn skip(&mut self, n: u64) {
         if n == 0 {
             return;
