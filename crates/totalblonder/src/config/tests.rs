@@ -2538,6 +2538,62 @@ fn several_caption_services() {
     load(&plant(&file, &[&one], "")).unwrap();
 }
 
+/// Film mode (GUIDE §5 "Frame rates"): `speed` on a file input and an HLS input, `"film"` or a
+/// ratio from 1/2 to 2, carried to its subtitle files; refused on a live network input, out
+/// of range, and where a program passes the input through.
+#[test]
+fn film_mode_speed() {
+    use crate::speed::Speed;
+    let prog = |input: &str| {
+        format!("live_input = \"{input}\"\nvideo = {{ format = \"480i\", max_kbps = 4000 }}\n")
+    };
+    let inputs = "[[input.file]]\nid = \"f\"\npath = \"/srv/m.mkv\"\nspeed = \"film\"\n\
+                  subtitles = [ { path = \"/srv/m.srt\" } ]\n\
+                  [[input.hls]]\nid = \"h\"\nurl = \"https://example.com/v.m3u8\"\n\
+                  speed = \"24/25\"\n\
+                  [[input.file]]\nid = \"g\"\npath = \"/srv/n.ts\"\nspeed = \"1\"\n";
+    let p = load(&plant(inputs, &[&prog("f"), &prog("h"), &prog("g")], "")).unwrap();
+    let speed = |id: &str| p.inputs.iter().find(|i| i.id() == id).unwrap().speed();
+    assert_eq!(speed("f"), Some(Speed::FILM));
+    assert_eq!(speed("h"), Speed::new(24, 25));
+    assert_eq!(speed("g"), None, "its own speed");
+    let progs = &p.carriers[0].programs;
+    assert_eq!(progs[0].subtitle_files[0].speed, Some(Speed::FILM));
+    // refused: on a live input, out of range, not a number, with passthrough
+    for (kind, keys) in [
+        ("rtmp", ""),
+        ("udp", "bind = \"127.0.0.1:5000\"\n"),
+        ("srt", ""),
+    ] {
+        let t = plant(
+            &format!("[[input.{kind}]]\nid = \"x\"\n{keys}speed = \"film\"\n"),
+            &[&prog("x")],
+            "",
+        );
+        let e = err(&t);
+        assert!(
+            e.contains(&format!("input.{kind}.x.speed")) && e.contains("producer's pace"),
+            "{e}"
+        );
+    }
+    for bad in ["\"3\"", "\"1/3\"", "\"0.96\"", "\"fast\""] {
+        let t = plant(
+            &format!("[[input.file]]\nid = \"f\"\npath = \"/m.ts\"\nspeed = {bad}\n"),
+            &[&prog("f")],
+            "",
+        );
+        let e = err(&t);
+        assert!(e.contains("input.file.f.speed"), "{bad}: {e}");
+    }
+    let t = plant(
+        "[[input.file]]\nid = \"f\"\npath = \"/m.ts\"\nspeed = \"film\"\n",
+        &[&format!("{}passthrough = true\n", prog("f"))],
+        "",
+    );
+    let e = err(&t);
+    assert!(e.contains("keeps its own speed"), "{e}");
+}
+
 /// GUIDE §5 "Files": a subtitle file is given to its file input (`[[input.file]]
 /// subtitles`), where it is a text subtitle track of that input, before the input's own; a
 /// program whose live input it is takes it as any text track. A program's `captions.file`
@@ -2567,10 +2623,12 @@ fn a_subtitle_file_is_its_file_input_s() {
         crate::config::SubtitleFile {
             path: "/srv/m.en.srt".into(),
             language: Some(*b"eng"),
+            speed: None,
         },
         crate::config::SubtitleFile {
             path: "/srv/m.es.srt".into(),
             language: None,
+            speed: None,
         },
     ];
     match &p.inputs[0] {

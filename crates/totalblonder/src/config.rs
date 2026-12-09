@@ -1753,6 +1753,9 @@ pub enum InputPlan {
         url: url::Url,
         /// The highest variant bandwidth to take, bit/s.
         max_bandwidth: Option<u64>,
+        /// Film mode (`speed`): the playlist's clock at this speed, if it is a VOD playlist
+        /// (`crate::speed`; a live playlist is refused when it is read).
+        speed: Option<crate::speed::Speed>,
     },
     /// A file, looped (for tests and standby).
     File {
@@ -1764,6 +1767,8 @@ pub enum InputPlan {
         /// those inside the file (GUIDE §5 "Files"). Read by the captioner of a program that
         /// has the input live (`ProgramPlan::subtitle_files`), not by the input's reader.
         subtitles: Vec<SubtitleFile>,
+        /// Film mode (`speed`): the file's clock at this speed (`crate::speed`).
+        speed: Option<crate::speed::Speed>,
     },
 }
 
@@ -1776,6 +1781,8 @@ pub struct SubtitleFile {
     pub path: PathBuf,
     /// Its language (ISO 639-2), by which a program's caption service takes it.
     pub language: Option<[u8; 3]>,
+    /// Its input's speed (film mode): its times are scaled as the input's are.
+    pub speed: Option<crate::speed::Speed>,
 }
 
 impl InputPlan {
@@ -1795,12 +1802,23 @@ impl InputPlan {
     /// running (`crate::inputs`).
     pub fn for_reader(&self) -> InputPlan {
         match self {
-            InputPlan::File { id, path, .. } => InputPlan::File {
+            InputPlan::File {
+                id, path, speed, ..
+            } => InputPlan::File {
                 id: id.clone(),
                 path: path.clone(),
                 subtitles: Vec::new(),
+                speed: *speed,
             },
             other => other.clone(),
+        }
+    }
+
+    /// Film mode: the input's speed, if it has one.
+    pub fn speed(&self) -> Option<crate::speed::Speed> {
+        match self {
+            InputPlan::Hls { speed, .. } | InputPlan::File { speed, .. } => *speed,
+            _ => None,
         }
     }
 

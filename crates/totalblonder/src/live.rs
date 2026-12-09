@@ -267,6 +267,70 @@ pub struct LiveTarget {
     /// Where the input's audio streams are said as it announces them, under its id: the
     /// languages, in its order ([`AudioSeen`]).
     pub seen: Option<(AudioSeen, String)>,
+    /// Film mode: the input is played at this speed (`crate::speed`). Its reader scaled the
+    /// time stamps; here the frame rate its pictures say is scaled as well, and its sound is
+    /// stretched to the new length with its pitch kept ([`Stretched`]).
+    pub speed: Option<crate::speed::Speed>,
+}
+
+/// One audio stream of an input played at another speed (film mode): its sound stretched to
+/// the speed's length with the pitch kept (`tb_audio::stretch`), and placed on the input's
+/// scaled clock from where the stretch began.
+struct Stretched {
+    stretch: tb_audio::stretch::Stretch,
+    /// The scaled time of the stretch's first input sample, 27 MHz ticks.
+    t0: i64,
+    rate: u32,
+    channels: u8,
+}
+
+/// More than this between a block's time and where the stretch expects it (27 MHz ticks,
+/// 20 ms) is a discontinuity: the stretch begins again.
+const STRETCH_JUMP: i64 = 540_000;
+
+impl Stretched {
+    /// A block of a stream at `speed`: its time (scaled) and samples at the stream's rate.
+    /// Returns the stretched sound that is ready, with its time; `None` while the stretch
+    /// waits for more.
+    fn block(
+        slot: &mut Option<Stretched>,
+        speed: crate::speed::Speed,
+        pts: i64,
+        planes: &[Vec<f32>],
+        rate: u32,
+    ) -> Option<(i64, Vec<Vec<f32>>)> {
+        let channels = u8::try_from(planes.len()).unwrap_or(u8::MAX);
+        let rate = rate.max(1);
+        // where the stretch expects this block: its input so far at the speed's length
+        let expected = |s: &Stretched| {
+            let n = i128::from(s.stretch.input_samples());
+            let d = n * 27_000_000 * i128::from(speed.den())
+                / (i128::from(s.rate) * i128::from(speed.num()));
+            i128::from(s.t0) + d
+        };
+        let fits = slot.as_ref().is_some_and(|s| {
+            s.rate == rate
+                && s.channels == channels
+                && (expected(s) - i128::from(pts)).abs() <= i128::from(STRETCH_JUMP)
+        });
+        if !fits {
+            *slot = Some(Stretched {
+                stretch: tb_audio::stretch::Stretch::new(planes.len(), speed.num(), speed.den()),
+                t0: pts,
+                rate,
+                channels,
+            });
+        }
+        let s = slot.as_mut()?;
+        let from = s.stretch.output_samples();
+        let mut out = vec![Vec::new(); planes.len()];
+        s.stretch.push(planes, &mut out);
+        if out.first().is_none_or(Vec::is_empty) {
+            return None;
+        }
+        let at = i128::from(s.t0) + i128::from(from) * 27_000_000 / i128::from(rate);
+        Some((i64::try_from(at).unwrap_or(i64::MAX), out))
+    }
 }
 
 /// Each input's audio streams as it last announced them, by input id: their languages in its
@@ -915,6 +979,8 @@ pub fn run_decoder(
     };
     let mut bases: HashMap<StreamIndex, (Rational, MediaKind)> = HashMap::new();
     let mut grids: HashMap<StreamIndex, GridSnap> = HashMap::new();
+    // Film mode: each audio stream's stretch (`Stretched`).
+    let mut stretched: HashMap<StreamIndex, Option<Stretched>> = HashMap::new();
     // The input's time is counted as if nothing were held (`HOLD`): every tap has the
     // output's Δ.
     let delay = |t: &TapTarget| t.delay.saturating_sub(HOLD.as_nanos() as u64 * 27 / 1000);
@@ -1385,7 +1451,7 @@ pub fn run_decoder(
                         Host(VideoFrame),
                         Card(DeviceFrame),
                     }
-                    let (pic, src, pts, stream) = match d {
+                    let (pic, mut src, pts, stream) = match d {
                         Decoded::Video(f) => {
                             let d = &f.desc;
                             let v = (d.source, d.pts, d.stream);
@@ -1401,6 +1467,13 @@ pub fn run_decoder(
                     match src.decoded_on {
                         DecodeOn::Device => stats.device_pictures.inc(),
                         DecodeOn::Host => stats.host_pictures.inc(),
+                    }
+                    // (film mode: the rate the bitstream says, at the input's speed)
+                    if let Some(sp) = target.speed {
+                        src.frame_rate = src.frame_rate.and_then(|r| {
+                            let (n, d) = sp.rate(r.num(), r.den())?;
+                            Rational::new(n, d).ok()
+                        });
                     }
                     decoded_on_card = src.decoded_on == DecodeOn::Device;
                     if let Some(st) = seat.as_mut() {
@@ -1496,6 +1569,9 @@ pub fn run_decoder(
                             p.media = cont
                                 .media(ticks)
                                 .map(|(run, ms)| crate::surface::MediaAt { run, ms });
+                            if let Some(sp) = target.speed {
+                                p.rate = p.rate.and_then(|(n, d)| sp.rate(n, d));
+                            }
                             Arc::new(p)
                         }
                         Err(e) => {
@@ -1557,6 +1633,20 @@ pub fn run_decoder(
                     let planes: Vec<Vec<f32>> = (0..usize::from(a.desc.channels))
                         .filter_map(|c| a.channel(c))
                         .collect();
+                    // (film mode: the sound to the speed's length, its pitch kept)
+                    let (pts, planes) = match target.speed {
+                        None => (pts, planes),
+                        Some(sp) => match Stretched::block(
+                            stretched.entry(a.desc.stream).or_default(),
+                            sp,
+                            pts,
+                            &planes,
+                            a.desc.sample_rate,
+                        ) {
+                            Some(b) => b,
+                            None => continue,
+                        },
+                    };
                     // a passed track's loudness is measured on its decoded sound, passing or
                     // not (`tb_passthrough::loudness`)
                     if let Some(p) = pass.as_mut()

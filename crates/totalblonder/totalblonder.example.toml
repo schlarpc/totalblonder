@@ -140,6 +140,9 @@ path = "/srv/totalblonder/standby.ts"
 # subtitles = [ { path = "/srv/totalblonder/standby.srt", language = "eng" } ]   # its subtitle
                               # files (SubRip, WebVTT, ASS/SSA, SCC, MCC; times on the file's own
                               # clock): text subtitle tracks of the input, before those inside it
+# speed = "film"              # film mode (GUIDE §5 "Frame rates"): the file played at this speed,
+                              # "film" = 25 -> 24000/1001 frames/s, or "N/D" from 1/2 to 2; its
+                              # sound keeps its pitch. Not set: its own speed
 
 [[input.rtmp]]
 id = "studio"                 # an RTMP publisher, on the host's one RTMP listener ([listen] rtmp):
@@ -161,6 +164,7 @@ app = "live"                  # rtmp://HOST:1935/APP/KEY. app: "live" by default
 # id = "web"                  # HLS or Low-Latency HLS pull (guide events from its EXT-X-DATERANGEs, GUIDE §7.2)
 # url = "https://example.com/live/master.m3u8"
 # max_variant_kbps = 8000     # optional: the highest variant bandwidth to take
+# speed = "film"              # film mode, for a VOD playlist (its schedule and guide stretched too)
 
 # ------------------------------------------------------------------------------- the plant
 

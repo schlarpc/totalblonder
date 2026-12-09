@@ -56,14 +56,17 @@ fn input(i: &InputPlan) -> Value {
             id,
             url,
             max_bandwidth,
+            speed,
         } => json!({
             "id": id, "kind": "hls", "url": url.as_str(),
             "max_variant_kbps": max_bandwidth.map(|b| b / 1000),
+            "speed": speed.map(crate::speed::Speed::name),
         }),
         InputPlan::File {
             id,
             path,
             subtitles,
+            speed,
         } => {
             let subs: Vec<Value> = subtitles
                 .iter()
@@ -77,6 +80,7 @@ fn input(i: &InputPlan) -> Value {
             json!({
                 "id": id, "kind": "file", "path": path.display().to_string(),
                 "subtitles": subs,
+                "speed": speed.map(crate::speed::Speed::name),
             })
         }
     }

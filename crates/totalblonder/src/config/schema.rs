@@ -348,6 +348,8 @@ pub(super) struct HlsKeys {
     pub id: S<String>,
     pub url: S<String>,
     pub max_variant_kbps: O<u64>,
+    /// Film mode: a speed factor on a VOD playlist's clock (`"film"` or `"N/D"`).
+    pub speed: O<String>,
 }
 
 /// `[[input.file]]`.
@@ -358,6 +360,8 @@ pub(super) struct FileKeys {
     pub path: S<String>,
     /// Its subtitle files: text subtitle tracks of the input, before those in the file.
     pub subtitles: Option<Vec<S<SubtitleFileKeys>>>,
+    /// Film mode: a speed factor on the file's clock (`"film"` or `"N/D"`).
+    pub speed: O<String>,
 }
 
 /// One subtitle file of a file input (`[[input.file]] subtitles`).

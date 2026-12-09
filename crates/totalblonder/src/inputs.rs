@@ -708,6 +708,7 @@ impl InputSet {
                     server_stop: self.stop.clone(),
                     all_audio: matches!(w.key, RunnerKey::Shared(_)),
                     seen: Some((self.audio_seen.clone(), name.clone())),
+                    speed: w.input.speed(),
                 };
                 let clock = RealClock::new(rb.epoch, self.stop.clone()).or_stop(own.clone());
                 let input = w.input.clone();
@@ -767,8 +768,8 @@ impl InputSet {
                                 ist,
                                 &clock,
                             ),
-                            InputPlan::File { path, .. } => {
-                                crate::ingest::run_file(path, sink, ist, &clock)
+                            InputPlan::File { path, speed, .. } => {
+                                crate::ingest::run_file(path, speed, sink, ist, &clock)
                             }
                         }
                         // (the server stops: so does this runner, not started again)

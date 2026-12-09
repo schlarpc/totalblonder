@@ -145,6 +145,60 @@ fn rung_of(loc: &Loc, s: &str) -> Result<Format, ConfigError> {
     })
 }
 
+/// An input's `speed` (film mode, `crate::speed`): `None` for its own speed.
+fn speed_of(loc: &Loc, v: &O<String>) -> Result<Option<crate::speed::Speed>, ConfigError> {
+    match v {
+        None => Ok(None),
+        Some(s) => crate::speed::Speed::parse(s.get_ref()).map_err(|e| loc.of("speed", s).err(e)),
+    }
+}
+
+/// `speed` on a live network input, said before the schema's "unknown field": a live
+/// input's pace is its producer's, so only a file or a VOD playlist can be played at another.
+fn live_speed(text: &str, lines: &Lines) -> Result<(), ConfigError> {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Probe {
+        input: Kinds,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Kinds {
+        rtmp: Vec<One>,
+        udp: Vec<One>,
+        srt: Vec<One>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct One {
+        id: Option<String>,
+        speed: Option<S<toml::Value>>,
+    }
+    let Ok(p) = toml::from_str::<Probe>(text) else {
+        return Ok(());
+    };
+    let li = Loc::root(lines.clone()).key("input");
+    for (kind, list) in [
+        ("rtmp", &p.input.rtmp),
+        ("udp", &p.input.udp),
+        ("srt", &p.input.srt),
+    ] {
+        for x in list {
+            if let Some(v) = &x.speed {
+                return Err(li
+                    .key(kind)
+                    .key(x.id.clone().unwrap_or_default())
+                    .key("speed")
+                    .at(v.span())
+                    .err(
+                        "a live input plays at its producer's pace: speed (film mode) is for                          [[input.file]] and for VOD playlists of [[input.hls]]",
+                    ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Keys a program's `captions` had, said where they went, at their place, before the schema's
 /// "unknown field": `captions.file` is a file input's (GUIDE §5 "Files": a subtitle file is
 /// matched to its input's own time, so it is given to that input); `captions.language` and
@@ -230,6 +284,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         ));
     }
     moved_keys(text, &lines)?;
+    live_speed(text, &lines)?;
     let f: File = toml::from_str(text).map_err(|e| parse_error(&lines, &e))?;
     let root = Loc::root(lines);
     let mut cx = Cx {
@@ -631,11 +686,13 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                 id: x.id.get_ref().clone(),
                 url,
                 max_bandwidth: x.max_variant_kbps.as_ref().map(|k| k.get_ref() * 1000),
+                speed: speed_of(&loc, &x.speed)?,
             });
         }
         for x in &i.file {
             let loc = add(li.key("file"), &x.get_ref().id, "file")?;
             let x = x.get_ref();
+            let speed = speed_of(&loc, &x.speed)?;
             let mut subtitles = Vec::new();
             for (k, s) in x.subtitles.iter().flatten().enumerate() {
                 let sl = loc.key("subtitles").nth(k + 1);
@@ -647,12 +704,14 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                 subtitles.push(crate::config::SubtitleFile {
                     path: PathBuf::from(s.path.get_ref()),
                     language,
+                    speed,
                 });
             }
             inputs.push(InputPlan::File {
                 id: x.id.get_ref().clone(),
                 path: PathBuf::from(x.path.get_ref()),
                 subtitles,
+                speed,
             });
         }
     }
@@ -872,6 +931,21 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                     list()
                 )));
             }
+        }
+        // (film mode: what passes through is the input's own stream, at its own speed)
+        if inputs.iter().any(|i| i.id() == id && i.speed().is_some())
+            && let Some((s, _)) = u.iter().find(|(s, _)| {
+                carriers
+                    .iter()
+                    .flat_map(|c| &c.programs)
+                    .any(|p| &p.service == s && p.opted_in())
+            })
+        {
+            return Err(loc.err(format!(
+                "this input has a speed (film mode), and {s:?} passes its input through: a \
+                 stream passed through keeps its own speed. Turn {s:?}'s passthrough off, or \
+                 give it an input without speed"
+            )));
         }
     }
 

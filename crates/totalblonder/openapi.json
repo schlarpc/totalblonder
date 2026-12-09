@@ -7623,6 +7623,11 @@
        "$ref": "#/components/schemas/InputSubtitleFile"
       },
       "description": "Its subtitle files, in order: the input's first text subtitle tracks (GUIDE \u00a75 \"Files\")."
+     },
+     "speed": {
+      "type": "string",
+      "pattern": "^(film|[0-9]+(/[0-9]+)?)$",
+      "description": "Film mode: the input's clock at this speed, `film` (25 to 24000/1001 frames a second) or a ratio `N/D` from 1/2 to 2. Pictures, sound (its pitch kept), subtitles and its subtitle files' times go slower or faster together. Not set: its own speed."
      }
     },
     "description": "A file played in a loop, with its subtitle files.",
@@ -7648,6 +7653,11 @@
      "url": {
       "type": "string",
       "description": "The multivariant or media playlist."
+     },
+     "speed": {
+      "type": "string",
+      "pattern": "^(film|[0-9]+(/[0-9]+)?)$",
+      "description": "Film mode: the input's clock at this speed, `film` (25 to 24000/1001 frames a second) or a ratio `N/D` from 1/2 to 2. Pictures, sound (its pitch kept), subtitles and the playlist's schedule and guide (VOD playlists only: a live playlist is refused) go slower or faster together. Not set: its own speed."
      }
     },
     "description": "An HLS or Low-Latency HLS pull.",

@@ -665,6 +665,12 @@ fn read(f: &crate::config::SubtitleFile) -> SubFile {
                 );
                 let sent = b.sent();
                 let mut items = b.items;
+                // (film mode: the file's times at its input's speed, as the input's are)
+                if let Some(s) = f.speed {
+                    for (t, _) in &mut items {
+                        *t = Millis(s.stretch(t.0));
+                    }
+                }
                 items.sort_by_key(|(t, _)| *t);
                 Text::Bytes {
                     items,
@@ -691,6 +697,13 @@ fn read(f: &crate::config::SubtitleFile) -> SubFile {
                 }
                 tracing::info!(path = %path.display(), cues = parsed.cues.len(), "subtitles loaded");
                 let mut cues = parsed.cues;
+                // (film mode: the file's times at its input's speed, as the input's are)
+                if let Some(s) = f.speed {
+                    for c in &mut cues {
+                        c.start = Millis(s.stretch(c.start.0));
+                        c.end = Millis(s.stretch(c.end.0));
+                    }
+                }
                 cues.sort_by_key(|c| (c.start, c.end));
                 Text::Cues(cues)
             }

@@ -1242,8 +1242,12 @@ fn report_skipped(path: &std::path::Path, skipped: &[tb_container::Skipped]) {
 /// passes are one session: at the loop point the file's stamps jump back and nothing else
 /// happens, as with a source that splices its content, and the input goes on across the jump
 /// (`continuity`). Each pass is paced on from where the one before ended.
+///
+/// With a `speed` (film mode, `crate::speed`), every time stamp of the file is at that speed
+/// before anything else sees it, the pacing included: the file is played slower or faster.
 pub fn run_file(
     path: std::path::PathBuf,
+    speed: Option<crate::speed::Speed>,
     mut sink: Box<dyn EventSink>,
     st: InputStats,
     clock: &dyn Clock,
@@ -1278,6 +1282,7 @@ pub fn run_file(
             Default::default();
         let mut first: Option<(tb_media::StreamIndex, Instant, Instant, Duration)> = None;
         let mut delivered = 0u64;
+        let mut speed_bases = crate::speed::StreamBases::default();
         let mut deliver = |events: Vec<(InputEvent, bool)>,
                            sink: &mut dyn EventSink,
                            origin: &mut Option<(Instant, i64)>|
@@ -1334,7 +1339,10 @@ pub fn run_file(
         };
         loop {
             match pass.next(&st) {
-                Ok(Some(events)) => {
+                Ok(Some(mut events)) => {
+                    if let Some(s) = speed {
+                        s.events(&mut events, &mut speed_bases);
+                    }
                     if !reported {
                         skipped.extend(pass.skipped());
                         if events

@@ -271,6 +271,7 @@ fn environment_with(plant: &Plant, held: &[SocketAddr]) -> Vec<Finding> {
                 id,
                 path,
                 subtitles,
+                ..
             } => {
                 v.push(readable(&format!("input {id:?}"), path));
                 for s in subtitles {

@@ -86,6 +86,7 @@ pub mod secrets;
 pub mod selfcheck;
 pub mod slate;
 pub mod source;
+pub mod speed;
 pub mod subtitles;
 pub mod surface;
 pub mod tables;
