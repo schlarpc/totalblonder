@@ -2453,7 +2453,6 @@ fn the_modulator_on_with_no_plan_waits_for_one() {
 /// checked and applied, and both slots went dark). The loader refuses it; an interface of the
 /// slot's own port, or one that names no modulator port, is taken.
 #[test]
-#[ignore = "walkthrough 2026-12-08 F12: a carrier is accepted on the other modulator port's interface"]
 fn a_carrier_leaves_by_its_slot_s_modulator_port() {
     let v = "video = { format = \"480i\", max_kbps = 4000 }";
     let ifaces = "[[output.interface]]\naddress = \"127.0.0.1\"\nmodulator_port = 1\n\

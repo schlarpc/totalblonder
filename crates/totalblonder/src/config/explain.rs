@@ -192,7 +192,7 @@ pub fn json(plant: &Plant) -> Value {
             "start_preamble_ms": o.preamble_ms,
             "null_floor_share": o.null_floor,
             "self_check": o.self_check,
-            "interfaces": o.interfaces.iter().map(|i| json!({"address": i.address.to_string(), "multicast_ttl": i.ttl})).collect::<Vec<_>>(),
+            "interfaces": o.interfaces.iter().map(|i| json!({"address": i.address.to_string(), "multicast_ttl": i.ttl, "modulator_port": i.modulator_port})).collect::<Vec<_>>(),
         },
         "carriers": carriers,
         "inputs": plant.inputs.iter().map(input).collect::<Vec<_>>(),

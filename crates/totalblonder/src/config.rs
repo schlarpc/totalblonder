@@ -1597,6 +1597,9 @@ pub struct InterfacePlan {
     pub address: Ipv4Addr,
     /// Multicast TTL.
     pub ttl: u32,
+    /// The modulator port this interface reaches (`modulator_port`; GIGE1 takes slots 1-8,
+    /// GIGE2 slots 9-16), if it names one.
+    pub modulator_port: Option<u8>,
 }
 
 /// Output settings.

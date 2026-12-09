@@ -718,7 +718,11 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                 return Err(l.err("two interfaces reach the same modulator port"));
             }
         }
-        interfaces.push(InterfacePlan { address, ttl });
+        interfaces.push(InterfacePlan {
+            address,
+            ttl,
+            modulator_port: i.modulator_port.as_ref().map(|p| *p.get_ref()),
+        });
     }
 
     // ---------------------------------------------------------------- carriers and programs
@@ -1414,12 +1418,23 @@ fn carrier(
             .get_ref()
             .parse()
             .map_err(|_| l.err("not an IPv4 address"))?;
-        Some(
-            cfg.interfaces
-                .iter()
-                .position(|i| i.address == addr)
-                .ok_or_else(|| l.err("no [[output.interface]] has this address"))?,
-        )
+        let k = cfg
+            .interfaces
+            .iter()
+            .position(|i| i.address == addr)
+            .ok_or_else(|| l.err("no [[output.interface]] has this address"))?;
+        // (the box takes slot N only on its own port: GUIDE §9.1)
+        let slot_port = if id <= 8 { 1 } else { 2 };
+        if let Some((&p, _)) = cfg.ports.iter().find(|&(_, &j)| j == k)
+            && p != slot_port
+        {
+            return Err(l.err(format!(
+                "this interface reaches modulator port {p}, and carrier {id} is taken only on \
+                 modulator port {slot_port} (GIGE{slot_port}: slots {})",
+                if slot_port == 1 { "1-8" } else { "9-16" }
+            )));
+        }
+        Some(k)
     } else if let Some(&k) = cfg.ports.get(&if id <= 8 { 1 } else { 2 }) {
         cx.derived(
             &cloc.key("interface_address"),

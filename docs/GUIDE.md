@@ -1107,7 +1107,8 @@ multicast_ttl = 1
 ```
 
 Each carrier leaves on the interface of its modulator port. A carrier's own
-`interface_address` overrides this; it must be the address of one of the interfaces. With only
+`interface_address` overrides this; it must be the address of one of the interfaces, and not
+of the other modulator port's (the box takes slot *N* only on its own port). With only
 one interface, every carrier uses it, and `modulator_port` may be left out. With several
 interfaces, a carrier that matches none of them is an error. Each interface has its own pacer
 thread. A reload changes an interface's `multicast_ttl` on the sockets that send; its
