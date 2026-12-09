@@ -22,6 +22,8 @@
 //!   resampler;
 //! - [`pipeline`]: [`pipeline::TrackPipeline`], one output track composing all of the above for
 //!   a live and a standby source, configured by a validated [`pipeline::TrackConfig`];
+//! - [`stretch`]: a time stretch that keeps the pitch (WSOLA), for an input played at another
+//!   speed (film mode);
 //! - [`signal`]: test signals and their analysis (tones, program-like noise, sine fit).
 //!
 //! Time is the 27 MHz [`tb_timeline::Ticks27`] of the timeline crate, converted exactly to
@@ -37,6 +39,7 @@ pub mod normalize;
 pub mod pipeline;
 pub mod resample;
 pub mod signal;
+pub mod stretch;
 
 #[cfg(test)]
 pub(crate) use signal as testsig;
