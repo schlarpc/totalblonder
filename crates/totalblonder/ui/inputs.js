@@ -130,7 +130,7 @@ export function freeUdpPort() {
   return [...pool].sort((a, b) => a - b).find((p) => !taken.has(p)) ?? null;
 }
 
-const LABEL = { bind: 'Address', sender: 'Sender', app: 'Application', url: 'URL', max_variant_kbps: 'Max variant bitrate', path: 'Path' };
+const LABEL = { bind: 'Address', sender: 'Sender', app: 'Application', url: 'URL', max_variant_kbps: 'Max variant bitrate', path: 'Path', speed: 'Speed' };
 const UNIT = { max_variant_kbps: 'Mb/s' };
 const PLACEHOLDER = { bind: 'address:port', sender: 'any', app: 'live', url: 'https://…/master.m3u8', path: '/path/file.ts' };
 
@@ -139,6 +139,12 @@ function control(x, f, id) {
   const v = L.shown(f, L.inValue(x, f));
   const ph = esc(PLACEHOLDER[f] ?? '');
   if (f === 'max_variant_kbps') return `<input id="${id}" data-f="${f}" type="number" step="0.5" min="0.5" max="100" placeholder="highest" value="${esc(v)}">`;
+  if (f === 'speed') {
+    // (film mode: its own speed, film's, or a ratio the file set, kept as it is)
+    const choices = [['', 'Normal'], ['film', 'Film (25 to 23.976 frames/s)']];
+    if (v && !choices.some(([k]) => k === v)) choices.push([v, v]);
+    return `<select id="${id}" data-f="${f}">${L.plainOptions(choices, v ?? '')}</select>`;
+  }
   return `<input id="${id}" data-f="${f}" spellcheck="false" placeholder="${ph}" value="${esc(v)}">`;
 }
 

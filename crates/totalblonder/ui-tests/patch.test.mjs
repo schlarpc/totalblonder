@@ -137,6 +137,20 @@ test("the file input's form edits its subtitle files with path fields as its own
   assert.ok(html.includes("data-sub-add"), html);
 });
 
+test("a file input's speed (film mode) is a choice in its form and a key of its own (GUIDE §5)", () => {
+  reset(PLANT);
+  const html = L.inputFormHtml("f");
+  assert.ok(/<select id="pf-speed" data-f="speed">/.test(html), html);
+  assert.ok(html.includes('value="film"'), html);
+  S.drafts.set(L.ik("f", "speed"), "film");
+  assert.deepEqual(patch().ops, [{ op: "add", path: "/input/file/f/speed", value: "film" }]);
+  // a ratio the file set is offered as it is, and Normal takes the key away
+  reset({ ...PLANT, input: { file: [{ id: "f", path: "/srv/a.ts", speed: "24/25" }] } });
+  assert.ok(L.inputFormHtml("f").includes('value="24/25" selected'), "the ratio, chosen");
+  S.drafts.set(L.ik("f", "speed"), "");
+  assert.deepEqual(patch().ops, [{ op: "remove", path: "/input/file/f/speed" }]);
+});
+
 const WITH_PLAN = {
   ...PLANT,
   modulator_plan: {

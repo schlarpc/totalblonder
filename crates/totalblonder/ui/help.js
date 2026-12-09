@@ -89,6 +89,7 @@ export const HELP = {
   url: ['URL', '<p>The HLS playlist URL: a master playlist or a media playlist.</p>'],
   max_variant_kbps: ['Max variant bitrate', '<p>The highest-bitrate variant to use from a master playlist, in Mb/s. Empty: the highest available.</p>'],
   path: ['Path', '<p>MPEG-TS, MKV/WebM or MP4/MOV, played in a loop.</p>'],
+  speed: ['Speed', '<p>Film plays a 25 frames/s file made from film at its true speed, 23.976 frames/s: about 4 % slower. The picture then moves smoothly. The sound is slowed with it and keeps its pitch. Subtitles move with it. For an HLS input, the playlist’s schedule and guide stretch with it; this works only for a VOD playlist.</p><p>Use it only for film. Video shot at 25 frames/s plays too slowly. Normal: the input plays at its own speed.</p>'],
   subtitles: ['Subtitles', '<p>SRT, WebVTT, ASS, SCC or MCC files made for this file, each with its language. Channels with this input live use them as the input’s first subtitle tracks. Their times must match this file.</p>'],
   publish_rtmp: ['Publish URL', '<p>Set the encoder to publish to this URL. In OBS, Server is the URL up to the application name, and Stream Key is the rest.</p>'],
   publish_srt: ['Publish URL', '<p>Set the encoder to connect to this URL in caller mode. It includes the stream ID and the passphrase. One sender at a time: a new connection replaces the current one.</p>'],

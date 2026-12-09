@@ -43,7 +43,7 @@ export const FORMATS = ['1080i', '1080p', '720p', '480i'];
 /** The input kinds, as the lineup names them (`input.KIND[]`), and each one's keys. */
 export const KINDS = ['udp', 'srt', 'rtmp', 'hls', 'file'];
 export const KIND_NAME = { udp: 'UDP/RTP', srt: 'SRT', rtmp: 'RTMP', hls: 'HLS', file: 'File' };
-export const INPUT_FIELDS = { udp: ['bind', 'sender'], srt: [], rtmp: ['app'], hls: ['url', 'max_variant_kbps'], file: ['path', 'subtitles'] };
+export const INPUT_FIELDS = { udp: ['bind', 'sender'], srt: [], rtmp: ['app'], hls: ['url', 'max_variant_kbps', 'speed'], file: ['path', 'subtitles', 'speed'] };
 /** The key that says where a kind's stream comes from (required); RTMP and SRT inputs are on
  * the host's one listener of their kind (`[listen]`), and have none. */
 export const MAIN_FIELD = { udp: 'bind', hls: 'url', file: 'path' };
@@ -971,7 +971,7 @@ const FIELD_NAME = {
   max_kbps: 'Maximum bitrate', live_input: 'Live input', standby_input: 'Standby input',
   min_kbps: 'Minimum bitrate', long_name: 'Long name', source_id: 'Source ID', number: 'Program number',
   bind: 'Address', sender: 'Sender', app: 'Application', srt_buffer_ms: 'SRT latency', url: 'URL',
-  max_variant_kbps: 'Max variant bitrate', path: 'Path', destination: 'Destination',
+  max_variant_kbps: 'Max variant bitrate', path: 'Path', speed: 'Speed', destination: 'Destination',
   tsid: 'TSID', plan: 'Plan', codec: 'Codec', weight: 'Weight', raster: 'Raster', aspect: 'Aspect', passthrough: 'Passthrough', captions_from: 'Captions from', captions_services: 'Caption services', subtitles: 'Subtitles', statmux: 'Statmux', level_dbmv: 'Output level', rf_module: 'RF module', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
 };
 const UNIT = { srt_buffer_ms: ' ms' };
