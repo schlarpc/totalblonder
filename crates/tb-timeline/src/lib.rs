@@ -25,6 +25,9 @@
 //! - [`film`]: film mode, the selections per output field grouped into pictures that say how
 //!   long they are shown (two or three fields; one, two or three frame periods), for the
 //!   encoder to flag instead of coding the pulldown;
+//! - [`pulldown`]: frame-rate conversion as a cadence of display units, from the exact rates
+//!   (`⌊(k+1)·R + φ⌋ − ⌊k·R + φ⌋` units for source picture `k`), locked to the input's mapped
+//!   times, and how it is coded (soft: flags; hard: fields built from it);
 //! - [`captions`]: CEA-608/708 caption data carried through frame selection;
 //! - [`admission`]: the hardware decoder's budget and the choice between hardware decode,
 //!   software decode and refusal.
@@ -46,6 +49,7 @@ pub mod film;
 mod frame_clock;
 pub mod ingest;
 mod mapper;
+pub mod pulldown;
 pub mod select;
 mod skew;
 
