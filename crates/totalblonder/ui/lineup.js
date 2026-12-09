@@ -793,13 +793,15 @@ function drawDefaults() {
       + `<div class="row${ch('audio') ? ' is-changed' : ''}"><span class="lbl">Audio</span>${audio.editor(defValue('audio'), null)}</div>`
       // (the statmux on or off is applied by a restart alone, so it is said, not edited:
       // a control here could only stage a change every Check refuses)
-      + `<div class="row"><span class="lbl">Statmux</span><span>${statmuxOn() ? 'On: a carrier\'s programs share its rate (floor rate and weight apply)' : 'Off: each program at its max rate'} <span class="dim">(<code>[statmux] enabled</code> in the lineup file; a restart applies it, GUIDE §8)</span></span></div>`;
+      + `<div class="row"><span class="lbl">Statmux</span><span class="val">${statmuxOn() ? 'On: a carrier\'s programs share its rate (floor rate and weight apply)' : 'Off: each program at its max rate'} <span class="dim">(<code>[statmux] enabled</code> in the lineup file; a restart applies it, GUIDE §8)</span></span></div>`;
   });
 }
 
 /** A form's row: its label, its control, its unit, and what it was while it is changed. */
 export function formRow(x, f, label, control, unit = '', pre = 'pf') {
-  return `<div class="row${x ? ' is-changed' : ''}"><label for="${pre}-${f}">${label}</label>${control}${unit ? `<span class="unit">${unit}</span>` : ''}${x ? `<span class="was">was ${esc(showValue(x, x.from, 'from'))}</span>` : ''}</div>`;
+  // (the control, its unit and what it was in one cell: a line that wraps stays in the
+  // fields' column, not under the label)
+  return `<div class="row${x ? ' is-changed' : ''}"><label for="${pre}-${f}">${label}</label><span class="fld">${control}${unit ? `<span class="unit">${unit}</span>` : ''}${x ? `<span class="was">was ${esc(showValue(x, x.from, 'from'))}</span>` : ''}</span></div>`;
 }
 
 /** One program's settings, WRT-style: sections with their labels, a help column. */

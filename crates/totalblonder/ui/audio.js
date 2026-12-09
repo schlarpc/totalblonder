@@ -29,8 +29,8 @@ export function editor(cur, inherited) {
         : inherited.list.length
         ? `${esc(summary(inherited.list))} <span class="dim">(from ${esc(inherited.from)})</span>`
         : `<span class="is-warn">No sound</span> <span class="dim">(set so: no tracks, from ${esc(inherited.from)})</span>`;
-      return `<div class="aud"><div class="row"><span class="lbl">Tracks</span><span>${said}</span>
-        <button type="button" class="btn" data-audio-own>Set tracks here</button></div></div>`;
+      return `<div class="aud"><div class="row"><span class="lbl">Tracks</span><span class="val">${said}
+        <button type="button" class="btn" data-audio-own>Set tracks here</button></span></div></div>`;
     }
     return `<div class="aud"><span class="dim">None set: a program without its own has its input's audio streams, each in its language and layout.</span>
       <button type="button" class="btn" data-audio-add>Add track</button></div>`;
