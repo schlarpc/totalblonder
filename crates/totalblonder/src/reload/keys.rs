@@ -362,6 +362,10 @@ pub struct KeyChange {
     pub effect: Effect,
     /// Whether it is set anew, changed, or taken out.
     pub change: Change,
+    /// A key a program inherits, set on a carrier or in `[defaults]`, that no program takes,
+    /// in the old file or the new one: each sets its own value (or, for a default, its
+    /// carrier does), or there is none. Nothing on air follows from it.
+    pub untaken: bool,
 }
 
 /// How a key differs.
@@ -449,6 +453,16 @@ impl KeyChange {
     /// element added or removed (the second walkthrough read "a carrier added" for a TSID).
     /// An input added or taken off that no program uses touches nothing on air.
     pub fn impact(&self) -> &'static str {
+        // (a carrier's or the defaults' value that no program takes: the owner's review of a
+        // carrier's format, 2026-12-08, read "that program freezes or goes black for about
+        // 1 s" while both of the carrier's programs set their own format)
+        if self.untaken && !matches!(self.effect, Effect::Restart(_)) {
+            return if self.at.starts_with("defaults") {
+                "nothing on air; no program uses this default now"
+            } else {
+                "nothing on air; no program uses this carrier setting now"
+            };
+        }
         let element = self.at.ends_with(']');
         if self.effect == Effect::Input && element && self.change != Change::Changed {
             return "the programs that use it freeze for about 1 s, then show standby or the \
@@ -515,7 +529,67 @@ pub fn segments(at: &str) -> Vec<String> {
 pub fn changed_keys(old: &toml::Table, new: &toml::Table) -> Vec<KeyChange> {
     let mut out = Vec::new();
     table(&mut out, "", "", Some(old), Some(new));
+    for c in &mut out {
+        if let (Some(a), Some(b)) = (taken_in(old, c), taken_in(new, c)) {
+            c.untaken = !a && !b;
+        }
+    }
     out
+}
+
+/// The id of a list element (`id`, a string or an integer), as a path names it.
+fn id_of(t: &toml::Table) -> Option<String> {
+    match t.get("id")? {
+        toml::Value::String(s) => Some(s.clone()),
+        toml::Value::Integer(i) => Some(i.to_string()),
+        _ => None,
+    }
+}
+
+/// Whether a program (or a carrier) `t` sets the value at `rest` itself: a table walked key by
+/// key, anything else (a value, a list: `audio` is inherited whole) set where it is.
+fn sets(t: &toml::Table, rest: &[String]) -> bool {
+    let Some((first, more)) = rest.split_first() else {
+        return true;
+    };
+    match t.get(first.as_str()) {
+        None => false,
+        Some(toml::Value::Table(x)) if !more.is_empty() => sets(x, more),
+        Some(_) => true,
+    }
+}
+
+/// For a key a program inherits, set on a carrier (`carrier[1].video.format`) or in
+/// `[defaults]`: whether a program of `root` takes it (SPEC §13.5.2: a program's own value,
+/// else its carrier's, else the defaults'). `None`: not such a key.
+fn taken_in(root: &toml::Table, c: &KeyChange) -> Option<bool> {
+    fn programs(k: &toml::Table) -> Vec<&toml::Table> {
+        k.get("program").and_then(tables).unwrap_or_default()
+    }
+    if c.key.starts_with("carrier[].program[]") || !fold(&c.key).starts_with("defaults.") {
+        return None;
+    }
+    let segs = segments(&c.at);
+    let carriers = root.get("carrier").and_then(tables).unwrap_or_default();
+    match segs.first().map(String::as_str) {
+        Some("carrier") => {
+            let id = segs.get(1)?;
+            let rest = segs.get(2..)?;
+            let Some(k) = carriers.iter().find(|k| id_of(k).as_ref() == Some(id)) else {
+                return Some(false);
+            };
+            Some(programs(k).iter().any(|p| !sets(p, rest)))
+        }
+        Some("defaults") => {
+            let rest = segs.get(1..)?;
+            Some(
+                carriers
+                    .iter()
+                    .any(|k| !sets(k, rest) && programs(k).iter().any(|p| !sets(p, rest))),
+            )
+        }
+        _ => None,
+    }
 }
 
 fn join(base: &str, k: &str) -> String {
@@ -533,6 +607,7 @@ fn push(out: &mut Vec<KeyChange>, at: String, key: String, change: Change) {
         key,
         effect,
         change,
+        untaken: false,
     });
 }
 
@@ -710,6 +785,92 @@ mod tests {
             .collect();
         assert_eq!(got, want);
         assert!(keys(a, a).is_empty());
+    }
+
+    /// SPEC §13.4 (what viewers see of a change) and §13.5.2 (a program's own value, else its
+    /// carrier's, else the defaults'): a carrier's or the defaults' value that no program
+    /// takes changes nothing on air, and the report says so; one that a program takes, in the
+    /// old file or the new one, says what that program does. The owner's review, 2026-12-08:
+    /// carrier 1's format, both of whose programs set their own, read "that program freezes
+    /// or goes black for about 1 s".
+    #[test]
+    fn a_value_no_program_takes_does_nothing_on_air() {
+        let impacts = |a: &str, b: &str| -> Vec<(String, &'static str)> {
+            changed_keys(&toml::from_str(a).unwrap(), &toml::from_str(b).unwrap())
+                .iter()
+                .map(|c| (c.at.clone(), c.impact()))
+                .collect()
+        };
+        let carriers = |fmt: &str, b_video: &str, two: &str| {
+            format!(
+                "[[carrier]]\nid = 1\nvideo = {{ format = \"{fmt}\" }}\n\
+                 [[carrier.program]]\nid = \"a\"\nvideo = {{ format = \"480i\" }}\n\
+                 [[carrier.program]]\nid = \"b\"\n{b_video}\n\
+                 [[carrier]]\nid = 2\n{two}\n[[carrier.program]]\nid = \"c\"\n"
+            )
+        };
+        let own = "video = { format = \"1080i\", max_kbps = 9000 }";
+        let none = "video = { max_kbps = 9000 }";
+        let switch = "that program freezes or goes black for about 1 s";
+        let untaken = "nothing on air; no program uses this carrier setting now";
+        let at = |k: &str, i: &'static str| vec![(k.to_owned(), i)];
+        // both programs set their own format: the carrier's is no program's
+        assert_eq!(
+            impacts(&carriers("480i", own, ""), &carriers("720p", own, "")),
+            at("carrier[1].video.format", untaken)
+        );
+        // program b takes the carrier's: it switches
+        assert_eq!(
+            impacts(&carriers("480i", none, ""), &carriers("720p", none, "")),
+            at("carrier[1].video.format", switch)
+        );
+        // program b gives up its own format in the same file: it takes the new one
+        let got = impacts(&carriers("480i", own, ""), &carriers("720p", none, ""));
+        assert!(
+            got.contains(&("carrier[1].video.format".to_owned(), switch)),
+            "{got:?}"
+        );
+        // a carrier with no programs
+        assert_eq!(
+            impacts(
+                "[[carrier]]\nid = 3\nstandby_input = \"x\"\n",
+                "[[carrier]]\nid = 3\nstandby_input = \"y\"\n"
+            ),
+            at("carrier[3].standby_input", untaken)
+        );
+        // the defaults: taken by a program whose carrier sets none (c, on carrier 2), and by
+        // no program once carrier 2 sets its own
+        let defaults = |fmt: &str, two: &str| {
+            format!(
+                "[defaults]\nvideo = {{ format = \"{fmt}\" }}\n{}",
+                carriers("480i", own, two)
+            )
+        };
+        assert_eq!(
+            impacts(&defaults("480i", ""), &defaults("720p", "")),
+            at("defaults.video.format", switch)
+        );
+        let two = "video = { format = \"1080i\" }";
+        assert_eq!(
+            impacts(&defaults("480i", two), &defaults("720p", two)),
+            at(
+                "defaults.video.format",
+                "nothing on air; no program uses this default now"
+            )
+        );
+        // an audio list is taken whole: a program with tracks of its own takes none of the
+        // carrier's
+        let audio = |lang: &str| {
+            format!(
+                "[[carrier]]\nid = 1\naudio = [{{ language = \"{lang}\" }}]\n\
+                 [[carrier.program]]\nid = \"a\"\naudio = [{{ language = \"eng\" }}]\n"
+            )
+        };
+        let got = impacts(&audio("eng"), &audio("spa"));
+        assert!(
+            !got.is_empty() && got.iter().all(|(_, i)| *i == untaken),
+            "{got:?}"
+        );
     }
 
     #[test]

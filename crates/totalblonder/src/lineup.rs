@@ -3541,4 +3541,49 @@ mod tests {
         let r = s.ask("POST", "/api/reload", &[], "");
         assert_eq!(r.json()["result"], "unchanged", "{}", r.body);
     }
+
+    /// SPEC §13.5.3 step 5 (a write whose reload is `unchanged` writes the file) and §13.4 (a
+    /// file that gives the running plan is `unchanged`): a carrier's format that its one
+    /// program does not take (it sets its own) changes the lineup and nothing on air. The
+    /// dry run says `unchanged` with the key, and that no program uses it; the write writes
+    /// the file, which is the lineup that runs after it. The owner's review, 2026-12-08: the
+    /// Review box said "Nothing changes", offered no Apply, and the edit could not be saved.
+    #[test]
+    fn a_change_no_program_takes_is_written_with_nothing_on_air() {
+        let s = server(true);
+        let etag = s.ask("GET", "/api/lineup", &[], "").etag.unwrap();
+        let ops = r#"[{"op": "add", "path": "/carrier/1/video", "value": {"format": "720p"}}]"#;
+        let patch = [("Content-Type", "application/json-patch+json")];
+        let d = s.ask("PATCH", "/api/lineup?dry_run=1", &patch, ops);
+        assert_eq!(
+            result_of(&d),
+            (200, "unchanged".into(), false),
+            "{}",
+            d.body
+        );
+        let r = &d.json()["report"];
+        assert_eq!(r["actions"], serde_json::json!([]), "{}", d.body);
+        assert_eq!(
+            r["changes"][0]["key"], "carrier[].video.format",
+            "{}",
+            d.body
+        );
+        assert_eq!(
+            r["changes"][0]["impact"], "nothing on air; no program uses this carrier setting now",
+            "{}",
+            d.body
+        );
+        assert_eq!(s.file(), LINEUP, "a dry run wrote the file");
+        let w = s.ask(
+            "PATCH",
+            "/api/lineup",
+            &[patch[0], ("If-Match", &etag)],
+            ops,
+        );
+        assert_eq!(result_of(&w), (200, "unchanged".into(), true), "{}", w.body);
+        assert!(s.file().contains("720p"), "{}", s.file());
+        let g = s.ask("GET", "/api/lineup/carrier/1/video/format", &[], "");
+        assert_eq!((g.code, g.body.as_str()), (200, "\"720p\"\n"), "{}", g.body);
+        assert_ne!(g.etag.as_deref(), Some(etag.as_str()), "the ETag stayed");
+    }
 }

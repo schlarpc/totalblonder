@@ -190,6 +190,7 @@ fn made_anew_on_air(changes: &mut Vec<keys::KeyChange>, plans: &[(plan::Plan, Pl
                 key: "carrier[]".to_owned(),
                 effect: keys::Effect::Carrier,
                 change: keys::Change::Changed,
+                untaken: false,
             });
         }
     }
