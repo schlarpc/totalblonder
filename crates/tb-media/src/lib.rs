@@ -324,7 +324,10 @@ pub struct SourcePicture {
 pub struct VideoFrameDesc {
     /// The stream it was decoded from.
     pub stream: StreamIndex,
-    /// Presentation time in the stream's time base (best effort, as libav estimates it).
+    /// Presentation time in the stream's time base: its packet's (best effort, as libav
+    /// estimates it), else, for a picture whose packet had no PTS (H.222.0 §2.7.4 asks for
+    /// one at most 0.7 s apart), when the picture before it ends. `None` only before the
+    /// session's first timed picture.
     pub pts: Option<i64>,
     /// Width in pixels.
     pub width: u32,

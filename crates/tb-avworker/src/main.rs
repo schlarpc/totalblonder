@@ -57,6 +57,9 @@
 //!   every other row, scaled to the full height (no half-line shift between the fields:
 //!   simple bob), first field first; the second picture is half the packet's duration later
 //!   (or half a period of the announced frame rate; without either, no timestamp).
+//! - **Times**: a picture's time is its packet's (libav's best effort); a picture whose
+//!   packet had none (H.222.0 §2.7.4 asks for a PTS at most 0.7 s apart) is given the end of
+//!   the picture before it (`Worker::time_picture`).
 //! - **Resampled audio** (`AudioSpec`): libswresample to 48 kHz f32 planar, stereo or 5.1 in
 //!   A/52 order (L, C, R, Ls, Rs, LFE); its default matrix for up- and downmixing. Timestamps
 //!   are the input's, less the resampler's delay, in the stream's time base; the resampler is
@@ -343,6 +346,10 @@ struct Stream {
     source_target: Option<(u64, &'static [usize])>,
     /// Duration of the last packet (for what a parser still holds at the end).
     last_dur: Option<i64>,
+    /// Video: when the picture handed out last ends, stream time base: the time of the next
+    /// picture if its packet had no PTS ([`Worker::time_picture`]). `None` before the
+    /// session's first timed picture and after the decoder is flushed.
+    next_pts: Option<i64>,
     pool: Option<Pool>,
     denied: bool,
 }
@@ -665,6 +672,7 @@ impl Worker {
                 source_target: None,
                 next48: None,
                 last_dur: None,
+                next_pts: None,
                 pool: None,
                 denied: false,
                 info,
@@ -929,6 +937,8 @@ impl Worker {
         if let Some(dec) = s.dec.as_mut() {
             dec.flush();
         }
+        // (the pictures between key frames are not decoded: the next one has its own time)
+        s.next_pts = None;
         s.fresh_parser();
     }
 
@@ -997,7 +1007,10 @@ impl Worker {
             match r {
                 Ok(true) => {
                     match self.streams[i].info.codec.kind() {
-                        MediaKind::Video => self.emit_video(i),
+                        MediaKind::Video => {
+                            self.time_picture(i);
+                            self.emit_video(i);
+                        }
                         _ => self.emit_audio(i),
                     }
                     self.frame.unref();
@@ -1010,6 +1023,46 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// Gives the picture just decoded (`self.frame`, of video stream `i`, in display order)
+    /// its presentation time, for every way it is handed out. H.222.0 §2.7.4 asks for a PTS
+    /// at most 0.7 s apart, not on every picture (a DVD remuxed to MPEG-TS has one on a
+    /// picture in five), and libav has no time for a picture whose packet had neither PTS
+    /// nor DTS. Such a picture is presented when the one before it ends (§2.4.3.7,
+    /// `tp_n(k)`): that picture's time plus its display period, its frame's duration if libav
+    /// knows one, else two fields and its repeated ones at the bitstream's frame rate (H.262
+    /// §6.3.10, `repeat_first_field`; H.264 `pic_struct`). A picture before the session's
+    /// first timed one has none (§2.7.5 puts a PTS on the first).
+    ///
+    /// Until 2026-12-09 such pictures went out with no time and the server dropped them: a
+    /// PAL DVD clip with a PTS on 310 of 1501 pictures aired five pictures a second.
+    fn time_picture(&mut self, i: usize) {
+        let t = match self.frame.pts() {
+            Some(t) => Some(t),
+            None => {
+                let t = self.streams[i].next_pts;
+                if let Some(t) = t {
+                    self.frame.set_pts(t);
+                }
+                t
+            }
+        };
+        let s = &self.streams[i];
+        let rate = s
+            .dec
+            .as_ref()
+            .and_then(av::Decoder::frame_rate)
+            .and_then(|(n, d)| Rational::new(n, d).ok())
+            .or(s.info.video.frame_rate);
+        let fields = 2 + i64::from(self.frame.repeat_fields().min(4));
+        let period = self.frame.duration().or_else(|| {
+            let r = rate?;
+            // a field is half a frame period: den / (2 num) s
+            let field = Rational::new(r.den(), r.num().checked_mul(2)?).ok()?;
+            Some(field.rescale(fields, s.info.time_base)).filter(|&d| d > 0)
+        });
+        self.streams[i].next_pts = t.zip(period).map(|(t, d)| t.saturating_add(d));
     }
 
     /// A pool for stream `i` with slots of at least `need` bytes. Waits for the grant.
@@ -2075,6 +2128,7 @@ impl Worker {
             let s = &mut self.streams[i];
             s.resampler = None;
             s.next48 = None;
+            s.next_pts = None;
             if let Some(d) = s.dec.as_mut() {
                 d.flush();
             }
@@ -2238,6 +2292,7 @@ fn placeholder() -> Stream {
         source_target: None,
         next48: None,
         last_dur: None,
+        next_pts: None,
         pool: None,
         denied: true,
     }

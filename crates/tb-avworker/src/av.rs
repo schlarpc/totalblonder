@@ -675,10 +675,24 @@ impl Frame {
         }
     }
 
-    /// The best-effort presentation time.
+    /// The presentation time: libav's best effort (the packet's PTS, else its DTS), or the
+    /// one the worker gave a picture that had neither ([`Frame::set_pts`]).
     pub fn pts(&self) -> Option<i64> {
         let t = self.f().best_effort_timestamp;
         (t != ffi::AV_NOPTS_VALUE).then_some(t)
+    }
+
+    /// Gives the frame its presentation time (what [`Frame::pts`] reads, and what
+    /// `av_frame_copy_props` carries to a frame transferred from the device).
+    pub fn set_pts(&mut self, t: i64) {
+        // SAFETY: a valid frame this object owns; a plain field write.
+        unsafe { (*self.0).best_effort_timestamp = t };
+    }
+
+    /// Fields the picture is shown for beyond its frame's two (`repeat_pict`: H.262's
+    /// `repeat_first_field`, H.264's `pic_struct`): 0 for a plain frame.
+    pub fn repeat_fields(&self) -> u32 {
+        u32::try_from(self.f().repeat_pict).unwrap_or(0)
     }
 
     /// Interlaced, top field first.

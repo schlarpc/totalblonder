@@ -95,7 +95,6 @@ fn h264_and_aac_match_ffmpeg() {
 /// give without a PTS or DTS), and the server drops a picture without a time (`live.rs`):
 /// a PAL DVD clip aired at five pictures a second, each shown for six ticks.
 #[test]
-#[ignore = "fails: pictures whose PES has no PTS come out with no time (H.222.0 §2.4.3.7, §2.7.4)"]
 fn pictures_without_a_pts_are_timed_after_the_one_before() {
     if !have_ffmpeg() {
         return;
