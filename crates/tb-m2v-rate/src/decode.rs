@@ -23,7 +23,9 @@ verus! {
 /// `coded` (display units: fields when progressive_sequence 0, frames when 1; H.262 6.3.10,
 /// 7.12), `b` is picture_coding_type == B (H.262 Table 6-12).
 pub struct Pic {
+    /// Display units it is shown for, as passed to `coded`.
     pub dur: u8,
+    /// A B picture.
     pub b: bool,
 }
 
