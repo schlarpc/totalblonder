@@ -4181,7 +4181,6 @@ mod tests {
     /// ~28 `S2 PTS-REPETITION`). Here the example's first carrier has nothing queued; its
     /// producers stop at 0.5 s and the clock only at 3 s.
     #[test]
-    #[ignore = "finding: a carrier whose streams have ended sends its tables alone until every carrier has (TR 101 290 1.6, 2.5 at every stop)"]
     fn a_carrier_ends_with_its_streams_at_a_stop() {
         let plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
         let plan = plant.carriers[0].clone();

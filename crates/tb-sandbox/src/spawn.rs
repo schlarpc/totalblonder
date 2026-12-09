@@ -1377,6 +1377,15 @@ fn child_main(p: &Plan, in_ns: bool) -> ! {
     // SAFETY: plain signal-state calls on a valid empty set; no handlers are installed.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        // A stop of the parent's process group or control group (systemd's SIGTERM to the
+        // whole unit, a terminal's SIGINT, a hangup's SIGHUP) reaches the program at the
+        // moment it reaches the parent, which ends its workers in its own order (an encoder
+        // codes what it holds and closes its stream). The program leaves these to it: they
+        // are ignored, and stay so across execve; the parent kills it (`Child::kill`), or its
+        // death signal ends it with the parent.
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
         libc::sigprocmask(
             libc::SIG_SETMASK,
             &raw const p.empty_sigset,

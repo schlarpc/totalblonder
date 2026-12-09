@@ -834,6 +834,9 @@ pub fn run_realtime(
     let mut logged_in_window = 0u32;
     let mut window = 0u64;
     while !clock.stopping() {
+        // (read before the queue is drained: once it is set, everything the producers gave
+        // is in the queue, and so in the mux after this drain)
+        let stopped = producers_stopped.load(std::sync::atomic::Ordering::Relaxed);
         c.drain();
         let t = clock.now();
         // A carrier a reload took off: its last packets are queued; the pacer sends them,
@@ -904,9 +907,19 @@ pub fn run_realtime(
             last = t;
         }
         // At a stop: once the producers have finished and everything queued has been sent,
-        // say so (the output then stops; the end of the stream is whole).
-        if producers_stopped.load(std::sync::atomic::Ordering::Relaxed) && c.mux.idle() {
+        // the carrier's output ends there, with its streams' ends (its tables do not go on
+        // alone while the other carriers finish: the PIDs its PMT names would lapse, TR 101
+        // 290 items 1.6 and 2.5), and it says so.
+        if stopped && c.mux.idle() {
+            gauges.update(&mut c);
+            if let Some(k) = checker.as_mut() {
+                for f in k.drain_events() {
+                    tracing::warn!(carrier = c.id.get(), "self-check: {}", f.line());
+                }
+            }
             drained.store(true, std::sync::atomic::Ordering::Relaxed);
+            feeder.finish();
+            return Some(c);
         }
         std::thread::sleep(Duration::from_millis(1));
     }

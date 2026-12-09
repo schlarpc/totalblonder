@@ -464,6 +464,12 @@ in
         ExecReload = "${lib.getExe' cfg.package "totalblonder"} --config ${configPath} --reload";
         Restart = "always";
         RestartSec = 1;
+        # A stop's SIGTERM goes to the server alone, which ends its workers in order (each
+        # encoder codes what it holds and closes its stream, each carrier ends with its
+        # streams); whatever is left once it has exited is killed. With the default
+        # (control-group) every worker had the signal at the server's moment and died of it
+        # (the workers now ignore it as well, tb-sandbox).
+        KillMode = "mixed";
         DynamicUser = true;
         StateDirectory = "totalblonder";
         LoadCredential = lib.optional (cfg.deviceCredentialsFile != null) "eqam:${cfg.deviceCredentialsFile}";
