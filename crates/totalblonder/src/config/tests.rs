@@ -997,7 +997,7 @@ fn passthrough_keys() {
             )],
             INPUTS
         ))
-        .contains("MPEG-2's")
+        .contains("vbv_delay is for codec = \"mpeg2\"")
     );
     let no_live = "standby_input = \"in2\"\nvideo = { format = \"480i\", max_kbps = 4000, passthrough = true }";
     assert!(err(&plant("", &[&live("", "{}"), no_live], INPUTS)).contains("needs a live input"));
@@ -1028,7 +1028,7 @@ fn passthrough_keys() {
             &[&live(", passthrough = true", "{}")],
             INPUTS
         ))
-        .contains("leaves no room")
+        .contains("(max_group_ms + max_buffer_delay_ms")
     );
     let p = load(&plant(
         "[tuning.passthrough]\nmax_sound_lead_ms = 10\nmax_sound_lag_ms = 30\n",
@@ -1857,7 +1857,7 @@ fn the_modulator() {
         m("", "modulation = \"64b\"")
     )));
     assert!(e.contains("26970350") && e.contains("at most"), "{e}");
-    assert!(err(&two(&m("", "modulation = \"256a\""))).contains("Annex A"));
+    assert!(err(&two(&m("", "modulation = \"256a\""))).contains("payload rate is not known"));
     let e = err(&two(&m("", "carriers_on = [false, true, true, true]")));
     assert!(e.contains("carriers_on") && e.contains("carrier 1"), "{e}");
     assert!(
@@ -2096,7 +2096,7 @@ fn the_program_table_patch_is_on_by_default() {
         (
             "alarm_after_h = 24 ",
             "alarm_after_h = 6 ",
-            "not longer than",
+            "must be longer than",
         ),
         ("alarm_after_h = 24 ", "alarm_after_h = 9000 ", "0..=8760"),
         (
@@ -2338,7 +2338,7 @@ fn captions_from_an_input_subtitle_track() {
            captions = { from = \"input_subtitles\" }"],
         "",
     );
-    assert!(err(&no_live).contains("no live_input"), "{}", err(&no_live));
+    assert!(err(&no_live).contains("needs a live_input"), "{}", err(&no_live));
     let zero = plant(
         INPUTS,
         &[&format!(

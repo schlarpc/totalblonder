@@ -106,7 +106,7 @@ fn where_of(host: &str) -> Result<Where, ConfigError> {
     };
     if w.seed.is_some() && w.file.is_none() {
         return Err(bare(
-            "lineup.seed: a seed is copied to lineup.file, which is not given",
+            "lineup.seed needs lineup.file",
         ));
     }
     Ok(w)
@@ -133,8 +133,8 @@ pub fn join(host: &str, lineup: Option<(&Path, &str)>) -> Result<String, ConfigE
     for (k, item) in doc.as_table().iter() {
         if !LINEUP_TABLES.contains(&k) {
             return Err(bare(format!(
-                "{k} (in the lineup file {name}): not a key of the lineup; the lineup file \
-                 holds {} (SPEC §13.5.1), and {k} belongs in the host file",
+                "{k} (in the lineup file {name}): belongs in the host file; the lineup file \
+                 holds {}",
                 LINEUP_TABLES.join(", ")
             )));
         }
@@ -149,8 +149,7 @@ pub fn join(host: &str, lineup: Option<(&Path, &str)>) -> Result<String, ConfigE
         for k in t.keys() {
             if LINEUP_TABLES.contains(&k.as_str()) {
                 return Err(bare(format!(
-                    "{k}: the host file names a lineup file ([lineup] file = {:?}), so {k} \
-                     belongs there, not in the host file (SPEC §13.5.1)",
+                    "{k}: belongs in the lineup file {:?}, not in the host file",
                     path.display().to_string()
                 )));
             }
@@ -212,9 +211,8 @@ pub fn read_host(host: String) -> Result<Read, ConfigError> {
                     etag: etag(st),
                     differs,
                     note: format!(
-                        "the seed {} differs from the lineup in use ({}): the lineup file is \
-                         the API's, and the seed is used only when it does not exist; PUT the \
-                         seed to /api/lineup to take it (SPEC §13.5.4)",
+                        "the seed {} differs from the lineup in use ({}): PUT the seed to \
+                         /api/lineup to take it",
                         s.display(),
                         file.display()
                     ),
@@ -254,7 +252,7 @@ pub fn make_seeded(read: &Read) -> Result<Option<String>, String> {
     if l.path.exists() {
         return Ok(Some(format!(
             "the lineup file {} was made by someone else while this configuration was read: \
-             left as it is (it is not the lineup that runs until a reload)",
+             left as it is",
             l.path.display()
         )));
     }
@@ -382,7 +380,7 @@ mod tests {
         let e = join(&format!("{h}[statmux]\nenabled = true\n"), lineup).unwrap_err();
         assert!(
             e.to_string()
-                .contains("statmux: the host file names a lineup file"),
+                .contains("statmux: belongs in the lineup file"),
             "{e}"
         );
         let e = join(&h, Some((&path, "[control]\nenabled = false\n"))).unwrap_err();
@@ -507,7 +505,7 @@ mod tests {
         load("", udp).unwrap();
         let two = format!("{udp}[[input.udp]]\nid = \"v\"\nbind = \"127.0.0.1:5000\"\n");
         let e = load("", &two).unwrap_err().to_string();
-        assert!(e.contains("each UDP input has a port of its own"), "{e}");
+        assert!(e.contains("port 5000 is input \"u\"'s"), "{e}");
         let srt = format!("{udp}[[input.srt]]\nid = \"s\"\n");
         let e = load("[listen]\nsrt = \"0.0.0.0:5000\"\n", &srt)
             .unwrap_err()

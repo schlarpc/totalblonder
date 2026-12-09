@@ -1977,8 +1977,7 @@ impl ExperimentPlan {
     fn from_file(f: &ExperimentFile, services: &[&str]) -> Result<Self, ConfigError> {
         if f.services.is_empty() {
             return Err(rule(
-                "experiment: services must name the services it applies to (it is never for \
-                 production, GUIDE §13)",
+                "experiment: services must name the services it applies to",
             ));
         }
         for s in &f.services {

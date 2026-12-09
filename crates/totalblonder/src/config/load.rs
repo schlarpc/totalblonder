@@ -154,7 +154,8 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         && t.contains_key("experiment")
     {
         return Err(Loc::root(lines).key("experiment").err(
-            "an experiment is not part of the configuration (never for production): put its              keys in a file of their own and start the server with --experiment FILE (GUIDE              §13)",
+            "an experiment is not part of the configuration: put its keys in a file of their \
+             own and start the server with --experiment FILE",
         ));
     }
     let f: File = toml::from_str(text).map_err(|e| parse_error(&lines, &e))?;
@@ -171,7 +172,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         &l,
         delay_ms,
         600..=5000,
-        " ms (encode budget + buffer delay D + margin, SPEC §5.2)",
+        " ms",
     )?;
     let (self_check, _) = cx.or(&lo.key("self_check"), &f.output.self_check, true);
     let to = root.key("tuning").key("output");
@@ -198,8 +199,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         let max = max_rate(QAM256_PAYLOAD);
         if *r.get_ref() > max || TsRate::new(*r.get_ref()).is_none() {
             return Err(l.err(format!(
-                "{} is too fast: at most {max} (256-QAM Annex B's payload {QAM256_PAYLOAD} less \
-                 0.3 %, the room the modulator needs for packets of its own), at least 1000000",
+                "{} is too fast: at most {max}, at least 1000000",
                 r.get_ref()
             )));
         }
@@ -229,7 +229,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     let (hours, l) = cx.or(&lg.key("length_h"), &f.guide.length_h, 24);
     if hours == 0 || hours % 3 != 0 || hours > 384 {
         return Err(l.err(format!(
-            "{hours}: a multiple of 3 (the guide is sent in three-hour windows), 3..=384"
+            "{hours}: a multiple of 3, 3..=384"
         )));
     }
     let g = GuideConfig::default();
@@ -337,7 +337,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     );
     if !(64..=1024).contains(&extent_mib) {
         return Err(l.err(format!(
-            "{extent_mib}: 64 to 1024 (one session of 1080 lines takes about 62)"
+            "{extent_mib}: 64 to 1024"
         )));
     }
     let (spare_extents, extents_at_start, move_mib) = (DEFAULT_SPARE_EXTENTS, 0, DEFAULT_MOVE_MIB);
@@ -482,7 +482,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                 .insert(id.get_ref().clone(), (kind, loc.clone()))
                 .is_some()
             {
-                return Err(loc.err("this input id is used twice (ids are unique across kinds)"));
+                return Err(loc.err("this input id is used twice"));
             }
             Ok(loc)
         };
@@ -504,8 +504,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                         .ok_or_else(|| {
                             loc.err(format!(
                                 "no stream key: add [input_secrets] {:?} = \"…\" to the host \
-                                 file, or keep the lineup in a file of its own ([lineup] \
-                                 file), beside which the server makes one",
+                                 file, or set [lineup] file",
                                 x.id.get_ref()
                             ))
                         })?,
@@ -520,8 +519,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                     pairs.insert((app.clone(), key.expose().to_owned()), id.clone())
             {
                 return Err(li.key("rtmp").key(id).err(format!(
-                    "input {other:?} has the same application and stream key: the RTMP \
-                     listener tells its inputs apart by them"
+                    "input {other:?} has the same application and stream key"
                 )));
             }
         }
@@ -551,7 +549,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                 Some(p) => Some(SrtPassphrase::new(p.get_ref().clone()).ok_or_else(|| {
                     root.key("input_secrets")
                         .of(x.id.get_ref(), p)
-                        .err("the passphrase must be 10 to 79 characters (SRT's limits)")
+                        .err("the passphrase must be 10 to 79 characters")
                 })?),
             };
             inputs.push(InputPlan::Srt {
@@ -776,8 +774,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                 .find(|(s, r)| u.iter().any(|(t, q)| t == s && q != r))
         {
             return Err(loc.err(format!(
-                "this input is both the live and the standby input of {s:?}: a standby input \
-                 is another source"
+                "this input is both the live and the standby input of {s:?}"
             )));
         }
         if u.len() > 1 && *kind != "file" {
@@ -793,11 +790,8 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
                 .collect();
             if let Some(s) = passes.first() {
                 return Err(loc.err(format!(
-                    "this {kind} input feeds {} ({}), and {s:?} passes its input through: an \
-                     input that feeds several programs passes through to none (the gates \
-                     hold its packets, rest its decoder while the video passes and hold its \
-                     timeline to their program's map). Give {s:?} an input of its own, or \
-                     turn its passthrough off",
+                    "this {kind} input feeds {} ({}), and {s:?} passes its input through: give \
+                     {s:?} an input of its own, or turn its passthrough off",
                     u.len(),
                     list()
                 )));
@@ -1033,7 +1027,7 @@ fn lineup_plan(root: &Loc, f: &File, inputs: &[InputPlan]) -> Result<LineupPlan,
     if seed.is_some() && file.is_none() {
         return Err(ll
             .key("seed")
-            .err("a seed is copied to lineup.file, which is not given"));
+            .err("lineup.seed needs lineup.file"));
     }
     let mut file_dirs = Vec::new();
     if let Some(d) = &f.lineup.file_dirs {
@@ -1120,7 +1114,7 @@ fn lineup_plan(root: &Loc, f: &File, inputs: &[InputPlan]) -> Result<LineupPlan,
         let at = || root.key("input").key("udp").key(i.id()).key("bind");
         if let Some(other) = udp_taken.insert(bind.port(), i.id()) {
             return Err(at().err(format!(
-                "port {} is input {other:?}'s: each UDP input has a port of its own",
+                "port {} is input {other:?}'s",
                 bind.port()
             )));
         }
@@ -1327,7 +1321,7 @@ fn carrier(
     let id = *c.id.get_ref();
     if !(1..=16).contains(&id) || !seen.ids.insert(id) {
         return Err(cloc.of("id", &c.id).err(format!(
-            "{id}: 1..=16 (the modulator's input slot) and unique"
+            "{id}: 1..=16 and unique"
         )));
     }
     let tsid = match &c.tsid {
@@ -1361,9 +1355,8 @@ fn carrier(
                 tb_eqam::types::QamMode::Qam64B => QAM64_PAYLOAD,
                 _ => {
                     return Err(cloc.err(format!(
-                        "carrier {id} goes out on RF module {} in {name}, and the payload rate of \
-                         Annex A on this box is not known (its symbol rate is set on the box): \
-                         use \"256b\" or \"64b\" for that module",
+                        "carrier {id} goes out on RF module {} in {name}, whose payload rate is \
+                         not known: use \"256b\" or \"64b\" for that module",
                         slot_module + 1
                     )));
                 }
@@ -1382,8 +1375,7 @@ fn carrier(
             if *r.get_ref() > max_rate(payload) {
                 return Err(l.err(format!(
                     "tuning.output.carrier_rate_bps {} is too fast for carrier {id} ({modulation}, \
-                     payload {payload} bit/s): at most {} (0.3 % under the payload, the room the \
-                     modulator needs for packets of its own)",
+                     payload {payload} bit/s): at most {}",
                     r.get_ref(),
                     max_rate(payload)
                 )));
@@ -1506,7 +1498,8 @@ fn carrier(
         let least = tb_mux::min_pcr_interval(rate, programs.len(), p.mux_video(0).rx_bps);
         if cfg.pcr_ms * 27_000 < least {
             return Err(cloc.err(format!(
-                "tuning.output.pcr_interval_ms = {} is shorter than carrier {id} keeps at {}                  bit/s with {} programs: at least {} ms (H.222.0 §2.7.2: the interval is the                  most between two PCRs, and a PCR that is due may wait a slot of the carrier                  for each program and for its transport buffer)",
+                "tuning.output.pcr_interval_ms = {} is shorter than carrier {id} keeps at {} \
+                 bit/s with {} programs: at least {} ms (H.222.0 §2.7.2)",
                 cfg.pcr_ms,
                 rate.bps(),
                 programs.len(),
@@ -1596,7 +1589,7 @@ impl Budget {
     ) -> Result<(), ConfigError> {
         self.fixed += tb_mux::TABLE_BUDGET_BPS;
         self.lines.push(BudgetLine::new(
-            "tables (PAT, PMTs, PSIP and the guide, SPEC §6.5)",
+            "tables (PAT, PMTs, PSIP and the guide)",
             -(tb_mux::TABLE_BUDGET_BPS as i64),
         ));
         self.video_pool_ts = self.usable.saturating_sub(self.fixed);
@@ -1655,7 +1648,7 @@ fn program(
     let service = p.id.get_ref().clone();
     let nloc = ploc.of("number", &p.number);
     let number = ProgramNumber::new(n).ok_or_else(|| nloc.err("0: program numbers are 1..=6"))?;
-    within(&nloc, n, 1..=6, " (PIDs follow from it, SPEC §7.1)")?;
+    within(&nloc, n, 1..=6, "")?;
     if !seen.services.insert(service.clone()) {
         return Err(ploc.of("id", &p.id).err("this program id is used twice"));
     }
@@ -1830,10 +1823,9 @@ fn program(
     }
     if !parameterized && !audio.is_empty() && !audio.iter().any(|a| a.codec == tb_ac3::Codec::Ac3) {
         return Err(ploc.key("audio").err(
-            "every audio track is E-AC-3, and this is an ordinary channel (service_type \
-             \"digital_tv\", 0x02), which needs an AC-3 main track (A/53-3 §5.1.3.1). Add a \
-             track with codec = \"ac3\", or set service_type = \"parameterized\" (0x07 allows \
-             E-AC-3-only audio, A/53-6 §7.2)",
+            "every audio track is E-AC-3, and service_type \"digital_tv\" needs an AC-3 main \
+             track (A/53-3 §5.1.3.1): add a track with codec = \"ac3\", or set service_type = \
+             \"parameterized\"",
         ));
     }
     // captions
@@ -1879,8 +1871,7 @@ fn program(
         ("input_subtitles" | "auto", t) => {
             if live.is_none() && from == "input_subtitles" {
                 return Err(cloc.err(
-                    "\"input_subtitles\" captions a subtitle track of the live input: the \
-                     program has no live_input",
+                    "\"input_subtitles\" needs a live_input",
                 ));
             }
             let input_track = match t {
@@ -1962,8 +1953,7 @@ fn program(
         ] {
             if v {
                 cx.warnings.push(format!(
-                    "{}: {k} is the statmux's, and the statmux is off: the program always gets \
-                     its max_kbps",
+                    "{}: {k} has no effect while the statmux is off",
                     ploc.path()
                 ));
             }
@@ -2026,8 +2016,7 @@ fn program(
                 (None, pa) => inherited(ploc, "passthrough", pa),
             };
             return Err(why.err(
-                "passthrough needs a live input (live_input): a standby input and the slate are \
-                 always encoded. Set passthrough = false for this program",
+                "passthrough needs a live input: set live_input, or passthrough = false",
             ));
         }
         let vbv_delay = match (vbv, codec) {
@@ -2042,7 +2031,7 @@ fn program(
             },
             (Some(_), _) => {
                 return Err(inherited(ploc, "video.vbv_delay", vbv)
-                    .err("vbv_delay is MPEG-2's (H.264 has no such field)"));
+                    .err("vbv_delay is for codec = \"mpeg2\" only"));
             }
         };
         Some(VideoPassPlan { vbv_delay })
@@ -2122,9 +2111,8 @@ fn program(
     match mn {
         Some(_) if cfg.statmux && plan.min_bps < need => {
             return Err(inherited(ploc, "video.min_kbps", mn).err(format!(
-                "{}: a {} session cannot start below {} kbit/s at max_kbps {max_kbps} (its first \
-                 picture, which can be neither skipped nor replaced, must fit the buffer at the \
-                 rate the session starts with): {} or more, or leave it out",
+                "{}: a {} session cannot start below {} kbit/s at max_kbps {max_kbps}: {} or \
+                 more, or leave it out",
                 plan.min_bps / 1000,
                 at.name(),
                 need.div_ceil(1000),
@@ -2204,8 +2192,7 @@ fn start_floor(plan: &ProgramPlan) -> Result<(u64, Format), String> {
 fn language(loc: &Loc, code: &str) -> Result<Lang, ConfigError> {
     if !crate::iso639::is_code(code) {
         return Err(loc.err(format!(
-            "{code:?} is not an ISO 639-2 code (three lower-case letters such as \"eng\", \"spa\", \
-             \"fra\", \"deu\"; A/65 §6.10)"
+            "{code:?} is not an ISO 639-2 code (three lower-case letters such as \"eng\")"
         )));
     }
     Lang::new(code).map_err(|e| loc.wrap(e))
@@ -2312,16 +2299,13 @@ fn track(
     };
     if layout == "7.1" && codec != tb_ac3::Codec::Eac3 {
         return Err(ll.err(
-            "\"7.1\" needs codec = \"eac3\": AC-3 codes at most 5.1 (A/52 §5.4.2.3), and 7.1 is \
-             E-AC-3 independent substream 0 with a dependent substream (A/53-6 §7.2.8.4)",
+            "\"7.1\" needs codec = \"eac3\": AC-3 codes at most 5.1 (A/52 §5.4.2.3)",
         ));
     }
     if layout == "7.1" && !parameterized {
         return Err(ll.err(
-            "\"7.1\" needs service_type = \"parameterized\" on the program: service_type 0x02 \
-             allows one E-AC-3 substream of at most 5.1 (A/53-6 §7.1, §7.1.5); 7.1 is for \
-             service_type 0x07 (A/53-6 §7.2; A/71). Receivers that do not know 0x07 do not show \
-             such a channel",
+            "\"7.1\" needs service_type = \"parameterized\" on the program: \"digital_tv\" \
+             allows at most 5.1 (A/53-6 §7.1.5)",
         ));
     }
     // the rate: given, or by the layout (the widest mode's for auto)
@@ -2488,7 +2472,7 @@ fn track(
                     (None, Some(o)) => aloc.key("passthrough").set_in(o),
                     (None, None) => aloc.key("passthrough"),
                 };
-                return Err(at.err("passthrough needs a live input (a standby input and the slate are always encoded)"));
+                return Err(at.err("passthrough needs a live input"));
             }
             let dialnorm = match d {
                 None => tb_passthrough::DialnormPolicy::default(),
@@ -2496,8 +2480,7 @@ fn track(
                     let [lo, hi] = *r.get_ref();
                     if !((1..=31).contains(&lo) && (lo..=31).contains(&hi)) {
                         return Err(aloc.of("trusted_dialnorm", r).err(
-                            "[low, high] within 1..=31 (A/52 §5.4.2.8); one value is [v, v]; \
-                             absent: the input's loudness is measured",
+                            "[low, high] within 1..=31; one value is [v, v]",
                         ));
                     }
                     if lo == hi {
@@ -2601,16 +2584,14 @@ fn codec_plan(
                     .div_ceil(2 * n)
                     .max(tb_encoder_client::proto::params::MIN_LATENCY_MS);
                 let pictures = if longest > 2 {
-                    " (film mode: pictures of up to three fields or frames, and the hub's two \
-                     frame periods of deciding them)"
+                    " (film mode)"
                 } else {
                     ""
                 };
                 return Err(tloc.err(format!(
                     "an H.264 encoder with {threads} threads needs about {wanted} ms of delay at \
-                     {}{pictures}, and output.delay_ms = {delay_ms} leaves it {latency_ms} ms \
-                     (Δ − 0.5 s − 0.1 s − two pictures and two frame periods): raise \
-                     output.delay_ms or lower threads",
+                     {}{pictures}, and output.delay_ms = {delay_ms} leaves it {latency_ms} ms: \
+                     raise output.delay_ms or lower threads",
                     format.name()
                 )));
             }
@@ -2740,8 +2721,7 @@ fn pass_plan(
     )?;
     if lead + lag < 32 {
         return Err(loc.key("max_sound_lead_ms").err(
-            "max_sound_lead_ms and max_sound_lag_ms together at least 32 (an audio frame: a \
-             passed frame cannot be moved by less)",
+            "max_sound_lead_ms and max_sound_lag_ms together at least 32",
         ));
     }
     let (deep, _) = cx.or(&loc.key("deep_groups"), &f.deep_groups, g.deep_groups);
@@ -2769,15 +2749,13 @@ fn pass_plan(
             let h = within(&l, *h.get_ref(), 1..=30_000, " ms")?;
             if h < room {
                 return Err(l.err(format!(
-                    "{h} leaves no room: a group of max_group_ms must be complete and verified \
-                     claim_notice_ms before DTS − D (max_buffer_delay_ms), with min_slack_ms to \
-                     spare: at least {room}"
+                    "{h}: at least {room} (max_group_ms + max_buffer_delay_ms + \
+                     claim_notice_ms + min_slack_ms + 100)"
                 )));
             }
             if h < floor {
                 return Err(l.err(format!(
-                    "{h} must be at least {floor}: output.delay_ms plus the jitter buffer's 1000, \
-                     the time the encoder path of an opted-in program takes on its own"
+                    "{h}: at least {floor} (output.delay_ms + 1000)"
                 )));
             }
             h
@@ -2988,7 +2966,7 @@ fn device_plan(
         &l,
         every,
         10..=3600,
-        " s (the box's pages are slow to read)",
+        " s",
     )?;
     // The whole stream table (SPEC §10.2): a carrier sent to the network has its slot; every
     // other slot is empty, and is cleared on the box whatever it holds.
@@ -3023,14 +3001,13 @@ fn device_plan(
         &l,
         check_min,
         5..=720,
-        " min (each check is an Administrator login over telnet and FTP)",
+        " min",
     )?;
     let (alarm_h, l) = cx.or(&pl.key("alarm_after_h"), &pt.alarm_after_h, 24);
     within(&l, alarm_h, 0..=8760, " h (0: no alarm)")?;
     if patch && alarm_h != 0 && alarm_h * 60 <= check_min {
         return Err(l.err(format!(
-            "{alarm_h} h is not longer than check_interval_min ({check_min} min): the alarm \
-             would be raised between two good checks of the patch"
+            "{alarm_h} h must be longer than check_interval_min ({check_min} min)"
         )));
     }
     Ok(DevicePlan {
