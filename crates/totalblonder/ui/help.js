@@ -140,7 +140,8 @@ export function aside(intro) {
 /** Shows, in each help column under `root`, the chosen entry where its "?" is in that box. */
 export function refresh(root = document) {
   for (const a of root.querySelectorAll('aside.help')) {
-    const scope = a.closest('.form') ?? a.parentElement;
+    // (the box it stands in: a table's "?" above the box's form, as on Carriers, too)
+    const scope = a.closest('.box') ?? a.closest('.form') ?? a.parentElement;
     const btn = current ? scope.querySelector(`.hq[data-help="${current}"]`) : null;
     for (const b of scope.querySelectorAll('.hq')) {
       const on = b === btn;

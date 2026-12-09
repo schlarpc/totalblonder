@@ -51,7 +51,7 @@ export function drawTable(add = null) {
   }).join('');
   L.keepFocus(host, () => {
     host.innerHTML = `<table class="t carriers"><thead><tr>
-      <th scope="col">Carrier</th><th scope="col" class="n">RF</th><th scope="col">Destination</th><th scope="col">Port</th><th scope="col">TSID</th><th scope="col">Programs</th><th scope="col"><span class="vh">Actions</span></th>
+      <th scope="col">Carrier${q('carrier_id')}</th><th scope="col" class="n">RF${q('rf_channel')}</th><th scope="col">Destination${q('destination')}</th><th scope="col">Port${q('port')}</th><th scope="col">TSID${q('tsid')}</th><th scope="col">Programs</th><th scope="col"><span class="vh">Actions</span></th>
       </tr></thead><tbody>${rows || '<tr><td colspan="7">No carriers.</td></tr>'}</tbody></table>`;
   });
   drawAdd(add);
@@ -94,12 +94,12 @@ export function drawForm(k) {
       <div class="fields">
         <div class="sec"><h3>Identity</h3><div class="rows">
           <div class="row${k.isNew || k.removed ? ' is-changed' : ''}"><span class="lbl">Carrier${q('carrier_id')}</span><span>${esc(id)}</span>${k.isNew ? '<span class="was">new</span>' : k.removed ? '<span class="was">removed</span>' : ''}</div>
-          ${lc?.rf_channel != null ? `<div class="row"><span class="lbl">RF channel</span><span>${esc(lc.rf_channel)}</span></div>` : ''}
+          ${lc?.rf_channel != null ? `<div class="row"><span class="lbl">RF channel${q('rf_channel')}</span><span>${esc(lc.rf_channel)}</span></div>` : ''}
           ${row('tsid', 'TSID', `<input id="pf-tsid" data-f="tsid" type="number" min="0" max="65535" step="1" placeholder="${esc(L.tsidName(def('tsid')))}" value="${esc(v('tsid'))}">`)}
         </div></div>
         <div class="sec"><h3>Output</h3><div class="rows">
           ${row('destination', 'Destination', `<input id="pf-destination" data-f="destination" spellcheck="false" placeholder="udp://address:port" value="${esc(v('destination'))}">`)}
-          <div class="row"><span class="lbl">Modulator port</span><span>${portOf(id)}</span></div>
+          <div class="row"><span class="lbl">Modulator port${q('port')}</span><span>${portOf(id)}</span></div>
         </div></div>
         <div class="sec"><h3>Programs</h3><div class="rows">
           ${row('format', 'Format', `<select id="pf-format" data-f="format">${L.inheritOptions(v('format'), dflt('format'), from('format'), L.FORMATS.map((f) => [f, f]))}</select>`)}
