@@ -159,6 +159,8 @@ a.btn:hover { color: var(--ink); }
 .lineup .c-id code { font-size: 11px; }
 .inputs td, .carriers td { white-space: nowrap; }
 .inputs td.c-used, .carriers td.c-used { white-space: normal; }
+/* a publish URL with its key wraps in its column, not past the actions */
+.inputs code.url { white-space: normal; overflow-wrap: anywhere; }
 /* a source fills its column (a long path shows whole where there is room); a TSID shows its hex */
 .inputs .f-src { width: 100%; min-width: 22em; } .carriers .f-dst { width: 16em; } .carriers .f-num { width: 9em; }
 /* a program or a user named whole on one line: a list breaks between them */
