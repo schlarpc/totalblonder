@@ -404,6 +404,56 @@ fn kill_through_the_pidfd_ends_the_whole_sandbox() {
     assert_eq!(out.read(&mut buf).unwrap(), 0);
 }
 
+/// The signals a stop sends a whole process group or control group (SIGTERM from systemd's
+/// default `KillMode=control-group`, SIGINT from a terminal's Ctrl-C, SIGHUP at a hangup)
+/// reach a sandboxed program at the moment they reach its parent; the parent ends its
+/// workers in its own order (an encoder codes what it holds and closes its stream), so the
+/// program leaves those signals to its parent and goes on until the parent kills it or dies
+/// (its death signal). Production on nixark, 2026-12-09: at every stop the H.264 encoder
+/// workers ended `Crash(15)` a few milliseconds before the server began its stop, their
+/// last pictures lost, and the decoder workers with them: the carriers' video lapsed (S2
+/// PTS-REPETITION, TR 101 290 item 2.5; H.222.0 §2.7.4) in their last second on air.
+#[test]
+#[ignore = "finding: a SIGTERM to the server's control group ends its workers before the server can end them in order (TR 101 290 2.5 at every stop)"]
+fn a_stop_signal_to_the_group_leaves_the_program_to_its_parent() {
+    let (mut child, mut out) = start(&policy(), &["sleep"]);
+    let mut buf = [0u8; 4096];
+    let mut s = String::new();
+    while !s.contains("done") {
+        let n = out.read(&mut buf).unwrap();
+        assert!(n > 0);
+        s.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+    }
+    // the program: the namespace's init's child, or the child itself without a namespace
+    let init = child.pid();
+    let program = if child.pid_ns() {
+        let kids = std::fs::read_to_string(format!("/proc/{init}/task/{init}/children")).unwrap();
+        kids.split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<i32>()
+            .unwrap()
+    } else {
+        init
+    };
+    let pid = rustix::process::Pid::from_raw(program).unwrap();
+    for sig in [
+        rustix::process::Signal::TERM,
+        rustix::process::Signal::INT,
+        rustix::process::Signal::HUP,
+    ] {
+        rustix::process::kill_process(pid, sig).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the program ended on a stop signal"
+    );
+    child.kill().unwrap();
+    let e = child.wait().unwrap();
+    assert_eq!(e.status, ExitStatus::Signaled(libc::SIGKILL));
+}
+
 #[test]
 fn a_missing_program_is_a_setup_failure() {
     let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();

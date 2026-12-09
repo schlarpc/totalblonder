@@ -4170,6 +4170,88 @@ mod tests {
         (sent, s1)
     }
 
+    /// At a stop, a carrier whose streams have all ended (its producers have stopped and
+    /// every access unit given has been sent) ends its output there: its tables do not go on
+    /// alone while the other carriers finish. Its PMT names its elementary PIDs, so tables
+    /// with no stream after them are, past 1 s, a PID the tables reference that is not sent
+    /// (TR 101 290 §5.2.1 item 1.6) and, past 700 ms, a PTS that does not come (§5.2.2 item
+    /// 2.5; H.222.0 §2.7.4). Production on nixark, 2026-12-09: at every stop the carriers
+    /// sent tables alone for about a second after their streams' ends, while the server
+    /// waited for every carrier to finish (~15 `S1 PID-MISSING` on audio PIDs, 1.03 s, and
+    /// ~28 `S2 PTS-REPETITION`). Here the example's first carrier has nothing queued; its
+    /// producers stop at 0.5 s and the clock only at 3 s.
+    #[test]
+    #[ignore = "finding: a carrier whose streams have ended sends its tables alone until every carrier has (TR 101 290 1.6, 2.5 at every stop)"]
+    fn a_carrier_ends_with_its_streams_at_a_stop() {
+        let plant = crate::config::load(crate::config::tests::EXAMPLE).unwrap();
+        let plan = plant.carriers[0].clone();
+        let stc0 = 1_000 * HZ;
+        let (mut c, tx) = carrier_state(&plan, &plant, stc0).unwrap();
+        c.tables = Some(carrier_tables(&plan, &plant));
+        let start = c.mux.clock().slot_at_or_after(tb_ts::Stc(stc0));
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (feeder, ctx) = pacer::carrier_output(
+            *c.mux.clock(),
+            Framing::Udp,
+            plant.output.per,
+            Duration::from_millis(plant.output.lead_ms),
+            Box::new(Kept {
+                bytes: bytes.clone(),
+                socket: false,
+            }),
+            start,
+        );
+        let mut targets = vec![TableTarget {
+            id: plan.id,
+            lineup: plan.lineup.clone(),
+            tx,
+            tables: c.tables.clone().unwrap(),
+            services: plan.programs.iter().map(|p| p.service.clone()).collect(),
+        }];
+        tables::rebuild(
+            &mut targets,
+            &plant.guide,
+            &plant.ratings,
+            plant.leap,
+            plant.dst,
+            1_800_000_000,
+            None,
+            None,
+        );
+        let group = crate::control::SeriesGroup::default();
+        let gauges = CarrierGauges::register_in(&group, &plan);
+        let epoch = Instant::now() + Duration::from_millis(5);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let drained = Arc::new(AtomicBool::new(false));
+        let (s1, s2, pd, dr) = (stop.clone(), stop.clone(), stopped.clone(), drained.clone());
+        let mux = std::thread::spawn(move || {
+            let clock = RealClock::new(epoch, s1);
+            carrier::run_realtime(c, feeder, &clock, gauges, None, None, &pd, &dr)
+        });
+        let pacer = std::thread::spawn(move || {
+            pacer::run(vec![ctx], epoch, pacer_timing(false, 20), &s2);
+        });
+        std::thread::sleep(
+            epoch.saturating_duration_since(Instant::now()) + Duration::from_millis(500),
+        );
+        stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ended = Instant::now();
+        while !mux.is_finished() && ended.elapsed() < Duration::from_millis(2500) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let by_itself = mux.is_finished();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(mux.join().unwrap().is_some());
+        pacer.join().unwrap();
+        assert!(drained.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(by_itself, "the carrier went on after its streams had ended");
+        // (on the wire: its 0.5 s, its lead, and the slots in flight)
+        let secs = locked(&bytes).len() as f64 * 8.0 / plan.rate.bps() as f64;
+        let most = 0.5 + plant.output.lead_ms as f64 / 1e3 + 0.1;
+        assert!(secs < most, "{secs:.3} s on the wire (at most {most:.3})");
+    }
+
     /// A carrier begins with its tables and PCR on time, whichever of its two threads comes
     /// up first (SPEC §4.3). From the first packet of the stream the modulator is sent: the
     /// PAT within 100 ms and again every 100 ms at most (SCTE 54 §7.5; A/53-3 §5.4.1); a PCR
