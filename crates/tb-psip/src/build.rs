@@ -1107,6 +1107,68 @@ mod tests {
         }
     }
 
+    /// The MGT of a carrier with no program (one just added, or one whose last program a
+    /// reload took off). A/65 §6.5 (p.40): EIT-k has one instance per virtual channel, so
+    /// with none it has no section; A/65 §6.2 (p.27-28): a cable MGT lists 2 to 370 table
+    /// types, and number_bytes is the bytes a table type uses. So each EIT-k is listed with 0
+    /// bytes and sends nothing, and with the CVCT the MGT has the two table types cable asks
+    /// for (an MGT of the CVCT alone, tables_defined 1, is outside the range). Every table
+    /// type is listed with the bytes the set has on its PID. (2026-12-09: the self-check
+    /// reported the empty EITs' PIDs as missing; the checker's fault, `tb-ts-verify`'s
+    /// `empty_table_type`.) With its program the same carrier's EITs have their bytes.
+    #[test]
+    fn an_empty_carrier_lists_its_eits_with_no_bytes() {
+        let mgt_entries = |set: &TableSet| -> Vec<(u16, u16, u32)> {
+            let mgt = set
+                .tables
+                .iter()
+                .find(|t| t.kind == TableKind::Mgt)
+                .unwrap();
+            let p = Parsed::parse(mgt.sections[0].bytes()).unwrap();
+            let n = usize::from(u16::from_be_bytes([p.body[1], p.body[2]]));
+            let mut i = 3;
+            let mut out = Vec::new();
+            for _ in 0..n {
+                let e = &p.body[i..i + 11];
+                let tt = u16::from_be_bytes([e[0], e[1]]);
+                let pid = u16::from_be_bytes([e[2] & 0x1F, e[3]]);
+                let nb = u32::from_be_bytes([e[5], e[6], e[7], e[8]]);
+                let dl = usize::from(u16::from_be_bytes([e[9] & 0x0F, e[10]]));
+                out.push((tt, pid, nb));
+                i += 11 + dl;
+            }
+            out
+        };
+        let sent = |set: &TableSet, pid: u16| -> u32 {
+            set.tables
+                .iter()
+                .filter(|t| t.pid.get() == pid && t.kind != TableKind::Mgt)
+                .map(Table::bytes)
+                .sum()
+        };
+        let is_eit = |tt: u16| (0x0100..=0x017F).contains(&tt);
+        let windows = usize::from(GuideConfig::default().windows);
+        let mut v = Versions::new();
+        let empty = Carrier::new(0x0101, Vec::new()).unwrap();
+        let set = build(&empty, &[], &GuideConfig::default(), now(), LEAP, &mut v).unwrap();
+        let listed = mgt_entries(&set);
+        assert!((2..=370).contains(&listed.len()), "{listed:?}");
+        for (tt, pid, nb) in &listed {
+            assert_eq!(*nb, sent(&set, *pid), "table type {tt:#06x} on {pid:#06x}");
+        }
+        let eits: Vec<_> = listed.iter().filter(|(tt, _, _)| is_eit(*tt)).collect();
+        assert_eq!(eits.len(), windows);
+        assert!(eits.iter().all(|(_, _, nb)| *nb == 0), "{eits:?}");
+        // the same carrier with its program: every EIT has its instance and its bytes
+        let full = carrier();
+        let set = build(&full, &[], &GuideConfig::default(), now(), LEAP, &mut v).unwrap();
+        let eits = mgt_entries(&set)
+            .into_iter()
+            .filter(|(tt, pid, nb)| is_eit(*tt) && *nb > 0 && *nb == sent(&set, *pid))
+            .count();
+        assert_eq!(eits, windows);
+    }
+
     #[test]
     fn versions_stable_then_bump_on_change() {
         let mut v = Versions::new();
