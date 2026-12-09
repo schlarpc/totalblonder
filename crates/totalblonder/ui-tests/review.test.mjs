@@ -33,6 +33,27 @@ test("Apply is offered by a review of exactly the pending changes, and by nothin
   assert.equal(st({ busy: true }), "busy");
 });
 
+// The owner's review, 2026-12-08: carrier 1's format, which both its programs set for
+// themselves, changed 480i → 720p. The dry run is `unchanged` (nothing on air) with the key;
+// the box said "Nothing changes" and offered no Apply, so the edit could never be saved.
+test("a line-up change with nothing on air is ready to apply, and says nothing goes off the air", () => {
+  const change = { path: ["carrier", "1", "video", "format"], key: "carrier[].video.format", change: "added", impact: "nothing on air; no program uses this carrier setting now" };
+  const answer = (report) => ({ ok: true, status: 200, body: { report: { actions: [], notes: [], ...report } } });
+  const unchanged = answer({ result: "unchanged", changes: [change] });
+  assert.equal(L.reviewOutcome(unchanged), "planned");
+  assert.equal(L.reviewState({ review: { outcome: L.reviewOutcome(unchanged) }, busy: false, n: 1, checked: "a", sig: "a" }), "ready");
+  assert.equal(L.outcomeWord(unchanged.body.report, "Review", false), "Ready to apply");
+  assert.equal(L.outcomeWord(unchanged.body.report, "Apply", true), "Saved");
+  const items = L.onAir([change]);
+  assert.equal(items.length, 1, items.join("\n"));
+  assert.match(items[0], /^<span>Nothing goes off the air\.<\/span>.*Carrier 1: Format/);
+  // a review that changes nothing offers no Apply; a refused one neither
+  const nothing = answer({ result: "unchanged", changes: [] });
+  assert.equal(L.reviewState({ review: { outcome: L.reviewOutcome(nothing) }, busy: false, n: 1, checked: null, sig: "a" }), "refused");
+  assert.equal(L.reviewOutcome({ ok: false, status: 409, body: { report: { result: "refused", changes: [change] } } }), "refused");
+  assert.equal(L.reviewOutcome({ ok: true, body: { report: { result: "planned", changes: [] } } }), "planned");
+});
+
 test("the report says what viewers see first, a carrier made anew among it", () => {
   const items = L.onAir([
     { path: ["modulator_plan", "rf_module", "3", "modulation"], key: "modulator_plan.rf_module[].modulation", change: "added", impact: "that RF module's four carriers drop for a moment while the modulator changes them" },

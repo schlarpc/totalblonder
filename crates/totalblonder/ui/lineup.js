@@ -1045,6 +1045,17 @@ export function drawPending() {
  * - `stale`: the changes differ from the reviewed plan: review again;
  * - `refused`: the review found errors or what needs a restart: no Apply.
  */
+/** What a review's answer offers (`planned`: Apply), from the dry run's report. A change of
+ * the line-up that does nothing on air (a carrier's format that each of its programs sets for
+ * itself) is `unchanged` there and is still applied: Apply writes the line-up (owner's review,
+ * 2026-12-08: such an edit could never be saved). A review that changes nothing offers none. */
+export function reviewOutcome(a) {
+  const r = a.body?.report;
+  if (!a.ok || !r) return r?.result ?? 'refused';
+  if (r.result === 'planned' || (r.result === 'unchanged' && r.changes?.length)) return 'planned';
+  return r.result;
+}
+
 export function reviewState({ review, busy, n, checked, sig }) {
   if (!review) return 'none';
   if (busy) return 'busy';
@@ -1145,7 +1156,15 @@ export function actionWords(actions) {
 }
 
 /** What a report's result says to the operator. */
-const OUTCOME = { planned: 'Ready to apply', applied: 'Applied', started: 'Applying', unchanged: 'Nothing changes', refused: 'Refused', invalid: 'Not valid', failed: 'Failed' };
+const OUTCOME = { planned: 'Ready to apply', applied: 'Applied', started: 'Applying', unchanged: 'No changes', refused: 'Refused', invalid: 'Not valid', failed: 'Failed' };
+
+/** The report's result in a word: a line-up change with nothing on air (`unchanged` with
+ * changes) is ready to apply at review, and saved once applied. */
+export function outcomeWord(r, what, written) {
+  if (r.result === 'started' && r.steps) return `Applying, step ${r.steps.done + 1} of ${r.steps.of}`;
+  if (r.result === 'unchanged' && r.changes?.length) return what === 'Review' ? 'Ready to apply' : written ? 'Saved' : OUTCOME.unchanged;
+  return OUTCOME[r.result] ?? r.result;
+}
 
 /**
  * The report's "On the air": what viewers see first, a line for each change that does
@@ -1207,7 +1226,7 @@ export function report(a, what) {
   }
   const meta = [what, clock(r.at_unix * 1000)];
   if (r.id != null) meta.push(`reload ${r.id}`);
-  const word = r.result === 'started' && r.steps ? `Applying, step ${r.steps.done + 1} of ${r.steps.of}` : OUTCOME[r.result] ?? r.result;
+  const word = outcomeWord(r, what, a.body?.written);
   let html = `<div class="rep-head"><span class="outcome out-${esc(r.result)}">${esc(word)}</span><span class="rep-meta">${esc(meta.join(' · '))}</span></div>`;
   if (r.error && !r.errors.length) html += `<p class="err">${esc(r.error)}</p>`;
   html += list('Errors', r.errors.map((e) => `<span>${esc(inPageWords(e.message))}</span>${whereOf(e.url) ? `<span class="sub">${esc(whereOf(e.url))}</span>` : ''}`));
@@ -1235,9 +1254,9 @@ async function check() {
   report(a, 'Review');
   // (a new push input's key is made by the review: read it again)
   inputsView.forget();
-  const planned = a.ok && a.body?.report?.result === 'planned';
-  S.checked = planned ? sig : null;
-  S.review = { outcome: planned ? 'planned' : a.body?.report?.result ?? 'refused' };
+  const outcome = reviewOutcome(a);
+  S.checked = outcome === 'planned' ? sig : null;
+  S.review = { outcome };
   draw();
   $('review-box').scrollIntoView({ block: 'nearest' });
 }
