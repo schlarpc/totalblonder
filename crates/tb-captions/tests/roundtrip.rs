@@ -38,6 +38,13 @@ struct Run {
 }
 
 fn run(c: &mut Captioner, cadence: Cadence, field_periods: u64) -> Run {
+    run_gaps(c, cadence, field_periods, &[])
+}
+
+/// [`run`] with `gaps`: (field period, field periods) in which the captioner is given no
+/// picture ([`Captioner::skip`]), from the first picture at or after each.
+fn run_gaps(c: &mut Captioner, cadence: Cadence, field_periods: u64, gaps: &[(u64, u64)]) -> Run {
+    let mut gaps = gaps.iter().copied().peekable();
     let mut r = Run {
         e608: Vec::new(),
         e708: Vec::new(),
@@ -56,6 +63,11 @@ fn run(c: &mut Captioner, cadence: Cadence, field_periods: u64) -> Run {
     let mut top = true;
     let mut out = Vec::new();
     while p < field_periods {
+        if let Some((_, n)) = gaps.next_if(|(at, _)| p >= *at) {
+            c.skip(n);
+            p += n;
+            continue;
+        }
         let (fields, tf, code, per_frame) = match cadence {
             Cadence::Interlaced => (2u8, Some(true), 4u8, 2u8),
             Cadence::Film => {
@@ -590,5 +602,58 @@ fn erase_then_cues() {
         );
         check(&r.e608, &want(), 2, &format!("608 {cadence:?}"));
         check(&r.e708, &want(), 3, &format!("708 {cadence:?}"));
+    }
+}
+
+/// Pictures the captioner is not given (an encoder switch's gap: [`Captioner::skip`]) keep
+/// its clock with the stream's: the caption on the screen stays (no EDM, no DeleteWindows),
+/// the next ones come at their times, and what was due in the gap comes with the first
+/// picture after it.
+#[test]
+fn a_gap_keeps_the_screen_and_the_times() {
+    let cues = vec![
+        Cue::plain(Millis(1000), Millis(5000), &["Before and after"]),
+        Cue::plain(Millis(6000), Millis(7000), &["Next"]),
+    ];
+    for cadence in [
+        Cadence::Interlaced,
+        Cadence::Film,
+        Cadence::P60,
+        Cadence::P30,
+    ] {
+        // half a second while the first caption is shown; then one over the next one's start
+        // and its load
+        for (gaps, want) in [
+            (
+                vec![(fp(2500), 30)],
+                vec![
+                    (1000, "Before and after"),
+                    (5000, ""),
+                    (6000, "Next"),
+                    (7000, ""),
+                ],
+            ),
+            (
+                vec![(fp(5500), 31)],
+                vec![
+                    (1000, "Before and after"),
+                    (5000, ""),
+                    // shown with the first picture after the gap, 5500 ms + 31 field periods
+                    (6018, "Next"),
+                    (7000, ""),
+                ],
+            ),
+        ] {
+            let mut c =
+                Captioner::new(CaptionerCfg::new(vec![Track::primary(Presentation::PopOn)]))
+                    .unwrap();
+            let rep = c.add_cues(0, &cues);
+            assert!(rep.late.is_empty(), "{rep:?}");
+            let r = run_gaps(&mut c, cadence, fp(8000), &gaps);
+            let what = format!("{cadence:?} {gaps:?}");
+            check(&r.e608, &want, 3, &format!("608 {what}"));
+            check(&r.e708, &want, 4, &format!("708 {what}"));
+            assert!(c.is_idle(), "{what}");
+        }
     }
 }

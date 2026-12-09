@@ -13,7 +13,12 @@
 //! 10 s is shown with the picture 10 s after the first one of the input's run
 //! ([`crate::surface::MediaAt`]), so the text stays with the pictures it was written for when
 //! the input starts late, stalls, or is a file that plays from its start again. Nothing is
-//! shown over the standby input or the slate.
+//! shown over the standby input or the slate. The captioner's own clock is the program's grid
+//! of field periods ([`crate::captions::Picture::field`]), not a count of the pictures it is
+//! given: pictures of the stream it is not given (an encoder switch's gap, where the outgoing
+//! encoder shows its last picture again) move it on as they move the pictures on, so it never
+//! falls behind the input across a switch and has no cause to set itself anew there, which
+//! would clear the screen.
 //!
 //! **What it sends** ([`Plan`]): the services whose tracks the input has now, each on its own
 //! CEA-608 channel and CEA-708 service ([`track_of`]); or, where the one service takes a
@@ -163,8 +168,9 @@ pub struct Subtitles {
     fed: Vec<usize>,
     /// The caption bytes before this index are with the captioner (or past).
     raw_fed: usize,
-    /// An odd number of field periods has gone since the program's first picture.
-    odd: bool,
+    /// The field period of the program's grid the captioner's next picture is at (none: a
+    /// new captioner, at the next picture it is given).
+    next: Option<u64>,
     /// Where the input's decoder thread leaves the cues of its own tracks, and the generation
     /// of this captioner's wish there.
     inbox: Option<(CueInbox, u64)>,
@@ -212,7 +218,7 @@ impl Subtitles {
             service,
             fed: Vec::new(),
             raw_fed: 0,
-            odd: false,
+            next: None,
             inbox: None,
             pending: Vec::new(),
         })
@@ -336,20 +342,30 @@ impl Subtitles {
     }
 
     /// The `cc_data()` of the next picture, which shows the input's picture at `media` (none:
-    /// the slate or the standby input) for `fields` field periods, in a frame that is 16:9
-    /// when `wide` (else 4:3).
+    /// the slate or the standby input) from field period `at` of the program's grid
+    /// ([`crate::captions::Picture::field`]) for `fields` field periods, in a frame that is
+    /// 16:9 when `wide` (else 4:3).
     pub fn picture(
         &mut self,
         media: Option<crate::surface::MediaAt>,
+        at: u64,
         fields: u8,
         top_first: Option<bool>,
         wide: bool,
         out: &mut Vec<u8>,
     ) {
+        // The field periods since its last picture that it was not given (an encoder switch's
+        // gap): its clock goes on by them, what was due in them goes from this picture on,
+        // and what is on the screen stays.
+        if let Some(n) = self.next
+            && at > n
+        {
+            self.capt.skip(at - n);
+        }
         // A captioner starts on a CEA-608 field 1. Where the pictures do not say which field
         // is first (progressive), field 1 is every other field period from the program's
         // first: a new captioner waits for one, so the fields keep their turns.
-        let on_field_1 = top_first.is_some() || !self.odd;
+        let on_field_1 = top_first.is_some() || at.is_multiple_of(2);
         // CEA-708 places windows on the grid of the display's aspect, 210 columns at 16:9 and
         // 160 at 4:3 (CTA-708-E §8.2, §8.4.5). A 480-line program's frame changes aspect with
         // its input (SPEC §8.2 "The display aspect"), in a new stream: a new captioner on the
@@ -414,7 +430,7 @@ impl Subtitles {
             }
         }
         self.capt.picture(fields, top_first, out);
-        self.odd ^= fields % 2 == 1;
+        self.next = Some(at + u64::from(fields));
     }
 
     /// A new captioner whose first picture is at `at` of the cues' clock (none: no cues),
@@ -425,6 +441,7 @@ impl Subtitles {
         };
         c.erase();
         self.capt = c;
+        self.next = None;
         let cues_of = |files: &[SubFile], o: &Origin| match o {
             Origin::File(k) => match &files[*k].text {
                 Text::Cues(c) => c.len(),
@@ -724,6 +741,7 @@ mod tests {
             out.clear();
             s.picture(
                 media(k),
+                k * u64::from(fields),
                 fields,
                 (fields == 2).then_some(true),
                 true,
@@ -778,7 +796,7 @@ mod tests {
                 run: 1,
                 ms: (k * 1001 / 30) as i64,
             });
-            s.picture(media, 2, Some(true), true, &mut out);
+            s.picture(media, 2 * k, 2, Some(true), true, &mut out);
             for c in tb_captions::ccdata::constructs(&out) {
                 if matches!(c.ty, 2 | 3) {
                     d.feed(c.valid, c.ty, c.data);
@@ -842,6 +860,57 @@ mod tests {
             assert_eq!(at.len(), want.len(), "{fields}: {at:?} {want:?}");
             for (g, w) in at.iter().zip(&want) {
                 assert!(g.abs_diff(*w) <= 4, "{fields}: {at:?} {want:?}");
+            }
+        }
+    }
+
+    /// Pictures the captioner is not given (an encoder switch's gap: the outgoing encoder
+    /// shows its last picture again, the input goes on) do not put it behind the input: the
+    /// caption on the screen stays through them on CC1 and CEA-708 service 1 (no EDM, no
+    /// DeleteWindows: GUIDE §4 clears for a change of source only), and the next comes at its
+    /// time on the input's clock.
+    #[test]
+    fn a_gap_in_the_pictures_keeps_the_caption() {
+        use tb_captions::cea608::decode::Decoder as Dec608;
+        use tb_captions::cea708::ServiceNumber;
+        use tb_captions::cea708::decode::Decoder as Dec708;
+        let mut s = subs(vec![
+            Cue::plain(Millis(1000), Millis(5000), &["steady"]),
+            Cue::plain(Millis(6000), Millis(7000), &["next"]),
+        ]);
+        let mut d1 = Dec608::new(tb_captions::cea608::Channel::Cc1);
+        let mut d7 = Dec708::new(ServiceNumber::PRIMARY);
+        let (mut t1, mut t7) = (Vec::new(), Vec::new());
+        let push = |v: &mut Vec<(u64, String)>, k: u64, t: String| {
+            if v.last().map_or(!t.is_empty(), |(_, l)| *l != t) {
+                v.push((k, t));
+            }
+        };
+        let mut out = Vec::new();
+        // 8 s of 480i pictures, the input's from the first; pictures 75 to 89 (2.5 to 3 s)
+        // not given
+        for k in (0..240u64).filter(|k| !(75..90).contains(k)) {
+            let media = Some(MediaAt {
+                run: 1,
+                ms: (k * 1001 / 30) as i64,
+            });
+            s.picture(media, 2 * k, 2, Some(true), true, &mut out);
+            for c in tb_captions::ccdata::constructs(&out) {
+                match c.ty {
+                    0 if c.valid && d1.feed(c.data) => push(&mut t1, k, d1.text().trim().into()),
+                    2 | 3 if d7.feed(c.valid, c.ty, c.data) => {
+                        push(&mut t7, k, d7.svc.text().trim().into())
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // (frames: 1 s is 30, within one)
+        for (what, seen) in [("CC1", &t1), ("service 1", &t7)] {
+            let texts: Vec<&str> = seen.iter().map(|(_, t)| t.as_str()).collect();
+            assert_eq!(texts, ["steady", "", "next", ""], "{what}: {seen:?}");
+            for ((k, _), want) in seen.iter().zip([30u64, 150, 180, 210]) {
+                assert!(k.abs_diff(want) <= 1, "{what}: {seen:?}");
             }
         }
     }
@@ -922,7 +991,7 @@ mod tests {
         let mut out = Vec::new();
         let mut seen = Vec::new();
         for k in 0..320u64 {
-            s.picture(media(k), 2, Some(true), true, &mut out);
+            s.picture(media(k), 2 * k, 2, Some(true), true, &mut out);
             tb_m2v_syntax::captions::validate_shown(&out, 4, 2, 2).unwrap();
             for c in tb_captions::ccdata::constructs(&out) {
                 if c.valid && c.ty == 0 {
@@ -1067,7 +1136,7 @@ mod tests {
                 );
             }
             out.clear();
-            s.picture(media(k), 2, Some(true), true, &mut out);
+            s.picture(media(k), 2 * k, 2, Some(true), true, &mut out);
             for c in tb_captions::ccdata::constructs(&out) {
                 if c.valid
                     && c.ty == 0
@@ -1139,7 +1208,7 @@ mod tests {
                 run: 1,
                 ms: (k * 1001 / 30) as i64,
             });
-            s.picture(media, 2, Some(true), true, &mut out);
+            s.picture(media, 2 * k, 2, Some(true), true, &mut out);
             tb_m2v_syntax::captions::validate_shown(&out, 4, 2, 2)
                 .unwrap_or_else(|e| panic!("picture {k}: {e}"));
             let cons: Vec<_> = tb_captions::ccdata::constructs(&out).collect();

@@ -1388,7 +1388,14 @@ turn with the rest of the guide, which it would otherwise hold back for good.
     source's services (`on_air::CarrierTables::switch_captions`: a new version tied to the next
     video access unit; a service is withdrawn only after every access unit with its bytes has
     gone to the carrier, so the mux sends the PMT after them); then the incoming source
-    starts. The input's captions pass with only the services announced
+    starts. An encoder switch is not a change of source: the captions from the input's text
+    tracks keep their screen through it (2026-12-09). The captioner's clock is the program's
+    grid of field periods, not a count of the pictures it is given, so a switch's gap (the
+    outgoing encoder shows its last picture again while the input goes on) does not put it
+    behind the input; what was due in the gap goes from the first picture after it
+    (`tb_captions::Captioner::skip`). Until then it fell 0.4 to 0.5 s behind at every
+    switch, set itself to the input's time anew, and erased and sent again the caption on
+    the screen. The input's captions pass with only the services announced
     (`tb_captions::switch::Relay`): a service it begins later is announced first. An EIT
     event keeps a service that stopped after it began (A/65 §6.9.2). Every DTVCC packet of a
     program takes the next `sequence_number` whichever source made it (§5.1). The lineup's

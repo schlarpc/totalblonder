@@ -96,12 +96,25 @@ pub enum InputTake {
     },
 }
 
+/// The field period of the program's grid at process time `t` (27 MHz): field periods of
+/// `format` (1001/60000 s, CTA-708-E §4.3.6's unit of the caption channel) from `p0`, the
+/// presentation time of its frame 0, to the nearest.
+pub fn grid_field(format: Format, p0: u64, t: u64) -> u64 {
+    let (n, d) = format.fps();
+    let per = if format.interlaced() { 2 } else { 1 };
+    let fp = crate::time::HZ * u64::from(d) / (u64::from(n) * per);
+    (t.saturating_sub(p0) + fp / 2) / fp.max(1)
+}
+
 /// One picture, as the hub gives it to [`Feed::picture`].
 #[derive(Debug, Clone, Copy)]
 pub struct Picture {
     /// The live input's picture it shows, on the input's clock (none: the slate or the
     /// standby input).
     pub media: Option<crate::surface::MediaAt>,
+    /// Its first field period on the program's grid ([`grid_field`]): the time it is shown
+    /// at, whatever pictures the feed was not given before it (an encoder switch's gap).
+    pub field: u64,
     /// Its field periods.
     pub fields: u8,
     /// Its first field's parity, on an interlaced output.
@@ -153,7 +166,7 @@ pub struct Feed {
     /// The program's picture shows the live input, and did at the last picture.
     live: bool,
     was_live: bool,
-    /// Field periods since the program's first picture.
+    /// The field period of the program's grid of the picture it makes ([`Picture::field`]).
     abs: u64,
     /// Presentation times (90 kHz) of the pictures submitted with caption bytes whose access
     /// units have not come out of the encoder.
@@ -387,17 +400,18 @@ impl Feed {
         out.clear();
         let fields = p.fields.clamp(1, 3);
         let n = usize::from(fields);
+        self.abs = p.field;
         let want = self.want();
         // what the sources have for this picture (each runs, used or not, so that its clock
         // and queue stay current)
         let mut ours_cc = std::mem::take(&mut self.scratch);
         ours_cc.clear();
         if let Some(o) = self.ours.as_mut() {
-            o.picture(p.media, fields, p.top_first, p.wide, &mut ours_cc);
+            o.picture(p.media, p.field, fields, p.top_first, p.wide, &mut ours_cc);
         }
         let mut old_cc = Vec::new();
         if let Some(o) = self.old_ours.as_mut() {
-            o.picture(p.media, fields, p.top_first, p.wide, &mut old_cc);
+            o.picture(p.media, p.field, fields, p.top_first, p.wide, &mut old_cc);
         }
         self.input_cc.clear();
         if let Some(c) = self.carrier.as_mut() {
@@ -466,7 +480,7 @@ impl Feed {
                     // (clean: its own erase first, then its cues from the picture's time)
                     o.start(plan);
                     ours_cc.clear();
-                    o.picture(p.media, fields, p.top_first, p.wide, &mut ours_cc);
+                    o.picture(p.media, p.field, fields, p.top_first, p.wide, &mut ours_cc);
                 }
                 if s == Source::Input {
                     self.relay = Relay::new();
@@ -517,7 +531,6 @@ impl Feed {
         self.scratch = ours_cc;
         self.gauge.set(self.status().0.map_or(0, Source::code));
         self.was_live = self.live;
-        self.abs += u64::from(fields);
     }
 
     fn template_of(&mut self, p: &Picture, n: usize) {
@@ -667,6 +680,7 @@ mod tests {
                     run: 1,
                     ms: (self.k * 1001 / 30) as i64,
                 }),
+                field: 2 * self.k,
                 fields: 2,
                 top_first: Some(true),
                 wide: true,

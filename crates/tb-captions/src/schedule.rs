@@ -937,10 +937,82 @@ impl Captioner {
         }
     }
 
+    /// The next `n` field periods carry nothing of this captioner: pictures of the stream it
+    /// is not given (an encoder switch's gap, where the outgoing encoder shows its last
+    /// picture again without `cc_data()`). Its clock goes on by them, so every cue keeps its
+    /// time and what is on the screen stays; what was to be sent in them goes from the next
+    /// picture on, in its order and before what was to follow it (late by at most the gap),
+    /// and a DTVCC packet begun before them goes on from its next byte.
+    pub fn skip(&mut self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        // CEA-608: each field's slots of those field periods (field 1 on even ones, as on a
+        // progressive output; an interlaced one has one of each a frame)
+        let of = |f: u64, x: u64| (x + 1 - f) / 2;
+        for f in 0..2u64 {
+            let gone = of(f, self.fields + n) - of(f, self.fields);
+            let fi = f as usize;
+            let from = self.fslot[fi];
+            self.fslot[fi] += gone;
+            if let Some(plan) = self.f608[fi].as_mut() {
+                let moved = push_on(&mut plan.occ, from, from + gone, |_| 1);
+                if let Some(prev) = plan.prev.as_mut() {
+                    prev.after = end_after(&moved, prev.after);
+                    prev.edm = prev.edm.map(|e| moved.get(&e).map_or(e, |m| m.0));
+                }
+            }
+        }
+        // DTVCC
+        let from = self.dslot;
+        self.dslot += 9 * n;
+        let moved = push_on(&mut self.occ708, from, self.dslot, |p| p.len_pairs() as u64);
+        for p in &mut self.s708 {
+            if let Some(prev) = p.prev.as_mut() {
+                prev.after = end_after(&moved, prev.after);
+                prev.clear = prev.clear.map(|c| moved.get(&c).map_or(c, |m| m.0));
+            }
+        }
+        self.fields += n;
+    }
+
     /// Nothing scheduled remains to be sent (every reserved slot is in the past).
     pub fn is_idle(&self) -> bool {
         self.occ708.is_empty() && self.f608.iter().flatten().all(|p| p.occ.is_empty())
     }
+}
+
+/// Slots of an entry moved by [`push_on`]: its new first slot, and how far it moved.
+type Moved = BTreeMap<u64, (u64, u64)>;
+
+/// Moves what `occ` holds before slot `to` (the slots of `from` to `to` have gone by without
+/// being sent) to the slots from `to` on, in its order, with the entries it then runs into;
+/// each entry is `len` slots long and none overlap. An entry begun before `from` (a DTVCC
+/// packet partly sent) goes on from `to` with its next slot. Returns the moved entries by
+/// their old first slot.
+fn push_on<V>(occ: &mut BTreeMap<u64, V>, from: u64, to: u64, len: impl Fn(&V) -> u64) -> Moved {
+    let mut moved = Moved::new();
+    let mut next = to;
+    let mut rest = std::mem::take(occ);
+    while let Some((k, v)) = rest.pop_first() {
+        let at = if k < from {
+            to - (from - k)
+        } else {
+            k.max(next)
+        };
+        if at != k {
+            moved.insert(k, (at, at - k));
+        }
+        next = next.max(at + len(&v));
+        occ.insert(at, v);
+    }
+    moved
+}
+
+/// A bound "from slot `v` on" (the slot after a unit placed) after [`push_on`] moved the
+/// entries before it: as far as the last of them moved.
+fn end_after(moved: &Moved, v: u64) -> u64 {
+    moved.range(..v).next_back().map_or(v, |(_, (_, d))| v + d)
 }
 
 /// The load of a pop-on screen in CEA-708: the elements, and the windows it defines.

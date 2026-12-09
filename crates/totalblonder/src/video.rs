@@ -3965,6 +3965,7 @@ pub fn run<D: SurfaceDevice>(
                     let up_to = if newest >= 0 { newest } else { i64::MAX };
                     let pic_in = crate::captions::Picture {
                         media,
+                        field: crate::captions::grid_field(format, s.p0, pts90.max(0) as u64 * 300),
                         fields: (count / 10) as u8,
                         top_first: tf,
                         wide,
@@ -4087,6 +4088,7 @@ pub fn run<D: SurfaceDevice>(
                 let wide = format.aspect() == crate::config::DisplayAspect::SixteenByNine;
                 let pic_in = crate::captions::Picture {
                     media,
+                    field: crate::captions::grid_field(format, s.p0, t),
                     fields: (count / 10) as u8,
                     top_first: tf,
                     wide,
