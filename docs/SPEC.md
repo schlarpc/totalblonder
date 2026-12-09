@@ -515,9 +515,9 @@ even unit starts with the top field, and one of an odd number of fields turns th
   shown on a field of the other parity is resampled to that field's lines by the converter's
   polyphase filter, half a field line away (`tb_convert`, the row lattices).
 - *Locked to the input.* The cadence's phase is set by the source's first picture: it is
-  shown from the first unit at or after its mapped time (§5.3), from the first field of a
-  frame for an even whole R (29.97p on 480i: up to a unit early, so its frames are never
-  woven). The difference between where the cadence places each picture and its mapped time
+  shown from the unit nearest to its mapped time (§5.3), so pictures are within half a unit
+  of their sound, from the first field of the frame nearer for an even whole R (29.97p on
+  480i, so its frames are never woven). The difference between where the cadence places each picture and its mapped time
   is filtered (jitter of milliseconds is ignored) and kept within three quarters of a slip:
   past that the phase moves by one display unit (a picture shown for one unit more or less,
   and only one that stays within `⌊R⌋` and `⌈R⌉`: a 3 becomes a 2 or a 2 a 3), or by R units

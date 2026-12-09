@@ -64,9 +64,10 @@
 //! output's (`"lock"`), and which jump at a discontinuity. A [`Track`] keeps the cadence's
 //! phase on those times:
 //!
-//! - the first picture anchors it: it is shown from the first display unit at or after its
-//!   time (on an interlaced program, for an even R such as 29.97p, from the first field of a
-//!   frame, up to a unit early), and the others follow the cadence exactly from there;
+//! - the first picture anchors it: it is shown from the display unit nearest to its time, so
+//!   that pictures are within half a unit of their sound, as the map placed both (on an
+//!   interlaced program, for an even R such as 29.97p, from the first field of the frame
+//!   nearer), and the others follow the cadence exactly from there;
 //! - the drift between where the cadence puts the pictures and their mapped times is filtered
 //!   (jitter of a few milliseconds is ignored) and kept within three quarters of a slip: when
 //!   it is more, the phase moves by one display unit (one picture shown for one unit more or
@@ -701,19 +702,23 @@ impl Track {
         (span.map_or(0, |s| s.start), event)
     }
 
-    /// The cadence begins with a source unit at `t / pd`: shown from the first display unit at
-    /// or after it (the first field of a frame for an even whole R, up to a unit before).
+    /// The cadence begins with a source unit at `t / pd`: shown from the display unit nearest
+    /// to it, so that pictures are shown within half a unit of their mapped times either way,
+    /// as their sound is placed (for an even whole R, the first field of the frame nearer, up
+    /// to a unit and a half away).
     fn anchor(&mut self, t: i128, plan: Plan) {
         let b = i128::from(self.grid.unit) * i128::from(self.pd);
         let n0 = t - i128::from(self.grid.origin) * i128::from(self.pd);
-        // ⌈n0 / b⌉ and the remainder of n0 + b − 1
-        let x = n0 + b - 1;
+        // ⌊n0 / b + 1/2⌋ (the nearest unit) and the remainder of n0 + b / 2
+        let x = n0 + b / 2;
         let mut start = i64::try_from(x.div_euclid(b)).unwrap_or(0);
         let rem = u64::try_from(x.rem_euclid(b)).unwrap_or(0);
         self.bias = 0;
         if plan.even && start.rem_euclid(2) == 1 {
-            start -= 1;
-            self.bias = -1;
+            // (the source unit is before the nearest unit when the remainder is under half)
+            let mv = if i128::from(rem) < b / 2 { -1 } else { 1 };
+            start += mv;
+            self.bias = mv;
         }
         let ratio = Ratio {
             a: self.pn,
@@ -929,14 +934,14 @@ mod tests {
         starts.windows(2).map(|w| w[1] - w[0]).collect()
     }
 
-    /// Exact times: the cadence is the accumulator's, anchored at the first unit at or after
+    /// Exact times: the cadence is the accumulator's, anchored at the unit nearest
     /// the first picture, with no slip.
     #[test]
     fn exact_times_give_the_exact_cadence() {
         let mut t = Track::new(out(NTSC, true, true), GRID);
         let src = prog(Rate::new(25, 1));
         let starts = run(&mut t, src, 3000, |k| 5_000_000 + k as i64 * 1_080_000);
-        let first = (5_000_000 - 1_000_000_i64 + FIELD as i64 - 1).div_euclid(FIELD as i64);
+        let first = (5_000_000 - 1_000_000_i64 + FIELD as i64 / 2).div_euclid(FIELD as i64);
         assert_eq!(starts[0], first);
         let s = spans(&starts);
         assert!(s.iter().all(|&u| u == 2 || u == 3));
@@ -1039,7 +1044,7 @@ mod tests {
         // five seconds later: anew
         let (p, e) = t.push(at(100) + 5 * HZ, Some(src));
         assert_eq!(e, Event::Resync);
-        let first = (at(100) + 5 * HZ - GRID.origin + FIELD as i64 - 1).div_euclid(FIELD as i64);
+        let first = (at(100) + 5 * HZ - GRID.origin + FIELD as i64 / 2).div_euclid(FIELD as i64);
         assert_eq!(p, Placed::Frame(first));
     }
 
