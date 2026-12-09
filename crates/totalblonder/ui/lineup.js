@@ -767,8 +767,8 @@ function drawTable() {
       ${cell(isChangedHere('max_kbps'), `<input id="${fid('mk')}" aria-label="${esc(id)} max rate, Mb/s" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}" data-f="max_kbps" class="f-num">`)}
       ${cell(isChangedHere('live_input'), `<select id="${fid('li')}" aria-label="${esc(id)} live input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
       ${cell(isChangedHere('standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOptions(v('standby_input'), standbyName(inh('standby_input')))}</select>`)}
-      <td class="c-now"><span class="src ${lp?.source === 'slate' ? 'is-bad' : 'is-warn'}">${esc(nowWord(lp))}</span>${quiet ? ' <span class="is-warn">no sound</span>' : ''}</td>
-      <td class="c-act"><a href="#lineup/${encodeURIComponent(id)}">Edit</a> ${isNew ? '' : watchOf(id)} <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove ${esc(id)}">Remove</button>${dirty && !isNew ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
+      <td class="c-now"><span class="${nowClass(lp)}">${esc(isNew ? 'new' : nowWord(lp))}</span>${quiet ? ' <span class="is-warn">no sound</span>' : ''}</td>
+      <td class="c-act"><a class="btn" href="#lineup/${encodeURIComponent(id)}">Edit</a> ${isNew ? '' : watchOf(id)} <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove ${esc(id)}">Remove</button>${dirty && !isNew ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
     </tr>`;
   }).join('');
   keepFocus(host, () => {
@@ -898,13 +898,21 @@ function updateNow() {
   host.querySelectorAll('tr[data-id]').forEach((tr) => {
     const lp = liveProgram(tr.dataset.id);
     const el = tr.querySelector('.src');
-    if (lp && el && el.textContent !== nowWord(lp)) { el.className = `src ${lp.source === 'slate' ? 'is-bad' : 'is-warn'}`; el.textContent = nowWord(lp); }
+    if (lp && el && el.textContent !== nowWord(lp)) { el.className = nowClass(lp); el.textContent = nowWord(lp); }
   });
   if (view.page === 'inputs') inputsView.updateNow();
 }
 
-/** A program's source on the air, said only when it is not its live input. */
-const nowWord = (lp) => (!lp || lp.source === 'live' ? '' : lp.source);
+/** A program's source on the air, every one said (a blank read as data missing; owner's
+ * walkthrough, 2026-12-08): `live`, `standby`, `slate`, `no input`, each `, forced` when a
+ * person forced it; a program not on the air yet (new), none. */
+export const nowWord = (lp) => {
+  if (!lp) return '';
+  const w = lp.source === 'none' ? 'no input' : lp.source;
+  return lp.forced && lp.forced !== 'auto' ? `${w}, forced` : w;
+};
+/** Its mark: the slate red (off the air in effect), standby or a force amber, live plain. */
+export const nowClass = (lp) => `src${lp?.source === 'slate' ? ' is-bad' : lp?.source === 'standby' || (lp?.forced && lp.forced !== 'auto') ? ' is-warn' : ''}`;
 
 const FIELD_NAME = {
   virtual_channel: 'Channel', short_name: 'Name', carrier: 'Carrier', format: 'Format',

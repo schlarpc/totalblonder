@@ -138,12 +138,14 @@ table.car { table-layout: fixed; min-width: 600px; }
 .btn:active, .btn[aria-pressed="true"], .btn.is-on { background: var(--nav-on); box-shadow: inset 1px 1px 0 var(--line); }
 .btn:disabled { color: #8c96a0; cursor: default; }
 .btn.pri { font-weight: bold; }
+/* a row's actions are buttons alike, whether one goes to a page (Edit, Watch) or acts here */
+a.btn { display: inline-block; text-decoration: none; line-height: normal; }
+a.btn:hover { color: var(--ink); }
 .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; padding: 7px 8px; background: #f3f5f8; border-top: 1px solid var(--line); }
 .actions.left { justify-content: flex-start; }
 .actions .btn { font-size: 12px; padding: 2px 14px; }
 .seg { display: inline-flex; }
 .seg .btn + .btn { border-left: 0; }
-.watch { font-size: 11px; }
 
 /* ---- the line-up: as narrow as its fields, so On air and the actions stay on the screen
    beside the tree; a rule where the next carrier's programs start */

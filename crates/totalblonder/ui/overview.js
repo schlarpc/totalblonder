@@ -154,9 +154,12 @@ export function draw(live) {
     }
   }
   $('ro-out').textContent = `${(out / 1e6).toFixed(1)} Mb/s`;
+  // (the Inputs page's words: an input no program uses does not run)
+  const named = (id) => progs.some((p) => p.live_input === id || p.standby_input === id);
   const ins = live.inputs.map((i) => {
-    const st = i.present === false ? '<td class="is-warn"><span class="sq a" aria-hidden="true"></span>away</td>'
-      : i.present == null ? '<td class="dim">not used</td>' : '<td>delivering</td>';
+    const st = !named(i.id) ? '<td>unused</td>'
+      : i.present === false ? '<td class="is-warn"><span class="sq a" aria-hidden="true"></span>away</td>'
+        : i.present == null ? '<td>starting</td>' : '<td>delivering</td>';
     return `<tr><td>${esc(i.id)}</td><td>${esc(KIND[i.kind] ?? i.kind)}</td>${st}</tr>`;
   }).join('');
   if ($('inputs').innerHTML !== ins) $('inputs').innerHTML = ins;

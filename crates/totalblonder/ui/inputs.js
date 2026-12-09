@@ -114,20 +114,26 @@ function control(x, f, id) {
   return `<input id="${id}" data-f="${f}" spellcheck="false" placeholder="${ph}" value="${esc(v)}">`;
 }
 
-/** An input's state, said only when it is not normal: away, or removed by a pending change. */
-function stateOf(x) {
-  if (x.removed || x.isNew) return '';
-  const li = L.S.live?.inputs.find((i) => i.id === x.id);
-  if (li?.present === false) return 'away';
+/** An input's state, every one said (a blank read as data missing; owner's walkthrough,
+ * 2026-12-08): `delivering`, `away` (the fault), `unused` (no program uses it, so it does not
+ * run and nothing listens for it), `starting`, `new` (not applied yet); removed by a pending
+ * change, none (the row is struck through). */
+export function stateOf(x, live = L.S.live) {
+  if (x.removed) return '';
+  if (x.isNew) return 'new';
+  if (!live) return '';
   // (an input runs, and a push input's listener takes its stream, only while a program uses
   // it: on the server, not as pending changes would have it)
-  const named = L.S.live?.carriers.some((c) => c.programs.some((p) => p.live_input === x.id || p.standby_input === x.id));
-  if (L.S.live && !named && x.kind !== 'hls' && x.kind !== 'file') return 'not listening';
-  return '';
+  const named = live.carriers.some((c) => c.programs.some((p) => p.live_input === x.id || p.standby_input === x.id));
+  if (!named) return 'unused';
+  const li = live.inputs.find((i) => i.id === x.id);
+  if (li?.present === false) return 'away';
+  if (li?.present === true) return 'delivering';
+  return 'starting';
 }
 
-/** A state as the page marks it: away is a fault, not listening a note. */
-const stateHtml = (st) => (!st ? '' : st === 'away' ? `<span class="is-warn">${st}</span>` : `<span class="dim" title="No program uses it">${st}</span>`);
+/** A state as the page shows it: away marked (the one fault), every other plain. */
+export const stateHtml = (st) => (st === 'away' ? '<span class="is-warn"><span class="sq a" aria-hidden="true"></span>away</span>' : esc(st));
 
 const usedHtml = (used) => used.map((u) => (u.href ? `<a href="${esc(u.href)}">${esc(u.label)}</a>` : esc(u.label))).join(', ');
 
@@ -146,8 +152,8 @@ export function drawTable() {
     if (x.removed) act = `<button type="button" class="btn" data-restore="${esc(x.id)}" aria-label="Keep ${esc(x.id)}">Keep</button>`;
     else {
       const blocked = used.length > 0;
-      act = `<a href="#inputs/${encodeURIComponent(x.id)}">Edit</a>`
-        + ` <button type="button" class="btn" data-remove="${esc(x.id)}" aria-label="Remove ${esc(x.id)}"${blocked ? ' disabled title="In use"' : ''}>Remove</button>`
+      act = `<a class="btn" href="#inputs/${encodeURIComponent(x.id)}">Edit</a>`
+        + ` <button type="button" class="btn" data-remove="${esc(x.id)}" aria-label="Remove ${esc(x.id)}"${blocked ? ' disabled title="Used by a program: move its programs to another input first"' : ''}>Remove</button>`
         + (dirty ? ` <button type="button" class="btn" data-revert="${esc(x.id)}" aria-label="Revert ${esc(x.id)}">Revert</button>` : '');
     }
     // (the key stays on the input's own page; the list says where it is)

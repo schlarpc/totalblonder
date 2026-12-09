@@ -37,7 +37,7 @@ export function urlOf(id) {
 export function button(id, label) {
   if (!urlOf(id)) return '';
   const on = watching?.id === id;
-  return `<a class="watch" href="#watch/${encodeURIComponent(id)}" aria-label="Watch ${esc(label)}"${on ? ' aria-current="true"' : ''}>${on ? 'Watching' : 'Watch'}</a>`;
+  return `<a class="btn watch" href="#watch/${encodeURIComponent(id)}" aria-label="Watch ${esc(label)}"${on ? ' aria-current="true"' : ''}>${on ? 'Watching' : 'Watch'}</a>`;
 }
 
 const program = (id) => {
@@ -138,7 +138,7 @@ function draw() {
     const on = q.id === id;
     const qf = q.rung > 0 ? `<span class="is-warn">${esc(q.format)}</span> <span class="dim">(${esc(q.formats[0])})</span>` : esc(q.format);
     const qs = q.source === 'live' ? 'live' : `<span class="${q.source === 'slate' ? 'is-bad' : 'is-warn'}">${esc(q.source)}</span>`;
-    return `<tr${on ? ' class="on"' : ''}><td>${esc(q.virtual_channel)}</td><td>${esc(q.short_name)}</td><td>${qf}</td><td>${qs}</td><td class="n">${mbps(q.produced_bps ?? q.granted_bps)}</td><td>${on ? 'Watching' : urlOf(q.id) ? `<a href="#watch/${encodeURIComponent(q.id)}">Watch</a>` : ''}</td></tr>`;
+    return `<tr${on ? ' class="on"' : ''}><td>${esc(q.virtual_channel)}</td><td>${esc(q.short_name)}</td><td>${qf}</td><td>${qs}</td><td class="n">${mbps(q.produced_bps ?? q.granted_bps)}</td><td>${on ? 'Watching' : urlOf(q.id) ? `<a class="btn watch" href="#watch/${encodeURIComponent(q.id)}">Watch</a>` : ''}</td></tr>`;
   }).join('');
   setHTML('w-car', rows);
 }

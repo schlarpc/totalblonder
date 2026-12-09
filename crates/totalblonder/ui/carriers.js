@@ -44,8 +44,8 @@ export function drawTable() {
     let act;
     if (k.removed) act = `<button type="button" class="btn" data-restore="${esc(id)}" aria-label="Keep carrier ${esc(id)}">Keep</button>`;
     else {
-      act = `<a href="#carriers/${id}">Edit</a>`
-        + ` <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove carrier ${esc(id)}"${held ? ' disabled title="Has programs"' : ''}>Remove</button>`
+      act = `<a class="btn" href="#carriers/${id}">Edit</a>`
+        + ` <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove carrier ${esc(id)}"${held ? ' disabled title="Move its programs to another carrier first"' : ''}>Remove</button>`
         + (dirty ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert carrier ${esc(id)}">Revert</button>` : '');
     }
     const gone = k.removed;
