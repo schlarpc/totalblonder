@@ -2338,7 +2338,11 @@ fn captions_from_an_input_subtitle_track() {
            captions = { from = \"input_subtitles\" }"],
         "",
     );
-    assert!(err(&no_live).contains("needs a live_input"), "{}", err(&no_live));
+    assert!(
+        err(&no_live).contains("needs a live_input"),
+        "{}",
+        err(&no_live)
+    );
     let zero = plant(
         INPUTS,
         &[&format!(
@@ -2470,11 +2474,26 @@ fn a_carrier_leaves_by_its_slot_s_modulator_port() {
     };
     // refused: slot 1 on GIGE2's interface, slot 13 on GIGE1's
     let e = err(&on(1, "127.0.0.2"));
-    assert!(e.contains("interface_address") && e.contains("modulator port 1"), "{e}");
+    assert!(
+        e.contains("interface_address") && e.contains("modulator port 1"),
+        "{e}"
+    );
     let e = err(&on(13, "127.0.0.1"));
-    assert!(e.contains("interface_address") && e.contains("modulator port 2"), "{e}");
+    assert!(
+        e.contains("interface_address") && e.contains("modulator port 2"),
+        "{e}"
+    );
     // taken: the slot's own port, and an interface of no modulator port
-    assert_eq!(load(&on(1, "127.0.0.1")).unwrap().carriers[0].interface, Some(0));
-    assert_eq!(load(&on(13, "127.0.0.2")).unwrap().carriers[0].interface, Some(1));
-    assert_eq!(load(&on(1, "127.0.0.3")).unwrap().carriers[0].interface, Some(2));
+    assert_eq!(
+        load(&on(1, "127.0.0.1")).unwrap().carriers[0].interface,
+        Some(0)
+    );
+    assert_eq!(
+        load(&on(13, "127.0.0.2")).unwrap().carriers[0].interface,
+        Some(1)
+    );
+    assert_eq!(
+        load(&on(1, "127.0.0.3")).unwrap().carriers[0].interface,
+        Some(2)
+    );
 }

@@ -168,12 +168,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     // ---------------------------------------------------------------- [output], [tuning.output]
     let lo = root.key("output");
     let (delay_ms, l) = cx.or(&lo.key("delay_ms"), &f.output.delay_ms, 1100);
-    within(
-        &l,
-        delay_ms,
-        600..=5000,
-        " ms",
-    )?;
+    within(&l, delay_ms, 600..=5000, " ms")?;
     let (self_check, _) = cx.or(&lo.key("self_check"), &f.output.self_check, true);
     let to = root.key("tuning").key("output");
     let t = &f.tuning.output;
@@ -228,9 +223,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     };
     let (hours, l) = cx.or(&lg.key("length_h"), &f.guide.length_h, 24);
     if hours == 0 || hours % 3 != 0 || hours > 384 {
-        return Err(l.err(format!(
-            "{hours}: a multiple of 3, 3..=384"
-        )));
+        return Err(l.err(format!("{hours}: a multiple of 3, 3..=384")));
     }
     let g = GuideConfig::default();
     let guide = GuideConfig {
@@ -336,9 +329,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
         DEFAULT_EXTENT_MIB,
     );
     if !(64..=1024).contains(&extent_mib) {
-        return Err(l.err(format!(
-            "{extent_mib}: 64 to 1024"
-        )));
+        return Err(l.err(format!("{extent_mib}: 64 to 1024")));
     }
     let (spare_extents, extents_at_start, move_mib) = (DEFAULT_SPARE_EXTENTS, 0, DEFAULT_MOVE_MIB);
     let li = root.key("input");
@@ -473,19 +464,17 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     let mut input_kind: HashMap<String, (&'static str, Loc)> = HashMap::new();
     {
         let i = &f.input;
-        let mut add = |cx_loc: Loc,
-                       id: &S<String>,
-                       kind: &'static str|
-         -> Result<Loc, ConfigError> {
-            let loc = cx_loc.key(id.get_ref()).at(id.span());
-            if input_kind
-                .insert(id.get_ref().clone(), (kind, loc.clone()))
-                .is_some()
-            {
-                return Err(loc.err("this input id is used twice"));
-            }
-            Ok(loc)
-        };
+        let mut add =
+            |cx_loc: Loc, id: &S<String>, kind: &'static str| -> Result<Loc, ConfigError> {
+                let loc = cx_loc.key(id.get_ref()).at(id.span());
+                if input_kind
+                    .insert(id.get_ref().clone(), (kind, loc.clone()))
+                    .is_some()
+                {
+                    return Err(loc.err("this input id is used twice"));
+                }
+                Ok(loc)
+            };
         for x in &i.rtmp {
             let loc = add(li.key("rtmp"), &x.get_ref().id, "rtmp")?;
             let x = x.get_ref();
@@ -927,9 +916,7 @@ pub fn load_with(text: &str, host: &Host) -> Result<Plant, ConfigError> {
     let mp = &f.modulator_plan;
     let no_plan = mp.mode.is_none() && mp.level_dbmv.is_none() && mp.rf_module.is_empty();
     let device_waiting = (mod_on && no_plan).then(|| {
-        String::from(
-            "the modulator has no plan yet: it is not supervised until one is applied",
-        )
+        String::from("the modulator has no plan yet: it is not supervised until one is applied")
     });
     if let Some(w) = &device_waiting {
         device_host(&lm, &f)?;
@@ -1025,9 +1012,7 @@ fn lineup_plan(root: &Loc, f: &File, inputs: &[InputPlan]) -> Result<LineupPlan,
     let file = f.lineup.file.as_ref().map(|v| abs("file", v)).transpose()?;
     let seed = f.lineup.seed.as_ref().map(|v| abs("seed", v)).transpose()?;
     if seed.is_some() && file.is_none() {
-        return Err(ll
-            .key("seed")
-            .err("lineup.seed needs lineup.file"));
+        return Err(ll.key("seed").err("lineup.seed needs lineup.file"));
     }
     let mut file_dirs = Vec::new();
     if let Some(d) = &f.lineup.file_dirs {
@@ -1113,16 +1098,10 @@ fn lineup_plan(root: &Loc, f: &File, inputs: &[InputPlan]) -> Result<LineupPlan,
         };
         let at = || root.key("input").key("udp").key(i.id()).key("bind");
         if let Some(other) = udp_taken.insert(bind.port(), i.id()) {
-            return Err(at().err(format!(
-                "port {} is input {other:?}'s",
-                bind.port()
-            )));
+            return Err(at().err(format!("port {} is input {other:?}'s", bind.port())));
         }
         if srt_runs && bind.port() == srt.port() {
-            return Err(at().err(format!(
-                "port {} is the SRT listener's",
-                bind.port()
-            )));
+            return Err(at().err(format!("port {} is the SRT listener's", bind.port())));
         }
         if let Some(open) = &udp_ports
             && !open.contains(&bind.port())
@@ -1130,7 +1109,10 @@ fn lineup_plan(root: &Loc, f: &File, inputs: &[InputPlan]) -> Result<LineupPlan,
             return Err(at().err(format!(
                 "port {} is not open on this host for UDP inputs; open ports: {}",
                 bind.port(),
-                open.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")
+                open.iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )));
         }
     }
@@ -1320,9 +1302,7 @@ fn carrier(
 ) -> Result<CarrierPlan, ConfigError> {
     let id = *c.id.get_ref();
     if !(1..=16).contains(&id) || !seen.ids.insert(id) {
-        return Err(cloc.of("id", &c.id).err(format!(
-            "{id}: 1..=16 and unique"
-        )));
+        return Err(cloc.of("id", &c.id).err(format!("{id}: 1..=16 and unique")));
     }
     let tsid = match &c.tsid {
         Some(t) => *t.get_ref(),
@@ -1870,9 +1850,7 @@ fn program(
     let input_subtitles = match (from, ctrack) {
         ("input_subtitles" | "auto", t) => {
             if live.is_none() && from == "input_subtitles" {
-                return Err(cloc.err(
-                    "\"input_subtitles\" needs a live_input",
-                ));
+                return Err(cloc.err("\"input_subtitles\" needs a live_input"));
             }
             let input_track = match t {
                 Some((n, _)) if *n.get_ref() == 0 => {
@@ -2015,9 +1993,9 @@ fn program(
                 (Some(_), _) => inherited(ploc, "video.passthrough", vp),
                 (None, pa) => inherited(ploc, "passthrough", pa),
             };
-            return Err(why.err(
-                "passthrough needs a live input: set live_input, or passthrough = false",
-            ));
+            return Err(
+                why.err("passthrough needs a live input: set live_input, or passthrough = false")
+            );
         }
         let vbv_delay = match (vbv, codec) {
             (None, _) => tb_passthrough::VbvDelay::Accept,
@@ -2298,9 +2276,9 @@ fn track(
         _ => (8, 7),
     };
     if layout == "7.1" && codec != tb_ac3::Codec::Eac3 {
-        return Err(ll.err(
-            "\"7.1\" needs codec = \"eac3\": AC-3 codes at most 5.1 (A/52 §5.4.2.3)",
-        ));
+        return Err(
+            ll.err("\"7.1\" needs codec = \"eac3\": AC-3 codes at most 5.1 (A/52 §5.4.2.3)")
+        );
     }
     if layout == "7.1" && !parameterized {
         return Err(ll.err(
@@ -2479,9 +2457,9 @@ fn track(
                 Some(r) => {
                     let [lo, hi] = *r.get_ref();
                     if !((1..=31).contains(&lo) && (lo..=31).contains(&hi)) {
-                        return Err(aloc.of("trusted_dialnorm", r).err(
-                            "[low, high] within 1..=31; one value is [v, v]",
-                        ));
+                        return Err(aloc
+                            .of("trusted_dialnorm", r)
+                            .err("[low, high] within 1..=31; one value is [v, v]"));
                     }
                     if lo == hi {
                         tb_passthrough::DialnormPolicy::Exactly(lo)
@@ -2583,11 +2561,7 @@ fn codec_plan(
                 let wanted = (need(t) * 1000 * d * longest)
                     .div_ceil(2 * n)
                     .max(tb_encoder_client::proto::params::MIN_LATENCY_MS);
-                let pictures = if longest > 2 {
-                    " (film mode)"
-                } else {
-                    ""
-                };
+                let pictures = if longest > 2 { " (film mode)" } else { "" };
                 return Err(tloc.err(format!(
                     "an H.264 encoder with {threads} threads needs about {wanted} ms of delay at \
                      {}{pictures}, and output.delay_ms = {delay_ms} leaves it {latency_ms} ms: \
@@ -2720,9 +2694,9 @@ fn pass_plan(
         0..=1000,
     )?;
     if lead + lag < 32 {
-        return Err(loc.key("max_sound_lead_ms").err(
-            "max_sound_lead_ms and max_sound_lag_ms together at least 32",
-        ));
+        return Err(loc
+            .key("max_sound_lead_ms")
+            .err("max_sound_lead_ms and max_sound_lag_ms together at least 32"));
     }
     let (deep, _) = cx.or(&loc.key("deep_groups"), &f.deep_groups, g.deep_groups);
     let (mib, l) = cx.or(
@@ -2754,9 +2728,7 @@ fn pass_plan(
                 )));
             }
             if h < floor {
-                return Err(l.err(format!(
-                    "{h}: at least {floor} (output.delay_ms + 1000)"
-                )));
+                return Err(l.err(format!("{h}: at least {floor} (output.delay_ms + 1000)")));
             }
             h
         }
@@ -2962,12 +2934,7 @@ fn device_plan(
         &f.tuning.modulator.status_interval_s,
         30,
     );
-    within(
-        &l,
-        every,
-        10..=3600,
-        " s",
-    )?;
+    within(&l, every, 10..=3600, " s")?;
     // The whole stream table (SPEC §10.2): a carrier sent to the network has its slot; every
     // other slot is empty, and is cleared on the box whatever it holds.
     let mut streams = StreamTable::new();
@@ -2997,12 +2964,7 @@ fn device_plan(
         &pt.check_interval_min,
         default_min,
     );
-    within(
-        &l,
-        check_min,
-        5..=720,
-        " min",
-    )?;
+    within(&l, check_min, 5..=720, " min")?;
     let (alarm_h, l) = cx.or(&pl.key("alarm_after_h"), &pt.alarm_after_h, 24);
     within(&l, alarm_h, 0..=8760, " h (0: no alarm)")?;
     if patch && alarm_h != 0 && alarm_h * 60 <= check_min {

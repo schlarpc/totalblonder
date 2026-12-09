@@ -325,9 +325,7 @@ impl Tuner {
             .find(|c| c.id == id)
             .map(|c| (c.carrier, c.number))
         else {
-            return not_found(&format!(
-                "no program {id:?} on the air"
-            ));
+            return not_found(&format!("no program {id:?} on the air"));
         };
         let mut a = answer("200 OK", "video/mp2t", String::new());
         a.headers.push(("Cache-Control", "no-store".to_owned()));
@@ -377,9 +375,7 @@ impl Tuner {
         let plan = (self.plan)();
         let mut a = match &plan.player_dir {
             Some(dir) => player_file(dir, path),
-            None => not_found(
-                "the player is not installed: set [tuner] player_dir",
-            ),
+            None => not_found("the player is not installed: set [tuner] player_dir"),
         };
         a.headers.extend([
             ("Content-Security-Policy", PLAYER_CSP.to_owned()),

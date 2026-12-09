@@ -1231,10 +1231,9 @@ impl Reloader {
                     }
                 }
             } else if let Some(l) = &r.lineup {
-                report.notes.push(format!(
-                    "the lineup file {} is missing",
-                    l.path.display()
-                ));
+                report
+                    .notes
+                    .push(format!("the lineup file {} is missing", l.path.display()));
             }
         }
     }
@@ -2037,9 +2036,7 @@ impl Reloader {
             if !dry {
                 self.text = text;
                 if self.flight.take().is_some() {
-                    r.notes = vec![
-                        "the reload in flight is given up".into(),
-                    ];
+                    r.notes = vec!["the reload in flight is given up".into()];
                 }
             }
             return r;
@@ -2174,10 +2171,7 @@ impl Reloader {
                 return fail(self, &f, format!("refused: {}", hard.join("; ")));
             }
             if f.done() > 0 && !self.hub_quiet() {
-                waits.push(
-                    "the step before is still going on air"
-                        .into(),
-                );
+                waits.push("the step before is still going on air".into());
             }
             if !waits.is_empty() {
                 if now - f.since > WAIT_LIMIT_S {
@@ -2439,10 +2433,7 @@ impl Reloader {
             || self.targets.hub.is_none()
             || self.targets.audio.is_none()
         {
-            v.push(
-                "passthrough made anew: this server makes it only at start"
-                    .into(),
-            );
+            v.push("passthrough made anew: this server makes it only at start".into());
         }
         for (_, q) in &progs {
             if self.tracks_busy(q.id) {

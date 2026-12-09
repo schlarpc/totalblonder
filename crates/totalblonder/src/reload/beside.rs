@@ -111,9 +111,7 @@ pub fn supervisor_lines(new: Option<&DevicePlan>) -> Vec<String> {
     use tb_eqam::plan::SlotConfig;
     use tb_eqam::supervisor::ReconcileMode;
     let Some(d) = new else {
-        return vec![
-            "modulator: the supervisor stops; no write".to_owned(),
-        ];
+        return vec!["modulator: the supervisor stops; no write".to_owned()];
     };
     let apply = d.supervisor.mode == ReconcileMode::Apply;
     let mut v = vec![format!(

@@ -213,9 +213,7 @@ fn ranked<'a>(at: &str, o: &'a Map<String, Json>) -> Vec<(&'a String, &'a Json)>
 fn value_of(at: &str, j: &Json) -> Result<Value, String> {
     Ok(match j {
         Json::Null => {
-            return Err(
-                "null is not a TOML value: leave the key out".into(),
-            );
+            return Err("null is not a TOML value: leave the key out".into());
         }
         Json::Bool(b) => Value::from(*b),
         Json::Number(n) => match (n.as_i64(), n.as_f64()) {
@@ -999,9 +997,7 @@ fn add(doc: &mut Json, p: &[&str], v: Json) -> Result<(), Refusal> {
 /// A `null` left in a lineup (a PUT's body): not a TOML value.
 fn no_nulls(j: &Json) -> Result<(), Refusal> {
     match j {
-        Json::Null => Err(bad(
-            "null is not a TOML value: leave the key out".into(),
-        )),
+        Json::Null => Err(bad("null is not a TOML value: leave the key out".into())),
         Json::Array(a) => a.iter().try_for_each(no_nulls),
         Json::Object(o) => o.values().try_for_each(no_nulls),
         _ => Ok(()),
@@ -1354,9 +1350,7 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
         let mut e = error(
             "428 Precondition Required",
             "precondition_required",
-            format!(
-                "{why}: send If-Match: {etag}, or ?dry_run=1"
-            ),
+            format!("{why}: send If-Match: {etag}, or ?dry_run=1"),
         );
         e.etag = Some(etag);
         return e;
@@ -1566,10 +1560,7 @@ pub fn health(
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     off = true;
-                    why.push(format!(
-                        "the lineup file {} is missing",
-                        f.display()
-                    ));
+                    why.push(format!("the lineup file {} is missing", f.display()));
                 }
                 Err(e) => {
                     off = true;

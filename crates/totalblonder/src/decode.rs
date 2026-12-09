@@ -117,9 +117,7 @@ impl Admission {
             .then(|| match tb_device_gpu::nvml::DecoderUse::open() {
                 Ok(u) => Some(u),
                 Err(e) => {
-                    tracing::warn!(
-                        "the card does not say how busy its decoder is ({e})"
-                    );
+                    tracing::warn!("the card does not say how busy its decoder is ({e})");
                     None
                 }
             })

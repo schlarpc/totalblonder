@@ -487,9 +487,7 @@ fn h264_setup(plant: &Plant) -> Option<video::H264Setup> {
             Some(p)
         }
         Err(e) if any => {
-            tracing::error!(
-                "{e:#}: the H.264 programs have no picture; trying again"
-            );
+            tracing::error!("{e:#}: the H.264 programs have no picture; trying again");
             None
         }
         Err(e) => {
@@ -2551,10 +2549,7 @@ fn register_device_pause(
                     tracing::warn!(halt = %h, "control: the modulator's writes resumed");
                     (
                         "200 OK",
-                        format!(
-                            "resumed (halted: {})\n",
-                            crate::device::view::halt_text(&h)
-                        ),
+                        format!("resumed (halted: {})\n", crate::device::view::halt_text(&h)),
                     )
                 }
                 _ => (

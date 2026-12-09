@@ -105,9 +105,7 @@ fn where_of(host: &str) -> Result<Where, ConfigError> {
         seed: path("seed")?,
     };
     if w.seed.is_some() && w.file.is_none() {
-        return Err(bare(
-            "lineup.seed needs lineup.file",
-        ));
+        return Err(bare("lineup.seed needs lineup.file"));
     }
     Ok(w)
 }

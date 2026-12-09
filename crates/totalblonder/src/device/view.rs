@@ -623,9 +623,6 @@ mod tests {
             post_responses: vec![],
         });
         assert_eq!(level, Level::Ok);
-        assert_eq!(
-            text,
-            "modulator stream table: written (slot 3 url = b)"
-        );
+        assert_eq!(text, "modulator stream table: written (slot 3 url = b)");
     }
 }

@@ -388,9 +388,7 @@ pub fn stages(
                 if !remove_carrier(&mut second, *c) {
                     return Err(format!("carrier {c} is not in the file's tables"));
                 }
-                why.push(format!(
-                    "carrier {c} is made anew in a later step"
-                ));
+                why.push(format!("carrier {c} is made anew in a later step"));
             }
         }
         // (the muxes' own settings change when no carrier runs: until then, the old ones)

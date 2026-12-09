@@ -1500,10 +1500,7 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
                     None => json_error(
                         "404 Not Found",
                         "not_found",
-                        &format!(
-                            "no reload {id} (the last {} are kept)",
-                            crate::reload::KEPT
-                        ),
+                        &format!("no reload {id} (the last {} are kept)", crate::reload::KEPT),
                     ),
                 },
             }
@@ -1545,11 +1542,9 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
                 ),
                 (Some(t), _) => t.player(&req.path),
                 (None, "/api/channels") => answer("200 OK", "application/json", "[]".to_owned()),
-                (None, _) => json_error(
-                    "404 Not Found",
-                    "not_found",
-                    "this server sends no carrier",
-                ),
+                (None, _) => {
+                    json_error("404 Not Found", "not_found", "this server sends no carrier")
+                }
             }
         }
         ("GET", "/api/modulator") => match reg.modulator.as_ref().and_then(|m| m.doc()) {
@@ -1691,15 +1686,15 @@ fn operator(op: &crate::alarms::Operator, path: &str, key: Option<&str>, q: &Que
             };
             match op.ack(key, seq) {
                 Ok(()) => alarms(),
-                Err(crate::alarms::AckError::NotFound) => json_error(
-                    "404 Not Found",
-                    "not_found",
-                    &format!("no alarm {key:?}"),
-                ),
+                Err(crate::alarms::AckError::NotFound) => {
+                    json_error("404 Not Found", "not_found", &format!("no alarm {key:?}"))
+                }
                 Err(crate::alarms::AckError::Changed(now)) => json_error(
                     "409 Conflict",
                     "changed",
-                    &format!("the alarm was raised again (seq {now}); read it, then acknowledge it"),
+                    &format!(
+                        "the alarm was raised again (seq {now}); read it, then acknowledge it"
+                    ),
                 ),
             }
         }
@@ -2012,8 +2007,7 @@ impl ReloadSocket {
         let (status, body) = match (allowed, line.trim()) {
             (false, _) => (
                 "403 Forbidden",
-                "run this as root (sudo) or as the server's user\n"
-                    .to_owned(),
+                "run this as root (sudo) or as the server's user\n".to_owned(),
             ),
             (true, "reload") => reg.reload(false),
             (true, "dry-run") => reg.reload(true),
@@ -2459,7 +2453,10 @@ mod tests {
             let Asked::Refused(why) = ReloadSocket::ask(&path, word) else {
                 panic!("{word}: answered another user");
             };
-            assert!(why.contains("server's user") && why.contains("sudo"), "{why}");
+            assert!(
+                why.contains("server's user") && why.contains("sudo"),
+                "{why}"
+            );
         }
         // the server's own user is answered
         let mine = tempfile::tempdir().unwrap();

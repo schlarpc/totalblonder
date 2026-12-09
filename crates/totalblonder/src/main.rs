@@ -128,9 +128,7 @@ impl Way {
 
 /// What `--reload` says when the server that runs the file refused this user.
 fn refused(why: &str) -> String {
-    format!(
-        "the server's reload socket refused this user: {why}"
-    )
+    format!("the server's reload socket refused this user: {why}")
 }
 
 /// The control address the file names, for a server that does not answer on its reload

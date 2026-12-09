@@ -756,11 +756,9 @@ fn by_identity(to: To, req: &str, mut w: Got) -> Got {
                 w.body = body;
             }
         }
-        "GET /stream/1/9" | "HEAD /stream/1/9" => error(
-            &mut w,
-            "not_found",
-            "no program \"nine\" on the air",
-        ),
+        "GET /stream/1/9" | "HEAD /stream/1/9" => {
+            error(&mut w, "not_found", "no program \"nine\" on the air")
+        }
         "GET /stream/x/1" => error(&mut w, "not_found", "GET /stream/x/1: not found"),
         "GET /stream/1/1?from=0" => error(
             &mut w,

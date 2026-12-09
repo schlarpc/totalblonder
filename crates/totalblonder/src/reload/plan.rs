@@ -372,9 +372,7 @@ impl Plan {
                 "lineup file {}, seed {}; files in {}; RTMP on {}, SRT on {}, UDP inputs on {}",
                 l.file
                     .as_ref()
-                    .map_or("none".to_owned(), |p| p
-                        .display()
-                        .to_string()),
+                    .map_or("none".to_owned(), |p| p.display().to_string()),
                 l.seed
                     .as_ref()
                     .map_or("none".to_owned(), |p| p.display().to_string()),
@@ -826,10 +824,7 @@ fn audio_steps(
             });
         }
     }
-    Err(
-        "these audio tracks cannot change in one reload: make the change in two"
-            .into(),
-    )
+    Err("these audio tracks cannot change in one reload: make the change in two".into())
 }
 
 /// Every order of `v[k..]`, into `out`.
@@ -1341,10 +1336,7 @@ fn carrier(a: &CarrierPlan, b: &CarrierPlan, v: &mut Vec<Refusal>) {
         v.push(refuse(at("rate"), why));
     }
     if a.video_pool_ts != b.video_pool_ts {
-        v.push(refuse(
-            at("video pool"),
-            "the statmux's pool changes",
-        ));
+        v.push(refuse(at("video pool"), "the statmux's pool changes"));
     }
     if a.lineup.tsid() != b.lineup.tsid() {
         v.push(refuse(at("tsid"), why));
@@ -1674,7 +1666,9 @@ mod tests {
                 .any(|(id, l)| id.get() == 2 && l.programs().len() == 1)
         );
         assert!(
-            p.describe().iter().any(|l| l.contains("carrier 2: added, TSID")),
+            p.describe()
+                .iter()
+                .any(|l| l.contains("carrier 2: added, TSID")),
             "{p:?}"
         );
         // taken off: its programs, an empty lineup for it
@@ -1904,9 +1898,9 @@ mod tests {
             "{l:?}"
         );
         assert!(
-            l.iter().any(|x| x.contains(
-                "slots 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16: cleared"
-            )),
+            l.iter()
+                .any(|x| x
+                    .contains("slots 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16: cleared")),
             "{l:?}"
         );
         assert!(
