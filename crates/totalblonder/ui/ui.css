@@ -213,6 +213,7 @@ tr.is-removed td.c-act { text-decoration: none; }
 .row .unit { font-size: 11px; color: var(--ink-2); }
 .row .was { font-size: 11px; }
 .form .actions { flex: 1 1 100%; }
+.fields > .actions { flex: none; }
 .pending { list-style: none; margin: 0; padding: 0; }
 table.pend { table-layout: fixed; min-width: 520px; }
 .report { padding: 2px 0 6px; }
@@ -263,6 +264,12 @@ table.plan-t { width: auto; margin: 0 0 6px; border-top: 1px solid var(--rule); 
 .viewer-screen { background: #000000; aspect-ratio: 16 / 9; display: flex; align-items: center; justify-content: center; }
 .viewer-screen iframe { display: block; width: 100%; height: 100%; border: 0; }
 .screen-idle { margin: 0; color: #8c96a0; }
+/* over the picture while a channel tunes or cannot be shown: the frame before it is not left
+   on the screen (owner's walkthrough, 2026-12-08) */
+.viewer-screen { position: relative; }
+.screen-msg { position: absolute; inset: 0; margin: 0; display: flex; align-items: center; justify-content: center;
+  padding: 24px; background: #000000; color: #e4e7eb; font-size: 14px; line-height: 1.5; text-align: center; }
+.screen-msg.is-bad { color: #ffb4ae; }
 .sbar { display: flex; flex-wrap: wrap; background: var(--boxh); border-top: 1px solid #4a5560; font-size: 11px; line-height: 18px; }
 .sbar > span { padding: 0 9px; border-right: 1px solid var(--line); }
 .sbar > span:last-child { border-right: 0; }

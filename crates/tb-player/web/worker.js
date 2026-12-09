@@ -71,7 +71,7 @@ const CANNOT = "This browser can't show this channel's video.";
 // ... and when it could, but not on this page: WebCodecs is [SecureContext] (W3C WebCodecs
 // §4 VideoDecoder, §8.2 EncodedVideoChunk, §9.4 VideoFrame; so declared in Chromium's and
 // Firefox's IDL), so a page reached over plain HTTP by a LAN address has no VideoDecoder
-const INSECURE = "This browser can't show this channel's video here: it needs HTTPS or localhost.";
+const INSECURE = "H.264 needs a secure page: open this UI over HTTPS, or through an SSH tunnel to localhost.";
 
 async function load() {
   if (wasm) return;

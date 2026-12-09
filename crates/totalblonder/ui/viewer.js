@@ -77,8 +77,21 @@ export function open(id) {
     $('viewer-screen').appendChild(frame);
   }
   frame.title = `Picture of ${labelOf(id)}`;
+  // (the channel before's last picture is not left on the screen while this one tunes)
+  screen('Tuning…');
   draw();
   onChange();
+}
+
+/** Covers the picture with `text` (a channel tuning, or one that cannot be shown), or, with
+ * none, shows the picture. Until 2026-12-08 a channel that could not be shown left the last
+ * picture of the one before under a small line of the player's (owner's walkthrough). */
+function screen(text, bad = false) {
+  const m = $('w-msg');
+  if (m.textContent !== (text ?? '')) m.textContent = text ?? '';
+  m.hidden = !text;
+  m.classList.toggle('is-bad', bad);
+  if (frame) frame.style.visibility = text ? 'hidden' : '';
 }
 
 /** Stops the channel: the frame goes, and with it the player's stream, decoder and audio. */
@@ -87,6 +100,7 @@ export function close() {
   watching = null;
   frame?.remove();
   frame = null;
+  screen(null);
   draw();
   onChange();
 }
@@ -195,6 +209,8 @@ function readouts(r) {
   $('w-lamp').className = `sq ${why ? 'r' : r.shown ? 'g' : ''}`;
   $('viewer-err').hidden = !why;
   $('viewer-err').textContent = why ?? '';
+  // (the picture once it comes; until then, or when it cannot be shown, a message over it)
+  screen(why ?? (r.shown ? null : 'Tuning…'), !!why);
   // the program's audio tracks and caption services, as the player found them
   const tracks = (r.audioTracks ?? []).map((a) => [String(a.pid), a.label]);
   fill($('w-audio'), tracks, String(r.audioTrack ?? ''));
