@@ -6705,10 +6705,6 @@
       "type": "integer",
       "description": "Which programs keep their quality first when the GPU falls behind, and which decoders stay on the card (higher first)."
      },
-     "interface_address": {
-      "type": "string",
-      "description": "Which of the host's output interfaces it goes out of (an address of [[output.interface]])."
-     },
      "passthrough": {
       "type": "boolean",
       "description": "Every stream of the program that can pass, passes (SPEC \u00a712)."
@@ -6780,13 +6776,6 @@
        "null"
       ],
       "description": "Which programs keep their quality first when the GPU falls behind, and which decoders stay on the card (higher first)."
-     },
-     "interface_address": {
-      "type": [
-       "string",
-       "null"
-      ],
-      "description": "Which of the host's output interfaces it goes out of (an address of [[output.interface]])."
      },
      "passthrough": {
       "type": [

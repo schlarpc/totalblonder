@@ -2472,49 +2472,28 @@ fn the_modulator_on_with_no_plan_waits_for_one() {
     assert!(e.to_string().contains("level_dbmv"), "{e}");
 }
 
-/// GUIDE §9.1: the EQAM-420B takes carriers 1–8 on GIGE1 and 9–16 on GIGE2, so a carrier
-/// whose `interface_address` is an interface of the other modulator port reaches no input
-/// of its slot (walkthrough 2026-12-08, F12: carriers 5 and 13 set to each other's port were
-/// checked and applied, and both slots went dark). The loader refuses it; an interface of the
-/// slot's own port, or one that names no modulator port, is taken.
+/// GUIDE §9.1: the EQAM-420B takes carriers 1–8 on GIGE1 and 9–16 on GIGE2, so the slot
+/// decides the interface a carrier leaves on, and a carrier has no key to choose another
+/// (walkthrough 2026-12-08, F12: carriers 5 and 13 set to each other's port went dark; the
+/// owner: "so why is it an option?").
 #[test]
 fn a_carrier_leaves_by_its_slot_s_modulator_port() {
     let v = "video = { format = \"480i\", max_kbps = 4000 }";
     let ifaces = "[[output.interface]]\naddress = \"127.0.0.1\"\nmodulator_port = 1\n\
-                  [[output.interface]]\naddress = \"127.0.0.2\"\nmodulator_port = 2\n\
-                  [[output.interface]]\naddress = \"127.0.0.3\"\n";
-    let on = |carrier: u8, addr: &str| {
+                  [[output.interface]]\naddress = \"127.0.0.2\"\nmodulator_port = 2\n";
+    let on = |carrier: u8, extra: &str| {
         plant(ifaces, &[v], "").replacen(
             "[[carrier]]\nid = 1\ndestination = \"udp://239.1.1.1:5000\"\n",
             &format!(
-                "[[carrier]]\nid = {carrier}\ndestination = \"udp://239.1.1.1:5000\"\n\
-                 interface_address = \"{addr}\"\n"
+                "[[carrier]]\nid = {carrier}\ndestination = \"udp://239.1.1.1:5000\"\n{extra}"
             ),
             1,
         )
     };
-    // refused: slot 1 on GIGE2's interface, slot 13 on GIGE1's
-    let e = err(&on(1, "127.0.0.2"));
-    assert!(
-        e.contains("interface_address") && e.contains("modulator port 1"),
-        "{e}"
-    );
-    let e = err(&on(13, "127.0.0.1"));
-    assert!(
-        e.contains("interface_address") && e.contains("modulator port 2"),
-        "{e}"
-    );
-    // taken: the slot's own port, and an interface of no modulator port
-    assert_eq!(
-        load(&on(1, "127.0.0.1")).unwrap().carriers[0].interface,
-        Some(0)
-    );
-    assert_eq!(
-        load(&on(13, "127.0.0.2")).unwrap().carriers[0].interface,
-        Some(1)
-    );
-    assert_eq!(
-        load(&on(1, "127.0.0.3")).unwrap().carriers[0].interface,
-        Some(2)
-    );
+    assert_eq!(load(&on(1, "")).unwrap().carriers[0].interface, Some(0));
+    assert_eq!(load(&on(8, "")).unwrap().carriers[0].interface, Some(0));
+    assert_eq!(load(&on(9, "")).unwrap().carriers[0].interface, Some(1));
+    assert_eq!(load(&on(16, "")).unwrap().carriers[0].interface, Some(1));
+    let e = err(&on(5, "interface_address = \"127.0.0.2\"\n"));
+    assert!(e.contains("interface_address"), "{e}");
 }

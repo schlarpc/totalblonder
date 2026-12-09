@@ -1377,32 +1377,9 @@ fn carrier(
     // the interface it leaves on
     let interface = if !network {
         None
-    } else if let Some(a) = &c.interface_address {
-        let l = cloc.of("interface_address", a);
-        let addr: Ipv4Addr = a
-            .get_ref()
-            .parse()
-            .map_err(|_| l.err("not an IPv4 address"))?;
-        let k = cfg
-            .interfaces
-            .iter()
-            .position(|i| i.address == addr)
-            .ok_or_else(|| l.err("no [[output.interface]] has this address"))?;
-        // (the box takes slot N only on its own port: GUIDE §9.1)
-        let slot_port = if id <= 8 { 1 } else { 2 };
-        if let Some((&p, _)) = cfg.ports.iter().find(|&(_, &j)| j == k)
-            && p != slot_port
-        {
-            return Err(l.err(format!(
-                "this interface reaches modulator port {p}, and carrier {id} is taken only on \
-                 modulator port {slot_port} (GIGE{slot_port}: slots {})",
-                if slot_port == 1 { "1-8" } else { "9-16" }
-            )));
-        }
-        Some(k)
     } else if let Some(&k) = cfg.ports.get(&if id <= 8 { 1 } else { 2 }) {
         cx.derived(
-            &cloc.key("interface_address"),
+            &cloc.key("interface"),
             cfg.interfaces[k].address,
             format!(
                 "the interface of modulator port {} (slots {})",
@@ -1413,7 +1390,7 @@ fn carrier(
         Some(k)
     } else if cfg.interfaces.len() == 1 {
         cx.derived(
-            &cloc.key("interface_address"),
+            &cloc.key("interface"),
             cfg.interfaces[0].address,
             "the only interface",
         );
@@ -1422,8 +1399,8 @@ fn carrier(
         None
     } else {
         return Err(cloc.err(format!(
-            "carrier {id} leaves on no interface: give it interface_address, or give the \
-             interface that reaches its modulator port modulator_port = {}",
+            "carrier {id} leaves on no interface: give the interface that reaches its \
+             modulator port modulator_port = {}",
             if id <= 8 { 1 } else { 2 }
         )));
     };

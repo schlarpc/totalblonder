@@ -1097,11 +1097,10 @@ modulator_port = 2           # carriers 9-16 leave here
 multicast_ttl = 1
 ```
 
-Each carrier leaves on the interface of its modulator port. A carrier's own
-`interface_address` overrides this; it must be the address of one of the interfaces, and not
-of the other modulator port's (the box takes slot *N* only on its own port). With only
-one interface, every carrier uses it, and `modulator_port` may be left out. With several
-interfaces, a carrier that matches none of them is an error. Each interface has its own pacer
+Each carrier leaves on the interface of its modulator port: the box takes slot *N* only on
+its own port, so the slot decides. With only one interface, every carrier uses it, and
+`modulator_port` may be left out. With several interfaces, a carrier whose port has none is
+an error. Each interface has its own pacer
 thread. A reload changes an interface's `multicast_ttl` on the sockets that send; its
 address, port and the list of interfaces need a restart.
 
@@ -2358,7 +2357,7 @@ server makes it in steps and does the waiting:
 | A carrier added (`[[carrier]]` with its programs) | The other carriers are not touched. The new carrier's stream starts at once (null packets, then its tables, alone for
 0.2 s, as at a start); each of its programs joins it as a program added (above): its tables go with its first picture, and TVs list it after a scan. With the statmux it has a pool of its own. Its modulator slot: see `--dry-run` (report mode writes nothing; the box shows the input once the slot is set) |
 | A carrier taken off | Each of its programs is taken off as above (the last picture, then its channel leaves the tables); then its PAT, with no program, goes out for half a second, and then its stream stops: the box sees its input go away, as at a stop of the server. Its slot is emptied: in apply mode the supervisor clears it on the box (its URL and name), and turns its RF carrier off unless `carriers_on` says otherwise; report mode reports it. The other carriers are not touched. A carrier with the same id, transport stream id or destination is added again once its stream has ended: the server waits (a few seconds) |
-| A running carrier's `destination`, `tsid` or `interface_address` | Two steps. The carrier is taken off as above: each of its channels ends with its last picture, then the stream stops. About 5 seconds after the reload (its programs' PIDs rest that long) the carrier is added as above, and each channel comes back with its first picture. A TV on one of its channels must tune again; after a new `tsid`, or on a new RF place, it needs a scan. The other carriers are not touched. The modulator's slot gets the new address only at the end (see `--dry-run`) |
+| A running carrier's `destination` or `tsid` | Two steps. The carrier is taken off as above: each of its channels ends with its last picture, then the stream stops. About 5 seconds after the reload (its programs' PIDs rest that long) the carrier is added as above, and each channel comes back with its first picture. A TV on one of its channels must tune again; after a new `tsid`, or on a new RF place, it needs a scan. The other carriers are not touched. The modulator's slot gets the new address only at the end (see `--dry-run`) |
 | `[tuning.output]` `carrier_rate_bps`, `pcr_interval_ms`, `null_floor_share` | These are every carrier's: every carrier is taken off, and all come back 5 seconds after the reload, as above. All channels are off for that time (about 4 seconds without a picture's packets, measured offline). The inputs, the decoders and the GPU keep running (a restart stops them too) |
 | `[input] clock` | Every program with an input: as for a new input (a freeze, a few seconds of standby or slate, its input back), all at once. Programs without an input are not touched |
 | `[state] file` | Nothing on air. The new file gets everything the old one holds (table versions, source ids, the card's measurements) and keeps what it already had; from then on the server writes there. The old file is left where it is: remove it yourself. A file in which one of your source ids is another service's is refused. Without `[state] file` and without a state directory, nothing is kept from then on |

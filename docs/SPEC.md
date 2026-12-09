@@ -5761,7 +5761,7 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   `[output]`'s interfaces and pacing (every pacer and socket of an interface is made with
   them). Evidence: STATUS §1.6.
 - **A running carrier made anew [built 2026-12-03]** (class *carrier*: a carrier's
-  `destination`, `tsid` and `interface_address`; `[tuning.output]` `carrier_rate_bps`,
+  `destination` and `tsid`; `[tuning.output]` `carrier_rate_bps`,
   `pcr_interval_ms` and `null_floor_share`). Refused before, with "take the carrier off and
   add it in two reloads". A carrier's socket, its place on a pacer, its mux's clock and rate
   and its tables' transport stream id are made with it, and the plan still refuses to
@@ -5797,7 +5797,7 @@ whole; no carrier, table or stream is touched (below). *restart*: refused.
   byte-identical), except for the PCR interval, the null floor and the carrier rate, where
   every carrier leaves and comes back: that is all channels off for those seconds, with the
   inputs, the decoders and the GPU kept, where a restart takes them down too. **Not the
-  minimum for `destination` and `interface_address`**: the stream itself need not change,
+  minimum for `destination`**: the stream itself need not change,
   only where it is sent, and a socket swapped under a running mux would lose nothing in
   the stream. It is not built: the carrier's place on its interface's pacer and its timed
   socket are made with the carrier (`tb_output::pacer`), and the modulator takes a new
@@ -6154,7 +6154,6 @@ inherited keys are named under `defaults`.
 | `carrier[].id` | carrier |  |
 | `carrier[].destination` | carrier |  |
 | `carrier[].tsid` | carrier |  |
-| `carrier[].interface_address` | carrier |  |
 | `carrier[].program` | member |  |
 | `carrier[].program[]` | member |  |
 | `carrier[].program[].number` | member |  |
@@ -6418,7 +6417,7 @@ resolved with its default and why, in `GET /api/config` (the explained plan, §1
 
 | Keys | Through the API | Why |
 |---|---|---|
-| `carrier[]` (`id`, `destination`, `tsid`, `interface_address`) | lineup | the lineup; `interface_address` picks one of the host's interfaces, which the loader checks |
+| `carrier[]` (`id`, `destination`, `tsid`) | lineup | the lineup; the interface is the one of the carrier's modulator port (removed 2026-12-09: `interface_address`, a choice whose only other values left the slot dark) |
 | `carrier[].program[]` (`number`, `id`, `short_name`, `long_name`, `virtual_channel`, `source_id`, `service_type`, `live_input`) | lineup | the services |
 | inherited keys at each level: `video.*` (`format`, `codec`, `max_kbps`, `min_kbps`, `weight`, `preset`, `threads`, `raster`, `aspect`, `film`, `ladder`, `passthrough`, `vbv_delay`), `audio[]` (`language`, `codec`, `layout`, `rate_kbps`, `label`, `input_track`, `passthrough`, `trusted_dialnorm`), `standby_input`, `captions.*` (`from`, `file`, `language`), `passthrough`, `importance` | lineup, under `defaults`, `carrier/{id}` and `…/program/{id}` | resolution, format, rates, sources and standby; `captions.file` within `[lineup] file_dirs` |
 | `input.decode`, `input.clock`, `input.srt_buffer_ms` | lineup | the operator's choice (`decode` needs a restart, and is refused live as in §13.4) |

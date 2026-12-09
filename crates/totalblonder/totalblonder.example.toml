@@ -45,7 +45,6 @@ standby_input = "loop"        # an input shown while a program's live input is a
 id = 1                        # the modulator's input slot, 1..=16
 destination = "udp://239.10.0.1:5000"   # udp://, rtp:// or file:/path.ts
 # tsid = 0x0101               # (default: 0x0100 + id)
-# interface_address = "10.42.20.1"   # (default: the interface of its modulator port, or the only one)
 
   [[carrier.program]]
   number = 1                  # 1..=6; PMT PID 0x30 + 0x10·(n−1), video +1, audio +4..+6

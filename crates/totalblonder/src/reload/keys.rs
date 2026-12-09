@@ -247,7 +247,6 @@ pub const KEYS: &[KeyRule] = &[
     r("carrier[].id", Carrier),
     r("carrier[].destination", Carrier),
     r("carrier[].tsid", Carrier),
-    r("carrier[].interface_address", Carrier),
     // [[carrier.program]]
     r("carrier[].program", Member),
     r("carrier[].program[]", Member),

@@ -220,7 +220,6 @@ pub(super) struct CarrierKeys {
     pub id: S<u8>,
     pub destination: S<String>,
     pub tsid: O<u16>,
-    pub interface_address: O<String>,
     #[serde(default)]
     pub program: Vec<S<ProgramKeys>>,
     // inherited by the carrier's programs (Inherit's keys)
