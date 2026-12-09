@@ -578,6 +578,13 @@ impl Repeat {
         self.latched = 0;
     }
 
+    /// Stops the clock until the next occurrence: none is owed now (an elementary stream
+    /// that has ended, whose next PTS starts it again).
+    pub(crate) fn pause(&mut self) {
+        self.last = None;
+        self.latched = 0;
+    }
+
     /// An occurrence whose last byte is at `pos`.
     pub(crate) fn occur(&mut self, pos: u64, tb: &TimeBase, sink: &mut Sink) {
         if let Some(last) = self.last

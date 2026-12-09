@@ -294,6 +294,8 @@ pub(crate) struct EsState {
     eac3: Eac3,
     es_off: u64,
     pub(crate) pts_rep: Repeat,
+    /// The last three bytes of the elementary stream (a start code across two packets).
+    es_tail: [u8; 3],
     model: Option<EsModel>,
     params: Option<EsParams>,
     lead_pending: bool,
@@ -371,6 +373,7 @@ impl EsState {
             eac3: Eac3::default(),
             es_off: 0,
             pts_rep: Repeat::new(format!("PTS on PID 0x{pid:04X}"), pid, &PTS_LIMITS),
+            es_tail: [0xFF; 3],
             model: None,
             params: tb_only_params(kind),
             lead_pending: false,
@@ -711,6 +714,13 @@ impl EsState {
             _ => {}
         }
         self.es_off += body.len() as u64;
+        // A video stream that ends (H.262 §6.2.2 sequence_end_code; H.264 §7.4.1.2.3, NAL
+        // unit types 10 and 11, end of sequence and end of stream) is owed no next PTS
+        // (H.222.0 §2.7.4: between consecutive presentation units with one); the next PES
+        // with a PTS starts the clock again.
+        if matches!(self.kind, Kind::Mpeg2Video | Kind::Avc) && self.ends_stream(body) {
+            self.pts_rep.pause();
+        }
         let espi = ctx.af_flags & AF_ESPI != 0;
         if espi && self.kind == Kind::Mpeg2Video && !self.m2v.chunk_intra {
             ctx.sink.emit(Rule::TsEspi, Some(pid), || {
@@ -1013,6 +1023,24 @@ impl EsState {
     /// EQAM-VIDEO-DRY, at the header of a video PES: its first packet's arrival against the
     /// largest decoding time of the PES before it on the PID. A requirement of this plant's
     /// modulator (SPEC §10.5), not of a standard.
+    /// Whether `body`, the next bytes of the elementary stream, holds the start code that ends
+    /// a video stream: sequence_end_code (0xB7) for MPEG-2, an end of sequence or end of
+    /// stream NAL unit (types 10 and 11) for H.264. A start code split across packets counts.
+    fn ends_stream(&mut self, body: &[u8]) -> bool {
+        let mut w: Vec<u8> = Vec::with_capacity(3 + body.len());
+        w.extend_from_slice(&self.es_tail);
+        w.extend_from_slice(body);
+        let n = w.len();
+        self.es_tail.copy_from_slice(&w[n - 3..]);
+        w.windows(4).any(|x| {
+            x[..3] == [0, 0, 1]
+                && match self.kind {
+                    Kind::Mpeg2Video => x[3] == 0xB7,
+                    _ => x[3] & 0x80 == 0 && matches!(x[3] & 0x1F, 10 | 11),
+                }
+        })
+    }
+
     fn dry_check(&mut self, ctx: &mut PktCtx<'_>) {
         if !matches!(self.kind, Kind::Mpeg2Video | Kind::Avc) {
             return;

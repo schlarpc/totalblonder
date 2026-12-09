@@ -48,7 +48,6 @@ fn ended(end: bool) -> (Stream, Options, u16) {
 }
 
 #[test]
-#[ignore = "finding: PTS-REPETITION after a video stream has ended with its end of sequence (H.222.0 §2.7.4: no next PTS)"]
 fn no_pts_is_owed_after_the_end_of_a_stream() {
     let count = |end: bool| {
         let (s, o, pid) = ended(end);
