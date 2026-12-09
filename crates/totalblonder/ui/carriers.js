@@ -30,7 +30,7 @@ function interfaceOptions(id, cur) {
 
 const programsHtml = (id) => L.programsOn(id).map(({ p }) => `<a href="#lineup/${encodeURIComponent(p.id)}">${esc(L.programLabel(p.id))}</a>`).join(', ');
 
-export function drawTable() {
+export function drawTable(add = null) {
   const host = $('carriers-table');
   if (!L.S.lineup) { host.innerHTML = '<p class="quiet">Reading the line-up…</p>'; return; }
   const pend = L.pending();
@@ -65,20 +65,22 @@ export function drawTable() {
       <th scope="col">Carrier</th><th scope="col" class="n">RF</th><th scope="col">Destination</th><th scope="col">Interface</th><th scope="col">TSID</th><th scope="col">Programs</th><th scope="col"><span class="vh">Actions</span></th>
       </tr></thead><tbody>${rows || '<tr><td colspan="7">No carriers.</td></tr>'}</tbody></table>`;
   });
-  drawAdd();
+  drawAdd(add);
 }
 
-/** The add row's free slots. */
-function drawAdd() {
+/** The add row's free slots; `add`, a slot to choose (from the Modulator page's empty slot). */
+function drawAdd(add = null) {
   const sel = $('ac-id');
   const taken = new Set(L.carriers().map((k) => k.id));
   const free = [];
   for (let i = 1; i <= 16; i++) if (!taken.has(String(i))) free.push(String(i));
-  const cur = free.includes(sel.value) ? sel.value : free[0];
+  const cur = add && free.includes(add) ? add : free.includes(sel.value) ? sel.value : free[0];
   const html = free.map((i) => L.opt(i, cur)).join('');
   if (sel.innerHTML !== html) sel.innerHTML = html;
+  sel.value = cur ?? '';
   $('ac-add').disabled = free.length === 0;
   suggestDestination();
+  if (add) { $('ac-form').scrollIntoView({ block: 'center' }); $('ac-dst').focus(); }
 }
 
 /** One carrier's settings: its slot and TSID, where it goes, what its programs inherit. */

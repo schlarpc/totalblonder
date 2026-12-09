@@ -5,7 +5,7 @@
 
 import { call, Polled } from './api.js';
 import { esc, mbps, duration, clock } from './fmt.js';
-import { stageMode, stagedMode, stagePlan, stagedPlan, S, load } from './lineup.js';
+import { stageMode, stagedMode, stagePlan, stagedPlan, S, load, carriers } from './lineup.js';
 
 const $ = (id) => document.getElementById(id);
 const dev = new Polled('/api/modulator');
@@ -157,7 +157,14 @@ function draw(d) {
       const obs = s.observed ? say(s.observed) : '';
       const input = !s.observed ? '' : s.observed.input === 'present' ? mbps(s.observed.bitrate_bps) : s.observed.input === 'absent' ? 'absent' : '';
       const why = s.drift.map((x) => `${x.what}: the box has ${x.observed || 'nothing'}, the plan says ${x.expected || 'nothing'}`).join('\n');
-      return `<tr class="st-${s.state}">${i === 0 ? mod : ''}<td class="n">${s.slot}</td><td class="n">${s.rf_channel}</td><td>${esc(des)}</td><td class="${s.drift.length ? 'is-diff' : ''}" title="${esc(why)}">${esc(obs)}</td><td class="n">${esc(input)}</td><td class="state">${esc(STATE[s.state] ?? s.state)}</td></tr>`;
+      // (a slot is a carrier: carrier N is slot N. An empty one, with no carrier N in the
+      // line-up or pending, links to adding it; owner, 2026-12-08: "how do i make new slots
+      // on the modulator?")
+      const free = !s.desired.name && !s.desired.url && !carriers().some((k) => k.id === String(s.slot));
+      const plan = free
+        ? `${esc(des)} <a class="btn" href="#carriers?add=${s.slot}" aria-label="Add carrier ${s.slot}">Add Carrier ${s.slot}</a>`
+        : esc(des);
+      return `<tr class="st-${s.state}">${i === 0 ? mod : ''}<td class="n">${s.slot}</td><td class="n">${s.rf_channel}</td><td>${plan}</td><td class="${s.drift.length ? 'is-diff' : ''}" title="${esc(why)}">${esc(obs)}</td><td class="n">${esc(input)}</td><td class="state">${esc(STATE[s.state] ?? s.state)}</td></tr>`;
     }).join('')}</tbody>`;
   }).join('');
   const html = `<colgroup><col class="c-mod"><col class="c-slot"><col class="c-rf"><col><col><col class="c-in"><col class="c-st"></colgroup><thead><tr><th scope="col">RF module</th><th scope="col" class="n">Slot</th><th scope="col" class="n">RF</th><th scope="col">Plan</th><th scope="col">Box</th><th scope="col" class="n">Input Mb/s</th><th scope="col"><span class="vh">State</span></th></tr></thead>${rows}`;

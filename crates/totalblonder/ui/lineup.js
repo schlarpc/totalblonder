@@ -718,9 +718,12 @@ export function inputOptions(cur, none) {
 const view = { page: 'lineup', id: null };
 
 /** Shows a page's table (`id` null) or one element's form; reads the line-up the first time. */
-export function open(page, id) {
+export function open(page, id, params = new URLSearchParams()) {
   view.page = page;
   view.id = id;
+  // (#carriers?add=N: the Carriers page's add row with slot N chosen, from the Modulator's
+  // empty slot)
+  view.add = page === 'carriers' ? params.get('add') : null;
   if (!S.lineup) { load(); return; }
   draw();
 }
@@ -756,7 +759,8 @@ export function draw() {
     if (form) inputsView.drawForm(form); else inputsView.drawTable();
   } else {
     $('h-lineup').textContent = form ? `Carrier ${form.id}` : title;
-    if (form) carriersView.drawForm(form); else carriersView.drawTable();
+    if (form) carriersView.drawForm(form); else carriersView.drawTable(view.add);
+    view.add = null;
   }
   markDefaults($('page-lineup'));
   help.refresh($('page-lineup'));

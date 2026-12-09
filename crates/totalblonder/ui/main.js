@@ -34,7 +34,9 @@ const SECTIONS = ['status', 'events', 'lineup', 'watch', 'modulator'];
 function show(hash) {
   // (a field being typed in is committed before its page goes: its change is a pending one)
   if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-  const [name, ...rest] = hash.split('/');
+  // (a page may take a query after its path: #carriers?add=9 opens Carriers with slot 9 chosen)
+  const [path, query] = hash.split('?');
+  const [name, ...rest] = path.split('/');
   const page = PAGES.includes(name) ? name : 'status';
   const section = SECTION[page] ?? page;
   for (const p of SECTIONS) $(`page-${p}`).hidden = p !== section;
@@ -43,7 +45,7 @@ function show(hash) {
     else a.removeAttribute('aria-current');
   }
   const id = rest.length ? decodeURIComponent(rest.join('/')) : null;
-  if (section === 'lineup') lineup.open(page, id);
+  if (section === 'lineup') lineup.open(page, id, new URLSearchParams(query ?? ''));
   // (one channel plays while its page is shown; leaving the page stops it)
   if (page === 'watch') viewer.open(id); else viewer.close();
   if (page === 'modulator') modulator.poll();
