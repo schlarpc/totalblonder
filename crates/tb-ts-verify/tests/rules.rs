@@ -1325,10 +1325,10 @@ static CASES: &[Case] = &[
         },
     },
     Case {
-        // The RRT is not listed in the MGT either, and the MGT's EIT-0 PID carries nothing
-        // (there is no program).
+        // The RRT is not listed in the MGT either. (The MGT's EIT-0 PID carries nothing: there
+        // is no program, and the MGT lists EIT-0 with 0 bytes, `tests/empty_table_type.rs`.)
         name: "RRT once in 61 s",
-        rules: &["RRT-INTERVAL", "MGT-UNLISTED", "PID-MISSING"],
+        rules: &["RRT-INTERVAL", "MGT-UNLISTED"],
         make: || {
             std(&Spec {
                 rrt_once: true,

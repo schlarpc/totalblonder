@@ -35,7 +35,6 @@ fn empty(bytes: Option<u32>) -> Spec {
 }
 
 #[test]
-#[ignore = "finding: the checker waits for packets on an MGT PID whose table type has 0 bytes (A/65 §6.2 number_bytes; TR 101 290 1.6 is for a referred PID that does not occur)"]
 fn a_table_type_of_no_bytes_is_not_awaited() {
     let spec = empty(None);
     let r = check(&build(&spec).bytes(), &opts(&spec));

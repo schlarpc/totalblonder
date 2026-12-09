@@ -2016,8 +2016,10 @@ impl Checker {
             }
         }
         if let Some((_, entries)) = &self.mgt {
+            // (a table type of no bytes, an EIT of a carrier with no virtual channel, has
+            // nothing to send on its PID: A/65 §6.2 number_bytes, §6.5)
             for e in entries {
-                if e.pid != 0x1FFB {
+                if e.pid != 0x1FFB && e.bytes > 0 {
                     refs.entry(e.pid).or_insert(RefInfo {
                         since: now,
                         timeout: self.opts.psip_pid_timeout_s,

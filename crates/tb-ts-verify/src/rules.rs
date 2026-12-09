@@ -485,7 +485,7 @@ rules! {
 
     // ------------------------------------------------------------------ cross-checks
     PidMissing, "PID-MISSING", CrossCheck, S1, Yes, "TR 101 290 §5.2.1 item 1.6", "22-23",
-        "A PID referenced by a PMT (elementary and PCR PIDs) or by the MGT carries packets: elementary and PCR PIDs at least every --pid-timeout (1 s), the first within --stream-start-s (3 s) of the PMT that names it, MGT PIDs at least every --psip-pid-timeout (60 s).";
+        "A PID referenced by a PMT (elementary and PCR PIDs) or by the MGT carries packets: elementary and PCR PIDs at least every --pid-timeout (1 s), the first within --stream-start-s (3 s) of the PMT that names it, MGT PIDs of a table type with bytes (number_bytes not 0; an EIT of no virtual channel has none, A/65 §6.5) at least every --psip-pid-timeout (60 s).";
     PidUnreferenced, "PID-UNREFERENCED", CrossCheck, S3, Yes, "TR 101 290 §5.2.3 item 3.4a", "25",
         "Every PID other than 0x0000 to 0x001F, 0x1FFB and 0x1FFF is referenced by the PAT, a PMT, the CAT or the MGT within 0.5 s of appearing.";
     PidConflict, "PID-CONFLICT", CrossCheck, S2, Yes, "H.222.0 §2.4.3.3, §2.4.4.5, §2.4.4.9", "21, 48, 51",
