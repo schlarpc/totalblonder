@@ -203,7 +203,13 @@ table.pend { table-layout: fixed; min-width: 520px; }
 .rep-list li { padding: 1px 0; }
 
 /* ---- the modulator */
-.slots-t tr.mod th { background: var(--boxh); color: var(--title); }
+/* the slots: each RF module's four in one group, the module named once beside them */
+.slots-t col.c-mod { width: 7em; } .slots-t col.c-slot, .slots-t col.c-rf { width: 4em; } .slots-t col.c-in { width: 7em; }
+.slots-t th.mod { background: var(--th); color: var(--title); vertical-align: top; text-align: left; font-size: 12px;
+  border-right: 1px solid var(--line-2); border-bottom: 0; }
+.slots-t th.mod .tag { display: block; font-weight: bold; }
+.slots-t tbody + tbody td, .slots-t tbody + tbody th.mod { border-top: 2px solid var(--line-2); }
+.slots-t tbody + tbody tr + tr td { border-top: 0; }
 .slots-t td.is-diff, #dev-halt-t td.is-diff { color: var(--bad); font-weight: bold; }
 .slots-t tr.st-drift td.state, .slots-t tr.st-held td.state { color: var(--warn); font-weight: bold; }
 .slots-t tr.st-drift td.state::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 5px;
@@ -211,6 +217,11 @@ table.pend { table-layout: fixed; min-width: 520px; }
 .slots-t tr.st-not_read td.state { color: var(--dim); }
 .tag { font-size: 11px; font-weight: bold; color: var(--warn); }
 .tag.bad { color: var(--bad); }
+/* the plan: a row per RF module, its settings in columns */
+table.plan-t { width: auto; margin: 0 0 6px; border-top: 1px solid var(--rule); }
+.plan-t tbody th { font-size: 12px; font-weight: bold; color: var(--title); }
+.plan-t input { width: 5em; }
+#dev-plan .rows { padding: 2px 0 4px; }
 #drift details { padding: 4px 8px; }
 #drift summary { cursor: pointer; color: var(--warn); font-weight: bold; }
 .drift-list { margin: 4px 0 0; padding-left: 20px; }

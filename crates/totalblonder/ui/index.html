@@ -271,15 +271,24 @@
           <div id="drift"></div>
         </section>
       </div>
-      <section class="box pad" id="dev-plan" hidden>
+      <section class="box" id="dev-plan" hidden>
         <h2>Plan</h2>
         <p class="quiet" id="plan-note"></p>
-        <div class="row"><label for="plan-level">Output level</label><input id="plan-level" type="number" min="28" max="41" step="1"><span class="unit">dBmV</span></div>
-        <div class="row"><label for="plan-rf-1">First RF channel, module 1</label><input id="plan-rf-1" type="number" min="1" max="158" step="1"><select id="plan-qam-1" aria-label="Module 1 modulation"><option value="256b">QAM-256</option><option value="64b">QAM-64</option></select><select id="plan-map-1" aria-label="Module 1 channel plan"><option value="std">STD</option><option value="hrc">HRC</option><option value="irc">IRC</option></select><span class="unit">slots 1–4</span></div>
-        <div class="row"><label for="plan-rf-2">Module 2</label><input id="plan-rf-2" type="number" min="1" max="158" step="1"><select id="plan-qam-2" aria-label="Module 2 modulation"><option value="256b">QAM-256</option><option value="64b">QAM-64</option></select><select id="plan-map-2" aria-label="Module 2 channel plan"><option value="std">STD</option><option value="hrc">HRC</option><option value="irc">IRC</option></select><span class="unit">slots 5–8</span></div>
-        <div class="row"><label for="plan-rf-3">Module 3</label><input id="plan-rf-3" type="number" min="1" max="158" step="1"><select id="plan-qam-3" aria-label="Module 3 modulation"><option value="256b">QAM-256</option><option value="64b">QAM-64</option></select><select id="plan-map-3" aria-label="Module 3 channel plan"><option value="std">STD</option><option value="hrc">HRC</option><option value="irc">IRC</option></select><span class="unit">slots 9–12</span></div>
-        <div class="row"><label for="plan-rf-4">Module 4</label><input id="plan-rf-4" type="number" min="1" max="158" step="1"><select id="plan-qam-4" aria-label="Module 4 modulation"><option value="256b">QAM-256</option><option value="64b">QAM-64</option></select><select id="plan-map-4" aria-label="Module 4 channel plan"><option value="std">STD</option><option value="hrc">HRC</option><option value="irc">IRC</option></select><span class="unit">slots 13–16</span></div>
-        <div class="row" id="plan-mode-row"><label for="plan-mode">Mode</label><select id="plan-mode"><option value="apply">Apply: write the box to the plan</option><option value="report">Report: read and compare, write nothing</option></select></div>
+        <div class="rows">
+          <div class="row"><label for="plan-level">Output level</label><input id="plan-level" type="number" min="28" max="41" step="1"><span class="unit">dBmV</span></div>
+          <div class="row" id="plan-mode-row"><label for="plan-mode">Mode</label><select id="plan-mode"><option value="apply">Apply: write the box to the plan</option><option value="report">Report: read and compare, write nothing</option></select></div>
+        </div>
+        <div class="scroll">
+          <table class="t plan-t">
+            <thead><tr><th scope="col">RF module</th><th scope="col">First RF channel</th><th scope="col">Modulation</th><th scope="col">Channel plan</th><th scope="col">Slots</th></tr></thead>
+            <tbody>
+            <tr><th scope="row">1</th><td><input id="plan-rf-1" type="number" min="1" max="158" step="1" aria-label="Module 1 first RF channel"></td><td><select id="plan-qam-1" aria-label="Module 1 modulation"><option value="256b">QAM-256</option><option value="64b">QAM-64</option></select></td><td><select id="plan-map-1" aria-label="Module 1 channel plan"><option value="std">STD</option><option value="hrc">HRC</option><option value="irc">IRC</option></select></td><td class="dim">1–4</td></tr>
+            <tr><th scope="row">2</th><td><input id="plan-rf-2" type="number" min="1" max="158" step="1" aria-label="Module 2 first RF channel"></td><td><select id="plan-qam-2" aria-label="Module 2 modulation"><option value="256b">QAM-256</option><option value="64b">QAM-64</option></select></td><td><select id="plan-map-2" aria-label="Module 2 channel plan"><option value="std">STD</option><option value="hrc">HRC</option><option value="irc">IRC</option></select></td><td class="dim">5–8</td></tr>
+            <tr><th scope="row">3</th><td><input id="plan-rf-3" type="number" min="1" max="158" step="1" aria-label="Module 3 first RF channel"></td><td><select id="plan-qam-3" aria-label="Module 3 modulation"><option value="256b">QAM-256</option><option value="64b">QAM-64</option></select></td><td><select id="plan-map-3" aria-label="Module 3 channel plan"><option value="std">STD</option><option value="hrc">HRC</option><option value="irc">IRC</option></select></td><td class="dim">9–12</td></tr>
+            <tr><th scope="row">4</th><td><input id="plan-rf-4" type="number" min="1" max="158" step="1" aria-label="Module 4 first RF channel"></td><td><select id="plan-qam-4" aria-label="Module 4 modulation"><option value="256b">QAM-256</option><option value="64b">QAM-64</option></select></td><td><select id="plan-map-4" aria-label="Module 4 channel plan"><option value="std">STD</option><option value="hrc">HRC</option><option value="irc">IRC</option></select></td><td class="dim">13–16</td></tr>
+            </tbody>
+          </table>
+        </div>
         <p class="note" id="plan-staged" hidden>Staged: check and apply it on the Line-up page.</p>
       </section>
     </section>

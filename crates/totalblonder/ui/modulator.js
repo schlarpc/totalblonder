@@ -146,19 +146,22 @@ function draw(d) {
   const held = d.drift.length && d.held_back && !d.halted ? `Drift not written: ${d.held_back}` : '';
   $('dev-held').hidden = !held;
   $('dev-held').textContent = held;
+  // (each RF module's four slots one group: the module named once, in a cell beside its slots,
+  // not in a row between them)
   const rows = d.rf_modules.map((m) => {
     const slots = d.slots.filter((s) => Math.ceil(s.slot / 4) === m.module);
-    const lock = m.locked === false ? ' <span class="tag bad">not locked</span>' : '';
-    return `<tbody><tr class="mod"><th colspan="6" scope="rowgroup">RF module ${m.module}${lock}</th></tr>${slots.map((s) => {
+    const lock = m.locked === false ? '<span class="tag bad">not locked</span>' : '';
+    const mod = `<th class="mod" rowspan="${slots.length}" scope="rowgroup">${m.module}${lock}</th>`;
+    return `<tbody>${slots.map((s, i) => {
       const say = (x) => `${x.name || x.url ? `${x.name} ${url(x.url)}`.trim() : 'empty'}${x.on ? '' : ' (carrier off)'}`;
       const des = say(s.desired);
       const obs = s.observed ? say(s.observed) : '';
-      const input = !s.observed ? '' : s.observed.input === 'present' ? `${mbps(s.observed.bitrate_bps)} Mbit/s` : s.observed.input === 'absent' ? 'absent' : '';
+      const input = !s.observed ? '' : s.observed.input === 'present' ? mbps(s.observed.bitrate_bps) : s.observed.input === 'absent' ? 'absent' : '';
       const why = s.drift.map((x) => `${x.what}: the box has ${x.observed || 'nothing'}, the plan says ${x.expected || 'nothing'}`).join('\n');
-      return `<tr class="st-${s.state}"><td class="n">${s.slot}</td><td class="n">${s.rf_channel}</td><td>${esc(des)}</td><td class="${s.drift.length ? 'is-diff' : ''}" title="${esc(why)}">${esc(obs)}</td><td class="n">${esc(input)}</td><td class="state">${esc(STATE[s.state] ?? s.state)}</td></tr>`;
+      return `<tr class="st-${s.state}">${i === 0 ? mod : ''}<td class="n">${s.slot}</td><td class="n">${s.rf_channel}</td><td>${esc(des)}</td><td class="${s.drift.length ? 'is-diff' : ''}" title="${esc(why)}">${esc(obs)}</td><td class="n">${esc(input)}</td><td class="state">${esc(STATE[s.state] ?? s.state)}</td></tr>`;
     }).join('')}</tbody>`;
   }).join('');
-  const html = `<thead><tr><th scope="col">Slot</th><th scope="col">RF</th><th scope="col">Plan</th><th scope="col">Box</th><th scope="col">Input</th><th scope="col"><span class="vh">State</span></th></tr></thead>${rows}`;
+  const html = `<colgroup><col class="c-mod"><col class="c-slot"><col class="c-rf"><col><col><col class="c-in"><col class="c-st"></colgroup><thead><tr><th scope="col">RF module</th><th scope="col" class="n">Slot</th><th scope="col" class="n">RF</th><th scope="col">Plan</th><th scope="col">Box</th><th scope="col" class="n">Input Mb/s</th><th scope="col"><span class="vh">State</span></th></tr></thead>${rows}`;
   if ($('slots').innerHTML !== html) $('slots').innerHTML = html;
   // (the drift not of one slot: the RF modules' settings)
   const other = d.drift.filter((x) => !/^slot \d+ /.test(x.what));
