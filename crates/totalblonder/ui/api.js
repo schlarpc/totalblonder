@@ -37,6 +37,9 @@ export class Answer {
   get ok() { return this.status >= 200 && this.status < 300; }
   /** The API's error as a person reads it: its message, or the body's text. */
   get error() {
+    // (the API's own words for a 401 name its header and the host file's key: the page
+    // shows its sign-in instead, and says no more than this)
+    if (this.status === 401) return 'not signed in';
     const e = this.body && this.body.error;
     if (e && e.message) return e.message;
     if (typeof this.body === 'string' && this.body.trim()) return this.body.trim();

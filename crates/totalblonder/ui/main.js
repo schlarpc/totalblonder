@@ -47,7 +47,7 @@ function show(hash) {
   if (page === 'watch') viewer.open(id); else viewer.close();
   if (page === 'modulator') modulator.poll();
 }
-addEventListener('hashchange', () => show(location.hash.slice(1)));
+addEventListener('hashchange', () => { if (!signedOut) show(location.hash.slice(1)); });
 
 // ---------------------------------------------------------------- the band and the strip
 function header(d, stale) {
@@ -155,12 +155,21 @@ const refusedMsg = (on) => {
   $('signin-err').hidden = !on;
   $('signin-err').textContent = on ? 'The server refused this token.' : '';
 };
+/** Whether the sign-in page alone is shown (nothing else works without a token). */
+function gate(on) {
+  $('gate').hidden = !on;
+  $('app').hidden = on;
+  document.querySelector('.strip').hidden = on;
+  document.querySelector('.top .meta').hidden = on;
+  if (on) $('conn').hidden = true;
+}
 async function signOut(refused) {
   const first = !signedOut;
   signedOut = true;
-  $('signin').hidden = false;
-  $('conn').hidden = true;
-  $('forget-li').hidden = !token();
+  gate(true);
+  // (the page's channel stops: the stream is the page's, not the gate's)
+  viewer.close();
+  $('forget-li').hidden = true;
   if (refused) refusedMsg(true);
   if (!first) return;
   $('signin-token').focus();
@@ -169,8 +178,6 @@ async function signOut(refused) {
   $('signin-where').innerHTML = file
     ? `The token is in <code>${esc(file)}</code> on the server.`
     : 'The token is in the server\u2019s token file.';
-  // (the Watch page needs no token: what can be watched is read all the same)
-  viewer.load();
 }
 onRefused(() => signOut(token() != null));
 $('signin').addEventListener('submit', async (e) => {
@@ -188,7 +195,7 @@ $('signin').addEventListener('submit', async (e) => {
     return;
   }
   signedOut = false;
-  $('signin').hidden = true;
+  gate(false);
   $('signin-token').value = '';
   refusedMsg(false);
   $('forget-li').hidden = false;
@@ -199,10 +206,10 @@ $('signin').addEventListener('submit', async (e) => {
 });
 $('forget').addEventListener('click', (e) => {
   e.preventDefault();
+  if (!confirm('Log out of this browser? You will need the API token to sign in again.')) return;
   forgetToken();
   refusedMsg(false);
   signOut(false);
-  $('forget-li').hidden = true;
 });
 $('forget-li').hidden = !token();
 
@@ -269,5 +276,10 @@ viewer.bind(() => {
   if (lastLive) overview.draw(lastLive, wasStale);
   if (lineup.hasLineup()) lineup.draw();
 });
-show(location.hash.slice(1));
-loop();
+// (no token kept: the sign-in page alone, and no request that needs one)
+if (token()) {
+  show(location.hash.slice(1));
+  loop();
+} else {
+  signOut(false);
+}

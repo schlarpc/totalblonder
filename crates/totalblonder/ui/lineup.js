@@ -601,7 +601,7 @@ export async function load() {
   const [a, cfg] = await Promise.all([call('GET', '/api/lineup'), call('GET', '/api/config')]);
   if (cfg.ok) S.config = cfg.body;
   inputsView.forget();
-  if (!a.ok) { showErr(`Line-up not read: ${a.error}`); return; }
+  if (!a.ok) { if (a.status !== 401) showErr(`Line-up not read: ${a.error}`); return; }
   S.lineup = a.body;
   S.etag = a.headers.get('ETag');
   S.generation = S.live ? runOf(S.live) : null;

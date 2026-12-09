@@ -22,7 +22,19 @@
 </div>
 <p class="conn" id="conn" role="status" hidden></p>
 
-<div class="wrap">
+<!-- Sign in: the whole page until a token the server takes is saved (nothing else works
+     without one) -->
+<div class="gate" id="gate" hidden>
+  <form class="box signin" id="signin" aria-labelledby="signin-h">
+    <h2 id="signin-h">Sign in</h2>
+    <div class="row"><label for="signin-token">API token</label><input type="password" id="signin-token" autocomplete="current-password" spellcheck="false" required></div>
+    <p class="note" id="signin-where"></p>
+    <p class="err" id="signin-err" role="alert" hidden></p>
+    <div class="actions left"><button type="submit" class="btn pri" id="signin-save">Sign In</button></div>
+  </form>
+</div>
+
+<div class="wrap" id="app">
   <nav class="nav" aria-label="Pages">
     <h3>Information</h3>
     <ul><li><a href="#status" data-page="status">Status</a></li><li><a href="#events" data-page="events">Event Log</a></li></ul>
@@ -30,18 +42,10 @@
     <ul><li><a href="#lineup" data-page="lineup">Line-up</a></li><li><a href="#inputs" data-page="inputs">Inputs</a></li><li><a href="#watch" data-page="watch">Watch</a></li></ul>
     <h3>Plant</h3>
     <ul><li><a href="#carriers" data-page="carriers">Carriers</a></li><li><a href="#modulator" data-page="modulator">Modulator</a></li></ul>
-    <ul class="nav-end" id="forget-li" hidden><li><a href="#" id="forget">Forget token</a></li></ul>
+    <ul class="nav-end" id="forget-li" hidden><li><a href="#" id="forget">Log out</a></li></ul>
   </nav>
 
   <main class="main">
-    <!-- Sign in: shown when the API refuses this browser (no token, or another) -->
-    <form class="box signin" id="signin" aria-labelledby="signin-h" hidden>
-      <h2 id="signin-h">Sign in</h2>
-      <div class="row"><label for="signin-token">API token</label><input type="password" id="signin-token" autocomplete="current-password" spellcheck="false" required></div>
-      <p class="note" id="signin-where"></p>
-      <p class="err" id="signin-err" role="alert" hidden></p>
-      <div class="actions left"><button type="submit" class="btn pri" id="signin-save">Save</button></div>
-    </form>
 
     <!-- Status -->
     <section class="page" id="page-status" aria-labelledby="h-status">
