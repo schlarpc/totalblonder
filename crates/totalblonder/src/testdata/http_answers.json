@@ -402,14 +402,14 @@
       ],
       [
         "content-length",
-        "99"
+        "78"
       ],
       [
         "connection",
         "close"
       ]
     ],
-    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"no reload 5 is kept (the last 32 are: GET /api/reloads)\"}}\n"
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"no reload 5 (the last 32 are kept)\"}}\n"
   },
   {
     "request": "control GET /api/reloads/x",
@@ -421,14 +421,14 @@
       ],
       [
         "content-length",
-        "99"
+        "78"
       ],
       [
         "connection",
         "close"
       ]
     ],
-    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"no reload x is kept (the last 32 are: GET /api/reloads)\"}}\n"
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"no reload x (the last 32 are kept)\"}}\n"
   },
   {
     "request": "control POST /api/program/news/source?force=slate",
@@ -478,14 +478,14 @@
       ],
       [
         "content-length",
-        "230"
+        "136"
       ],
       [
         "connection",
         "close"
       ]
     ],
-    "body": "{\"error\":{\"code\":\"cross_origin\",\"message\":\"POST /api/program/news/source: Origin http://evil.example is not this server's (http://t or https://t): the control API takes changes only from its own pages and from clients that are not browsers\"}}\n"
+    "body": "{\"error\":{\"code\":\"cross_origin\",\"message\":\"POST /api/program/news/source: Origin http://evil.example is not this server's (http://t or https://t)\"}}\n"
   },
   {
     "request": "control POST /api/program/news/source?force=slate",
@@ -497,14 +497,14 @@
       ],
       [
         "content-length",
-        "254"
+        "124"
       ],
       [
         "connection",
         "close"
       ]
     ],
-    "body": "{\"error\":{\"code\":\"cross_origin\",\"message\":\"POST /api/program/news/source: the browser says this request comes from another site (Sec-Fetch-Site: cross-site); the control API takes changes only from its own pages and from clients that are not browsers\"}}\n"
+    "body": "{\"error\":{\"code\":\"cross_origin\",\"message\":\"POST /api/program/news/source: from another site (Sec-Fetch-Site: cross-site)\"}}\n"
   },
   {
     "request": "control POST /api/program/news/source?force=slate",
@@ -535,14 +535,14 @@
       ],
       [
         "content-length",
-        "215"
+        "121"
       ],
       [
         "connection",
         "close"
       ]
     ],
-    "body": "{\"error\":{\"code\":\"cross_origin\",\"message\":\"POST /api/program/news/source: Origin null is not this server's (http://t or https://t): the control API takes changes only from its own pages and from clients that are not browsers\"}}\n"
+    "body": "{\"error\":{\"code\":\"cross_origin\",\"message\":\"POST /api/program/news/source: Origin null is not this server's (http://t or https://t)\"}}\n"
   },
   {
     "request": "control POST /api/modulator/pause?minutes=5",
@@ -760,14 +760,14 @@
       ],
       [
         "content-length",
-        "97"
+        "64"
       ],
       [
         "connection",
         "close"
       ]
     ],
-    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"no alarm \\\"nothing\\\" is on the list (GET /api/alarms)\"}}\n"
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"no alarm \\\"nothing\\\"\"}}\n"
   },
   {
     "request": "control POST /api/alarms/gpu/ack?seq=x",
@@ -855,14 +855,14 @@
       ],
       [
         "content-length",
-        "131"
+        "122"
       ],
       [
         "connection",
         "close"
       ]
     ],
-    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"the modulator's supervisor is off ([modulator] enabled = false), or has not started yet\"}}\n"
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"the modulator's supervisor is off ([modulator] enabled = false) or not started\"}}\n"
   },
   {
     "request": "control GET /guide.xml",
@@ -1373,14 +1373,14 @@
       ],
       [
         "content-length",
-        "165"
+        "144"
       ],
       [
         "connection",
         "close"
       ]
     ],
-    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"?format=toml: format is not \\\"toml\\\" (the lineup file as TOML is GET /api/lineup.toml): GET /api/lineup takes format=json\"}}\n"
+    "body": "{\"error\":{\"code\":\"bad_query\",\"message\":\"?format=toml: format is not \\\"toml\\\" (TOML: GET /api/lineup.toml): GET /api/lineup takes format=json\"}}\n"
   },
   {
     "request": "control GET /api/lineup?format=json",
@@ -1591,14 +1591,14 @@
       ],
       [
         "content-length",
-        "128"
+        "102"
       ],
       [
         "connection",
         "close"
       ]
     ],
-    "body": "{\"error\":{\"code\":\"unsupported_media_type\",\"message\":\"TOML is taken for a whole lineup only (PUT /api/lineup); a part is JSON\"}}\n"
+    "body": "{\"error\":{\"code\":\"unsupported_media_type\",\"message\":\"TOML only for PUT /api/lineup; a part is JSON\"}}\n"
   },
   {
     "request": "control PATCH /api/lineup",
@@ -1656,14 +1656,14 @@
       ],
       [
         "content-length",
-        "173"
+        "95"
       ],
       [
         "connection",
         "close"
       ]
     ],
-    "body": "{\"error\":{\"code\":\"unsupported_media_type\",\"message\":\"a JSON Patch (application/json-patch+json) is taken by PATCH /api/lineup, the whole lineup: its paths name the parts\"}}\n"
+    "body": "{\"error\":{\"code\":\"unsupported_media_type\",\"message\":\"a JSON Patch goes to PATCH /api/lineup\"}}\n"
   },
   {
     "request": "control PUT /api/lineup",
@@ -2616,7 +2616,7 @@
       ],
       [
         "content-length",
-        "100"
+        "69"
       ],
       [
         "connection",
@@ -2639,7 +2639,7 @@
         "same-origin"
       ]
     ],
-    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"no such program on the air (GET /api/channels lists them)\"}}"
+    "body": "{\"error\":{\"code\":\"not_found\",\"message\":\"no such program on the air\"}}"
   },
   {
     "request": "tuner GET /stream/x/1",

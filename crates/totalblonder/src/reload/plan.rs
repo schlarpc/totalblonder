@@ -256,7 +256,7 @@ impl Plan {
         let mut v = Vec::new();
         match &self.experiment {
             Some(Some(e)) => v.push(format!(
-                "experiment: now for {} (not for production)",
+                "experiment: on for {} (not for production)",
                 e.services.join(", ")
             )),
             Some(None) => v.push("experiment: ended".to_owned()),
@@ -2174,7 +2174,7 @@ mod tests {
         assert!(
             p.describe()
                 .iter()
-                .any(|l| l.contains("experiment: now for s"))
+                .any(|l| l.contains("experiment: on for s"))
         );
         let c = with("services = [\"s\", \"t\"]\nvideo_pause_every_s = 10\nvideo_pause_ms = 100\n");
         assert!(plan(&b, &c, &Limits::of(&a)).unwrap().experiment.is_some());

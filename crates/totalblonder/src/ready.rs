@@ -390,16 +390,13 @@ impl ReadyWorkers {
         );
         if inputs > 0 {
             line.push_str(&format!(
-                "; this reload starts {inputs} decoder{} (one per network input, one per \
-                 program and role of a file input): {from_pool} take{} a ready worker at once",
+                "; this reload starts {inputs} decoder{}: {from_pool} take{} a ready worker",
                 if inputs == 1 { "" } else { "s" },
                 if from_pool == 1 { "s" } else { "" },
             ));
             if inputs > from_pool {
                 line.push_str(&format!(
-                    ", {} wait for the pool's next workers while it can make them (about \
-                     three a second), and start a worker of their own while its refill \
-                     waits (each such start may make a tick late on an NVIDIA card)",
+                    ", {} start their own (each may make a tick late on an NVIDIA card)",
                     inputs - from_pool
                 ));
             }

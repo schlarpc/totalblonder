@@ -326,7 +326,7 @@ impl Tuner {
             .map(|c| (c.carrier, c.number))
         else {
             return not_found(&format!(
-                "no program {id:?} on the air (GET /api/channels lists them)"
+                "no program {id:?} on the air"
             ));
         };
         let mut a = answer("200 OK", "video/mp2t", String::new());
@@ -378,7 +378,7 @@ impl Tuner {
         let mut a = match &plan.player_dir {
             Some(dir) => player_file(dir, path),
             None => not_found(
-                "the player is not installed: set [tuner] player_dir (the Nix package sets it)",
+                "the player is not installed: set [tuner] player_dir",
             ),
         };
         a.headers.extend([

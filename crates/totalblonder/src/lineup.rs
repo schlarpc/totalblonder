@@ -214,7 +214,7 @@ fn value_of(at: &str, j: &Json) -> Result<Value, String> {
     Ok(match j {
         Json::Null => {
             return Err(
-                "null is not a TOML value: leave the key out (in a PATCH, null removes it)".into(),
+                "null is not a TOML value: leave the key out".into(),
             );
         }
         Json::Bool(b) => Value::from(*b),
@@ -862,8 +862,8 @@ fn body_json(req: &Request) -> Result<Json, Refusal> {
                 .is_ok_and(|d| !d.as_table().is_empty())
         {
             m.push_str(
-                ". It reads as TOML: a whole lineup in TOML is sent with -H 'Content-Type: \
-                 application/toml' to PUT /api/lineup; a part is JSON",
+                ". It reads as TOML: send it with Content-Type: application/toml to PUT \
+                 /api/lineup",
             );
         } else if !t.is_empty()
             && !t.starts_with(['{', '[', '"'])
@@ -1000,7 +1000,7 @@ fn add(doc: &mut Json, p: &[&str], v: Json) -> Result<(), Refusal> {
 fn no_nulls(j: &Json) -> Result<(), Refusal> {
     match j {
         Json::Null => Err(bad(
-            "null is not a TOML value: leave the key out (in a PATCH, null removes it)".into(),
+            "null is not a TOML value: leave the key out".into(),
         )),
         Json::Array(a) => a.iter().try_for_each(no_nulls),
         Json::Object(o) => o.values().try_for_each(no_nulls),
@@ -1268,8 +1268,8 @@ pub fn read(now: &LineupNow, path: &[String], toml: bool, resolved: bool) -> Ans
             // (a key a program inherits, not set at this level)
             Some((lv, rest)) if lv.len() > 1 => Refusal {
                 message: format!(
-                    "/api/lineup/{}: not set here; {} is inherited (from {}): GET it with \
-                     ?resolved=1 for the value in force and where it is set",
+                    "/api/lineup/{}: not set here; {} is inherited from {}: GET it with \
+                     ?resolved=1",
                     url_of(&p),
                     rest[0],
                     lv[1..]
@@ -1310,9 +1310,7 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
         return error(
             "409 Conflict",
             "no_lineup_file",
-            "the host file names no lineup file ([lineup] file): the lineup is in the host \
-             file, which the server never writes; it is read-only through the API (SPEC \
-             §13.5.1)",
+            "the lineup is read-only: the host file names no lineup file ([lineup] file)",
         );
     };
     let etag = source::etag(&running.text);
@@ -1340,8 +1338,7 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
         let mut e = error(
             "412 Precondition Failed",
             "precondition_failed",
-            "the lineup changed since it was read; nothing was changed: read it again and \
-             make the change on it"
+            "the lineup changed since it was read: read it again and make the change on it"
                 .to_owned(),
         );
         e.etag = Some(etag);
@@ -1361,8 +1358,7 @@ pub fn write(reloader: &mut Reloader, req: &Request, now: i64) -> Answer {
             "428 Precondition Required",
             "precondition_required",
             format!(
-                "{why}: send If-Match: {etag} (the ETag of the lineup that runs; GET it first) \
-                 to confirm, or ?dry_run=1 to see what it would do"
+                "{why}: send If-Match: {etag}, or ?dry_run=1"
             ),
         );
         e.etag = Some(etag);
@@ -1492,7 +1488,7 @@ fn move_hint(req: &Request, running: &str, error: Option<&str>) -> Option<String
     }
     let at = |c: &str| Json::String(format!("/carrier/{c}/program/{}", url_of(&[id])));
     Some(format!(
-        "program {id} is on carrier {from}: to move it in one reload, PATCH /api/lineup with \
+        "program {id} is on carrier {from}: to move it, PATCH /api/lineup with \
          Content-Type: application/json-patch+json and [{{\"op\": \"move\", \"from\": {}, \
          \"path\": {}}}]",
         at(&from),
@@ -1574,7 +1570,7 @@ pub fn health(
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     off = true;
                     why.push(format!(
-                        "the lineup file {} is missing; the server runs the lineup it had",
+                        "the lineup file {} is missing",
                         f.display()
                     ));
                 }
@@ -1661,8 +1657,7 @@ fn needs_if_match(old: &str, new: &str, req: &Request) -> Option<String> {
             && get(&a, &path[..path.len() - 1]).is_ok_and(|j| is_list(&j))
         {
             return Some(format!(
-                "this removes /api/lineup/{} by its place, and the places move as the list \
-                 changes",
+                "this removes /api/lineup/{} by its place",
                 url_of(&path)
             ));
         }
@@ -1696,8 +1691,7 @@ fn edited(file: &Path, there: bool, etag: &str) -> Answer {
         "409 Conflict",
         "lineup_edited",
         format!(
-            "{} {what}; nothing was changed. A whole lineup sent with If-Match: {etag} \
-             replaces it",
+            "{} {what}: PUT a whole lineup with If-Match: {etag} to replace it",
             file.display()
         ),
     )

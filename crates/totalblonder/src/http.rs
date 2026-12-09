@@ -402,7 +402,7 @@ async fn answer(
 fn host_field_wrong(head: &hyper::http::request::Parts) -> Option<String> {
     let given = head.headers.get_all(hyper::header::HOST).iter().count();
     if given > 1 {
-        return Some("more than one Host field (RFC 9112 §3.2)".to_owned());
+        return Some("more than one Host field".to_owned());
     }
     (given == 0 && head.uri.authority().is_none() && head.version != hyper::Version::HTTP_10)
         .then(|| "an HTTP/1.1 request must give its Host (RFC 9112 §3.2)".to_owned())

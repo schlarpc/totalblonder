@@ -1520,9 +1520,8 @@ fn a_reload_s_input_takes_a_worker_made_ahead() {
     let r = server.ask(&["--dry-run"]);
     assert!(
         r.ok && r.text.contains(
-            "decoder workers ready ahead: 2 of 2 wanted; this reload starts 1 decoder (one per \
-             network input, one per program and role of a file input): 1 takes a ready worker \
-             at once"
+            "decoder workers ready ahead: 2 of 2 wanted; this reload starts 1 decoder: 1 takes \
+             a ready worker"
         ),
         "{}",
         r.text

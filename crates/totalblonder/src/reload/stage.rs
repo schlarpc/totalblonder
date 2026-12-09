@@ -389,8 +389,7 @@ pub fn stages(
                     return Err(format!("carrier {c} is not in the file's tables"));
                 }
                 why.push(format!(
-                    "carrier {c} is made anew: it comes back in a later step, once the \
-                     carrier taken off has ended"
+                    "carrier {c} is made anew in a later step"
                 ));
             }
         }
@@ -411,8 +410,7 @@ pub fn stages(
                 ));
             }
             why.push(format!(
-                "service {service:?} joins carrier {c} at program {number} in a later step, \
-                 once the program taken off there has ended and its PIDs have rested"
+                "service {service:?} joins carrier {c} at program {number} in a later step"
             ));
         }
     }
@@ -436,8 +434,7 @@ pub fn stages(
         if copy_service_type(&mut tracks_first, old_t, at) && load(&text(&tracks_first)?).is_ok() {
             second = tracks_first;
             why.push(format!(
-                "service {service:?}: its tracks change under its old service type; the \
-                 type follows in a later step, once they are on air"
+                "service {service:?}: its tracks change first; its service type in a later step"
             ));
             holds.push(Hold::ServiceType(c, service.clone(), number));
         } else if let Some(p) = program_mut(&mut type_first, at)
@@ -463,8 +460,7 @@ pub fn stages(
                 return Err(format!("service {service:?} is not in the file's tables"));
             }
             why.push(format!(
-                "service {service:?}: its service type and its tracks cannot change one \
-                 after the other: it is taken off and joins again in a later step"
+                "service {service:?} is taken off and joins again in a later step"
             ));
             holds.push(Hold::Program(c, service.clone(), number));
         }

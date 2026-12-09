@@ -1232,8 +1232,7 @@ impl Reloader {
                 }
             } else if let Some(l) = &r.lineup {
                 report.notes.push(format!(
-                    "the lineup file {} is missing, and is not made from the seed: this reload \
-                     is not accepted",
+                    "the lineup file {} is missing",
                     l.path.display()
                 ));
             }
@@ -1431,8 +1430,7 @@ impl Reloader {
         let need = extra(plans);
         if others + need > left {
             return Err(format!(
-                "the carrier's rate has {} kbit/s left, and it takes {} (the statmux would \
-                 share it; or a lower max rate on the carrier)",
+                "the carrier has {} kbit/s left and it needs {}",
                 left.saturating_sub(others) / 1000,
                 need / 1000
             ));
@@ -1798,7 +1796,7 @@ impl Reloader {
         if !p.beside.is_empty() && self.beside.is_none() {
             hard.push(
                 "telemetry, the control API, the state file, the modulator's supervisor: this \
-                 run has none to replace (an offline run)"
+                 run has none to replace"
                     .into(),
             );
         }
@@ -2040,9 +2038,7 @@ impl Reloader {
                 self.text = text;
                 if self.flight.take().is_some() {
                     r.notes = vec![
-                        "the reload in flight is given up: the file gives the plan that \
-                         runs now"
-                            .into(),
+                        "the reload in flight is given up".into(),
                     ];
                 }
             }

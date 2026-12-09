@@ -1036,7 +1036,7 @@ fn register_source_control(plant: &Plant, live: &LiveMap, reg: &mut Registry) ->
                 return err(
                     "404 Not Found",
                     "not_found",
-                    format!("no program {service:?} runs (its service id is the program's id)"),
+                    format!("no program {service:?}"),
                 );
             };
             let want = call
@@ -2009,10 +2009,8 @@ fn calibrate(
 }
 
 /// What `POST /api/gpu/calibrate` answers first, whatever the timing found.
-const CALIBRATE_WARNING: &str = "warning: timed on air beside the running encoder: the output \
-     was disturbed while it ran (on the plant: a hub tick of 20 ms, about 190 mux slots \
-     skipped per carrier, PCR off by about 120 us). Time off the air instead: stop the server \
-     and run `totalblonder --config FILE --calibrate`.";
+const CALIBRATE_WARNING: &str = "warning: timed on air: the output was disturbed while it ran. \
+     To time off the air, stop the server and run `totalblonder --config FILE --calibrate`.";
 
 /// `POST /api/gpu/calibrate`: times the transform kernel's sizes now, on air (it disturbs
 /// the output), and keeps the choice for the next start (`crate::calibration`).
@@ -2556,8 +2554,7 @@ fn register_device_pause(
                     (
                         "200 OK",
                         format!(
-                            "resumed: the supervisor writes again within its limits (they had \
-                             halted: {})\n",
+                            "resumed (halted: {})\n",
                             crate::device::view::halt_text(&h)
                         ),
                     )

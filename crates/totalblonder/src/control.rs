@@ -635,7 +635,7 @@ impl Query {
             }
             if !p.values.is_empty() && !p.values.contains(&v.as_str()) {
                 let hint = if k == "format" && v == "toml" {
-                    " (the lineup file as TOML is GET /api/lineup.toml)"
+                    " (TOML: GET /api/lineup.toml)"
                 } else {
                     ""
                 };
@@ -1008,8 +1008,7 @@ impl Registry {
             None => Err(json_error(
                 "409 Conflict",
                 "no_lineup_file",
-                "the single-file mode: the server keeps no keys, every key is the host file's \
-                 [input_secrets]",
+                "single-file mode: keys are in the host file's [input_secrets]",
             )),
         }
     }
@@ -1028,7 +1027,7 @@ impl Registry {
             return json_error(
                 "404 Not Found",
                 "not_found",
-                &format!("no RTMP or SRT input {id:?} runs (others are not sent to)"),
+                &format!("no RTMP or SRT input {id:?}"),
             );
         };
         let kind = i["kind"].as_str().unwrap_or_default();
@@ -1085,8 +1084,8 @@ impl Registry {
                 "409 Conflict",
                 "host_key",
                 &format!(
-                    "input {id:?} has no key the server made: its key is the host file's \
-                     [input_secrets] (change it there), or it is no RTMP or SRT input"
+                    "input {id:?}: its key is in the host file's [input_secrets], or it is not \
+                     an RTMP or SRT input"
                 ),
             ));
         }
@@ -1345,8 +1344,7 @@ fn unauthorized() -> HttpAnswer {
     let mut a = json_error(
         "401 Unauthorized",
         "unauthorized",
-        "this needs the API's token: send Authorization: Bearer <token>. The token is in the \
-         server's token file ([control] token_file; GET /api/auth names it)",
+        "send Authorization: Bearer <token>, the token in [control] token_file",
     );
     a.headers.push(("WWW-Authenticate", "Bearer".to_owned()));
     a
@@ -1371,9 +1369,7 @@ fn cross_origin(req: &HttpRequest) -> Option<String> {
         && matches!(s, "cross-site" | "same-site")
     {
         return Some(format!(
-            "{} {}: the browser says this request comes from another site (Sec-Fetch-Site: {s}); \
-             the control API takes changes only from its own pages and from clients that are not \
-             browsers",
+            "{} {}: from another site (Sec-Fetch-Site: {s})",
             req.method, req.path
         ));
     }
@@ -1385,8 +1381,7 @@ fn cross_origin(req: &HttpRequest) -> Option<String> {
             .any(|scheme| origin.eq_ignore_ascii_case(&format!("{scheme}://{host}")));
     (!own).then(|| {
         format!(
-            "{} {}: Origin {origin} is not this server's (http://{host} or https://{host}): the control API takes \
-             changes only from its own pages and from clients that are not browsers",
+            "{} {}: Origin {origin} is not this server's (http://{host} or https://{host})",
             req.method, req.path
         )
     })
@@ -1506,7 +1501,7 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
                         "404 Not Found",
                         "not_found",
                         &format!(
-                            "no reload {id} is kept (the last {} are: GET /api/reloads)",
+                            "no reload {id} (the last {} are kept)",
                             crate::reload::KEPT
                         ),
                     ),
@@ -1522,7 +1517,7 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
             None if reg.live.is_some() => json_error(
                 "503 Service Unavailable",
                 "busy",
-                "the watcher has not looked at the plant yet (it does twice a second)",
+                "the watcher has not looked at the plant yet",
             ),
             None => not_found(),
         },
@@ -1553,7 +1548,7 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
                 (None, _) => json_error(
                     "404 Not Found",
                     "not_found",
-                    "this server sends no carrier, so there is nothing to watch",
+                    "this server sends no carrier",
                 ),
             }
         }
@@ -1562,8 +1557,7 @@ fn dispatch(reg: &Registry, req: &HttpRequest, method: &str) -> HttpAnswer {
             None => json_error(
                 "404 Not Found",
                 "not_found",
-                "the modulator's supervisor is off ([modulator] enabled = false), or has not \
-                 started yet",
+                "the modulator's supervisor is off ([modulator] enabled = false) or not started",
             ),
         },
         (
@@ -1622,7 +1616,7 @@ fn ui_file(dir: Option<&std::path::Path>, path: &str) -> HttpAnswer {
         return json_error(
             "404 Not Found",
             "not_found",
-            "the web UI is not installed: set [control] ui_dir (the Nix package sets it)",
+            "the web UI is not installed: set [control] ui_dir",
         );
     };
     let rel = path.strip_prefix("/ui").unwrap_or(path);
@@ -1700,7 +1694,7 @@ fn operator(op: &crate::alarms::Operator, path: &str, key: Option<&str>, q: &Que
                 Err(crate::alarms::AckError::NotFound) => json_error(
                     "404 Not Found",
                     "not_found",
-                    &format!("no alarm {key:?} is on the list (GET /api/alarms)"),
+                    &format!("no alarm {key:?}"),
                 ),
                 Err(crate::alarms::AckError::Changed(now)) => json_error(
                     "409 Conflict",
@@ -1786,8 +1780,7 @@ impl Registry {
             return json_error(
                 "415 Unsupported Media Type",
                 "unsupported_media_type",
-                "a JSON Patch (application/json-patch+json) is taken by PATCH /api/lineup, the \
-                 whole lineup: its paths name the parts",
+                "a JSON Patch goes to PATCH /api/lineup",
             );
         }
         if !(toml
@@ -1810,7 +1803,7 @@ impl Registry {
             return json_error(
                 "415 Unsupported Media Type",
                 "unsupported_media_type",
-                "TOML is taken for a whole lineup only (PUT /api/lineup); a part is JSON",
+                "TOML only for PUT /api/lineup; a part is JSON",
             );
         }
         match w(Request {
@@ -1908,9 +1901,8 @@ impl Api {
         let fresh = match new {
             Some(a) => Some(crate::http::serve(a, self.site.clone()).map_err(|e| {
                 format!(
-                    "the {} cannot listen on {a}: {e} (the old listener serves on; \
-                     an address on the port it has now is not free while it serves: move to \
-                     another port, or restart)",
+                    "the {} cannot listen on {a}: {e}; it stays where it is: move it to another \
+                     port, or restart",
                     self.site.label()
                 )
             })?),
@@ -2020,9 +2012,7 @@ impl ReloadSocket {
         let (status, body) = match (allowed, line.trim()) {
             (false, _) => (
                 "403 Forbidden",
-                "only the server's own user and root may ask through its reload socket (as \
-                 the control API takes only those who can read its token file): run this as \
-                 root (sudo), or as the server's user\n"
+                "run this as root (sudo) or as the server's user\n"
                     .to_owned(),
             ),
             (true, "reload") => reg.reload(false),
@@ -2469,7 +2459,7 @@ mod tests {
             let Asked::Refused(why) = ReloadSocket::ask(&path, word) else {
                 panic!("{word}: answered another user");
             };
-            assert!(why.contains("token file") && why.contains("sudo"), "{why}");
+            assert!(why.contains("server's user") && why.contains("sudo"), "{why}");
         }
         // the server's own user is answered
         let mine = tempfile::tempdir().unwrap();

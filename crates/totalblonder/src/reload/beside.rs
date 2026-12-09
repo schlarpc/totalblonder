@@ -122,7 +122,7 @@ pub fn supervisor_lines(new: Option<&DevicePlan>) -> Vec<String> {
         if apply { "apply" } else { "report" },
     )];
     if !apply {
-        v.push("modulator (report mode): no write; differences are reported as drift".to_owned());
+        v.push("modulator (report mode): no write".to_owned());
         return v;
     }
     let mut empty = Vec::new();
