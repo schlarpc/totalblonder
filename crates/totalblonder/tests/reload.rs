@@ -1034,12 +1034,14 @@ fn two_caption_languages_on_air() {
     assert_eq!(s1.reassembler().seq_breaks, 0);
 }
 
-/// Each change of the text a receiver shows, with the presentation time (90 kHz) of the
-/// picture that made it.
+/// Each change of what a receiver shows, with the presentation time (90 kHz) of the picture
+/// that made it.
 type ShownChanges = Vec<(i64, String)>;
 
 /// What a receiver shows of CC1 and of CEA-708 service 1 through `pics` (display order): each
-/// change of the text on the screen, the first state (nothing) left out.
+/// change of the text on the screen, the first state (nothing) left out. Service 1's text is
+/// followed by ` @` and the horizontal anchor of each window showing text (CTA-708-E §8.4.5:
+/// on the grid of the display's aspect, 210 columns at 16:9, 160 at 4:3).
 fn shown_changes(pics: &[common::CaptionedPicture]) -> (ShownChanges, ShownChanges) {
     use tb_captions::cea608::Channel;
     use tb_captions::cea608::decode::Decoder as Dec608;
@@ -1061,7 +1063,13 @@ fn shown_changes(pics: &[common::CaptionedPicture]) -> (ShownChanges, ShownChang
                 0 | 1 => {}
                 _ => {
                     if s1.feed(valid, ty, data) {
-                        push(&mut u1, p.pts, s1.svc.text().trim().into());
+                        let mut t: String = s1.svc.text().trim().into();
+                        for (id, rows) in s1.svc.screen() {
+                            if let (false, Some(w)) = (rows.is_empty(), s1.svc.window(id)) {
+                                t.push_str(&format!(" @{}", w.ah));
+                            }
+                        }
+                        push(&mut u1, p.pts, t);
                     }
                 }
             }
@@ -1072,25 +1080,17 @@ fn shown_changes(pics: &[common::CaptionedPicture]) -> (ShownChanges, ShownChang
     (t1, u1)
 }
 
-/// An encoder switch with the same caption source goes on showing the same caption (GUIDE §4:
-/// the clear is for a change of caption source, "what the old source put on the screen is
-/// cleared"; here the source does not change). A reload changes b's `max_kbps` (a new encoder
-/// session, SPEC §12.1) while a caption of its live input's subtitle file is on the screen:
-/// a receiver shows it without a break (no EDM on CC1, no DeleteWindows on CEA-708 service 1
-/// before the cue's end), and the next caption comes in time with the pictures: six seconds
-/// after the first, as the cues say, within two frames (67 ms; CTA-608-E B.11.7 calls 1 to 4
-/// frames unobjectionable, and the captioner places a cue within a field period: a frame for
-/// the rounding of each of the two times). The pictures between have the input's time: the
-/// switch freezes the picture and the input goes on, so the output's time of an input picture
-/// is the same before and after the switch.
-#[test]
-#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
-fn an_encoder_switch_keeps_the_caption_on_the_screen() {
+/// Program b, captions from its live input's subtitle file, its video entry `video` before a
+/// reload at 6 s and `after` from it: what a receiver shows of CC1 and of CEA-708 service 1
+/// ([`shown_changes`]). The first caption is on the screen at the reload (on the input's clock
+/// 4 to 9 s; the input is on air from about 3 s, `source::FallbackTimes::promote_after`), the
+/// second, 10 to 11 s, after it. The reload's switch is made: two MPEG-2 sessions, each clean,
+/// the carrier clean.
+fn captions_across_a_switch(name: &str, video: &str, after: &str) -> (ShownChanges, ShownChanges) {
     let (gpu, _card) = gpu();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let srt = d.join("b.srt");
-    // (on the input's clock: on air from about 3 s, `source::FallbackTimes::promote_after`)
     std::fs::write(
         &srt,
         "1\n00:00:04,000 --> 00:00:09,000\nBefore and after\n\n\
@@ -1098,41 +1098,83 @@ fn an_encoder_switch_keeps_the_caption_on_the_screen() {
     )
     .unwrap();
     let file = subtitled_input(d, &srt);
-    let with = |kbps: u32| {
+    let with = |v: &str| {
         plant(
             &gpu,
             false,
             &file,
             "A",
-            // (the format's raster and aspect: no encoder switch when the input comes on)
-            &format!(
-                "format = \"480i\", max_kbps = {kbps}, raster = \"format\", aspect = \"4:3\" }}\n\
-                 live_input = \"f\"\ncaptions = {{ from = \"input_subtitles\""
-            ),
+            &format!("{v} }}\nlive_input = \"f\"\ncaptions = {{ from = \"input_subtitles\""),
         )
     };
-    let base = with(4000);
-    let r = run_inputs(d, "cc-switch", &base, &[(6.0, with(5000))], 14.0);
-    assert_eq!(r.results, vec!["applied"]);
-    clean(&r.ts[0], "captions across a switch");
-    // (the switch was made: two encoder sessions)
+    let r = run_inputs(d, name, &with(video), &[(6.0, with(after))], 14.0);
+    assert_eq!(r.results, vec!["applied"], "{name}");
+    clean(&r.ts[0], name);
     m2v_clean(&r.ts[0], 0x41, 2);
-    let pics = captions_announced(&r.ts[0], 0x40, 0x41, "captions across a switch");
+    let pics = captions_announced(&r.ts[0], 0x40, 0x41, name);
     let (t1, u1) = shown_changes(&pics);
-    eprintln!("CC1: {t1:?}\nservice 1: {u1:?}");
-    for (what, seen) in [("CC1", &t1), ("CEA-708 service 1", &u1)] {
-        let texts: Vec<&str> = seen.iter().map(|(_, t)| t.as_str()).collect();
-        assert_eq!(
-            texts,
-            ["Before and after", "", "After the switch", ""],
-            "{what}: {seen:?}"
-        );
-        let apart_ms = (seen[2].0 - seen[0].0) as f64 / 90.0;
-        assert!(
-            (apart_ms - 6000.0).abs() <= 2.0 * 1001.0 / 30.0,
-            "{what}: the captions {apart_ms:.0} ms apart, not 6000: {seen:?}"
-        );
-    }
+    eprintln!("{name}: CC1: {t1:?}\n{name}: service 1: {u1:?}");
+    (t1, u1)
+}
+
+/// The changes `seen` are `want`, and the second caption (`want[at]`) comes six seconds after
+/// the first, as the cues say, within two frames (67 ms; CTA-608-E B.11.7 calls 1 to 4 frames
+/// unobjectionable, and the captioner places a cue within a field period: a frame for the
+/// rounding of each of the two times). The pictures between have the input's time: a switch
+/// freezes the picture and the input goes on, so the output's time of an input picture is the
+/// same before and after it.
+fn shown_as(what: &str, seen: &ShownChanges, want: &[&str], at: usize) {
+    let texts: Vec<&str> = seen.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(texts, want, "{what}: {seen:?}");
+    let apart_ms = (seen[at].0 - seen[0].0) as f64 / 90.0;
+    assert!(
+        (apart_ms - 6000.0).abs() <= 2.0 * 1001.0 / 30.0,
+        "{what}: the captions {apart_ms:.0} ms apart, not 6000: {seen:?}"
+    );
+}
+
+/// An encoder switch with the same caption source goes on showing the same caption (GUIDE §4:
+/// the clear is for a change of caption source, "what the old source put on the screen is
+/// cleared"; here the source does not change). A reload changes b's `max_kbps` (a new encoder
+/// session, SPEC §12.1) while a caption of its live input's subtitle file is on the screen:
+/// a receiver shows it without a break (no EDM on CC1, no DeleteWindows on CEA-708 service 1
+/// before the cue's end), and the next caption comes in time with the pictures
+/// ([`shown_as`]).
+#[test]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
+fn an_encoder_switch_keeps_the_caption_on_the_screen() {
+    // (the format's raster and aspect: no encoder switch when the input comes on)
+    let v = |kbps: u32| {
+        format!("format = \"480i\", max_kbps = {kbps}, raster = \"format\", aspect = \"4:3\"")
+    };
+    let (t1, u1) = captions_across_a_switch("cc-switch", &v(4000), &v(5000));
+    let want = ["Before and after", "", "After the switch", ""];
+    shown_as("CC1", &t1, &want, 2);
+    let want = ["Before and after @79", "", "After the switch @79", ""];
+    shown_as("CEA-708 service 1", &u1, &want, 2);
+}
+
+/// A switch that changes the display aspect (4:3 to 16:9, SPEC §8.2) is a switch with the
+/// same caption source too: CC1 shows the caption without a break, and CEA-708 service 1
+/// moves it onto the 16:9 grid (its centered window anchored at column 104 of 210, not 79 of
+/// 160: CTA-708-E §8.2, §8.4.5) without a break: the caption is replaced, never cleared first.
+#[test]
+#[ignore = "fault: at an aspect switch the captioner starts anew on the other CEA-708 grid with its own erase (EDM, DeleteWindows), so the caption on the screen blinks; GUIDE §4 clears only for a change of caption source"]
+fn an_aspect_switch_moves_the_caption_without_a_break() {
+    let v = |aspect: &str| {
+        format!("format = \"480i\", max_kbps = 4000, raster = \"format\", aspect = \"{aspect}\"")
+    };
+    let (t1, u1) = captions_across_a_switch("cc-aspect", &v("4:3"), &v("16:9"));
+    let want = ["Before and after", "", "After the switch", ""];
+    shown_as("CC1", &t1, &want, 2);
+    let want = [
+        "Before and after @79",
+        "Before and after @104",
+        "",
+        "After the switch @104",
+        "",
+    ];
+    shown_as("CEA-708 service 1", &u1, &want, 3);
 }
 
 /// A second reload that changes the video entry again while the first one's switch is still
