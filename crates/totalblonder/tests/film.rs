@@ -379,3 +379,167 @@ fn film_programs_keep_going_through_switches() {
         );
     }
 }
+
+/// The run lengths (fields) of the pictures presented from `from_s` seconds after the first,
+/// in display order.
+fn fields_from(mut pics: Vec<Shown>, from_s: f64) -> Vec<u8> {
+    pics.sort_by_key(|p| p.pts);
+    let first = pics[0].pts;
+    pics.iter()
+        .filter(|p| (p.pts - first) as f64 / 90_000.0 >= from_s)
+        .map(|p| p.fields)
+        .collect()
+}
+
+/// Frame-rate conversion through the whole server (SPEC §5.4): a 25 frames/s input and a 50
+/// fields/s one on 480i programs, offline. From 25p, a film-mode program's pictures (MPEG-2
+/// repeat_first_field, H.264 pic_struct) are each shown for two or three fields, in the
+/// cadence of `R = 2400/1001` (never two threes in a row, never three twos: 2,2,3,2,3 with a
+/// three fewer every 1001 pictures), the fields alternating through them (H.262 §7.12, H.264
+/// §D.2.3); a program without film mode codes those fields as frames. From 50i the program's
+/// frames are made of its fields. The carrier passes `tb-ts-verify`, the MPEG-2 streams
+/// `tb-m2v-verify` (SCTE 43 at 256-QAM), the H.264 stream the cable verifier.
+#[test]
+#[ignore = "slow on the reference kernels: run by hand, see the module documentation"]
+fn inputs_at_25p_and_50i_are_shown_by_the_cadence() {
+    let h264_worker = worker().filter(|w| {
+        tb_encoder_client::EncoderPool::new(tb_encoder_client::EncoderConfig::new(w)).is_ok()
+    });
+    if h264_worker.is_none() {
+        let why = "H.264 program skipped: no tb-encworker (set TB_ENCWORKER)";
+        assert!(
+            std::env::var_os("TB_ALLOW_SKIP").is_some(),
+            "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+        );
+        eprintln!("SKIPPED, NOT A PASS: {why}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let program = |n: u16, id: &str, input: &str, codec: &str, film: bool| {
+        format!(
+            "[[carrier.program]]\nnumber = {n}\nid = \"{id}\"\nshort_name = \"{id}\"\n\
+             virtual_channel = \"20.{n}\"\nsource_id = {n}\nlive_input = \"{input}\"\n\
+             video = {{ format = \"480i\", codec = \"{codec}\", max_kbps = 4000, film = {film}, \
+             raster = \"format\", aspect = \"4:3\" }}\n\
+             audio = [ {{ rate_kbps = 192 }} ]\n"
+        )
+    };
+    let gpu = std::env::var("TB_FILM_TEST_GPU").unwrap_or_else(|_| "ref".into());
+    let _card = common::card(gpu != "ref");
+    let mut text = format!(
+        "[tuning.gpu]\nkind = \"{gpu}\"\n[control]\nbind = \"127.0.0.1:0\"\n[statmux]\nenabled = false\n\
+         [[input.file]]\nid = \"f25p\"\npath = \"{d}/f.ts\"\n\
+         [[input.file]]\nid = \"f50i\"\npath = \"{d}/g.ts\"\n\
+         [[carrier]]\nid = 1\ndestination = \"file:{d}/c1.ts\"\n{m}{i}{p}",
+        d = dir.path().display(),
+        m = program(1, "m", "f25p", "mpeg2", true),
+        i = program(3, "i", "f50i", "mpeg2", false),
+        p = program(4, "p", "f25p", "mpeg2", false),
+    );
+    if h264_worker.is_some() {
+        text.push_str(&program(2, "h", "f25p", "h264", true));
+    }
+    let plant = totalblonder::config::load(&text).unwrap();
+    let tel = tb_telemetry::init(&tb_telemetry::Config::default()).unwrap();
+    let seconds = 11.0;
+    totalblonder::runtime::run(
+        plant,
+        totalblonder::runtime::Mode::Offline {
+            duration: Duration::from_secs_f64(seconds),
+            dir: out.clone(),
+            unix0: None,
+            synthetic_inputs: true,
+        },
+        &tel,
+    )
+    .unwrap();
+    let ts = std::fs::read(out.join("carrier-1.ts")).unwrap();
+    let last_s = (ts.len() as f64 * 8.0 / 38_600_000.0) - 1.0;
+    let report = tb_ts_verify::check(
+        &ts,
+        &tb_ts_verify::Options {
+            rate: Some(38_600_000.0),
+            ..tb_ts_verify::Options::default()
+        },
+    );
+    let bad: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule.info().severity <= tb_ts_verify::Severity::S3)
+        .filter(|f| !(f.rule.info().id == "PTS-REPETITION" && f.time.is_some_and(|t| t >= last_s)))
+        .map(tb_ts_verify::Finding::line)
+        .collect();
+    assert!(bad.is_empty(), "tb-ts-verify:\n{}", bad.join("\n"));
+    let m2v = |pid: u16| {
+        let pes = demux(&ts, pid);
+        let es: Vec<u8> = pes.iter().flat_map(|p| p.data.iter().copied()).collect();
+        let report = tb_m2v_verify::verify(
+            &es,
+            &tb_m2v_verify::Options {
+                profile: tb_m2v_verify::Profile::Scte43Qam256,
+                ..tb_m2v_verify::Options::default()
+            },
+        );
+        let s123: u64 = [
+            tb_m2v_verify::Severity::S1,
+            tb_m2v_verify::Severity::S2,
+            tb_m2v_verify::Severity::S3,
+        ]
+        .into_iter()
+        .map(|s| report.count_severity(s))
+        .sum();
+        assert_eq!(
+            s123,
+            0,
+            "PID {pid:#x}: tb-m2v-verify: {:?}",
+            report
+                .rules()
+                .iter()
+                .map(|r| r.info().id)
+                .collect::<Vec<_>>()
+        );
+        mpeg2(&pes).0
+    };
+    // the live input is on air from 3 s after it starts (`promote_after`) at a key frame,
+    // after the start's preamble: from 5.5 s
+    let cadence = |what: &str, fields: &[u8]| {
+        assert!(fields.len() > 30, "{what}: {} pictures", fields.len());
+        assert!(
+            fields.iter().all(|&f| f == 2 || f == 3),
+            "{what}: {fields:?}"
+        );
+        let s = fields
+            .iter()
+            .map(|f| char::from(b'0' + f))
+            .collect::<String>();
+        assert!(!s.contains("33") && !s.contains("222"), "{what}: {s}");
+        let threes = fields.iter().filter(|&&f| f == 3).count() as f64 / fields.len() as f64;
+        assert!(
+            (0.3..0.5).contains(&threes),
+            "{what}: {threes} of the pictures of three fields"
+        );
+    };
+    let m = m2v(0x31);
+    let gaps = check_display(0x31, m.clone());
+    assert!(gaps.is_empty(), "MPEG-2: display gaps {gaps:?}");
+    cadence("MPEG-2, 25p", &fields_from(m, 5.5));
+    // without film mode: ordinary frames of two fields each, top first
+    let p = m2v(0x61);
+    assert!(
+        fields_from(p, 5.5).iter().all(|&f| f == 2),
+        "frames of two fields"
+    );
+    // 50i: frames of two fields
+    let i = m2v(0x51);
+    assert!(
+        fields_from(i, 5.5).iter().all(|&f| f == 2),
+        "frames of two fields"
+    );
+    if h264_worker.is_some() {
+        let pes = demux(&ts, 0x41);
+        let r = common::check_h264(&pes);
+        assert!(r.bad.is_empty(), "H.264: {:?}", r.bad);
+        let (pics, _, _) = h264(&pes);
+        cadence("H.264, 25p", &fields_from(pics, 5.5));
+    }
+}

@@ -1930,8 +1930,9 @@ fn synthetic_streams() -> Vec<tb_media::StreamInfo> {
 }
 
 /// Picture `k` of the synthetic input whose name gives `seed`: an NV12 picture of
-/// [`SYN_SIZE`], a gradient that moves a little every picture, tinted by the input.
-fn synthetic_picture(seed: u32, k: u64, rate: Rational) -> Option<DevicePicture> {
+/// [`SYN_SIZE`], a gradient that moves a little every picture, tinted by the input; flagged
+/// interlaced (top field first) when `interlaced`.
+fn synthetic_picture(seed: u32, k: u64, rate: Rational, interlaced: bool) -> Option<DevicePicture> {
     let (w, h) = SYN_SIZE;
     let desc = tb_media::VideoFrameDesc {
         stream: StreamIndex(0),
@@ -1949,8 +1950,8 @@ fn synthetic_picture(seed: u32, k: u64, rate: Rational) -> Option<DevicePicture>
                 stride: w,
             },
         ],
-        interlaced: false,
-        top_field_first: false,
+        interlaced,
+        top_field_first: interlaced,
         matrix: tb_media::Matrix::Unspecified,
         range: tb_media::Range::Limited,
         sample_aspect: None,
@@ -1960,7 +1961,7 @@ fn synthetic_picture(seed: u32, k: u64, rate: Rational) -> Option<DevicePicture>
         source: tb_media::SourcePicture {
             width: w,
             height: h,
-            interlaced: false,
+            interlaced,
             ten_bit: false,
             frame_rate: Some(rate),
             decoded_on: DecodeOn::Host,
@@ -1984,8 +1985,9 @@ fn synthetic_picture(seed: u32, k: u64, rate: Rational) -> Option<DevicePicture>
 
 /// Offline only (`runtime::Mode::Offline` with synthetic inputs, for tests): an input played
 /// as a synthetic source on the virtual clock, deterministic: 720×480 pictures at 29.97 Hz, or
-/// at 23.976 Hz (a film source) for an input whose id ends in `24p` (a moving gradient tinted
-/// by the input's name), and an English stereo tone (its pitch by the name), from when it
+/// at 23.976 Hz (a film source) for an input whose id ends in `24p`, at 25 Hz for one ending in
+/// `25p`, and 25 Hz interlaced pictures (50 fields a second) for one ending in `50i` (a moving
+/// gradient tinted by the input's name), and an English stereo tone (its pitch by the name), from when it
 /// starts until `own` is set. Its pictures say their place in it as a file input's do (run 1,
 /// from its first picture), and it says it has no text subtitle track: a file input's
 /// subtitle files caption it as they would the file. It feeds its taps as a decoder thread
@@ -2001,10 +2003,14 @@ pub fn run_synthetic(
     clock: &dyn Clock,
 ) {
     // (27 MHz: 1001/30 ms, or 1001/24 ms)
-    let (period, rate) = if name.ends_with("24p") {
-        (1_126_125, Rational::new(24_000, 1001))
+    let (period, rate, interlaced) = if name.ends_with("24p") {
+        (1_126_125, Rational::new(24_000, 1001), false)
+    } else if name.ends_with("25p") {
+        (1_080_000, Rational::new(25, 1), false)
+    } else if name.ends_with("50i") {
+        (1_080_000, Rational::new(25, 1), true)
     } else {
-        (900_900, Rational::new(30_000, 1001))
+        (900_900, Rational::new(30_000, 1001), false)
     };
     let Ok(rate) = rate else { return };
     let seed = name
@@ -2048,7 +2054,7 @@ pub fn run_synthetic(
         }
         let now = clock.now();
         let ticks = (k * period) as i64;
-        let pic = synthetic_picture(seed, k, rate).map(|mut p| {
+        let pic = synthetic_picture(seed, k, rate, interlaced).map(|mut p| {
             p.media = Some(crate::surface::MediaAt {
                 run: 1,
                 ms: (k * period / 27_000) as i64,
