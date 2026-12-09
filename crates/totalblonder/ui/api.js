@@ -35,12 +35,12 @@ export class Answer {
     this.headers = headers;
   }
   get ok() { return this.status >= 200 && this.status < 300; }
-  /** The API's error as it states it: `code: message`, or the body's text. */
+  /** The API's error as a person reads it: its message, or the body's text. */
   get error() {
     const e = this.body && this.body.error;
-    if (e && e.code) return `${this.status} ${e.code}: ${e.message}`;
-    if (typeof this.body === 'string' && this.body.trim()) return `${this.status}: ${this.body.trim()}`;
-    return `${this.status}`;
+    if (e && e.message) return e.message;
+    if (typeof this.body === 'string' && this.body.trim()) return this.body.trim();
+    return `HTTP ${this.status}`;
   }
 }
 
@@ -58,7 +58,7 @@ export async function call(method, path, { body, type, headers = {}, signal } = 
   try {
     res = await fetch(path, { method, headers: h, body: data, cache: 'no-store', signal });
   } catch (e) {
-    return new Answer(0, `the server did not answer (${e.message})`, new Headers());
+    return new Answer(0, 'no answer from the server', new Headers());
   }
   const text = await res.text();
   let parsed = text;

@@ -65,9 +65,8 @@ function drawPlan() {
     if (lp?.level_dbmv == null) set('plan-mode', p?.mode ?? 'apply');
   }
   $('plan-mode-row').hidden = lp?.level_dbmv != null;
-  $('plan-note').textContent = lp?.level_dbmv != null
-    ? 'What the box should hold: its output level, and the RF channel of each module\'s first carrier (the next three follow it).'
-    : 'Its output level, and the RF channel of each module\'s first carrier (the next three follow it); then check and apply on the Line-up page.';
+  $('plan-note').hidden = lp?.level_dbmv != null;
+  $('plan-note').textContent = 'No plan yet. Set one here, then check and apply it on the Line-up page.';
   $('plan-staged').hidden = !stagedPlan();
 }
 
@@ -97,8 +96,8 @@ export async function poll() {
     $('dev-on').hidden = true;
     $('dev-off').hidden = false;
     $('dev-off').textContent = S.config?.modulator_waiting
-      ? 'The modulator is on in this host\'s configuration and has no plan yet: nothing is read from it or written to it until the plan below is applied.'
-      : 'The modulator is not supervised by this server (modulator.enabled in the host file).';
+      ? 'Not supervised: no plan yet.'
+      : 'Not supervised.';
     drawPlan();
     return;
   }
@@ -117,7 +116,7 @@ function showErr(t) {
 }
 
 const url = (u) => (u ? u.replace(/^udp:\/\//i, '') : 'empty');
-const STATE = { in_sync: '', drift: 'drift: being corrected', held: 'drift: write held back', not_read: 'not read yet' };
+const STATE = { in_sync: '', drift: 'drift', held: 'drift, not written', not_read: 'not read' };
 
 function draw(d) {
   if (!d) return;
@@ -137,7 +136,7 @@ function draw(d) {
     const on = (staged ?? d.mode) === m;
     b.setAttribute('aria-pressed', String(on));
     b.classList.toggle('is-on', on);
-    b.title = staged && staged === m ? 'Staged: check and apply it under Changes' : '';
+    b.title = staged && staged === m ? 'Staged. Check and apply it on the Line-up page.' : '';
   }
   const pb = $('btn-pause');
   pb.textContent = d.paused ? 'Resume' : 'Pause 30 min';
@@ -179,13 +178,13 @@ function drawHalt(h, asked) {
   if (!h) return;
   const form = FORM[h.form] ?? h.form;
   const why = h.reason === 'same_drift_returned'
-    ? `the ${form} drifted back after every write: something else changes the box`
+    ? `the ${form} changes back after every write`
     : h.outcome === 'aborted'
-      ? `the ${form} write was stopped before it was sent: ${h.error ?? ''}`
+      ? `the ${form} write was not sent: ${h.error ?? ''}`
       : h.mismatches.length
         ? `the box did not take the ${form} write`
-        : `the ${form} write failed after it was sent: ${h.error ?? ''}`;
-  $('dev-halt-why').textContent = `Writes halted at ${clock(h.since_unix * 1000)}: ${why}. Nothing is written to the box until they are resumed.`;
+        : `the ${form} write failed: ${h.error ?? ''}`;
+  $('dev-halt-why').textContent = `Halted at ${clock(h.since_unix * 1000)}: ${why}.`;
   const rows = h.mismatches.map((m) => `<tr><td>${esc(m.what)}</td><td>${esc(nothing(m.expected))}</td><td class="is-diff">${esc(nothing(m.observed))}</td></tr>`).join('');
   const html = !rows ? '' : `<thead><tr><th scope="col">Setting</th><th scope="col">Plan</th><th scope="col">${h.reason === 'same_drift_returned' ? 'Box' : 'Box read back'}</th></tr></thead><tbody>${rows}</tbody>`;
   if ($('dev-halt-t').innerHTML !== html) $('dev-halt-t').innerHTML = html;

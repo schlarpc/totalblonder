@@ -130,7 +130,7 @@ function draw() {
   const input = p.source === 'live' ? p.live_input : p.source === 'standby' ? p.standby_input : null;
   setHTML('w-src', `<span class="${p.source === 'slate' ? 'is-bad' : p.source === 'standby' || p.forced !== 'auto' ? 'is-warn' : ''}">${esc(src)}</span>${input ? ` <span class="dim">(${esc(input)})</span>` : ''}`);
   setHTML('w-rate', `${mbps(p.produced_bps ?? p.granted_bps)} of ${mbps(p.max_bps)} Mb/s`);
-  setHTML('w-csrc', esc(captionsWord(p, false)));
+  setHTML('w-csrc', esc(captionsWord(p)));
   const f = $('w-force');
   if (document.activeElement !== f && f.dataset.id !== id) { f.value = p.forced; f.dataset.id = id; }
   $('w-car-h').textContent = `Carrier ${c.id}`;
@@ -183,7 +183,7 @@ function readouts(r) {
   set('vr-buf', ms(r.audioBufferMs), r.underruns > 0);
   // (a page that is not a secure context, plain HTTP by a LAN address, has no AudioWorklet:
   // the player plays through a ScriptProcessorNode, later by its buffer; SPEC §13.6)
-  set('vr-apath', { worklet: 'AudioWorklet', script: 'ScriptProcessor (plain HTTP)' }[r.audioPath] ?? '—');
+  set('vr-apath', { worklet: 'AudioWorklet', script: 'ScriptProcessor' }[r.audioPath] ?? '—');
   set('vr-dec', r.decodeMsPerFrame == null ? '—' : `${r.decodeMsPerFrame.toFixed(1)} ms per frame`);
   set('vr-in', `${(r.bytes / 1e6).toFixed(1)} MB`);
   const errs = r.ccErrors + r.transportErrors;
@@ -216,6 +216,8 @@ function step(by) {
   location.hash = `watch/${encodeURIComponent(next.id)}`;
 }
 
+const FORCED = { auto: 'automatic', standby: 'forced to standby', slate: 'forced to the slate' };
+
 async function force() {
   const id = watching?.id;
   if (!id) return;
@@ -227,7 +229,7 @@ async function force() {
   const msg = $('w-force-msg');
   msg.hidden = false;
   msg.className = a.ok ? 'note' : 'err';
-  msg.textContent = a.ok ? `${labelOf(id)}: forced ${a.body.force}. ${a.body.note}` : `Force ${labelOf(id)}: ${a.error}`;
+  msg.textContent = a.ok ? `${labelOf(id)}: ${FORCED[a.body.force] ?? a.body.force}.` : `Force ${labelOf(id)}: ${a.error}`;
 }
 
 /** Binds the controls; `changed` redraws the pages that hold Watch links. */

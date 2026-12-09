@@ -28,6 +28,8 @@ code { font: 11px var(--f-num); }
 .main input:not([type="checkbox"]):not([type="radio"]), .main select { font: 12px var(--f-ui); padding: 1px 3px; border: 1px solid #7d8996;
   background: var(--panel); color: var(--ink); border-radius: 0; }
 .main input::placeholder { color: #6e7882; } /* gray, and still read at 4.5:1 */
+select.dflt, .main select.dflt { color: #6e7882; } /* an empty select shows its default in the same gray */
+select.dflt option { color: var(--ink); }
 .main input[type="number"] { text-align: right; }
 
 /* ---- the band and the strip */

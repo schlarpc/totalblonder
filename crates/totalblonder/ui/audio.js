@@ -4,7 +4,7 @@
 
 import { esc } from './fmt.js';
 
-const LAYOUTS = [['auto', 'as the input'], ['stereo', 'stereo'], ['mono', 'mono'], ['5.1', '5.1'], ['7.1', '7.1']];
+const LAYOUTS = [['auto', 'as input'], ['stereo', 'stereo'], ['mono', 'mono'], ['5.1', '5.1'], ['7.1', '7.1']];
 const CODECS = [['ac3', 'AC-3'], ['eac3', 'E-AC-3']];
 /** The most tracks a program has (GUIDE §6). */
 export const MOST = 3;
@@ -16,7 +16,7 @@ const opt = (v, cur, label = v) => `<option value="${esc(v)}"${v === cur ? ' sel
 /** A list as the operator reads it: "eng stereo, spa 5.1 E-AC-3". */
 export function summary(list) {
   if (!list.length) return 'none';
-  return list.map((t) => [t.language ?? 'eng', t.layout === 'auto' ? 'as the input' : t.layout ?? 'stereo', t.codec === 'eac3' ? 'E-AC-3' : ''].filter(Boolean).join(' ')).join(', ');
+  return list.map((t) => [t.language ?? 'eng', t.layout === 'auto' ? 'as input' : t.layout ?? 'stereo', t.codec === 'eac3' ? 'E-AC-3' : ''].filter(Boolean).join(' ')).join(', ');
 }
 
 /** The editor of a list: `cur` its own tracks as JSON ('' when it sets none), `inherited`
@@ -25,14 +25,14 @@ export function editor(cur, inherited) {
   if (cur === '') {
     if (inherited) {
       const said = inherited.from === 'the input'
-        ? 'As the input: a track for each of its audio streams (up to three), in their languages and layouts'
+        ? '<span class="dim">As input</span>'
         : inherited.list.length
-        ? `${esc(summary(inherited.list))} <span class="dim">(from ${esc(inherited.from)})</span>`
-        : `<span class="is-warn">No sound</span> <span class="dim">(set so: no tracks, from ${esc(inherited.from)})</span>`;
+        ? `<span class="dim">${esc(summary(inherited.list))}</span>`
+        : '<span class="is-warn">No sound</span>';
       return `<div class="aud"><div class="row"><span class="lbl">Tracks</span><span class="val">${said}
-        <button type="button" class="btn" data-audio-own>Set tracks here</button></span></div></div>`;
+        <button type="button" class="btn" data-audio-own>Set tracks</button></span></div></div>`;
     }
-    return `<div class="aud"><span class="dim">None set: a program without its own has its input's audio streams, each in its language and layout.</span>
+    return `<div class="aud"><span class="dim">As input</span>
       <button type="button" class="btn" data-audio-add>Add track</button></div>`;
   }
   const list = JSON.parse(cur);
@@ -44,7 +44,7 @@ export function editor(cur, inherited) {
       <button type="button" class="btn" data-audio-del="${i}" aria-label="Remove track ${i + 1}">Remove</button>
     </div>`).join('');
   const more = list.length < MOST ? '<button type="button" class="btn" data-audio-add>Add track</button>' : '';
-  const back = inherited ? ' <button type="button" class="btn" data-audio-inherit>Use the default</button>' : '';
+  const back = inherited ? ' <button type="button" class="btn" data-audio-inherit>Use default</button>' : '';
   return `<div class="aud">${rows}<div class="row"><span class="lbl"></span>${more}${back}</div></div>`;
 }
 

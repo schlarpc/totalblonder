@@ -33,13 +33,13 @@ function allowed(kind) {
     const dirs = c.lineup?.file_dirs ?? [];
     return dirs.length
       ? `<p>The file must be inside ${dirs.map((d) => `<code>${esc(d)}</code>`).join(', ')}.</p>`
-      : '<p>This host names no directory for files, so a file input is refused.</p>';
+      : '<p>This host allows no file inputs.</p>';
   }
   if (kind === 'udp') {
     const p = ports(c.listen?.udp_ports);
     return p == null
-      ? '<p>This host lets a UDP input take any port.</p>'
-      : `<p>A UDP input takes a port of its own among ${esc(p) || 'none'}. Another port is opened in the host's configuration, not here.</p>`;
+      ? '<h4>Ports</h4><p>Any.</p>'
+      : `<h4>Ports</h4><p>${esc(p) || 'None'}, one per input.</p>`;
   }
   return '';
 }
@@ -80,7 +80,7 @@ async function readPublished(id) {
 
 /** An RTMP or SRT input's "Send to" and key rows, from what the server says of it. */
 function sendRows(x) {
-  if (x.isNew) return '<div class="row"><span class="lbl">Send to</span><span class="dim">Apply first: the server makes its key then.</span></div>';
+  if (x.isNew) return '<div class="row"><span class="lbl">Send to</span><span class="dim">Made when applied</span></div>';
   if (!published.has(x.id)) readPublished(x.id);
   const p = published.get(x.id);
   if (!p) return '<div class="row"><span class="lbl">Send to</span><span class="dim">Reading…</span></div>';
@@ -88,7 +88,7 @@ function sendRows(x) {
   const what = x.kind === 'rtmp' ? 'Stream key' : 'Passphrase';
   const key = p.key_from === 'server'
     ? `<code>${esc(p.key)}</code> <button type="button" class="btn" id="new-key" data-new-key="${esc(x.id)}">New key</button>`
-    : p.key_from === 'host' ? 'Set in the host\u2019s configuration' : 'None';
+    : p.key_from === 'host' ? 'Set on the host' : 'None';
   return `<div class="row"><span class="lbl">Send to</span><code class="url">${esc(publishUrl(x, p.key_from === 'server' ? p.key : null))}</code></div>
     <div class="row"><span class="lbl">${what}</span><span>${key}</span></div>`;
 }
@@ -127,7 +127,7 @@ function stateOf(x) {
 }
 
 /** A state as the page marks it: away is a fault, not listening a note. */
-const stateHtml = (st) => (!st ? '' : st === 'away' ? `<span class="is-warn">${st}</span>` : `<span class="dim" title="No program uses it on the server: a producer is refused until one does">${st}</span>`);
+const stateHtml = (st) => (!st ? '' : st === 'away' ? `<span class="is-warn">${st}</span>` : `<span class="dim" title="No program uses it">${st}</span>`);
 
 const usedHtml = (used) => used.map((u) => (u.href ? `<a href="${esc(u.href)}">${esc(u.label)}</a>` : esc(u.label))).join(', ');
 
@@ -147,12 +147,12 @@ export function drawTable() {
     else {
       const blocked = used.length > 0;
       act = `<a href="#inputs/${encodeURIComponent(x.id)}">Edit</a>`
-        + ` <button type="button" class="btn" data-remove="${esc(x.id)}" aria-label="Remove ${esc(x.id)}"${blocked ? ' disabled title="In use: change what uses it first"' : ''}>Remove</button>`
+        + ` <button type="button" class="btn" data-remove="${esc(x.id)}" aria-label="Remove ${esc(x.id)}"${blocked ? ' disabled title="In use"' : ''}>Remove</button>`
         + (dirty ? ` <button type="button" class="btn" data-revert="${esc(x.id)}" aria-label="Revert ${esc(x.id)}">Revert</button>` : '');
     }
     // (the key stays on the input's own page; the list says where it is)
     const source = !main
-      ? `<code>${esc(publishUrl(x))}</code>${x.kind === 'rtmp' ? ' <span class="dim">+ its stream key (Edit)</span>' : x.kind === 'srt' ? ' <span class="dim">+ its passphrase, if any (Edit)</span>' : ''}`
+      ? `<code>${esc(publishUrl(x))}</code>${x.kind === 'rtmp' ? ' <span class="dim">+ stream key</span>' : ''}`
       : x.removed
       ? esc(L.inOwn(x, main))
       : `<input id="${fid}" class="f-src" aria-label="${esc(x.id)} ${LABEL[main].toLowerCase()}" data-f="${main}" spellcheck="false" placeholder="${esc(PLACEHOLDER[main])}" value="${esc(L.inValue(x, main))}">`;
@@ -180,10 +180,10 @@ function drawAll() {
   const ch = (f) => pend.find((x) => x.what === 'inputs' && x.field === f);
   const v = (f) => (L.S.drafts.has(`@${f}`) ? L.S.drafts.get(`@${f}`) : L.S.lineup?.input?.[f] ?? '');
   const row = (f, label, choices) => L.formRow(ch(f), f, label,
-    `<select id="pf-${f}" data-f="${f}">${L.opt('', v(f), `Default (${L.INPUT_DEFAULT[f]})`)}${choices.map(([c, t]) => L.opt(c, v(f), t)).join('')}</select>`);
+    `<select id="pf-${f}" data-f="${f}">${L.opt('', v(f), choices.find(([c]) => c === L.INPUT_DEFAULT[f])?.[1] ?? L.INPUT_DEFAULT[f])}${choices.map(([c, t]) => L.opt(c, v(f), t)).join('')}</select>`);
   L.keepFocus(host, () => {
-    host.innerHTML = row('decode', 'Decode', [['gpu', 'gpu (the card first)'], ['cpu', 'cpu']])
-      + row('clock', 'Clock', [['follow', 'follow'], ['lock', 'lock']])
+    host.innerHTML = row('decode', 'Decode', [['gpu', 'GPU'], ['cpu', 'CPU']])
+      + row('clock', 'Clock', [['follow', 'Follow'], ['lock', 'Lock']])
       + L.formRow(ch('srt_buffer_ms'), 'srt_buffer_ms', 'SRT latency',
         `<input id="pf-srt_buffer_ms" data-f="srt_buffer_ms" type="number" step="1" min="20" max="5000" placeholder="${L.INPUT_DEFAULT.srt_buffer_ms}" value="${esc(v('srt_buffer_ms'))}">`, 'ms');
   });
@@ -202,11 +202,11 @@ export function drawForm(x) {
     return L.formRow(ch(f), f, label, c, UNIT[f] ?? '');
   }).join('');
   const help = {
-    udp: '<h4>Address</h4><p>The address and port it listens on, as <code>0.0.0.0:5004</code>; a multicast group joins it. Each UDP input has a port of its own.</p><h4>Sender</h4><p>Takes datagrams from this address only. Empty: from any.</p>',
-    srt: '<h4>Send to</h4><p>The server\u2019s one SRT listener, with this input\u2019s id as the stream id. One caller at a time; a new one replaces it.</p><h4>Passphrase</h4><p>Made by the server when the input is added. New key makes another: the caller with the old one is cut off. A passphrase in the host\u2019s configuration (<code>[input_secrets]</code>) wins. The SRT latency of every SRT input is under All inputs.</p>',
-    rtmp: '<h4>Send to</h4><p>The server\u2019s one RTMP listener: <code>rtmp://HOST:PORT/APP/KEY</code>. In OBS: the server is the URL up to the application, the stream key the rest.</p><h4>Stream key</h4><p>Made by the server when the input is added. New key makes another: the publisher with the old one is cut off. A key in the host\u2019s configuration (<code>[input_secrets]</code>) wins.</p>',
-    hls: '<h4>URL</h4><p>A multivariant or media playlist. The server fetches it from this host.</p><h4>Max variant</h4><p>The highest variant taken. Empty: the highest there is.</p>',
-    file: '<h4>Path</h4><p>An MPEG-TS, Matroska or MP4 file, played in a loop at its own pace.</p>',
+    udp: '<h4>Address</h4><p>The address and port to listen on, as <code>0.0.0.0:5004</code>, or a multicast group.</p><h4>Sender</h4><p>Takes datagrams from this address only.</p>',
+    srt: '<h4>Send to</h4><p>One caller at a time; a new caller replaces the old one.</p><h4>Passphrase</h4><p>New key cuts off the caller using the old one. A passphrase set on the host takes precedence. SRT latency is under All inputs.</p>',
+    rtmp: '<h4>Send to</h4><p>In OBS, the server is the URL up to the application; the stream key is the rest.</p><h4>Stream key</h4><p>New key cuts off the sender using the old one. A key set on the host takes precedence.</p>',
+    hls: '<h4>URL</h4><p>A multivariant or media playlist.</p><h4>Max variant</h4><p>The highest variant to take.</p>',
+    file: '<h4>Path</h4><p>An MPEG-TS, Matroska or MP4 file, played in a loop.</p>',
   }[x.kind];
   $('lineup-crumb').innerHTML = `<a href="#inputs">Inputs</a> › ${esc(x.id)}`;
   host.dataset.what = 'input';
@@ -217,7 +217,7 @@ export function drawForm(x) {
         <div class="sec"><h3>Identity</h3><div class="rows">
           <div class="row${x.isNew || x.removed ? ' is-changed' : ''}"><span class="lbl">Input id</span><code>${esc(x.id)}</code>${x.isNew ? '<span class="was">new</span>' : x.removed ? '<span class="was">removed</span>' : ''}</div>
           <div class="row"><span class="lbl">Kind</span><span>${esc(L.KIND_NAME[x.kind])}</span></div>
-          ${st ? `<div class="row"><span class="lbl">State</span>${stateHtml(st)}${st === 'not listening' ? ' <span class="dim">(until a program uses it: a producer is refused now)</span>' : ''}</div>` : ''}
+          ${st ? `<div class="row"><span class="lbl">State</span>${stateHtml(st)}</div>` : ''}
         </div></div>
         <div class="sec"><h3>Source</h3><div class="rows">${L.MAIN_FIELD[x.kind] ? '' : sendRows(x)}${fields}</div></div>
         <div class="sec"><h3>Used by</h3><div class="rows"><div class="row">${used.length ? usedHtml(used) : '<span class="dim">No program uses it.</span>'}</div></div></div>
@@ -225,8 +225,8 @@ export function drawForm(x) {
       <aside class="help" aria-label="Help">
         ${help}
         ${allowed(x.kind)}
-        <h4>Id and kind</h4><p>They do not change. Add an input with the new one, point its programs at it, and remove this one, in the same changes.</p>
-        <h4>Remove</h4><p>Only once nothing uses it: point its programs elsewhere first.</p>
+        <h4>Id and kind</h4><p>Fixed. To change them, add a new input and move the programs to it.</p>
+        <h4>Remove</h4><p>Move the programs that use it to another input first.</p>
       </aside>
     </div>`;
   });
@@ -245,7 +245,7 @@ export function updateNow() {
 
 /** Makes a new key for an input (POST /api/inputs/{id}/key: a reload), after asking. */
 async function newKey(id) {
-  if (!confirm(`Make a new key for ${id}? Whoever sends with the old one is cut off.`)) return;
+  if (!confirm(`Make a new key for ${id}? The sender using the old key is cut off.`)) return;
   const a = await call('POST', `/api/inputs/${encodeURIComponent(id)}/key`);
   // (its answer is a reload's, as POST /api/reload gives it: the report itself, or an error)
   const rep = a.body?.result ? { status: a.status, body: { report: a.body }, error: a.error } : a;

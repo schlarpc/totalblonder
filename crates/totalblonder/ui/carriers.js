@@ -45,7 +45,7 @@ export function drawTable() {
     if (k.removed) act = `<button type="button" class="btn" data-restore="${esc(id)}" aria-label="Keep carrier ${esc(id)}">Keep</button>`;
     else {
       act = `<a href="#carriers/${id}">Edit</a>`
-        + ` <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove carrier ${esc(id)}"${held ? ' disabled title="Programs are on it: move them first"' : ''}>Remove</button>`
+        + ` <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove carrier ${esc(id)}"${held ? ' disabled title="Has programs"' : ''}>Remove</button>`
         + (dirty ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert carrier ${esc(id)}">Revert</button>` : '');
     }
     const gone = k.removed;
@@ -91,7 +91,7 @@ export function drawForm(k) {
   const row = (f, label, control, unit) => L.formRow(ch(f), f, label, control, unit);
   const lc = liveCarrier(id);
   const progs = programsHtml(id);
-  const dflt = (f) => (f === 'standby_input' ? `Default (${L.standbyName(def(f))})` : def(f) ? `Default (${def(f)})` : 'Default');
+  const dflt = (f) => (f === 'standby_input' ? L.standbyName(def(f)) : def(f) || 'Default');
   $('lineup-crumb').innerHTML = `<a href="#carriers">Carriers</a> › Carrier ${esc(id)}`;
   host.dataset.what = 'carrier';
   host.dataset.id = id;
@@ -116,10 +116,10 @@ export function drawForm(k) {
       </div>
       <aside class="help" aria-label="Help">
         <h4>Carrier</h4><p>The modulator's input slot, 1 to 16. It does not change.</p>
-        <h4>Destination</h4><p>Where its multiplex goes: <code>udp://ADDRESS:PORT</code>, <code>rtp://ADDRESS:PORT</code>, or <code>file:/PATH</code>. For the modulator, a multicast group of its own, as <code>udp://239.10.0.1:5000</code>: the supervisor writes it into the slot.</p>
-        <h4>Interface</h4><p>Which of the host's output addresses it leaves from. The host's configuration lists them.</p>
-        <h4>Programs</h4><p>Format, max rate and standby input are what its programs take when they do not set their own.</p>
-        <h4>Remove</h4><p>Only once no program is on it: move them on the <a href="#lineup">Line-up</a> page first.</p>
+        <h4>Destination</h4><p><code>udp://ADDRESS:PORT</code>, <code>rtp://ADDRESS:PORT</code> or <code>file:/PATH</code>. For the modulator, a multicast group per carrier.</p>
+        <h4>Interface</h4><p>The host address it is sent from.</p>
+        <h4>Programs</h4><p>Defaults for the programs on this carrier.</p>
+        <h4>Remove</h4><p>Move its programs to another carrier first, on the <a href="#lineup">Line-up</a> page.</p>
       </aside>
     </div>`;
   });

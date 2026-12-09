@@ -51,7 +51,7 @@
           <h2>Plant</h2>
           <table class="kv">
             <tr><th scope="row">Programs</th><td id="pl-progs">—</td></tr>
-            <tr><th scope="row">Off their live input</th><td id="pl-off">—</td></tr>
+            <tr><th scope="row">Off live input</th><td id="pl-off">—</td></tr>
             <tr><th scope="row">Line-up generation</th><td id="pl-gen">—</td></tr>
             <tr><th scope="row">Modulator</th><td id="pl-mod">—</td></tr>
           </table>
@@ -77,7 +77,7 @@
             <tbody id="alarms" aria-live="polite"></tbody>
           </table>
         </div>
-        <p class="quiet" id="alarms-none">Not read yet (the alarms need the API token).</p>
+        <p class="quiet" id="alarms-none">Not read yet.</p>
         <p class="err" id="alarm-err" role="alert" hidden></p>
       </section>
 
@@ -102,7 +102,7 @@
     <section class="page" id="page-events" aria-labelledby="h-events" hidden>
       <div class="head"><h1 id="h-events">Event Log</h1></div>
       <section class="box">
-        <h2>Events<span>newest first, the last 200</span></h2>
+        <h2>Events<span>last 200</span></h2>
         <table class="t log"><tbody id="log"></tbody></table>
       </section>
     </section>
@@ -116,7 +116,7 @@
       <p class="err" id="lineup-err" role="alert" hidden></p>
       <section class="box" id="lineup-list">
         <h2>Programs</h2>
-        <div class="scroll" id="lineup-table" tabindex="0" aria-label="Line-up table (scrolls sideways)"></div>
+        <div class="scroll" id="lineup-table" tabindex="0" aria-label="Programs"></div>
         <form class="addrow" id="ap-form">
           <label for="ap-carrier">Carrier</label><select id="ap-carrier"></select>
           <label for="ap-id">Id</label><input id="ap-id" spellcheck="false" autocomplete="off">
@@ -131,7 +131,7 @@
       </section>
       <section class="box" id="inputs-list" hidden>
         <h2>Inputs</h2>
-        <div class="scroll" id="inputs-table" tabindex="0" aria-label="Inputs table (scrolls sideways)"></div>
+        <div class="scroll" id="inputs-table" tabindex="0" aria-label="Inputs"></div>
         <form class="addrow" id="ai-form">
           <label for="ai-kind">Kind</label><select id="ai-kind"></select>
           <label for="ai-id">Id</label><input id="ai-id" spellcheck="false" autocomplete="off">
@@ -145,7 +145,7 @@
       </section>
       <section class="box" id="carriers-list" hidden>
         <h2>Carriers</h2>
-        <div class="scroll" id="carriers-table" tabindex="0" aria-label="Carriers table (scrolls sideways)"></div>
+        <div class="scroll" id="carriers-table" tabindex="0" aria-label="Carriers"></div>
         <form class="addrow" id="ac-form">
           <label for="ac-id">Carrier</label><select id="ac-id"></select>
           <label for="ac-dst">Destination</label><input id="ac-dst" spellcheck="false" autocomplete="off" placeholder="udp://address:port">
@@ -161,7 +161,7 @@
           <button type="button" class="btn pri" id="btn-check" disabled>Check</button>
           <button type="button" class="btn" id="btn-apply" disabled>Apply</button>
           <button type="button" class="btn" id="btn-discard" disabled>Cancel Changes</button>
-          <button type="button" class="btn" id="btn-reread" title="Read the line-up again; your changes stay">Re-read</button>
+          <button type="button" class="btn" id="btn-reread" title="Read the line-up again and keep your changes">Re-read</button>
         </div>
       </section>
       <section class="box">
@@ -250,7 +250,7 @@
             <tr id="dev-age-ro" hidden><th scope="row">Last read</th><td class="is-bad" id="dev-age">—</td></tr>
           </table>
           <div class="actions left">
-            <span class="seg" role="group" aria-label="Mode (a line-up change)">
+            <span class="seg" role="group" aria-label="Mode">
               <button type="button" class="btn" id="mode-report" aria-pressed="false">Report</button>
               <button type="button" class="btn" id="mode-apply" aria-pressed="false">Apply</button>
             </span>
@@ -276,7 +276,7 @@
         <p class="quiet" id="plan-note"></p>
         <div class="rows">
           <div class="row"><label for="plan-level">Output level</label><input id="plan-level" type="number" min="28" max="41" step="1"><span class="unit">dBmV</span></div>
-          <div class="row" id="plan-mode-row"><label for="plan-mode">Mode</label><select id="plan-mode"><option value="apply">Apply: write the box to the plan</option><option value="report">Report: read and compare, write nothing</option></select></div>
+          <div class="row" id="plan-mode-row"><label for="plan-mode">Mode</label><select id="plan-mode"><option value="apply">Apply</option><option value="report">Report</option></select></div>
         </div>
         <div class="scroll">
           <table class="t plan-t">
@@ -289,7 +289,7 @@
             </tbody>
           </table>
         </div>
-        <p class="note" id="plan-staged" hidden>Staged: check and apply it on the Line-up page.</p>
+        <p class="note" id="plan-staged" hidden>Staged. Check and apply it on the Line-up page.</p>
       </section>
     </section>
   </main>

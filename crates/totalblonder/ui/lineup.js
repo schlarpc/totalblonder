@@ -34,7 +34,7 @@ export const statmuxOn = () => (S.drafts.has('@statmux') ? S.drafts.get('@statmu
 /** The fields kept in a `captions` table (inherited key by key, as `video`). */
 export const CAPTIONS = { captions_from: 'from', captions_file: 'file', captions_language: 'language' };
 /** The captions' sources, as the loader names them, and as the pages say them. */
-const CAPTIONS_FROM = [['auto', 'Automatic: the input\'s captions, else its subtitles'], ['input', 'The input\'s captions only'], ['input_subtitles', 'The input\'s subtitles'], ['file', 'A file'], ['off', 'None']];
+const CAPTIONS_FROM = [['auto', 'Automatic'], ['input', 'Input captions'], ['input_subtitles', 'Input subtitles'], ['file', 'File'], ['off', 'None']];
 export const FORMATS = ['1080i', '1080p', '720p', '480i'];
 /** The input kinds, as the lineup names them (`input.KIND[]`), and each one's keys. */
 export const KINDS = ['udp', 'srt', 'rtmp', 'hls', 'file'];
@@ -146,12 +146,13 @@ function movedNumber(p, to) {
   return n;
 }
 
-/** The program number a program's page shows: with a move pending, the one it takes there. */
+/** The program number a program's page shows: with a move pending, the one it takes there,
+ * and the one it had while they differ. */
 function numberShown(e) {
   const to = value(e.c, e.p, 'carrier');
-  if (e.isNew || to === String(e.c.id)) return e.p.number;
+  if (e.isNew || to === String(e.c.id)) return [e.p.number, null];
   const n = movedNumber(e.p, to);
-  return n === e.p.number ? n : `${n} on carrier ${to} (its ${e.p.number} is taken there)`;
+  return [n, n === e.p.number ? null : e.p.number];
 }
 
 /** The loader's own default where no level sets a video key (`config::load`): 480i, and a
@@ -437,7 +438,7 @@ export function patch() {
       const n = movedNumber(p, move.to);
       if (n !== p.number) {
         ops.push({ op: 'replace', path: `${to}/number`, value: n });
-        notes.push(`${id} takes program number ${n} on carrier ${move.to} (its ${p.number} is taken there)`);
+        notes.push(`${programLabel(id)}: program number ${p.number} → ${n} on carrier ${move.to}`);
       }
       // (what it inherits from its carrier and does not set itself: the move changes it)
       for (const f of ['standby_input', 'format', 'max_kbps']) {
@@ -448,8 +449,7 @@ export function patch() {
         const was = wasOf(f) || (f === 'standby_input' ? 'none' : loaderDefault(f, value(c, p, 'format') || wasOf('format') || '480i'));
         const now = inherited(id, f) || (f === 'standby_input' ? 'none' : '');
         if (was !== now) {
-          const name = { standby_input: 'standby input', format: 'format', max_kbps: 'max rate' }[f];
-          notes.push(`${programLabel(id)}: its ${name} becomes ${showValue({ what: 'carrier', id: move.to, field: f }, now)} on carrier ${move.to} (it takes it from its carrier; it was ${showValue({ what: 'carrier', id: String(c.id), field: f }, was)})`);
+          notes.push(`${programLabel(id)}: ${FIELD_NAME[f].toLowerCase()} ${showValue({ what: 'carrier', id: String(c.id), field: f }, was)} → ${showValue({ what: 'carrier', id: move.to, field: f }, now)} on carrier ${move.to}`);
         }
       }
     }
@@ -557,7 +557,7 @@ export function addProgram(cid, rawId) {
   const taken = new Set(on.map((e) => Number(value(e.c, e.p, 'number') || e.p.number)));
   let n = 1;
   while (taken.has(n)) n++;
-  if (n > 6) return `Carrier ${cid} has six programs, its most.`;
+  if (n > 6) return `Carrier ${cid} is full (6 programs).`;
   const all = programs();
   const vcs = all.map((e) => value(e.c, e.p, 'virtual_channel')).filter(Boolean);
   const minor = (x) => Number(x.split('.')[1]);
@@ -601,7 +601,7 @@ export async function load() {
   const [a, cfg] = await Promise.all([call('GET', '/api/lineup'), call('GET', '/api/config')]);
   if (cfg.ok) S.config = cfg.body;
   inputsView.forget();
-  if (!a.ok) { showErr(`GET /api/lineup: ${a.error}`); return; }
+  if (!a.ok) { showErr(`Line-up not read: ${a.error}`); return; }
   S.lineup = a.body;
   S.etag = a.headers.get('ETag');
   S.generation = S.live ? runOf(S.live) : null;
@@ -644,7 +644,7 @@ export function onLive(live) {
     if (pending().length === 0 && !S.busy) { load(); return; }
     if (!S.changedUnder) {
       S.changedUnder = true;
-      showErr('The line-up changed since it was read here (a change elsewhere, or the server restarted). Apply will be refused. Re-read keeps your changes; then check again.');
+      showErr('The line-up changed on the server. Re-read it, then check again; your changes are kept.');
       drawActions();
     }
   }
@@ -673,7 +673,7 @@ export function cell(changed, html, cls = '') {
 export const tsidName = (n) => (n === '' || n == null ? '' : `${n} (0x${Number(n).toString(16).padStart(4, '0')})`);
 
 /** A standby input as the pages name it: none is the slate (one wording on every page). */
-export const standbyName = (v) => (!v || v === 'none' ? 'none: the slate' : v);
+export const standbyName = (v) => (!v || v === 'none' ? 'slate' : v);
 
 export function inputOptions(cur, none) {
   const list = inputs().filter((x) => !x.removed || x.id === cur);
@@ -724,7 +724,15 @@ export function draw() {
     $('h-lineup').textContent = form ? `Carrier ${form.id}` : title;
     if (form) carriersView.drawForm(form); else carriersView.drawTable();
   }
+  markDefaults($('page-lineup'));
   drawPending();
+}
+
+/** Grays each select left at its first, empty option: the value it takes when not set. */
+export function markDefaults(root) {
+  for (const s of root.querySelectorAll('select')) {
+    s.classList.toggle('dflt', s.value === '' && s.options[0]?.value === '');
+  }
 }
 
 function drawTable() {
@@ -755,10 +763,10 @@ function drawTable() {
       ${cell(isChangedHere('virtual_channel'), `<input id="${fid('vc')}" class="f-vc" aria-label="${esc(id)} virtual channel" value="${esc(v('virtual_channel'))}" data-f="virtual_channel">`)}
       ${cell(isChangedHere('short_name'), `<input id="${fid('sn')}" class="f-sn" aria-label="${esc(id)} short name" value="${esc(v('short_name'))}" data-f="short_name" maxlength="7">`)}
       ${cell(isChangedHere('carrier'), `<select id="${fid('ca')}" aria-label="${esc(id)} carrier" data-f="carrier">${carrierOpts(value(c, p, 'carrier'))}</select>`)}
-      ${cell(isChangedHere('format'), `<select id="${fid('fm')}" aria-label="${esc(id)} format" data-f="format">${opt('', v('format'), `Default (${inh('format')})`)}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
+      ${cell(isChangedHere('format'), `<select id="${fid('fm')}" aria-label="${esc(id)} format" data-f="format">${opt('', v('format'), inh('format'))}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
       ${cell(isChangedHere('max_kbps'), `<input id="${fid('mk')}" aria-label="${esc(id)} max rate, Mb/s" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}" data-f="max_kbps" class="f-num">`)}
       ${cell(isChangedHere('live_input'), `<select id="${fid('li')}" aria-label="${esc(id)} live input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
-      ${cell(isChangedHere('standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOptions(v('standby_input'), `Default (${standbyName(inh('standby_input'))})`)}</select>`)}
+      ${cell(isChangedHere('standby_input'), `<select id="${fid('si')}" aria-label="${esc(id)} standby input" data-f="standby_input">${inputOptions(v('standby_input'), standbyName(inh('standby_input')))}</select>`)}
       <td class="c-now"><span class="src ${lp?.source === 'slate' ? 'is-bad' : 'is-warn'}">${esc(nowWord(lp))}</span>${quiet ? ' <span class="is-warn">no sound</span>' : ''}</td>
       <td class="c-act"><a href="#lineup/${encodeURIComponent(id)}">Edit</a> ${isNew ? '' : watchOf(id)} <button type="button" class="btn" data-remove="${esc(id)}" aria-label="Remove ${esc(id)}">Remove</button>${dirty && !isNew ? ` <button type="button" class="btn" data-revert="${esc(id)}" aria-label="Revert ${esc(id)}">Revert</button>` : ''}</td>
     </tr>`;
@@ -791,13 +799,13 @@ function drawDefaults() {
   const v = (f) => shown(f, defValue(f));
   const row = (f, label, control, unit) => formRow(ch(f), f, label, control, unit, 'df');
   keepFocus(host, () => {
-    host.innerHTML = row('format', 'Format', `<select id="df-format" data-f="format">${opt('', v('format'), 'Default (480i)')}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)
+    host.innerHTML = row('format', 'Format', `<select id="df-format" data-f="format">${opt('', v('format'), '480i')}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)
       + row('max_kbps', 'Max rate', `<input id="df-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(shown('max_kbps', loaderDefault('max_kbps', defValue('format') || '480i')))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')
-      + row('standby_input', 'Standby input', `<select id="df-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), 'None: the slate')}</select>`)
+      + row('standby_input', 'Standby input', `<select id="df-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), 'Slate')}</select>`)
       + `<div class="row${ch('audio') ? ' is-changed' : ''}"><span class="lbl">Audio</span>${audio.editor(defValue('audio'), null)}</div>`
       // (the statmux on or off is applied by a restart alone, so it is said, not edited:
-      // a control here could only stage a change every Check refuses)
-      + `<div class="row"><span class="lbl">Statmux</span><span class="val">${statmuxOn() ? 'On: a carrier\'s programs share its rate (floor rate and weight apply)' : 'Off: each program at its max rate'} <span class="dim">(<code>[statmux] enabled</code> in the lineup file; a restart applies it, GUIDE §8)</span></span></div>`;
+      // a control here could only stage a change every Check refuses; GUIDE §8 says how)
+      + `<div class="row"><span class="lbl">Statmux</span><span class="val">${statmuxOn() ? 'On' : 'Off'}</span></div>`;
   });
 }
 
@@ -838,28 +846,28 @@ function drawForm(c, p) {
           ${isNew
             ? row('number', 'Program number', `<select id="pf-number" data-f="number">${numbers.map((n) => opt(n, v('number'))).join('')}</select>`)
               + row('source_id', 'Source id', `<input id="pf-source_id" data-f="source_id" type="number" min="1" max="4095" value="${esc(v('source_id'))}">`)
-            : `<div class="row"><span class="lbl">Program number</span><span>${esc(numberShown(e))}</span></div>`}
+            : (([n, was]) => `<div class="row${was != null ? ' is-changed' : ''}"><span class="lbl">Program number</span><span>${esc(n)}</span>${was != null ? `<span class="was">was ${esc(was)}</span>` : ''}</div>`)(numberShown(e))}
           <div class="row"><span class="lbl">Program id</span><code>${esc(id)}</code>${isNew ? '<span class="was">new</span>' : ''}</div>
         </div></div>
         <div class="sec"><h3>Placement</h3><div class="rows">
           ${row('carrier', 'Carrier', `<select id="pf-carrier" data-f="carrier">${carrierOpts}</select>`)}
         </div></div>
         <div class="sec"><h3>Video</h3><div class="rows">
-          ${row('format', 'Format', `<select id="pf-format" data-f="format">${opt('', v('format'), `Default (${inh('format')})`)}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
-          ${row('codec', 'Codec', `<select id="pf-codec" data-f="codec">${opt('', v('codec'), `Default (${CODEC_NAME[inh('codec')] ?? inh('codec')})`)}${Object.entries(CODEC_NAME).map(([k, n]) => opt(k, v('codec'), n)).join('')}</select>`)}
+          ${row('format', 'Format', `<select id="pf-format" data-f="format">${opt('', v('format'), inh('format'))}${FORMATS.map((f) => opt(f, v('format'))).join('')}</select>`)}
+          ${row('codec', 'Codec', `<select id="pf-codec" data-f="codec">${opt('', v('codec'), CODEC_NAME[inh('codec')] ?? inh('codec'))}${Object.entries(CODEC_NAME).map(([k, n]) => opt(k, v('codec'), n)).join('')}</select>`)}
           ${row('max_kbps', 'Max rate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')}
-          ${row('min_kbps', 'Floor rate', `<input id="pf-min_kbps" data-f="min_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('min_kbps') || (statmuxOn() ? 'the statmux\'s' : 'statmux off'))}" value="${esc(v('min_kbps'))}">`, 'Mb/s')}
-          ${row('raster', 'Raster', `<select id="pf-raster" data-f="raster">${opt('', v('raster'), `Default (${RASTER_NAME[inh('raster')] ?? inh('raster')})`)}${Object.entries(RASTER_NAME).map(([k, n]) => opt(k, v('raster'), n)).join('')}</select>`)}
-          ${row('aspect', 'Aspect', `<select id="pf-aspect" data-f="aspect">${opt('', v('aspect'), `Default (${ASPECT_NAME[inh('aspect')] ?? inh('aspect')})`)}${Object.entries(ASPECT_NAME).map(([k, n]) => opt(k, v('aspect'), n)).join('')}</select>`)}
-          ${row('passthrough', 'Passthrough', `<select id="pf-passthrough" data-f="passthrough">${opt('', v('passthrough'), `Default (${inh('passthrough') === 'true' ? 'On' : 'Off'})`)}${opt('true', v('passthrough'), 'On')}${opt('false', v('passthrough'), 'Off')}</select>`)}
-          ${row('weight', 'Weight', `<input id="pf-weight" data-f="weight" type="number" step="0.1" max="10" placeholder="${esc(inh('weight'))}" value="${esc(v('weight'))}">`, statmuxOn() ? '' : 'statmux off')}
+          ${row('min_kbps', 'Floor rate', `<input id="pf-min_kbps" data-f="min_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('min_kbps') || 'none')}" value="${esc(v('min_kbps'))}">`, 'Mb/s')}
+          ${row('raster', 'Raster', `<select id="pf-raster" data-f="raster">${opt('', v('raster'), RASTER_NAME[inh('raster')] ?? inh('raster'))}${Object.entries(RASTER_NAME).map(([k, n]) => opt(k, v('raster'), n)).join('')}</select>`)}
+          ${row('aspect', 'Aspect', `<select id="pf-aspect" data-f="aspect">${opt('', v('aspect'), ASPECT_NAME[inh('aspect')] ?? inh('aspect'))}${Object.entries(ASPECT_NAME).map(([k, n]) => opt(k, v('aspect'), n)).join('')}</select>`)}
+          ${row('passthrough', 'Passthrough', `<select id="pf-passthrough" data-f="passthrough">${opt('', v('passthrough'), inh('passthrough') === 'true' ? 'On' : 'Off')}${opt('true', v('passthrough'), 'On')}${opt('false', v('passthrough'), 'Off')}</select>`)}
+          ${row('weight', 'Weight', `<input id="pf-weight" data-f="weight" type="number" step="0.1" max="10" placeholder="${esc(inh('weight'))}" value="${esc(v('weight'))}">`)}
         </div></div>
         <div class="sec"><h3>Sources</h3><div class="rows">
           ${row('live_input', 'Live input', `<select id="pf-live_input" data-f="live_input">${inputOptions(v('live_input'), 'None')}</select>`)}
-          ${row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), `Default (${standbyName(inh('standby_input'))})`)}</select>`)}
+          ${row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${inputOptions(v('standby_input'), standbyName(inh('standby_input')))}</select>`)}
         </div></div>
         <div class="sec"><h3>Captions</h3><div class="rows">
-          ${row('captions_from', 'From', `<select id="pf-captions_from" data-f="captions_from">${opt('', v('captions_from'), `Default (${(CAPTIONS_FROM.find(([k]) => k === inh('captions_from')) ?? [0, inh('captions_from')])[1]})`)}${CAPTIONS_FROM.map(([k, n]) => opt(k, v('captions_from'), n)).join('')}</select>`)}
+          ${row('captions_from', 'From', `<select id="pf-captions_from" data-f="captions_from">${opt('', v('captions_from'), named('captions_from', inh('captions_from')))}${CAPTIONS_FROM.map(([k, n]) => opt(k, v('captions_from'), n)).join('')}</select>`)}
           ${(v('captions_from') || inh('captions_from')) === 'file' ? row('captions_file', 'File', `<input id="pf-captions_file" data-f="captions_file" spellcheck="false" placeholder="${esc(inh('captions_file') || '/path/file.srt')}" value="${esc(v('captions_file'))}">`) : ''}
           ${row('captions_language', 'Language', `<input id="pf-captions_language" data-f="captions_language" class="f-lang" maxlength="3" spellcheck="false" placeholder="${esc(inh('captions_language'))}" value="${esc(v('captions_language'))}">`)}
         </div></div>
@@ -870,16 +878,16 @@ function drawForm(c, p) {
       <aside class="help" aria-label="Help">
         <h4>Defaults</h4><p>An empty field takes the plant's default, shown in gray.</p>
         <h4>Short name</h4><p>Up to 7 characters. Receivers show it in the guide.</p>
-        <h4>Codec</h4><p>MPEG-2 by default, which every cable TV decodes. H.264 takes about half the rate for the same picture; some older TVs cannot show it.</p>
-        <h4>Floor rate, weight</h4><p>The statmux's (on the Line-up page, under Defaults): the least rate the program is granted, and its share of what is left beside the others. Without the statmux every program has its max rate.</p>
-        <h4>Captions</h4><p>Automatic: the input's own captions, else its subtitles in the language set here. A file: an SRT, WebVTT, SCC or MCC file in a directory the host allows.</p>
-        <h4>Raster, aspect</h4><p>Input: the picture's own size and shape, when the format allows them. Format: the format's size (704×480 at 480i). 4:3 or 16:9: that shape, with bars.</p>
-        <h4>Passthrough</h4><p>On: the live input's video and audio go out untouched while they are compliant, encoded when not.</p>
-        <h4>Max rate</h4><p>The most the statmux grants this program. Under load the encoder may lower the format first.</p>
-        <h4>Carrier</h4><p>A move takes the program off one carrier and onto another. Check says what viewers see.</p>
-        <h4>Inputs</h4><p>An input that is not listed is added on the <a href="#inputs">Inputs</a> page, in the same changes.</p>
-        <h4>Audio</h4><p>With no tracks set here, on its carrier or in the defaults (on the Line-up page), the program has its input's audio streams, each in its language and layout. Set tracks to fix them: up to three, each taken from the input by its language.</p>
-        <h4>Check</h4><p>Plans the pending changes and says what Apply would do. Nothing goes to air.</p>
+        <h4>Codec</h4><p>H.264 needs about half the rate of MPEG-2; some older TVs cannot show it.</p>
+        <h4>Floor rate, weight</h4><p>Used only with the statmux on: the least rate the program gets, and its share of the rest.</p>
+        <h4>Captions</h4><p>Automatic: the input's captions, else its subtitles. File: SRT, WebVTT, SCC or MCC.</p>
+        <h4>Raster, aspect</h4><p>Input keeps the picture's size and shape; Format uses the format's size; 4:3 or 16:9 adds bars.</p>
+        <h4>Passthrough</h4><p>On: the input's video and audio go out unchanged while they are compliant.</p>
+        <h4>Max rate</h4><p>The most this program gets.</p>
+        <h4>Carrier</h4><p>Check says what a move does to viewers.</p>
+        <h4>Inputs</h4><p>Add inputs on the <a href="#inputs">Inputs</a> page.</p>
+        <h4>Audio</h4><p>Up to three tracks, each taken from the input by language. With none set, the input's tracks.</p>
+        <h4>Check</h4><p>Shows what Apply would do. Nothing goes to air.</p>
       </aside>
     </div>`;
   });
@@ -906,13 +914,6 @@ const FIELD_NAME = {
   max_variant_kbps: 'Max variant', path: 'Path', destination: 'Destination', interface_address: 'Interface',
   tsid: 'TSID', plan: 'Plan', codec: 'Codec', weight: 'Weight', raster: 'Raster', aspect: 'Aspect', passthrough: 'Passthrough', captions_from: 'Captions from', captions_file: 'Captions file', captions_language: 'Captions language', statmux: 'Statmux', level_dbmv: 'Output level', rf_module: 'RF module', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
 };
-const FIELD_KEY = {
-  virtual_channel: 'virtual_channel', short_name: 'short_name', carrier: '(moved)', format: 'video.format',
-  max_kbps: 'video.max_kbps', live_input: 'live_input', standby_input: 'standby_input',
-  long_name: 'long_name', audio: 'audio', number: 'number', source_id: 'source_id', '@added': '', '@removed': '',
-  codec: 'video.codec', min_kbps: 'video.min_kbps', weight: 'video.weight', raster: 'video.raster', aspect: 'video.aspect', passthrough: 'passthrough',
-  captions_from: 'captions.from', captions_file: 'captions.file', captions_language: 'captions.language',
-};
 const UNIT = { srt_buffer_ms: ' ms' };
 
 /** A pending change's value as the operator reads it. */
@@ -922,49 +923,50 @@ const named = (f, v) => (f === 'codec' ? CODEC_NAME[v] ?? v : f === 'raster' ? R
 export function showValue(x, v, side = 'to') {
   if (x.what === 'statmux') return v === 'true' ? 'On' : 'Off';
   if (x.field === '@added' || x.field === '@removed') return v === '' ? '—' : v;
+  // (a value not set there is said as what it takes instead; the pending list shows it gray)
   if (x.field === 'audio') {
     if (v !== '') return audio.summary(JSON.parse(v));
-    if (x.what === 'defaults') return 'None';
+    if (x.what === 'defaults') return 'as input';
     const e = programs().find((y) => y.p.id === x.id);
     const k = e && carriers().find((y) => y.id === value(e.c, e.p, 'carrier'));
-    const inh = k?.c?.audio ?? (defValue('audio') ? JSON.parse(defValue('audio')) : []);
-    return `Default (${audio.summary(inh)})`;
+    const inh = k?.c?.audio ?? (defValue('audio') ? JSON.parse(defValue('audio')) : null);
+    return inh ? audio.summary(inh) : 'as input';
   }
   if (x.what === 'defaults' && v === '') {
-    if (x.field === 'format') return 'Default (480i)';
-    if (x.field === 'max_kbps') return `Default (${(Number(loaderDefault('max_kbps', defValue('format') || '480i')) / 1000).toFixed(1)} Mb/s)`;
-    return x.field === 'standby_input' ? 'None: the slate' : 'None';
+    if (x.field === 'format') return '480i';
+    if (x.field === 'max_kbps') return `${(Number(loaderDefault('max_kbps', defValue('format') || '480i')) / 1000).toFixed(1)} Mb/s`;
+    return x.field === 'standby_input' ? 'slate' : 'none';
   }
   if (v === '') {
     if (x.what === 'program') {
       // (what a program inherits: its video's format and ceiling, its standby input)
-      if (!['format', 'max_kbps', 'standby_input', 'codec', 'min_kbps', 'weight', 'raster', 'aspect', 'passthrough', 'captions_from', 'captions_language'].includes(x.field)) return 'None';
+      if (!['format', 'max_kbps', 'standby_input', 'codec', 'min_kbps', 'weight', 'raster', 'aspect', 'passthrough', 'captions_from', 'captions_language'].includes(x.field)) return 'none';
       // (the From side: what the program runs with now, before a pending move)
       const inh = side === 'from' ? inheritedNow(x.id, x.field) : inherited(x.id, x.field);
-      if (x.field === 'standby_input') return `Default (${standbyName(inh)})`;
-      if (x.field === 'max_kbps' && inh) return `Default (${(Number(inh) / 1000).toFixed(1)} Mb/s)`;
-      return `Default (${named(x.field, shown(x.field, inh))})`;
+      if (x.field === 'standby_input') return standbyName(inh);
+      if (x.field === 'max_kbps' && inh) return `${(Number(inh) / 1000).toFixed(1)} Mb/s`;
+      return named(x.field, shown(x.field, inh)) || 'none';
     }
     const d = x.what === 'carrier' ? carrierDefault(x.id, x.field) : INPUT_DEFAULT[x.field] ?? '';
-    if (x.field === 'standby_input') return `Default (${standbyName(d)})`;
-    if (x.field === 'tsid') return `Default (${tsidName(d)})`;
-    return d ? `Default (${KBPS.has(x.field) ? `${(Number(d) / 1000).toFixed(1)} Mb/s` : `${d}${UNIT[x.field] ?? ''}`})` : 'Default';
+    if (x.field === 'standby_input') return standbyName(d);
+    if (x.field === 'tsid') return tsidName(d);
+    return d ? (KBPS.has(x.field) ? `${(Number(d) / 1000).toFixed(1)} Mb/s` : `${d}${UNIT[x.field] ?? ''}`) : 'default';
   }
   if (KBPS.has(x.field)) return `${(Number(v) / 1000).toFixed(1)} Mb/s`;
   if (x.field === 'tsid') return tsidName(v);
   return `${named(x.field, v)}${UNIT[x.field] ?? ''}`;
 }
 
-/** A pending change's subject, and its key path (the row's tooltip). */
+/** A pending change's subject, as the pages name it. */
 function subject(x) {
   switch (x.what) {
-    case 'program': return [programLabel(x.id), `carrier.${x.carrier}.program.${x.id}.${FIELD_KEY[x.field]}`];
-    case 'input': return [`Input ${x.id}`, `input.${x.kind}.${x.id}${x.field.startsWith('@') ? '' : `.${x.field}`}`];
-    case 'carrier': return [`Carrier ${x.id}`, `carrier.${x.id}${x.field.startsWith('@') ? '' : `.${VIDEO[x.field] ? 'video.' : ''}${x.field}`}`];
-    case 'inputs': return ['Inputs', `input.${x.field}`];
-    case 'statmux': return ['Statmux', 'statmux.enabled'];
-    case 'defaults': return ['Defaults', `defaults.${VIDEO[x.field] ? 'video.' : ''}${x.field}`];
-    default: return ['Modulator', x.field === 'plan' ? 'modulator_plan' : 'modulator_plan.mode'];
+    case 'program': return programLabel(x.id);
+    case 'input': return `Input ${x.id}`;
+    case 'carrier': return `Carrier ${x.id}`;
+    case 'inputs': return 'Inputs';
+    case 'statmux': return 'Statmux';
+    case 'defaults': return 'Defaults';
+    default: return 'Modulator';
   }
 }
 
@@ -975,10 +977,12 @@ export function drawPending() {
   if (!pend.length) {
     host.innerHTML = '<p class="quiet">No changes.</p>';
   } else {
-    host.innerHTML = `<div class="scroll"><table class="t pend"><thead><tr><th scope="col">Item</th><th scope="col">Field</th><th scope="col">From</th><th scope="col">To</th></tr></thead><tbody>${pend.map((x) => {
-      const [who, key] = subject(x);
-      return `<tr title="${esc(key)}"><td>${esc(who)}</td><td>${esc(FIELD_NAME[x.field] ?? x.field)}</td><td>${esc(showValue(x, x.from, 'from'))}</td><td>${esc(showValue(x, x.to))}</td></tr>`;
-    }).join('')}</tbody></table></div>${notes.map((n) => `<p class="note">${esc(n)}</p>`).join('')}`;
+    // (a value not set there, said as what it takes instead, is gray)
+    const val = (x, v, side) => {
+      const t = esc(showValue(x, v, side));
+      return v === '' && !x.field.startsWith('@') && x.what !== 'statmux' ? `<span class="dim">${t}</span>` : t;
+    };
+    host.innerHTML = `<div class="scroll"><table class="t pend"><thead><tr><th scope="col">Item</th><th scope="col">Field</th><th scope="col">From</th><th scope="col">To</th></tr></thead><tbody>${pend.map((x) => `<tr><td>${esc(subject(x))}</td><td>${esc(FIELD_NAME[x.field] ?? x.field)}</td><td>${val(x, x.from, 'from')}</td><td>${val(x, x.to)}</td></tr>`).join('')}</tbody></table></div>${notes.map((n) => `<p class="note">${esc(n)}</p>`).join('')}`;
   }
   drawActions();
 }
@@ -1040,7 +1044,7 @@ function whereOf(url) {
 
 /** A message of the loader in the pages' words: its keys by the fields' names. */
 function inPageWords(m) {
-  return String(m ?? '').replace(/\b(video\.)?([a-z_]+)\b/g, (w, _v, k) => (FIELD_NAME[k] && k.includes('_') ? `${FIELD_NAME[k]} (${k})` : w));
+  return String(m ?? '').replace(/\b(video\.)?([a-z_]+)\b/g, (w, _v, k) => (FIELD_NAME[k] && k.includes('_') ? FIELD_NAME[k] : w));
 }
 
 export function report(a, what) {
@@ -1055,7 +1059,7 @@ export function report(a, what) {
   let html = `<div class="rep-head"><span class="outcome out-${esc(r.result)}">${esc(r.result)}</span><span class="rep-meta">${esc(meta.join(' · '))}</span></div>`;
   if (r.steps && (r.steps.of > 1 || r.result === 'started')) html += `<p class="rep-meta">steps ${r.steps.done} of ${r.steps.of}${r.result === 'started' ? ' · in flight' : ''}</p>`;
   if (r.error && !r.errors.length) html += `<p class="err">${esc(r.error)}</p>`;
-  html += list('Errors', r.errors.map((e) => `<span title="${esc(e.url)}">${esc(inPageWords(e.message))}</span>${whereOf(e.url) ? `<span class="sub">${esc(whereOf(e.url))}</span>` : ''}`));
+  html += list('Errors', r.errors.map((e) => `<span>${esc(inPageWords(e.message))}</span>${whereOf(e.url) ? `<span class="sub">${esc(whereOf(e.url))}</span>` : ''}`));
   html += list('Refused', r.refusals.map((x) => `${esc(x.subject)}: ${esc(x.message)}`));
   // (one line for changes that read alike: a plan's four RF modules added are one line, ×4)
   const said = [];
@@ -1065,12 +1069,12 @@ export function report(a, what) {
     if (same) same.n += 1;
     else said.push({ label, impact: c.impact, c, n: 1 });
   }
-  html += list('On the air', said.map(({ label, impact, c, n }) => `<span title="${esc(c.url)} (${esc(c.class)})">${esc(label)}${n > 1 ? ` (×${n})` : ''}</span><span class="sub">${esc(impact)}</span>`));
+  html += list('On the air', said.map(({ label, impact, n }) => `<span>${esc(label)}${n > 1 ? ` ×${n}` : ''}</span><span class="sub">${esc(impact)}</span>`));
   html += list(r.result === 'planned' ? 'Would do' : 'Done', r.actions.map(esc));
   html += list('Still to do', r.pending.map(esc));
   html += list('Waits for', r.waiting.map(esc));
   html += list('Notes', r.notes.map(esc));
-  if (a.body.error) html += `<p class="err">${esc(`${a.body.error.code}: ${a.body.error.message}`)}</p>`;
+  if (a.body.error) html += `<p class="err">${esc(a.body.error.message)}</p>`;
   host.innerHTML = html;
 }
 

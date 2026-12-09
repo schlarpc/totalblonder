@@ -99,7 +99,7 @@ export function draw(live) {
   say('n-red', pct(g.reduced_share));
   const dec = g.decoder_card_use_percent;
   meter('b-dec', dec == null ? null : dec / 100, 0.92);
-  say('n-dec', dec == null ? 'not known (some cards do not report it)' : `${dec} %`);
+  say('n-dec', dec == null ? 'not reported' : `${dec} %`);
   say('n-late', pct(g.late_share, 1), g.late_share ? 'is-warn' : '');
   say('n-gup', g.given_up ? `${g.given_up} in 2 s` : 'none', g.given_up ? 'is-bad' : '');
 
@@ -126,7 +126,7 @@ export function draw(live) {
     e.bar.setAttribute('aria-label', `Carrier ${c.id}: ${pct(used, 1)} filled, null ${pct(c.null_share, 1)}`);
     e.u.querySelector('.f-aux').textContent = mbps(aux);
     e.u.querySelector('.f-null').textContent = c.null_share == null ? '—' : `${mbps(c.null_share * c.rate_bps)} (${pct(c.null_share, 1)})`;
-    e.u.querySelector('.f-pool').textContent = c.statmux ? (c.pool_bps == null ? '' : `pool ${mbps(c.pool_bps)}`) : 'statmux off';
+    e.u.querySelector('.f-pool').textContent = c.statmux && c.pool_bps != null ? `pool ${mbps(c.pool_bps)}` : '';
     if (used != null) out += used * c.rate_bps;
     for (const r of e.rows) {
       const p = c.programs.find((x) => x.id === r.id);
@@ -144,7 +144,7 @@ export function draw(live) {
       if (src.textContent !== word) src.textContent = word;
       if (src.className !== cls) src.className = cls;
       const cc = r.tr.querySelector('.cc');
-      const cw = captionsWord(p, true);
+      const cw = captionsWord(p);
       if (cc.textContent !== cw) cc.textContent = cw;
       const rate = p.produced_bps ?? p.granted_bps;
       const rc = r.tr.querySelector('.r');

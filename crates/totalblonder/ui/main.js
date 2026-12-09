@@ -116,7 +116,7 @@ function alarms(a) {
 async function ack(path) {
   const a = await call('POST', path);
   $('alarm-err').hidden = a.ok;
-  $('alarm-err').textContent = a.ok ? '' : `${path}: ${a.error}`;
+  $('alarm-err').textContent = a.ok ? '' : `Acknowledge: ${a.error}`;
   if (a.ok) alarms(a.body);
   live.tag = null;
 }
@@ -143,7 +143,7 @@ function logPut(html) {
 async function events() {
   const a = await call('GET', `/api/events?since=${lastEvent}`);
   if (!a.ok) return;
-  if (a.body.lost && lastEvent > 0) logPut(evRow('…', 'sev-minor', 'Some events were missed here.'));
+  if (a.body.lost && lastEvent > 0) logPut(evRow('…', 'sev-minor', 'Events missed.'));
   for (const e of a.body.events) logPut(evRow(clock(e.at_unix_ms), `sev-${e.level}`, e.text));
   lastEvent = a.body.last;
 }
@@ -167,8 +167,8 @@ async function signOut(refused) {
   const a = await call('GET', '/api/auth');
   const file = a.ok ? a.body?.token_file : null;
   $('signin-where').innerHTML = file
-    ? `The token is the text of <code>${esc(file)}</code> on the server.`
-    : 'The token is the text of the server\u2019s token file.';
+    ? `The token is in <code>${esc(file)}</code> on the server.`
+    : 'The token is in the server\u2019s token file.';
   // (the Watch page needs no token: what can be watched is read all the same)
   viewer.load();
 }
@@ -214,10 +214,10 @@ async function tick() {
   const conn = $('conn');
   if (a && !a.ok && a.status !== 304) {
     conn.hidden = false;
-    conn.textContent = `GET /api/live: ${a.error}. Retrying.`;
+    conn.textContent = `Status not read: ${a.error}. Retrying.`;
   } else if (stale && live.at) {
     conn.hidden = false;
-    conn.textContent = `No answer from the server since ${lastLive ? clock(lastLive.at_unix_ms) : 'the page opened'}. The values shown are from then.`;
+    conn.textContent = `No answer from the server since ${lastLive ? clock(lastLive.at_unix_ms) : 'the page opened'}.`;
   } else {
     conn.hidden = true;
   }
@@ -234,7 +234,7 @@ async function tick() {
     }
     if (d.events_last < lastEvent || (started && d.started_at_unix_ms !== started)) {
       // (the ids start again with the server: it restarted)
-      logPut(evRow(clock(d.at_unix_ms), 'sev-minor', 'The server restarted. The events below are from before.'));
+      logPut(evRow(clock(d.at_unix_ms), 'sev-minor', 'Server restarted.'));
       lastEvent = 0;
     }
     // (what can be watched follows the plan that runs: read again when it changes)
