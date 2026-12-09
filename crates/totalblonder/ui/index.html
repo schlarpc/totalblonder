@@ -301,13 +301,14 @@
         <div class="form">
         <div class="fields">
         <p class="quiet" id="plan-note"></p>
-        <div class="rows">
+        <div class="sec"><h3>Output</h3><div class="rows">
           <div class="row"><span class="lbl"><label for="plan-level">Output level</label><button type="button" class="hq" data-help="level_dbmv" aria-label="Help: Output level" aria-expanded="false">?</button></span><input id="plan-level" type="number" min="28" max="41" step="1"><span class="unit">dBmV</span></div>
           <div class="row" id="plan-mode-row"><span class="lbl"><label for="plan-mode">Mode</label><button type="button" class="hq" data-help="sup_mode" aria-label="Help: Mode" aria-expanded="false">?</button></span><select id="plan-mode"><option value="apply">Apply</option><option value="report">Report</option></select></div>
-        </div>
+        </div></div>
+        <div class="sec"><h3>RF modules</h3><div class="rows">
         <div class="scroll">
           <table class="t plan-t">
-            <thead><tr><th scope="col">RF module</th><th scope="col">First RF channel<button type="button" class="hq" data-help="first_rf_channel" aria-label="Help: First RF channel" aria-expanded="false">?</button></th><th scope="col">Modulation<button type="button" class="hq" data-help="modulation" aria-label="Help: Modulation" aria-expanded="false">?</button></th><th scope="col">Channel plan<button type="button" class="hq" data-help="channel_plan" aria-label="Help: Channel plan" aria-expanded="false">?</button></th><th scope="col">Slots</th></tr></thead>
+            <thead><tr><th scope="col">Module</th><th scope="col">First RF channel<button type="button" class="hq" data-help="first_rf_channel" aria-label="Help: First RF channel" aria-expanded="false">?</button></th><th scope="col">Modulation<button type="button" class="hq" data-help="modulation" aria-label="Help: Modulation" aria-expanded="false">?</button></th><th scope="col">Channel plan<button type="button" class="hq" data-help="channel_plan" aria-label="Help: Channel plan" aria-expanded="false">?</button></th><th scope="col">Slots</th></tr></thead>
             <tbody>
             <tr><th scope="row">1</th><td><input id="plan-rf-1" type="number" min="1" max="158" step="1" aria-label="Module 1 first RF channel"></td><td><select id="plan-qam-1" aria-label="Module 1 modulation"><option value="256b">QAM-256</option><option value="64b">QAM-64</option></select></td><td><select id="plan-map-1" aria-label="Module 1 channel plan"><option value="std">STD</option><option value="hrc">HRC</option><option value="irc">IRC</option></select></td><td class="dim">1–4</td></tr>
             <tr><th scope="row">2</th><td><input id="plan-rf-2" type="number" min="1" max="158" step="1" aria-label="Module 2 first RF channel"></td><td><select id="plan-qam-2" aria-label="Module 2 modulation"><option value="256b">QAM-256</option><option value="64b">QAM-64</option></select></td><td><select id="plan-map-2" aria-label="Module 2 channel plan"><option value="std">STD</option><option value="hrc">HRC</option><option value="irc">IRC</option></select></td><td class="dim">5–8</td></tr>
@@ -317,6 +318,7 @@
           </table>
         </div>
         <p class="note" id="plan-staged" hidden>Staged. Review and apply it on the Line-up page.</p>
+        </div></div>
         </div>
         <aside class="help" aria-label="Help"><div class="help-intro"><p>What the box should hold: its output level, and each RF module&rsquo;s channels. Changes are staged with the line-up&rsquo;s, and reviewed and applied on the Line-up page.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
         </div>

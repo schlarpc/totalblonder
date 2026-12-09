@@ -251,10 +251,13 @@ table.pend { table-layout: fixed; min-width: 520px; }
 .slots-t tr.st-not_read td.state { color: var(--dim); }
 .tag { font-size: 11px; }
 /* the plan: a row per RF module, its settings in columns */
-table.plan-t { width: auto; margin: 0 0 6px; border-top: 1px solid var(--rule); }
+/* the plan: its output, then a row per RF module, its settings in columns, the table the
+   width of its section */
+table.plan-t { width: 100%; }
 .plan-t tbody th { font-size: 12px; font-weight: bold; color: var(--title); }
 .plan-t input { width: 5em; }
-#dev-plan .rows { padding: 2px 0 4px; }
+#dev-plan .sec .rows { padding: 0; }
+#dev-plan .sec:first-of-type .rows { padding: 4px 0; }
 #drift details { padding: 4px 8px; }
 #drift summary { cursor: pointer; }
 .drift-list { margin: 4px 0 0; padding-left: 20px; }
