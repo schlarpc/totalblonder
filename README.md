@@ -1,9 +1,9 @@
 # totalblonder
 
 totalblonder turns network video into digital cable channels. It is a Rust server that feeds a
-Blonder Tongue EQAM-420B edge QAM modulator, so that ordinary cable-ready TVs can tune your
-streams as numbered channels, with names, a program guide, second-language audio, closed
-captions and parental ratings.
+Blonder Tongue EQAM-420B edge QAM modulator, so cable-ready TVs tune your streams as numbered
+channels with names, a program guide, second-language audio, closed captions and parental
+ratings.
 
 It takes live pushes (RTMP, SRT, MPEG-TS), pulls HLS, and can run a generated VOD playlist as
 a 24/7 scheduled channel. It encodes MPEG-2 video on the GPU and AC-3 audio, builds one
@@ -14,8 +14,8 @@ the modulator through its web interface.
 
 ![The operator's web UI: the Watch page, playing a channel live beside its player readouts and program](docs/img/web-ui-watch.png)
 
-The operator's web UI shows the plant live, edits the channel line-up, plays any channel in the
-browser with its audio tracks and captions, and supervises the modulator.
+The web UI shows the plant live, edits the channel line-up, plays any channel in the browser
+with its audio tracks and captions, and supervises the modulator.
 
 The repository also holds the reverse engineering of the EQAM-420B: its firmware, its web
 interface and its defects.
@@ -30,24 +30,23 @@ interface and its defects.
   own schedule, rejoins at the right point after a restart, and its `EXT-X-DATERANGE`s become
   the program guide.
 - **Fallback:** each channel has a live input, an optional standby input and a generated
-  slate, and switches between them on its own.
+  slate, and switches between them automatically.
 - **Video:** MPEG-2 encoded on an NVIDIA (CUDA) or AMD (HIP) GPU, 480i to 1080i/1080p, with
   Active Format Description and bar data, and film mode for 24p sources.
-- **Captions:** CEA-608 and CEA-708, chosen automatically: the input's own captions, else its
-  text subtitle track, translated with their colors and placement. Also from files: SubRip,
-  WebVTT, ASS/SSA, and SCC or MCC sent as the caption bytes they are. A change of source
-  takes effect in the running stream, with no break in the picture.
+- **Captions:** CEA-608 and CEA-708 from the input's captions or, failing that, its text
+  subtitle track, with colors and placement. Also from files: SubRip, WebVTT, ASS/SSA, SCC
+  and MCC.
 - **Audio:** AC-3 or E-AC-3 in mono, stereo, 5.1 or following the source, normalized to
   −24 LKFS, up to three tracks per channel picked from the input by language (SAP).
 - **Bit rate:** a statistical multiplexer shares each carrier between its channels by how hard
-  each is to encode, audio included, and never overfills the carrier.
+  each is to encode, and never overfills the carrier.
 - **Tables:** channel numbers and names, the clock, a guide of up to 16 days from a schedule
   file or from HLS, and US or custom content ratings.
-- **The modulator:** a supervisor that reads the box's configuration and status, alarms on
-  drift and faults, and can rewrite its stream table and RF plan, through a request screen
-  that cannot reach the dangerous pages.
-- **Checked output:** an independent transport stream checker in the repository reads every
-  carrier as it is sent.
+- **The modulator:** a supervisor reads the box's configuration and status, alarms on drift
+  and faults, and can rewrite its stream table and RF plan. It never requests the box's
+  dangerous pages.
+- **Checked output:** an independent transport stream checker reads every carrier as it is
+  sent.
 - **Operations:** a web UI, a control API with a bearer token, Prometheus metrics,
   OpenTelemetry logs and metrics, and a NixOS module.
 
@@ -74,7 +73,7 @@ TB_AVWORKER=$PWD/result-1/bin/tb-avworker totalblonder --config my.toml
 ```
 
 On NixOS, use the flake's module (`services.totalblonder`). [`docs/GUIDE.md`](docs/GUIDE.md)
-explains every part of the configuration, with examples.
+covers the whole configuration, with examples.
 
 To build and test everything that needs no GPU:
 
@@ -110,7 +109,6 @@ nix flake check
 ## License
 
 MIT, see [`LICENSE`](LICENSE), except `tb-encworker`, the H.264 encoder worker: it links
-libx264, so that one program is GPL-2.0-or-later. The server does not link x264; it starts the
-worker as a separate process and talks to it over a socket and shared memory. A build without
-H.264 programs needs no worker. Vendor firmware, manuals and standards are not included;
+libx264, so that one program is GPL-2.0-or-later. The server does not link x264; it runs the
+worker as a separate process. A build without H.264 programs needs no worker. Vendor firmware, manuals and standards are not included;
 [`docs/external/README.md`](docs/external/README.md) says where they come from.
