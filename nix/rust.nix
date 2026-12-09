@@ -119,6 +119,8 @@ in
   # The web UI's files ([control] ui_dir by default; flake.nix copies them, SPEC §13.8).
   packages.totalblonder.env.TB_UI_DIR = "${ui}";
   packages.totalblonder.test.env.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+  # ingest.rs's caption test reads the player's MPEG-2 capture (include_bytes!).
+  packages.totalblonder.test.sourceScope = [ ../crates/tb-player/src/testdata/server_mpeg2_captions.ts ];
   # libav for tb-decode. The -sys crate's build script finds the libraries with pkg-config and
   # runs bindgen on their headers (bindgenHook: libclang and the C include paths). ffmpeg-headless
   # of this nixpkgs is built with nv-codec-headers: `--enable-nvdec --enable-cuvid`, `ffmpeg
