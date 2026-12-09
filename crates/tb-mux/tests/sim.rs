@@ -396,6 +396,253 @@ fn eit0_keeps_its_interval_beside_a_busy_carousel() {
     assert!(gap <= 490, "EIT-0's longest interval: {gap} ms");
 }
 
+/// Nixark's carrier 2 as it went on air (the second walkthrough's captures of 2026-12-08,
+/// `fixtures/carrier2.tables`): four programs (sources 13, 14, 15 and 20: a UDP input, an
+/// HLS live input, the HLS VOD playlist with an event every 3 minutes, a file with long
+/// descriptions), no rating system. Every table but the STT (which the mux makes), each
+/// section as it was on the wire, the letters of its text blanked (the sizes kept): PAT,
+/// four PMTs, MGT, CVCT, EIT-0 to EIT-7 and the event ETTs of EIT-0 to EIT-2, in the order
+/// `tb_psip::build` gives them.
+fn carrier2_tables() -> tb_psip::build::TableSet {
+    use tb_psip::build::{Table, TableKind, TableSet};
+    use tb_ts::section::{Kind, Parsed, Section};
+    let raw = include_bytes!("fixtures/carrier2.tables");
+    let mut tables: Vec<Table> = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let pid = u16::from_be_bytes([raw[i], raw[i + 1]]);
+        let len = usize::from(u16::from_be_bytes([raw[i + 2], raw[i + 3]]));
+        let bytes = &raw[i + 4..i + 4 + len];
+        i += 4 + len;
+        // (the header and body as they were; the CRC is made again, the text was blanked)
+        let h = tb_ts::section::Long {
+            table_id: tb_ts::section::TableId::new(bytes[0]).unwrap(),
+            extension: u16::from_be_bytes([bytes[3], bytes[4]]),
+            version: tb_ts::section::Version::new((bytes[5] >> 1) & 0x1F),
+            current: bytes[5] & 1 != 0,
+            number: bytes[6],
+            last: bytes[7],
+        };
+        let body = &bytes[8..len - 4];
+        let (kind, sk) = match bytes[0] {
+            0x00 => (TableKind::Pat, Kind::Psi),
+            0x02 => (
+                TableKind::Pmt(tb_psip::lineup::ProgramNumber::new(h.extension).unwrap()),
+                Kind::Psi,
+            ),
+            0xC7 => (TableKind::Mgt, Kind::Private),
+            0xC9 => (TableKind::Cvct, Kind::Private1024),
+            0xCB => (TableKind::Eit((pid - 0x1D19) as u8), Kind::Private),
+            0xCC => (TableKind::EventEtt((pid - 0x1E19) as u8), Kind::Private),
+            t => panic!("table_id {t:#x}"),
+        };
+        let section = Section::long(sk, h, body).unwrap();
+        assert!(Parsed::parse(section.bytes()).is_ok());
+        let pid = tb_ts::Pid::new(pid).unwrap();
+        match tables.iter_mut().find(|t| t.pid == pid && t.kind == kind) {
+            Some(t) => t.sections.push(section),
+            None => tables.push(Table {
+                pid,
+                kind,
+                version: h.version,
+                sections: vec![section],
+            }),
+        }
+    }
+    // (the order of `tb_psip::build`: PAT, PMTs, MGT, CVCT, then each EIT with its ETT)
+    let rank = |k: TableKind| match k {
+        TableKind::Pat => (0, 0),
+        TableKind::Pmt(n) => (1, u32::from(n.get())),
+        TableKind::Mgt => (2, 0),
+        TableKind::Cvct => (3, 0),
+        TableKind::Eit(k) => (4, 2 * u32::from(k)),
+        TableKind::EventEtt(k) => (4, 2 * u32::from(k) + 1),
+        TableKind::Rrt(_) => (5, 0),
+    };
+    tables.sort_by_key(|t| rank(t.kind));
+    TableSet {
+        tables,
+        skipped: tb_psip::build::Skipped::default(),
+    }
+}
+
+/// `set` across a boundary of the guide's 3-hour windows (A/65 §5, §6.5; Annex D.9): each EIT
+/// and ETT stays on its PID, one window earlier (EIT-1 becomes EIT-0, ...), the EIT-0 and ETT-0
+/// of the window that ended leave, a new last window comes on the next PIDs (here a copy of
+/// the last), and the MGT says so in its next version.
+fn after_a_window_boundary(set: &tb_psip::build::TableSet) -> tb_psip::build::TableSet {
+    use tb_psip::build::{Table, TableKind, TableSet};
+    use tb_psip::tables::{MgtEntry, TableType, mgt};
+    let mut tables: Vec<Table> = Vec::new();
+    let last_eit = set
+        .tables
+        .iter()
+        .filter_map(|t| match t.kind {
+            TableKind::Eit(k) => Some(k),
+            _ => None,
+        })
+        .max()
+        .unwrap();
+    for t in &set.tables {
+        match t.kind {
+            TableKind::Eit(0) | TableKind::EventEtt(0) => {}
+            TableKind::Eit(k) => tables.push(Table {
+                kind: TableKind::Eit(k - 1),
+                ..t.clone()
+            }),
+            TableKind::EventEtt(k) => tables.push(Table {
+                kind: TableKind::EventEtt(k - 1),
+                ..t.clone()
+            }),
+            _ => tables.push(t.clone()),
+        }
+        if t.kind == TableKind::Eit(last_eit) {
+            tables.push(Table {
+                pid: tb_ts::Pid::new(t.pid.get() + 1).unwrap(),
+                ..t.clone()
+            });
+        }
+    }
+    let entries: Vec<MgtEntry> = tables
+        .iter()
+        .filter_map(|t| {
+            let table_type = match t.kind {
+                TableKind::Cvct => TableType::CvctCurrent,
+                TableKind::Eit(k) => TableType::Eit(k),
+                TableKind::EventEtt(k) => TableType::EventEtt(k),
+                _ => return None,
+            };
+            Some(MgtEntry {
+                table_type,
+                pid: t.pid,
+                version: t.version,
+                number_bytes: t.bytes(),
+            })
+        })
+        .collect();
+    let old = set
+        .tables
+        .iter()
+        .find(|t| t.kind == TableKind::Mgt)
+        .unwrap();
+    let section = mgt(&entries, old.version.next()).unwrap();
+    for t in tables.iter_mut().filter(|t| t.kind == TableKind::Mgt) {
+        t.version = old.version.next();
+        t.sections = vec![section.clone()];
+    }
+    TableSet {
+        tables,
+        skipped: tb_psip::build::Skipped::default(),
+    }
+}
+
+/// What [`carrier2_run`] finds: EIT-0's intervals over 500 ms (the count, the first lines),
+/// the overruns, the base tables' interval findings, EIT-0's longest interval (ms).
+type Carrier2Run = (u64, String, u64, u64, u64);
+
+/// Nixark's carrier 2 ([`carrier2_tables`]) for `seconds`, the table set given again every
+/// 10 s as the table thread does, across a boundary of the guide's windows at 20 s and
+/// `phase` ms ([`after_a_window_boundary`]), as `tb-ts-verify` reads it: the EIT-0
+/// intervals over 500 ms (the count and the first lines), the table overruns, the base tables'
+/// interval findings, and EIT-0's longest interval after the boundary, ms.
+fn carrier2_run(phase: u64, seconds: u64) -> Carrier2Run {
+    let programs = 4;
+    let before = carrier2_tables();
+    let after = after_a_window_boundary(&before);
+    let eit0 = after
+        .tables
+        .iter()
+        .find(|t| t.kind == tb_psip::build::TableKind::Eit(0))
+        .map(|t| t.pid.get())
+        .unwrap();
+    let mut m = mux(programs, 5_400_000);
+    m.set_tables(&before);
+    let t0 = m.clock().stc(0).0;
+    let boundary = t0 + (20 * 1000 + phase) * MS;
+    let mut next = t0 + (10 * 1000 + phase) * MS;
+    let (m, _, out) = run_mux_with(m, programs, 5_400_000, seconds, None, |m, now| {
+        if now >= next {
+            m.set_tables(if now >= boundary { &after } else { &before });
+            next += 10 * 1000 * MS;
+        }
+    });
+    // (EIT-0's longest interval after the boundary, on its new PID)
+    let from = out
+        .iter()
+        .position(|(n, _)| m.clock().stc(*n).0 >= boundary + 1000 * MS)
+        .unwrap();
+    let video: Vec<u16> = (1..=programs).map(|i| 0x30 + 0x10 * (i - 1) + 1).collect();
+    let audio: Vec<u16> = (1..=programs).map(|i| 0x30 + 0x10 * (i - 1) + 4).collect();
+    let r = check(m.clock(), &out[from..], &video, &audio);
+    let bytes: Vec<u8> = out.iter().flat_map(|(_, p)| p.0).collect();
+    let report = tb_ts_verify::check(
+        &bytes,
+        &tb_ts_verify::Options {
+            rate: Some(38_800_000.0),
+            ..tb_ts_verify::Options::default()
+        },
+    );
+    let lines: String = report
+        .details()
+        .lines()
+        .filter(|l| l.contains("EIT0-INTERVAL"))
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("\n");
+    use tb_ts_verify::Rule as R;
+    let base: u64 = [
+        R::PatInterval,
+        R::PatIntervalTr,
+        R::PmtInterval,
+        R::PmtIntervalTr,
+        R::MgtInterval,
+        R::VctInterval,
+        R::SttInterval,
+        R::PsipRate,
+        R::PsipSbOverflow,
+    ]
+    .into_iter()
+    .map(|x| report.count(x))
+    .sum();
+    let gap = r.table_max_gap.get(&(0xCB, eit0)).copied().unwrap_or(0) / MS;
+    (
+        report.count(R::Eit0Interval),
+        lines,
+        m.table_overruns(),
+        base,
+        gap,
+    )
+}
+
+/// Each section of EIT-0 comes round within 500 ms, with room to spare (SCTE 54 §7.8.1.2;
+/// A/65 §7.1, recommended), on nixark's carrier 2 as it went on air ([`carrier2_tables`])
+/// across a boundary of the guide's windows ([`carrier2_run`]) at twelve phases of EIT-0's
+/// 450 ms, 40 s of stream each (the boundary at 20 s; the first meeting of EIT-0 with the
+/// guide's tables that fall due together comes about 10 s after it, the next 90 s later); the
+/// base tables keep their intervals and nothing overruns. Production, 2026-12-09, this
+/// carrier: `S4 EIT0-INTERVAL ... EIT-0 source 15 section 0: 502.632 ms`, and the same for
+/// source 20 (the last two sections of the instance), at 03:00:01 UTC and then every 90 s or
+/// so until 03:07 (03:00 is a window boundary), with `table_overruns=0`. Before the fix of
+/// `Class::GuideNow`'s credit: 500.2 ms at +111 ms (source 20), 30.6 s and 120.6 s in.
+#[test]
+fn eit0_keeps_its_interval_on_carrier_2() {
+    let runs: Vec<(u64, Carrier2Run)> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..12u64)
+            .map(|k| s.spawn(move || (k * 37, carrier2_run(k * 37, 40))))
+            .collect();
+        all.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut worst = 0;
+    for (phase, (late, lines, overruns, base, gap)) in runs {
+        eprintln!("carrier 2, boundary at +{phase} ms: EIT-0's longest interval {gap} ms");
+        assert_eq!(overruns, 0, "+{phase} ms: the tables keep their periods");
+        assert_eq!(base, 0, "+{phase} ms: the base tables keep their intervals");
+        assert_eq!(late, 0, "+{phase} ms: {lines}");
+        worst = worst.max(gap);
+    }
+    assert!(worst <= 490, "EIT-0's longest interval: {worst} ms");
+}
+
 #[test]
 fn two_programs_twenty_seconds() {
     let dump = std::env::var("TB_MUX_DUMP").ok();

@@ -956,9 +956,12 @@ impl Carousel {
         // EIT-0 while it keeps its period: what the base tables leave of the bucket, beyond
         // what they will need before it could fill again (the refill of a whole bucket at the
         // budget's rate). Until 2026-12-09 it spent only from a full bucket, as the rest of the
-        // guide does, and after a base burst (a kilobyte RRT every 10 s) waited for all of it
-        // to come back: up to 87 ms against the 50 ms its 450 ms period leaves of the 500
-        // SCTE 54 §7.8.1.2 and A/65 §7.1 recommend.
+        // guide does, and waited for all of it to come back before each packet once another
+        // table had spent from it: after a boundary of the guide's windows the ETTs and the
+        // later EITs fall due together (every 30 s; every 90 s at one phase of EIT-0's), their
+        // packets and the base tables' went between EIT-0's, and the last sections of an
+        // instance came over 500 ms apart (nixark's carrier 2; a kilobyte RRT does the same).
+        // The 500 ms are SCTE 54 §7.8.1.2's and A/65 §7.1's; the period, 450 ms, leaves 50.
         let mut now_room = full;
         let eit0_waits = || {
             self.pids.iter().any(|q| {

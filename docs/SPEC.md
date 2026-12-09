@@ -1351,9 +1351,13 @@ fall due with it, at about 5 ms a packet from the budget, it came 530 ms apart (
 2026-12-08; `tests/sim.rs` `eit0_keeps_its_interval_when_the_later_eits_fall_due`). The rest
 of the guide spends only from a full bucket; EIT-0, while it keeps its period, spends what the
 base tables will not need before the bucket could fill again (the packets of every base table
-waiting or due within the refill of a whole bucket). After a base burst (a kilobyte RRT every
-10 s) it waited for the whole bucket, up to 87 ms, and came 503 to 510 ms apart every 90 s
-(until 2026-12-09; `tests/sim.rs` `eit0_keeps_its_interval_beside_a_busy_carousel`). An EIT-0
+waiting or due within the refill of a whole bucket). It spent only from a full bucket too
+until 2026-12-09, and waited for the bucket to fill again after each table that spent from
+it: after a boundary of the guide's windows the ETTs and the later EITs fall due together,
+every 30 s, and when that met an EIT-0 instance (every 90 s) the last sections of the
+instance came over 500 ms apart (nixark's carrier 2 at 03:00 UTC, 502 ms; `tests/sim.rs`
+`eit0_keeps_its_interval_on_carrier_2`, its tables as they went on air). A kilobyte RRT
+every 10 s did the same (`eit0_keeps_its_interval_beside_a_busy_carousel`). An EIT-0
 larger than the guide's share cannot keep its period whatever goes first; it then waits its
 turn with the rest of the guide, which it would otherwise hold back for good.
 
