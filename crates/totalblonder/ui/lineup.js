@@ -393,6 +393,7 @@ export function patch() {
       const t = S.drafts.get(pk(x.id, f)) ?? '';
       if (t === '') continue;
       if (VIDEO[f]) (v.video ??= {})[VIDEO[f]] = typedValue(f, t);
+      else if (CAPTIONS[f]) (v.captions ??= {})[CAPTIONS[f]] = typedValue(f, t);
       else v[f] = typedValue(f, t);
     }
     ops.push({ op: 'add', path: `/carrier/${seg(value(e.c, e.p, 'carrier'))}/program/${seg(x.id)}`, value: v });
@@ -468,14 +469,20 @@ export function patch() {
       ops.push({ op: 'add', path: '/modulator_plan', value });
       planMade = true;
     } else {
-      ops.push({ op: 'replace', path: '/modulator_plan/level_dbmv', value: P.level_dbmv });
+      if (P.level_dbmv !== L.modulator_plan.level_dbmv) ops.push({ op: 'replace', path: '/modulator_plan/level_dbmv', value: P.level_dbmv });
+      // (a module by its place, from 1, as every list without ids is named; SPEC §13.5.2)
       P.rf.forEach((c, i) => {
-        ops.push({ op: 'replace', path: `/modulator_plan/rf_module/${i}/first_rf_channel`, value: c });
-        const was = L.modulator_plan.rf_module?.[i] ?? {};
+        const was = L.modulator_plan.rf_module?.[i];
+        const at = `/modulator_plan/rf_module/${i + 1}`;
+        if (was == null) {
+          ops.push({ op: 'add', path: '/modulator_plan/rf_module/-', value: { first_rf_channel: c, ...modKeys(P.mods?.[i]) } });
+          return;
+        }
+        if (was.first_rf_channel !== c) ops.push({ op: 'replace', path: `${at}/first_rf_channel`, value: c });
         for (const k of ['modulation', 'channel_plan']) {
           const want = modKeys(P.mods?.[i])[k];
-          if (want != null) ops.push({ op: was[k] != null ? 'replace' : 'add', path: `/modulator_plan/rf_module/${i}/${k}`, value: want });
-          else if (was[k] != null) ops.push({ op: 'remove', path: `/modulator_plan/rf_module/${i}/${k}` });
+          if (want != null && want !== was[k]) ops.push({ op: was[k] != null ? 'replace' : 'add', path: `${at}/${k}`, value: want });
+          else if (want == null && was[k] != null) ops.push({ op: 'remove', path: `${at}/${k}` });
         }
       });
     }

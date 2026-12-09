@@ -57,7 +57,7 @@ test("an existing program's captions are set in its captions table (GUIDE §4)",
   assert.deepEqual(ops, [{ op: "add", path: "/carrier/1/program/news/captions", value: { from: "file", file: "/srv/a.srt", language: "eng" } }]);
 });
 
-test("a new program's captions are set in its captions table (GUIDE §4)", { skip: "walkthrough 2026-12-08 F10: a new program's captions fields are sent flat" }, () => {
+test("a new program's captions are set in its captions table (GUIDE §4)", () => {
   reset(PLANT);
   const err = L.addProgram("1", "movies");
   assert.equal(err, null);
@@ -81,7 +81,7 @@ const WITH_PLAN = {
   },
 };
 
-test("a change of the modulator's plan names each RF module by its place from 1 (SPEC §13.5.2)", { skip: "walkthrough 2026-12-08 F16: the plan's modules are named from 0" }, () => {
+test("a change of the modulator's plan names each RF module by its place from 1 (SPEC §13.5.2)", () => {
   reset(WITH_PLAN);
   L.stagePlan({ level_dbmv: 36, rf: [30, 44, 50, 60], mods: [{ modulation: "256b", channel_plan: "std" }, { modulation: "256b", channel_plan: "std" }, { modulation: "64b", channel_plan: "std" }, { modulation: "256b", channel_plan: "std" }] });
   const { ops } = patch();
