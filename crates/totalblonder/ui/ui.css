@@ -191,6 +191,10 @@ tr.is-removed td.c-act { text-decoration: none; }
 .help { flex: 0 0 230px; background: #f3f5f8; border-left: 1px solid #d2d9e2; padding: 8px 12px; font-size: 11px; color: #2a3440; }
 .help h4 { margin: 0 0 2px; font-size: 11px; color: var(--title); }
 .help p { margin: 0 0 9px; }
+/* a select's options in its help: each on its own line, its name above what it does */
+.help dl.opts { margin: 0 0 9px; }
+.help dl.opts dt { font-weight: bold; color: var(--ink-2); }
+.help dl.opts dd { margin: 0 0 5px; }
 @media (max-width: 900px) {
   .form { flex-direction: column; }
   .help { flex: none; border-left: 0; border-top: 1px solid #d2d9e2; }

@@ -133,7 +133,7 @@
         <h2>Defaults</h2>
         <div class="form">
           <div class="fields"><div class="rows" id="defaults-rows" data-what="defaults"></div></div>
-          <aside class="help" aria-label="Help"><div class="help-intro"><p>What a program takes when neither it nor its carrier sets the field.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
+          <aside class="help" aria-label="Help"><div class="help-intro"><p>Used by every program when neither the program nor its carrier sets the field.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
         </div>
       </section>
       <section class="box" id="inputs-list" hidden>
@@ -150,7 +150,7 @@
         <h2>All inputs</h2>
         <div class="form">
           <div class="fields"><div class="rows" id="inputs-all-rows" data-what="inputs"></div></div>
-          <aside class="help" aria-label="Help"><div class="help-intro"><p>Settings every input takes.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
+          <aside class="help" aria-label="Help"><div class="help-intro"><p>Settings for all inputs.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
         </div>
       </section>
       <section class="box" id="carriers-list" hidden>
@@ -165,7 +165,7 @@
               <span class="err" id="ac-err" role="alert" hidden></span>
             </form>
           </div>
-          <aside class="help" aria-label="Help"><div class="help-intro"><p>Carrier N is the modulator&rsquo;s slot N: add one for each slot the box sends.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
+          <aside class="help" aria-label="Help"><div class="help-intro"><p>Carrier N is sent on modulator slot N. Add a carrier for each slot in use.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
         </div>
       </section>
       <form class="box" id="lineup-form" hidden></form>
@@ -175,14 +175,14 @@
         <div class="actions">
           <button type="button" class="btn pri" id="btn-check" disabled>Review Changes</button>
           <button type="button" class="btn" id="btn-discard" disabled>Cancel Changes</button>
-          <button type="button" class="btn" id="btn-reread" title="Read the line-up again and keep your changes">Re-read</button>
+          <button type="button" class="btn" id="btn-reread" title="Load the line-up from the server again, keeping your changes">Re-read</button>
         </div>
       </section>
       <!-- the review: what the pending changes do, with Apply; then an apply's result -->
       <section class="box" id="review-box" hidden>
         <h2 id="review-h">Review</h2>
         <div id="report" class="report" aria-live="polite"></div>
-        <p class="note" id="review-stale" hidden>The changes differ from this review. Review them again to apply them.</p>
+        <p class="note" id="review-stale" hidden>The changes were edited after this review. Review them again before you apply.</p>
         <div class="actions" id="review-actions" hidden>
           <button type="button" class="btn pri" id="btn-apply" hidden>Apply</button>
           <button type="button" class="btn" id="btn-review-close" hidden>Back to Editing</button>
@@ -281,7 +281,7 @@
               <p class="err" id="dev-err" role="alert" hidden></p>
               <p class="note" id="dev-held" hidden></p>
             </div>
-            <aside class="help" aria-label="Help"><div class="help-intro"><p>The supervisor keeps the box&rsquo;s slots and RF settings as the plan says, and says where the box differs.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
+            <aside class="help" aria-label="Help"><div class="help-intro"><p>The supervisor keeps the modulator&rsquo;s slots and RF settings matched to the plan, and reports any difference.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
           </div>
         </section>
         <section class="box" id="dev-halt" hidden>
@@ -317,10 +317,10 @@
             </tbody>
           </table>
         </div>
-        <p class="note" id="plan-staged" hidden>Staged. Review and apply it on the Line-up page.</p>
+        <p class="note" id="plan-staged" hidden>Added to Pending changes. Review and apply it on the Line-up page.</p>
         </div></div>
         </div>
-        <aside class="help" aria-label="Help"><div class="help-intro"><p>What the box should hold: its output level, and each RF module&rsquo;s channels. Changes are staged with the line-up&rsquo;s, and reviewed and applied on the Line-up page.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
+        <aside class="help" aria-label="Help"><div class="help-intro"><p>The modulator&rsquo;s output level and each RF module&rsquo;s channels. Changes go to Pending changes, and are reviewed and applied on the Line-up page.</p><p>Press <b>?</b> beside a field for its help.</p></div><div class="help-entry" aria-live="polite" hidden></div></aside>
         </div>
       </section>
     </section>

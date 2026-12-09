@@ -55,7 +55,7 @@ function build(carriers) {
       const tr = document.createElement('tr');
       tr.innerHTML = `<td><span class="sq k${(i % KEYS) + 1}" aria-hidden="true"></span>${esc(p.virtual_channel)}</td><td>${esc(p.short_name)}</td>
         <td class="fmt"></td><td class="src"></td><td class="cc"></td><td class="n r num-live"></td><td class="n g num-live"></td>
-        <td class="n" title="floor ${mbps(p.min_bps)} Mb/s">${mbps(p.max_bps)}</td><td>${viewer.button(p.id, `${p.virtual_channel} ${p.short_name}`)}</td>`;
+        <td class="n" title="minimum ${mbps(p.min_bps)} Mb/s">${mbps(p.max_bps)}</td><td>${viewer.button(p.id, `${p.virtual_channel} ${p.short_name}`)}</td>`;
       body.appendChild(tr);
       return { id: p.id, tr };
     });

@@ -6,7 +6,7 @@
 
 import { esc } from './fmt.js';
 import * as L from './lineup.js';
-import { q, aside } from './help.js';
+import { q, aside, helpKey } from './help.js';
 
 // (not taken from lineup.js: the two modules import each other, and this runs first)
 const $ = (id) => document.getElementById(id);
@@ -80,7 +80,7 @@ export function drawForm(k) {
   const ch = (f) => pend.find((x) => x.what === 'carrier' && x.id === id && x.field === f);
   const v = (f) => L.shown(f, L.caValue(k, f));
   const def = (f) => L.shown(f, L.carrierDefault(id, f));
-  const row = (f, label, control, unit) => L.formRow(ch(f), f, label, control, unit);
+  const row = (f, label, control, unit) => L.formRow(ch(f), f, label, control, unit, 'pf', helpKey('carrier', f));
   const lc = liveCarrier(id);
   const progs = programsHtml(id);
   const dflt = (f) => (f === 'standby_input' ? L.standbyName(def(f)) : def(f) || 'Default');
@@ -103,12 +103,12 @@ export function drawForm(k) {
         </div></div>
         <div class="sec"><h3>Programs</h3><div class="rows">
           ${row('format', 'Format', `<select id="pf-format" data-f="format">${L.inheritOptions(v('format'), dflt('format'), from('format'), L.FORMATS.map((f) => [f, f]))}</select>`)}
-          ${row('max_kbps', 'Max rate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(def('max_kbps'))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')}
+          ${row('max_kbps', 'Maximum bitrate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(def('max_kbps'))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')}
           ${row('standby_input', 'Standby input', `<select id="pf-standby_input" data-f="standby_input">${L.inputOptions(v('standby_input'), `${dflt('standby_input')} (${from('standby_input')})`)}</select>`)}
-          <div class="row"><span class="lbl">On it</span><span class="val">${progs || '<span class="dim">No programs.</span>'}</span></div>
+          <div class="row"><span class="lbl">Programs</span><span class="val">${progs || '<span class="dim">No programs.</span>'}</span></div>
         </div></div>
       </div>
-      ${aside(`${L.INHERIT_INTRO}<p>Format, Max rate and Standby input are what the carrier’s programs take when they do not set them.</p>`)}
+      ${aside(`<p>Format, Maximum bitrate and Standby input apply to the carrier’s programs that do not set their own.</p>${L.INHERIT_INTRO}`)}
     </div>`;
   });
 }

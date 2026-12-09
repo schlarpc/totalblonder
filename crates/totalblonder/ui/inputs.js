@@ -34,12 +34,12 @@ function allowed(kind) {
     const dirs = c.lineup?.file_dirs ?? [];
     return dirs.length
       ? `<p>The file must be inside ${dirs.map((d) => `<code>${esc(d)}</code>`).join(', ')}.</p>`
-      : '<p>This host allows no file inputs.</p>';
+      : '<p>File inputs are not enabled on this server.</p>';
   }
   if (kind === 'udp') {
     const p = ports(c.listen?.udp_ports);
     return p == null
-      ? '<h4>Ports</h4><p>Any.</p>'
+      ? '<h4>Ports</h4><p>Any port.</p>'
       : `<h4>Ports</h4><p>${esc(p) || 'None'}, one per input.</p>`;
   }
   return '';
@@ -107,14 +107,14 @@ function sendRows(x) {
   if (!p) return `<div class="row">${lbl('Publish URL', help)}<span class="dim">Reading…</span></div>`;
   if (p.error) return `<div class="row">${lbl('Publish URL', help)}<span class="err">${esc(p.error)}</span></div>`;
   if (p.none) {
-    return `<div class="row">${lbl('Publish URL', help)}<span class="val">Press <b>Review Changes</b> to make this input’s ${x.kind === 'rtmp' ? 'stream key' : 'passphrase'}. The URL with it shows here, to set up the sender before you apply.</span></div>`;
+    return `<div class="row">${lbl('Publish URL', help)}<span class="val">Press <b>Review Changes</b> to generate this input’s ${x.kind === 'rtmp' ? 'stream key' : 'passphrase'}. The full URL then appears here, so you can set up the encoder before you apply.</span></div>`;
   }
   const what = x.kind === 'rtmp' ? 'Stream key' : 'Passphrase';
   const key = p.key_from === 'server'
     ? `${copyField(`pk-${x.id}`, p.key, what, ' k')}${x.isNew ? '' : ` <button type="button" class="btn" data-new-key="${esc(x.id)}">New key</button>`}`
-    : p.key_from === 'host' ? 'Set in the host file' : 'None';
+    : p.key_from === 'host' ? 'Set in the server’s config file' : 'None';
   const note = x.isNew
-    ? '<div class="row"><span class="lbl"></span><span class="val">Set the sender to this URL now: Apply keeps this key.</span></div>'
+    ? '<div class="row"><span class="lbl"></span><span class="val">Set up the encoder with this URL now. Apply keeps this key.</span></div>'
     : '';
   return `<div class="row">${lbl('Publish URL', help)}<span class="fld">${copyField(`pu-${x.id}`, fullUrl(x, p), 'Publish URL')}</span></div>
     <div class="row">${lbl(what, 'key')}<span class="fld">${key}</span></div>${note}`;
@@ -129,7 +129,7 @@ export function freeUdpPort() {
   return [...pool].sort((a, b) => a - b).find((p) => !taken.has(p)) ?? null;
 }
 
-const LABEL = { bind: 'Address', sender: 'Sender', app: 'Application', url: 'URL', max_variant_kbps: 'Max variant', path: 'Path' };
+const LABEL = { bind: 'Address', sender: 'Sender', app: 'Application', url: 'URL', max_variant_kbps: 'Max variant bitrate', path: 'Path' };
 const UNIT = { max_variant_kbps: 'Mb/s' };
 const PLACEHOLDER = { bind: 'address:port', sender: 'any', app: 'live', url: 'https://…/master.m3u8', path: '/path/file.ts' };
 
@@ -187,7 +187,7 @@ export function drawTable() {
     // "just show the key! this is an admin interface")
     const url = !main && !x.removed ? fullUrl(x, publishOf(x)) : null;
     const source = !main
-      ? (url ? copyField(`pt-${fid}`, url, `${x.id} publish URL`, ' f-src') : x.isNew ? '<span class="dim">key made at review</span>' : copyField(`pt-${fid}`, publishUrl(x), `${x.id} publish URL`, ' f-src'))
+      ? (url ? copyField(`pt-${fid}`, url, `${x.id} publish URL`, ' f-src') : x.isNew ? '<span class="dim">key generated at review</span>' : copyField(`pt-${fid}`, publishUrl(x), `${x.id} publish URL`, ' f-src'))
       : x.removed
       ? esc(L.inOwn(x, main))
       : `<input id="${fid}" class="f-src" aria-label="${esc(x.id)} ${LABEL[main].toLowerCase()}" data-f="${main}" spellcheck="false" placeholder="${esc(PLACEHOLDER[main])}" value="${esc(L.inValue(x, main))}">`;
@@ -223,7 +223,7 @@ function drawAll() {
   L.keepFocus(host, () => {
     host.innerHTML = row('decode', 'Decode', [['gpu', 'GPU'], ['cpu', 'CPU']])
       + row('clock', 'Clock', [['follow', 'Follow'], ['lock', 'Lock']])
-      + (srt ? L.formRow(ch('srt_buffer_ms'), 'srt_buffer_ms', 'SRT receive buffer',
+      + (srt ? L.formRow(ch('srt_buffer_ms'), 'srt_buffer_ms', 'SRT latency',
         `<input id="pf-srt_buffer_ms" data-f="srt_buffer_ms" type="number" step="1" min="20" max="5000" placeholder="${L.INPUT_DEFAULT.srt_buffer_ms}" value="${esc(v('srt_buffer_ms'))}">`, 'ms') : '');
   });
 }
@@ -242,7 +242,7 @@ export function drawForm(x) {
   }).join('');
   // (what the page cannot change here, said where the person looks for it: help names only
   // controls this page has; owner, 2026-12-08, on a Remove entry beside no Remove button)
-  const intro = `<p>The id and the kind are set when the input is added. To change them, add another input and move its programs to it.</p>${allowed(x.kind)}<p>Press <b>?</b> beside a field for its help.</p>`;
+  const intro = `<p>The ID and kind are set when the input is added. To change them, add a new input and move its programs to it.</p>${allowed(x.kind)}<p>Press <b>?</b> beside a field for its help.</p>`;
   $('lineup-crumb').innerHTML = `<a href="#inputs">Inputs</a> › ${esc(x.id)}`;
   host.dataset.what = 'input';
   host.dataset.id = x.id;
@@ -250,7 +250,7 @@ export function drawForm(x) {
     host.innerHTML = `<div class="form">
       <div class="fields">
         <div class="sec"><h3>Identity</h3><div class="rows">
-          <div class="row${x.isNew || x.removed ? ' is-changed' : ''}"><span class="lbl">Input id</span><code>${esc(x.id)}</code>${x.isNew ? '<span class="was">new</span>' : x.removed ? '<span class="was">removed</span>' : ''}</div>
+          <div class="row${x.isNew || x.removed ? ' is-changed' : ''}"><span class="lbl">Input ID</span><code>${esc(x.id)}</code>${x.isNew ? '<span class="was">new</span>' : x.removed ? '<span class="was">removed</span>' : ''}</div>
           <div class="row"><span class="lbl">Kind</span><span>${esc(L.KIND_NAME[x.kind])}</span></div>
           ${st ? `<div class="row"><span class="lbl">State</span>${stateHtml(st)}</div>` : ''}
         </div></div>

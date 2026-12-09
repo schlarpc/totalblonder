@@ -63,8 +63,8 @@ test("the report says what viewers see first, a carrier made anew among it", () 
   ]);
   assert.equal(items.length, 3, items.join("\n"));
   assert.match(items[0], /RF module 3: modulation/);
-  assert.match(items[1], /Carrier 9: made anew.*off the air/);
-  assert.match(items[2], /No effect on air: .*Max rate.*Modulator: mode/);
+  assert.match(items[1], /Carrier 9: restarted.*off the air/);
+  assert.match(items[2], /No effect on air: .*Maximum bitrate.*Modulator: mode/);
   // nothing with an effect: said first, plainly
   const calm = L.onAir([{ path: ["modulator_plan", "mode"], key: "modulator_plan.mode", change: "changed", impact: "nothing on air" }]);
   assert.match(calm[0], /^<span>Nothing goes off the air\.<\/span>/);
