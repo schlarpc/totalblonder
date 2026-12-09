@@ -4,6 +4,8 @@
 //!   at the maximum of the session's rates over the last D seconds, with rate changes at picture
 //!   times ("lower the encoder first and the mux D later; raise the mux first"). Exact integer
 //!   arithmetic; [`approx`] rounds its values for the heuristics.
+//! - [`decode`]: the decoding clock (H.262 Annex C.9 to C.12): when each coded picture is
+//!   decoded, from how long the pictures are shown.
 //! - [`model`]: bits as a function of the quantizer, from the histogram the transform kernel
 //!   collects (the rho-domain model).
 //! - [`control`]: picture targets (Test Model 5 step 1 anchored to the buffer), row quantizers,
@@ -21,9 +23,11 @@
 
 pub mod approx;
 pub mod control;
+pub mod decode;
 pub mod model;
 pub mod vbv;
 
 pub use control::RateControl;
+pub use decode::DecodeClock;
 pub use model::RateModel;
 pub use vbv::Vbv;

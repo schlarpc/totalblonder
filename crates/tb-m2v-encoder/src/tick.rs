@@ -566,9 +566,7 @@ pub struct SessionSnapshot {
     /// Interlaced session: the next frame's first field is the top field.
     pub next_top: bool,
     /// The decoding clock in display units from the first picture's decoding time.
-    pub dec_units: u64,
-    /// Display units of the last coded I or P picture.
-    pub prev_anchor: u8,
+    pub dec: tb_m2v_rate::DecodeClock,
     /// Pictures and display units coded since the last key frame.
     pub gop_acc: (u32, u32),
     /// A key frame was asked for.
@@ -957,8 +955,7 @@ impl Encoder {
             unit0: 0,
             pts_off: 0,
             next_top: c.tff,
-            dec_units: 0,
-            prev_anchor: upf,
+            dec: tb_m2v_rate::DecodeClock::new(upf),
             gop_acc: (0, 0),
             shown: [0; 4],
             pts_mismatch: 0,
@@ -2244,8 +2241,7 @@ impl Encoder {
             next_key: se.gop.next_key,
             start: se.gop.start,
             next_top: se.next_top,
-            dec_units: se.dec_units,
-            prev_anchor: se.prev_anchor,
+            dec: se.dec,
             gop_acc: se.gop_acc,
             want_key: se.gop.want_key,
             rekey: se.gop.rekey,
@@ -2299,8 +2295,7 @@ impl Encoder {
         se.gop.next_key = snap.next_key;
         se.gop.start = snap.start;
         se.next_top = snap.next_top;
-        se.dec_units = snap.dec_units;
-        se.prev_anchor = snap.prev_anchor;
+        se.dec = snap.dec;
         se.gop_acc = snap.gop_acc;
         se.gop.want_key = snap.want_key;
         se.gop.rekey = true;

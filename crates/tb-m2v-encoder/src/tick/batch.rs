@@ -608,7 +608,7 @@ impl Batch {
                 s.pending_ticket = 0;
             }
             let fixed_q = s.cfg.fixed_q[usize::from(wk.ty.clamp(1, 3)) - 1];
-            let dec = s.dec_units;
+            let dec = s.dec.units;
             let pi =
                 s.rc.begin_picture_obs(dec, new_rate, wk.ty, fixed_q, &mut RcObs { g, s: s.id });
             wk.old_tref_base = s.tref_base;

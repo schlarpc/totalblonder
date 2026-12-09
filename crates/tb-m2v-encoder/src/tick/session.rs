@@ -64,10 +64,8 @@ pub(crate) struct Session {
     /// output fields alternate).
     pub next_top: bool,
     /// The decoding clock: display units from the first picture's decoding time to the next
-    /// picture's (H.262 Annex C.9, C.11).
-    pub dec_units: u64,
-    /// Display units of the last coded I or P picture (one frame period before the first).
-    pub prev_anchor: u8,
+    /// picture's (H.262 Annex C.9, C.11; [`tb_m2v_rate::DecodeClock`]).
+    pub dec: tb_m2v_rate::DecodeClock,
     /// Pictures and display units coded since the last key frame: when the next key frame is
     /// planned, the mean display time of a picture of the GOP before it (for the picture
     /// count rate control plans a GOP with).
@@ -210,14 +208,14 @@ impl Session {
     /// before it is presented (the reordering delay); from then on the decoding clock
     /// advances by the intervals of H.262 Annex C.9 and C.11 ([`Session::coded`]).
     pub fn dts(&self) -> i64 {
-        self.stamp(i64::try_from(self.dec_units).unwrap_or(i64::MAX) - i64::from(self.upf))
+        self.stamp(i64::try_from(self.dec.units).unwrap_or(i64::MAX) - i64::from(self.upf))
     }
 
     /// Time of the next coded picture on the decoding clock, for the records: seconds from
     /// the first picture's decoding time (`n_coded / fps` while every picture is shown for one
-    /// frame period). The buffer model takes the exact time, `dec_units`.
+    /// frame period). The buffer model takes the exact time, `dec.units`.
     pub fn t(&self) -> f64 {
-        self.dec_units as f64 / f64::from(self.upf.max(1)) / self.fps
+        self.dec.units as f64 / f64::from(self.upf.max(1)) / self.fps
     }
 
     /// A picture of a frame has been coded as an access unit: the coded index and the
@@ -230,12 +228,7 @@ impl Session {
     /// picture.
     pub fn coded(&mut self, dur: u8, gop_start: bool, b: bool) {
         let dur = dur.max(1);
-        if b {
-            self.dec_units += u64::from(dur);
-        } else {
-            self.dec_units += u64::from(self.prev_anchor);
-            self.prev_anchor = dur;
-        }
+        self.dec.coded(dur, b);
         self.n_coded += 1;
         self.shown[usize::from(dur.min(3))] += 1;
         if gop_start {
@@ -356,7 +349,7 @@ impl Session {
         let missed = f.pic_type == PicType::I;
         // the buffer advances first, as in the C++ (the records come in that order)
         self.rc
-            .repeat_advance(self.dec_units, &mut RcObs { g, s: self.id });
+            .repeat_advance(self.dec.units, &mut RcObs { g, s: self.id });
         // every vector of a repeated picture is zero: the smallest f_codes
         let f_code = [[1; 2]; 2];
         self.headers(geo, f, f_code, pic_type, false, false, scratch);
@@ -444,7 +437,7 @@ impl Session {
         AuState {
             film,
             t: self.t(),
-            dec: self.dec_units,
+            dec: self.dec.units,
             s: self.id,
             rc: &self.rc,
             newer: self.newer,
