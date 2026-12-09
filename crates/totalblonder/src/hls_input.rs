@@ -46,6 +46,15 @@
 //! class [`GUIDE_CLASS`] with an `X-TITLE` (and `X-DESCRIPTION`, `X-RATING`, `X-GUIDE`) become
 //! the guide of every service this input feeds ([`crate::schedule::Feeds`]); other date ranges
 //! (ad breaks, chapters, another vendor's metadata) are not read for the guide.
+//!
+//! **Film mode** (`speed`, `crate::speed`): a VOD playlist plays at the input's speed. A
+//! scheduled one's air times are stretched about the playlist's first
+//! `EXT-X-PROGRAM-DATE-TIME`, `A`: what the playlist dates `t` airs at `A + (t − A) / s`, and
+//! so does its packets' time and its date ranges (their durations over `s`): the schedule and
+//! the guide run slower or faster together with the media. A generator that keeps its first
+//! date fixed keeps every air time where the server puts it. An undated VOD playlist has its
+//! time stamps scaled, as a file's are. A live playlist (no `EXT-X-ENDLIST`) plays at its
+//! producer's pace: it is refused, said once a minute.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -269,9 +278,29 @@ struct Fetcher {
     prev_msn: Option<Msn>,
     /// When the playlist was last asked for.
     asked: Option<Instant>,
+    /// Film mode: the input's speed.
+    speed: Option<crate::speed::Speed>,
 }
 
+/// Why a session at a speed ends on a live playlist.
+const LIVE_AT_SPEED: &str = "speed (film mode) needs a VOD playlist (EXT-X-ENDLIST): a live \
+                             playlist plays at its producer's pace";
+
 impl Fetcher {
+    /// Film mode: plays a VOD playlist at `speed`.
+    fn with_speed(mut self, speed: Option<crate::speed::Speed>) -> Self {
+        self.speed = speed;
+        self
+    }
+
+    /// Film mode, a scheduled playlist: the date its stretch is about (its first
+    /// `EXT-X-PROGRAM-DATE-TIME`), and the speed as `num / den`.
+    fn stretch(&self) -> Option<(f64, f64)> {
+        let s = self.speed?;
+        let pl = self.planner.current()?;
+        let a = pl.segments.iter().find_map(|g| g.pdt)?;
+        Some((a, f64::from(s.num()) / f64::from(s.den())))
+    }
     fn new(
         slot: Slot,
         (url, lang): MediaList,
@@ -296,6 +325,7 @@ impl Fetcher {
             anchor: None,
             prev_msn: None,
             asked: None,
+            speed: None,
         }
     }
 
@@ -337,6 +367,13 @@ impl Fetcher {
         if s.codec.kind() == tb_media::MediaKind::Audio && s.language.is_none() {
             s.language = self.lang;
         }
+        // (film mode: the frame rate it announces, at the speed)
+        if let Some(sp) = self.speed {
+            s.video.frame_rate = s.video.frame_rate.and_then(|r| {
+                let (n, d) = sp.rate(r.num(), r.den())?;
+                Rational::new(n, d).ok()
+            });
+        }
         Some(s)
     }
 
@@ -358,7 +395,10 @@ impl Fetcher {
 
     /// What the planner asks for next, done.
     fn turn(&mut self) -> Turn {
-        self.planner.set_now(unix_now());
+        // (film mode, scheduled: the playlist's own time of the air time now)
+        let now = unix_now();
+        self.planner
+            .set_now(self.stretch().map_or(now, |(a, s)| a + (now - a) * s));
         let f = self.planner.next_fetch();
         let target = self.planner.current().map(|p| p.target_duration);
         match &f {
@@ -400,9 +440,21 @@ impl Fetcher {
         };
         match parse(&String::from_utf8_lossy(&text), &self.url) {
             Ok(Playlist::Media(p)) => {
+                if self.speed.is_some() && !p.ended {
+                    return Turn::End(Some(format!("{}: {LIVE_AT_SPEED}", self.url)));
+                }
+                // (film mode, scheduled: the date ranges on the stretched schedule)
+                let mut ranges = p.dateranges.clone();
+                if let (Some(sp), Some(a)) = (self.speed, p.segments.iter().find_map(|g| g.pdt)) {
+                    let k = f64::from(sp.den()) / f64::from(sp.num());
+                    for r in &mut ranges {
+                        r.start = a + (r.start - a) * k;
+                        r.duration = r.duration.map(|d| d * k);
+                    }
+                }
                 if !self.slot.is_rendition()
-                    && !p.dateranges.is_empty()
-                    && !self.send(FromFetch::Guide(p.dateranges.clone()))
+                    && !ranges.is_empty()
+                    && !self.send(FromFetch::Guide(ranges))
                 {
                     return Turn::End(None);
                 }
@@ -594,8 +646,17 @@ impl Fetcher {
         if m.part.is_none() {
             self.prev_msn = Some(m.msn);
         }
+        // Film mode: a scheduled playlist's air times stretched about its first date; an
+        // undated one's time stamps scaled.
+        let stretch = self.stretch().filter(|_| air.is_some());
+        let speed = self.speed;
         let mut sent = 0usize;
         for (mut p, mut t, scale) in out {
+            if let (Some(sp), None) = (speed, air) {
+                p.pts = p.pts.map(|x| sp.stretch(x));
+                p.dts = p.dts.map(|x| sp.stretch(x));
+                t = t * f64::from(sp.den()) / f64::from(sp.num());
+            }
             // Scheduled: restamped onto the air-time clock, so that time stamps run on
             // across a discontinuity (a new episode starting again from zero) and the
             // timeline mapper sees one continuous session.
@@ -612,6 +673,16 @@ impl Fetcher {
                 p.dts = dts;
                 p.pts = pts;
                 t += shift;
+                if let Some((a, s)) = stretch {
+                    let sc = f64::from(scale);
+                    // (seconds since 1970 at 90 kHz are under 2^53: exact as f64)
+                    let on = |x: Option<i64>| {
+                        x.map(|x| ((a + (x as f64 / sc - a) / s) * sc).round() as i64)
+                    };
+                    p.dts = on(p.dts);
+                    p.pts = on(p.pts);
+                    t = a + (t - a) / s;
+                }
             }
             let dts = p.dts.or(p.pts).unwrap_or(i64::MIN);
             // a whole segment after some of its parts: what came already is skipped
@@ -840,6 +911,7 @@ impl Crew {
 
 /// One session: fetch threads for every playlist, merged and paced, until one stops or the
 /// clock does. Returns whether to go on.
+#[cfg(test)]
 fn session(
     c: &Http,
     guide: Option<&GuideTarget>,
@@ -848,6 +920,20 @@ fn session(
     st: &InputStats,
     clock: &dyn Clock,
 ) -> bool {
+    session_at(c, guide, lists, sink, st, clock, None)
+}
+
+/// [`session`] at a speed (film mode).
+#[allow(clippy::too_many_arguments, reason = "a session's setup")]
+fn session_at(
+    c: &Http,
+    guide: Option<&GuideTarget>,
+    lists: Vec<MediaList>,
+    sink: &mut dyn EventSink,
+    st: &InputStats,
+    clock: &dyn Clock,
+    speed: Option<crate::speed::Speed>,
+) -> bool {
     let stop = Arc::new(AtomicBool::new(false));
     // A playlist for each slot, as far as the slots go: no more threads than slots.
     let n = lists.len().min(PLAYLISTS);
@@ -855,7 +941,8 @@ fn session(
     let mut crew = Crew(Vec::new());
     let mut reason = None;
     for ((slot, list), tx) in Slot::all().zip(lists).zip(txs) {
-        let fetcher = Fetcher::new(slot, list, c.clone(), tx, stop.clone(), st.clone());
+        let fetcher =
+            Fetcher::new(slot, list, c.clone(), tx, stop.clone(), st.clone()).with_speed(speed);
         let spawned = std::thread::Builder::new()
             .name(format!("hls-{}", slot.index()))
             .spawn(move || fetcher.run());
@@ -876,6 +963,13 @@ fn session(
     drop(rx);
     crew.wait(clock);
     match reason {
+        // (refused, said once a minute: the playlist may become a VOD one)
+        Some(why) if why.contains(LIVE_AT_SPEED) => {
+            tracing::error!("HLS input: {why}");
+            st.errors.inc();
+            pause(Duration::from_secs(58), clock);
+            true
+        }
         Some(why) => {
             tracing::warn!("HLS input: session ended: {why}");
             true
@@ -1044,6 +1138,7 @@ fn merge(
 pub fn run_hls(
     url: Url,
     max_bandwidth: Option<u64>,
+    speed: Option<crate::speed::Speed>,
     guide: Option<GuideTarget>,
     mut sink: Box<dyn EventSink>,
     st: InputStats,
@@ -1069,7 +1164,7 @@ pub fn run_hls(
         match playlists(&c, &url, max_bandwidth, &|| clock.stopping()) {
             Ok(lists) => {
                 st.connections.inc();
-                if !session(&c, guide.as_ref(), lists, sink.as_mut(), &st, clock) {
+                if !session_at(&c, guide.as_ref(), lists, sink.as_mut(), &st, clock, speed) {
                     return;
                 }
             }

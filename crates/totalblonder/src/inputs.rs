@@ -753,10 +753,14 @@ impl InputSet {
                                 bind, id, passphrase, latency, sink, ist, &clock,
                             ),
                             InputPlan::Hls {
-                                url, max_bandwidth, ..
+                                url,
+                                max_bandwidth,
+                                speed,
+                                ..
                             } => crate::hls_input::run_hls(
                                 url,
                                 max_bandwidth,
+                                speed,
                                 guide.clone().zip(leap).map(|(services, leap)| {
                                     crate::hls_input::GuideTarget {
                                         feeds: feeds.clone(),

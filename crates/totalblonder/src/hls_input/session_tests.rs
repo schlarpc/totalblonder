@@ -390,3 +390,134 @@ fn the_merger_takes_what_is_due_soon_and_refuses_what_is_far() {
     let (why, _) = run(&mut rx, Duration::from_secs(10));
     assert_eq!(why.as_deref(), Some("every playlist stopped"));
 }
+
+/// Runs the fetch loop of the playlist at `url` at `speed` (film mode) for `d`.
+fn fetch_at(url: &Url, d: Duration, speed: crate::speed::Speed) -> Vec<FromFetch> {
+    let (mut tx, mut rx) = lanes(1, LANE_BUDGET);
+    let stop = Arc::new(AtomicBool::new(false));
+    let slot = Slot::all().next().unwrap();
+    let c = Http::new(url).unwrap();
+    let f = Fetcher::new(
+        slot,
+        (url.clone(), None),
+        c,
+        tx.pop().unwrap(),
+        stop.clone(),
+        InputStats::default(),
+    )
+    .with_speed(Some(speed));
+    let t = std::thread::spawn(move || f.run());
+    std::thread::sleep(d);
+    stop.store(true, Ordering::Relaxed);
+    t.join().unwrap();
+    std::iter::from_fn(|| rx.pop(0)).collect()
+}
+
+/// Unix seconds as an `EXT-X-PROGRAM-DATE-TIME` (UTC, whole seconds).
+fn date(unix: i64) -> String {
+    let (days, secs) = (unix.div_euclid(86_400), unix.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// Film mode on a live playlist: refused, the session ends saying why (GUIDE §5 "Frame
+/// rates": a live input plays at its producer's pace).
+#[test]
+fn a_live_playlist_at_a_speed_is_refused() {
+    let (url, asked) = origin(|p, s| match p {
+        "/live.m3u8" => ok(
+            s,
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\ns0.ts\n#EXTINF:1,\ns1.ts\n",
+        ),
+        _ => ok(s, b""),
+    });
+    let sent = fetch_at(&url, Duration::from_millis(800), crate::speed::Speed::FILM);
+    assert!(
+        matches!(&sent[..], [FromFetch::Stop(why)] if why.contains("needs a VOD playlist")),
+        "refused"
+    );
+    assert_eq!(count(&asked, "/s0.ts"), 0, "nothing of it played");
+}
+
+/// Film mode on a scheduled VOD playlist: what airs now is what the stretched schedule says
+/// (about the first date `A`, the playlist's own time `A + (now − A) · s`), each packet airs
+/// at `A + (t − A) / s`, and the guide's date ranges start and last `1 / s` as long.
+#[test]
+fn a_scheduled_playlist_at_a_speed_is_stretched() {
+    let a = unix_now().floor() as i64 - 30;
+    let mut list = format!(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+         #EXT-X-DATERANGE:ID=\"e\",CLASS=\"totalblonder.program\",START-DATE=\"{}\",\
+         DURATION=1320,X-TITLE=\"Episode\"\n",
+        date(a + 3600)
+    );
+    for k in 0..120 {
+        list += &format!(
+            "#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:1,\ns{k}.mp4\n",
+            date(a + k)
+        );
+    }
+    list += "#EXT-X-ENDLIST\n";
+    let (url, asked) = origin(move |p, s| match p {
+        "/live.m3u8" => ok(s, list.as_bytes()),
+        "/init.mp4" => ok(s, &init(1000)),
+        p => {
+            let k: u64 = p
+                .trim_start_matches("/s")
+                .trim_end_matches(".mp4")
+                .parse()
+                .unwrap();
+            ok(s, &fragment(k * 1000, 10, 100, 100));
+        }
+    });
+    let sent = fetch_at(&url, Duration::from_millis(1500), crate::speed::Speed::FILM);
+    let s = 960.0 / 1001.0;
+    // the guide: the episode an hour after A starts at A + 3600 / s and lasts 1320 / s
+    let guide = sent.iter().find_map(|m| match m {
+        FromFetch::Guide(r) => Some(r.clone()),
+        _ => None,
+    });
+    let g = &guide.expect("the guide")[0];
+    assert!(
+        (g.start - (a as f64 + 3600.0 / s)).abs() < 1e-3,
+        "{}",
+        g.start
+    );
+    assert!((g.duration.unwrap() - 1320.0 / s).abs() < 1e-6);
+    // what airs now: 30 s after A on the air, 28.77 s of the playlist's own time (segment 28)
+    let first = (0..120)
+        .find(|k| count(&asked, &format!("/s{k}.mp4")) > 0)
+        .expect("a segment");
+    assert!((27..=29).contains(&first), "segment {first} first");
+    // its first packet airs at A + first / s, and the packets 0.1 s apart of their own time
+    // are 0.1 / s apart on the air
+    let airs: Vec<f64> = sent
+        .iter()
+        .filter_map(|m| match m {
+            FromFetch::Packet(_, t, Some(air)) => {
+                assert!((t - air).abs() < 1e-9);
+                Some(*air)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(airs.len() >= 10, "{} packets", airs.len());
+    let want = a as f64 + f64::from(first) / s;
+    assert!((airs[0] - want).abs() < 1e-3, "{} for {want}", airs[0]);
+    for w in airs.windows(2) {
+        assert!((w[1] - w[0] - 0.1 / s).abs() < 1e-3, "{w:?}");
+    }
+}
