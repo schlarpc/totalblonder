@@ -1395,7 +1395,10 @@ turn with the rest of the guide, which it would otherwise hold back for good.
     behind the input; what was due in the gap goes from the first picture after it
     (`tb_captions::Captioner::skip`). Until then it fell 0.4 to 0.5 s behind at every
     switch, set itself to the input's time anew, and erased and sent again the caption on
-    the screen. The input's captions pass with only the services announced
+    the screen. A switch to the other display aspect moves CEA-708's windows to that grid by
+    replacing the screen, not clearing it (`tb_captions::Captioner::follow`: the new grid's
+    screen goes into the window set not shown, and one packet deletes the old set and shows
+    the new); CEA-608 has nothing to move. The input's captions pass with only the services announced
     (`tb_captions::switch::Relay`): a service it begins later is announced first. An EIT
     event keeps a service that stopped after it began (A/65 §6.9.2). Every DTVCC packet of a
     program takes the next `sequence_number` whichever source made it (§5.1). The lineup's

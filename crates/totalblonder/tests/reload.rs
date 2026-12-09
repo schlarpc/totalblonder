@@ -1159,7 +1159,7 @@ fn an_encoder_switch_keeps_the_caption_on_the_screen() {
 /// moves it onto the 16:9 grid (its centered window anchored at column 104 of 210, not 79 of
 /// 160: CTA-708-E §8.2, §8.4.5) without a break: the caption is replaced, never cleared first.
 #[test]
-#[ignore = "fault: at an aspect switch the captioner starts anew on the other CEA-708 grid with its own erase (EDM, DeleteWindows), so the caption on the screen blinks; GUIDE §4 clears only for a change of caption source"]
+#[ignore = "slow on the reference kernels (minutes): run by hand, see the module documentation"]
 fn an_aspect_switch_moves_the_caption_without_a_break() {
     let v = |aspect: &str| {
         format!("format = \"480i\", max_kbps = 4000, raster = \"format\", aspect = \"{aspect}\"")

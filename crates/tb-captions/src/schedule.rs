@@ -346,6 +346,9 @@ struct Plan708 {
     prev: Option<Prev708>,
     /// The roll-up window has been defined (its definition is repeated unchanged).
     rolled: bool,
+    /// The pop-on screens scheduled: the first slot of each one's display packet, its length
+    /// in slots, and its window set, in order; of those sent whole, the last only.
+    shows: std::collections::VecDeque<(u64, u64, u8)>,
 }
 
 /// Turns cues into the `cc_data()` of each picture (see the module documentation).
@@ -400,6 +403,7 @@ impl Captioner {
                     parity: 0,
                     prev: None,
                     rolled: false,
+                    shows: Default::default(),
                 });
             }
         }
@@ -437,6 +441,33 @@ impl Captioner {
         for svc in services {
             if let Some(k) = Self::single_packet(svc, &[Command::DeleteWindows(WindowMap(0xFF))]) {
                 self.place_fixed(self.dslot, k);
+            }
+        }
+    }
+
+    /// Goes on from `before` in the same stream instead of clearing what it left
+    /// ([`Captioner::erase`]), for a captioner of the same services and cues on other CEA-708
+    /// windows (the grid of another display aspect). Each CEA-708 pop-on service's screens go
+    /// into the window set that `before` does not show now, so this captioner's first screen
+    /// replaces before's at once (one packet deletes the other set and displays this one); a
+    /// CEA-608 screen's load goes to non-displayed memory and its EOC swaps it in. What
+    /// `before` shows stays until then. Its DTVCC packets take the sequence numbers after
+    /// before's (CTA-708-E §5.1). Call it before the cues are added.
+    pub fn follow(&mut self, before: &Captioner) {
+        self.seq = before.seq;
+        for p in &mut self.s708 {
+            let Some(b) = before.s708.iter().find(|b| b.cfg.service == p.cfg.service) else {
+                continue;
+            };
+            // the set of the last screen whose display packet is sent whole (a receiver acts
+            // at its last byte; none shown: either set)
+            if let Some((_, _, par)) = b
+                .shows
+                .iter()
+                .filter(|(at, n, _)| at + n <= before.dslot)
+                .max_by_key(|(at, _, _)| *at)
+            {
+                p.parity = 1 - par;
             }
         }
     }
@@ -743,6 +774,7 @@ impl Captioner {
         let Some(show) = Self::single_packet(svc, &show_cmds) else {
             return;
         };
+        let show_len = show.len_pairs() as u64;
         let shown_at;
         if let Some(end) = self.place_load(svc, elements.clone(), lo, Some(show_at)) {
             shown_at = self.place_fixed(show_at.max(end), show);
@@ -783,6 +815,7 @@ impl Captioner {
             after: shown_at + 3,
             clear: clear_at,
         });
+        p.shows.push_back((shown_at, show_len, par));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -927,6 +960,11 @@ impl Captioner {
             j += 1;
         }
         self.dslot = stop;
+        for p in &mut self.s708 {
+            while p.shows.get(1).is_some_and(|(at, n, _)| at + n <= stop) {
+                p.shows.pop_front();
+            }
+        }
         // packets that are wholly sent
         while let Some((&st, p)) = self.occ708.first_key_value() {
             if st + p.len_pairs() as u64 <= self.dslot {
@@ -971,6 +1009,9 @@ impl Captioner {
             if let Some(prev) = p.prev.as_mut() {
                 prev.after = end_after(&moved, prev.after);
                 prev.clear = prev.clear.map(|c| moved.get(&c).map_or(c, |m| m.0));
+            }
+            for (at, _, _) in &mut p.shows {
+                *at = moved.get(at).map_or(*at, |m| m.0);
             }
         }
         self.fields += n;

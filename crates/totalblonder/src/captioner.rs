@@ -176,6 +176,10 @@ pub struct Subtitles {
     inbox: Option<(CueInbox, u64)>,
     /// Cues of the input's own tracks taken, with their service and run, in arrival order.
     pending: Vec<(u8, u32, Cue)>,
+    /// Cues of the input's own tracks given to the captioner that it may still show (their
+    /// end is after its time), as `pending`: given again to a captioner that replaces it
+    /// ([`Subtitles::restart`]), as a subtitle file's are.
+    given: Vec<(u8, u32, Cue)>,
 }
 
 impl Drop for Subtitles {
@@ -221,6 +225,7 @@ impl Subtitles {
             next: None,
             inbox: None,
             pending: Vec::new(),
+            given: Vec::new(),
         })
     }
 
@@ -302,7 +307,7 @@ impl Subtitles {
             .run
             .is_some()
             .then(|| self.base + self.capt.position().0);
-        self.restart(at);
+        self.restart(at, false);
     }
 
     /// The captioner's tracks for the plan, on the grid of the frame's aspect.
@@ -369,7 +374,9 @@ impl Subtitles {
         // CEA-708 places windows on the grid of the display's aspect, 210 columns at 16:9 and
         // 160 at 4:3 (CTA-708-E §8.2, §8.4.5). A 480-line program's frame changes aspect with
         // its input (SPEC §8.2 "The display aspect"), in a new stream: a new captioner on the
-        // other grid goes on from the same point of the cues' clock. (Caption bytes from an
+        // other grid goes on from the same point of the cues' clock, and from the screen the
+        // one before shows (the source is the same: GUIDE §4 clears for a change of source
+        // only), its first screen replacing that one without a clear. (Caption bytes from an
         // SCC or MCC file place their own windows: nothing to move.)
         if on_field_1 && wide != self.wide {
             self.wide = wide;
@@ -384,7 +391,7 @@ impl Subtitles {
                     .run
                     .is_some()
                     .then(|| self.base + self.capt.position().0);
-                self.restart(at);
+                self.restart(at, true);
             }
         }
         // (the cues of the input's own tracks that came since)
@@ -420,12 +427,12 @@ impl Subtitles {
                         );
                     }
                     self.run = Some(m.run);
-                    self.restart(Some(m.ms));
+                    self.restart(Some(m.ms), false);
                 }
             }
             None => {
                 if self.run.take().is_some() {
-                    self.restart(None);
+                    self.restart(None, false);
                 }
             }
         }
@@ -434,14 +441,26 @@ impl Subtitles {
     }
 
     /// A new captioner whose first picture is at `at` of the cues' clock (none: no cues),
-    /// after a clear of what the one before left on the screen.
-    fn restart(&mut self, at: Option<i64>) {
+    /// after a clear of what the one before left on the screen; or, when it `follows` that
+    /// one (the same cues on other CEA-708 windows), from the screen it shows, which its own
+    /// first screen replaces ([`tb_captions::Captioner::follow`]).
+    fn restart(&mut self, at: Option<i64>, follows: bool) {
         let Ok(mut c) = tb_captions::Captioner::new(self.cfg.clone()) else {
             return;
         };
-        c.erase();
+        if follows {
+            c.follow(&self.capt);
+        } else {
+            c.erase();
+        }
         self.capt = c;
         self.next = None;
+        // (the cues of the input's own tracks it may still show, given again)
+        let given = std::mem::take(&mut self.given);
+        if let Some(t0) = at {
+            let back: Vec<_> = given.into_iter().filter(|(_, _, c)| c.end.0 > t0).collect();
+            self.pending.splice(0..0, back);
+        }
         let cues_of = |files: &[SubFile], o: &Origin| match o {
             Origin::File(k) => match &files[*k].text {
                 Text::Cues(c) => c.len(),
@@ -542,8 +561,11 @@ impl Subtitles {
             self.raw_fed += n;
             return;
         }
-        // (the input's own tracks: cues of the run the captioner is on, older runs' dropped)
+        // (the input's own tracks: cues of the run the captioner is on, older runs' dropped;
+        // those over are no longer kept for a captioner after this one)
         self.pending.retain(|(_, r, _)| *r >= run);
+        let now = self.base + self.capt.position().0;
+        self.given.retain(|(_, r, c)| *r == run && c.end.0 > now);
         for (t, (svc, origin)) in self.plan.services.iter().enumerate() {
             let give: Vec<Cue> = match origin {
                 Origin::File(k) => {
@@ -560,10 +582,12 @@ impl Subtitles {
                 Origin::Track(_) => {
                     let mut give: Vec<Cue> = Vec::new();
                     let s = *svc as u8;
+                    let given = &mut self.given;
                     self.pending.retain(|(v, r, c)| {
                         let now = *v == s && *r == run && c.start.0 < until;
                         if now {
                             give.push(shift(c));
+                            given.push((*v, *r, c.clone()));
                         }
                         !now
                     });
@@ -913,6 +937,78 @@ mod tests {
                 assert!(k.abs_diff(want) <= 1, "{what}: {seen:?}");
             }
         }
+    }
+
+    /// The frame's aspect changes while a cue of the input's own track is shown: the caption
+    /// stays on CC1 and moves to the 16:9 grid on service 1 without a break, and goes at its
+    /// end (the captioner on the new grid is given the cues the one before was given that are
+    /// not over).
+    #[test]
+    fn an_aspect_change_keeps_a_track_s_caption() {
+        use tb_captions::cea608::decode::Decoder as Dec608;
+        use tb_captions::cea708::ServiceNumber;
+        use tb_captions::cea708::decode::Decoder as Dec708;
+        let mut s = Subtitles::new(
+            "t".into(),
+            vec![ENG],
+            Vec::new(),
+            tb_captions::FieldRate::NTSC,
+            false,
+        )
+        .unwrap();
+        let inbox = CueInbox::default();
+        inbox.set_tracks(vec![Some(*b"eng")]);
+        s.attach(Some(inbox.clone()));
+        let plan = s.planned().unwrap();
+        s.start(plan);
+        let g = inbox.wanted().1;
+        inbox.push(
+            g,
+            0,
+            1,
+            Cue::plain(Millis(1000), Millis(4000), &["from the track"]),
+        );
+        let mut d1 = Dec608::new(tb_captions::cea608::Channel::Cc1);
+        let mut d7 = Dec708::new(ServiceNumber::PRIMARY);
+        let (mut t1, mut t7) = (Vec::new(), Vec::new());
+        let push = |v: &mut Vec<(u64, String)>, k: u64, t: String| {
+            if v.last().map_or(!t.is_empty(), |(_, l)| *l != t) {
+                v.push((k, t));
+            }
+        };
+        let mut out = Vec::new();
+        // 5 s of 480i pictures, 4:3 to 2 s, then 16:9
+        for k in 0..150u64 {
+            let media = Some(MediaAt {
+                run: 1,
+                ms: (k * 1001 / 30) as i64,
+            });
+            s.picture(media, 2 * k, 2, Some(true), k >= 60, &mut out);
+            for c in tb_captions::ccdata::constructs(&out) {
+                match c.ty {
+                    0 if c.valid && d1.feed(c.data) => push(&mut t1, k, d1.text().trim().into()),
+                    2 | 3 if d7.feed(c.valid, c.ty, c.data) => {
+                        let mut t: String = d7.svc.text().trim().into();
+                        for (id, rows) in d7.svc.screen() {
+                            if let (false, Some(w)) = (rows.is_empty(), d7.svc.window(id)) {
+                                t.push_str(&format!(" @{}", w.ah));
+                            }
+                        }
+                        push(&mut t7, k, t)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let texts = |v: &[(u64, String)]| v.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&t1), ["from the track", ""], "{t1:?}");
+        assert_eq!(
+            texts(&t7),
+            ["from the track @79", "from the track @104", ""],
+            "{t7:?}"
+        );
+        // (frames: 1 s is 30; the end at 4 s)
+        assert!(t1[1].0.abs_diff(120) <= 1 && t7[2].0.abs_diff(120) <= 1);
     }
 
     /// An SCC subtitle file of a file input through the server's captioner: its pairs go as

@@ -657,3 +657,104 @@ fn a_gap_keeps_the_screen_and_the_times() {
         }
     }
 }
+
+/// A captioner that follows another ([`Captioner::follow`]: the same cues on the other
+/// display aspect's CEA-708 grid) replaces the screen the other shows, never clears it first:
+/// CC1 and service 1 show the caption without a break, service 1's window moves from the 4:3
+/// grid's center (79 of 160) to the 16:9 grid's (104 of 210, CTA-708-E §8.2, §8.4.5), and the
+/// cues go on at their times. The captioner before has scheduled the next screen already
+/// (its next window set is the one it shows): the follower takes the set not shown.
+#[test]
+fn a_follower_replaces_the_screen_without_a_clear() {
+    use tb_captions::schedule::Aspect;
+    let cues = vec![
+        Cue::plain(Millis(1000), Millis(5000), &["Before and after"]),
+        Cue::plain(Millis(5000), Millis(7000), &["Next"]),
+    ];
+    let cfg = |aspect| {
+        let mut t = Track::primary(Presentation::PopOn);
+        if let Some(c) = t.cea708.as_mut() {
+            c.aspect = aspect;
+        }
+        CaptionerCfg::new(vec![t])
+    };
+    let mut c = Captioner::new(cfg(Aspect::Standard)).unwrap();
+    assert!(c.add_cues(0, &cues).late.is_empty());
+    let mut d1 = Dec608::new(Channel::Cc1);
+    let mut s1 = Dec708::new(ServiceNumber::PRIMARY);
+    let (mut e608, mut e708): (Events, Events) = (Vec::new(), Vec::new());
+    let push = |v: &mut Events, p: u64, t: String| {
+        if v.last().map_or(!t.is_empty(), |(_, l)| *l != t) {
+            v.push((p, t));
+        }
+    };
+    let switch = fp(3000);
+    let mut out = Vec::new();
+    let mut p = 0;
+    while p < fp(8000) {
+        if p == switch {
+            // the follower, from 3 s of the cues' clock
+            let t0 = c.position().0;
+            let mut f = Captioner::new(cfg(Aspect::Wide)).unwrap();
+            f.follow(&c);
+            let later: Vec<Cue> = cues
+                .iter()
+                .filter(|q| q.end.0 > t0)
+                .map(|q| {
+                    let mut q = q.clone();
+                    q.start = Millis((q.start.0 - t0).max(0));
+                    q.end = Millis(q.end.0 - t0);
+                    q
+                })
+                .collect();
+            f.add_cues(0, &later);
+            c = f;
+        }
+        let base = p - if p >= switch { switch } else { 0 };
+        assert_eq!(
+            c.position(),
+            FieldRate::NTSC.time_of_field_period(base as i64)
+        );
+        c.picture(2, Some(true), &mut out);
+        for (k, x) in ccdata::constructs(&out).enumerate() {
+            match x.ty {
+                0 if x.valid && d1.feed(x.data) => push(&mut e608, p + k as u64, d1.text()),
+                2 | 3 if s1.feed(x.valid, x.ty, x.data) => {
+                    let mut t = s1.svc.text();
+                    for (id, rows) in s1.svc.screen() {
+                        if let (false, Some(w)) = (rows.is_empty(), s1.svc.window(id)) {
+                            t.push_str(&format!(" @{}", w.ah));
+                        }
+                    }
+                    push(&mut e708, p, t);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(d1.parity_errors, 0);
+        assert_eq!(s1.reassembler().seq_breaks, 0);
+        assert_eq!(s1.svc.cut + s1.svc.unknown, 0);
+        p += 2;
+    }
+    let texts = |e: &Events| e.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+    assert_eq!(texts(&e608), ["Before and after", "Next", ""], "{e608:?}");
+    assert_eq!(
+        texts(&e708),
+        [
+            "Before and after @79",
+            "Before and after @104",
+            "Next @104",
+            ""
+        ],
+        "{e708:?}"
+    );
+    // at their times: the move within a few frames of the follower's start
+    for (e, want) in [
+        (&e608, vec![1000, 5000, 7000]),
+        (&e708, vec![1000, 3000, 5000, 7000]),
+    ] {
+        for ((p, _), ms) in e.iter().zip(want) {
+            assert!(p.abs_diff(fp(ms)) <= 12, "{e:?}");
+        }
+    }
+}
