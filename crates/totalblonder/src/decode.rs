@@ -118,8 +118,7 @@ impl Admission {
                 Ok(u) => Some(u),
                 Err(e) => {
                     tracing::warn!(
-                        "the card does not say how busy its decoder is ({e}): whether it has \
-                         room for another input is found by trying"
+                        "the card does not say how busy its decoder is ({e})"
                     );
                     None
                 }

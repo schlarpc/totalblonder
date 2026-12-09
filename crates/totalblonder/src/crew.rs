@@ -137,9 +137,7 @@ impl Crew {
                     NOT_REALTIME.store(true, std::sync::atomic::Ordering::Relaxed);
                     tracing::warn!(
                         thread = label,
-                        "no real-time scheduling for the threads that keep the stream's time \
-                         ({e}): under load from the decoders they will wake late (systemd: \
-                         LimitRTPRIO=50)"
+                        "no real-time scheduling ({e}): set LimitRTPRIO=50 (systemd)"
                     );
                 }),
             }

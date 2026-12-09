@@ -710,8 +710,7 @@ fn seat_by_picture(
             *fell_back = true;
             tracing::warn!(
                 input = name,
-                "admitted to the video decoder, decoded in software: the \
-                 decoder did not take the stream; the governor counts it in software"
+                "decoded in software: the video decoder did not take the stream"
             );
             let ev = tb_telemetry::wide!(
                 "decode.fallback",

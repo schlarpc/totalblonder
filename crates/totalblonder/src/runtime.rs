@@ -488,8 +488,7 @@ fn h264_setup(plant: &Plant) -> Option<video::H264Setup> {
         }
         Err(e) if any => {
             tracing::error!(
-                "{e:#}: the H.264 programs have no picture until the encoder workers can start; \
-                 trying again"
+                "{e:#}: the H.264 programs have no picture; trying again"
             );
             None
         }
@@ -1940,10 +1939,9 @@ fn kernel_choice(plant: &Plant, card: &CardOf) -> (KernelsSet, Option<bool>) {
                 card = id.name,
                 driver = id.driver_version,
                 kernels = key.kernels,
-                "GPU kernels: none timed for this card, driver and kernels; the \
-                 usual ones run. A start times them when there is a state file; `totalblonder --config FILE --calibrate` does \
-                 it with the server stopped; POST /api/gpu/calibrate times them on air and \
-                 disturbs the output"
+                "GPU kernels: none timed for this card, driver and kernels; the usual ones \
+                 run. To time them, set [state] file, or run `totalblonder --config FILE \
+                 --calibrate` with the server stopped"
             );
             (fixed, Some(false))
         }
@@ -1973,8 +1971,8 @@ fn calibrate(
     );
     let state = state.clone();
     tracing::warn!(
-        "GPU kernels: timing on air on request (POST /api/gpu/calibrate); the output is \
-         disturbed while it runs (two to four seconds)"
+        "GPU kernels: timing on air (POST /api/gpu/calibrate); the output is disturbed for \
+         two to four seconds"
     );
     let h = std::thread::Builder::new()
         .name("video-calibrate".into())
@@ -2651,7 +2649,7 @@ pub fn run_with(
             video_pause_key_ms = e.pause_key.map(|k| k / (HZ / 1000)),
             switch_overlap_ms = e.overlap.map(|o| o / (HZ / 1000)),
             dry_guard = e.dry_guard(),
-            "an experiment is set (--experiment): EXPERIMENTAL SETTINGS, NOT FOR PRODUCTION (GUIDE §13)"
+            "an experiment is set (--experiment): EXPERIMENTAL SETTINGS, NOT FOR PRODUCTION"
         );
     }
     for w in &plant.warnings {
@@ -2664,9 +2662,8 @@ pub fn run_with(
             .claim_source_ids(&source_ids(&plant))
             .map_err(|e| anyhow::anyhow!(e))?,
         None => tracing::warn!(
-            "no state file ([state] file, or a state directory such as systemd's \
-             StateDirectory=): table versions start again at every restart, so a receiver may \
-             keep an old table, and source ids are not checked against those given out before"
+            "no state file ([state] file, or systemd's StateDirectory=): table versions and \
+             source ids are not kept across restarts"
         ),
     }
     match mode {
@@ -3553,8 +3550,7 @@ pub fn run_with(
             {
                 tracing::warn!(
                     config = %path.display(),
-                    "no reload socket ({e}): `totalblonder --reload` asks the control API \
-                     the file names instead (is another server running this file?)"
+                    "no reload socket ({e}); is another server running this file?"
                 );
             }
             reloader.beside = Some(Box::new(crate::beside::Parts {

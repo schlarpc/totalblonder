@@ -3859,7 +3859,7 @@ pub fn run<D: SurfaceDevice>(
                 }
                 tracing::warn!(
                     services = ?e.as_ref().map(|e| e.services.clone()),
-                    "reload: the experiment changes (GUIDE §13; not for production)"
+                    "reload: the experiment changes (not for production)"
                 );
             }
             to_remove.extend(r.remove);
@@ -5414,7 +5414,7 @@ pub fn run<D: SurfaceDevice>(
                     Got::None(e) => {
                         tracing::warn!(
                             parent: &jn.session.ctx,
-                            "the new program has no picture memory (tried again in a second): {e}"
+                            "the new program has no picture memory: {e}"
                         );
                         jn.next_try = wake + HZ;
                         (None, false)
@@ -5483,7 +5483,7 @@ pub fn run<D: SurfaceDevice>(
                         }
                         tracing::warn!(
                             parent: &jn.session.ctx,
-                            "the new program's session was refused (tried again in a second): {e}"
+                            "the new program's session was refused: {e}"
                         );
                         jn.next_try = wake + HZ;
                     }

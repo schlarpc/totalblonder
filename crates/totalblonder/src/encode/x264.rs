@@ -930,7 +930,7 @@ impl Retry {
                 tracing::error!(
                     tries = self.tries,
                     retry_in_ms = self.backoff.as_millis() as u64,
-                    "the H.264 encoder cannot open: {e}; the program has no picture until it does"
+                    "the H.264 encoder cannot open: {e}; the program has no picture"
                 );
                 tb_telemetry::Wide::child_of(&self.ctx, "encoder.open_failed")
                     .with("codec", "h264")

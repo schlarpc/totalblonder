@@ -1085,10 +1085,7 @@ fn changed(text: &str, req: &Request) -> Result<String, Refusal> {
     // (the least change must read as the lineup asked for; if it ever does not, the file is
     // written from the JSON, its layout lost, rather than wrong)
     if json_of(&out).ok().as_ref() != Some(&new) {
-        tracing::warn!(
-            "lineup: the file's least change does not read as the lineup asked for; written \
-             whole from it"
-        );
+        tracing::warn!("lineup: the file's comments and layout are lost; it is written anew");
         return Ok(DocumentMut::from(new_table("", want).map_err(bad)?).to_string());
     }
     Ok(out)

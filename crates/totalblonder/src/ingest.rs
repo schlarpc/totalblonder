@@ -1220,8 +1220,7 @@ fn report_skipped(path: &std::path::Path, skipped: &[tb_container::Skipped]) {
                 path = %path.display(),
                 track = s.track,
                 language = lang,
-                "file input: a bitmap subtitle track ({}) is not read: captions are made from \
-                 text subtitles (SubRip, WebVTT, ASS/SSA, mov_text) only",
+                "file input: a bitmap subtitle track ({}) is not read",
                 s.what
             );
         } else {

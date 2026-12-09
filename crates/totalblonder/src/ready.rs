@@ -214,9 +214,7 @@ impl RefillGate for CardGate {
                         tracing::warn!(
                             waited_s = began.elapsed().as_secs(),
                             short_us,
-                            "decoder workers: the pool is low and its refill waits: a worker \
-                             that opens its device now could make a tick late (an input that \
-                             needs a worker meanwhile starts one, as without a pool)"
+                            "decoder workers: the pool is low and its refill waits"
                         );
                     }
                 }
@@ -326,8 +324,7 @@ impl ReadyWorkers {
         tracing::warn!(
             kept = self.configured().saturating_sub(n),
             of = self.configured(),
-            "decoder workers: the card is short of memory: ready workers are given up \
-             before any input leaves the card"
+            "decoder workers: the card is short of memory: ready workers are given up"
         );
         self.account_at.store(now, Ordering::Release);
         self.give_up(n);

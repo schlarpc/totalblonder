@@ -685,8 +685,8 @@ impl Shares {
                 inputs = count,
                 on_card,
                 region_bytes = len,
-                "the card has no memory for every input's decoder now: {} inputs are decoded \
-                 in software until it has",
+                "the card has no memory for every input's decoder: {} inputs are decoded in \
+                 software",
                 count - on_card
             );
         }
