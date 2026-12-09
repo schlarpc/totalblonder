@@ -7,6 +7,7 @@
 import { call } from './api.js';
 import { esc } from './fmt.js';
 import * as L from './lineup.js';
+import { q, aside } from './help.js';
 
 // (not taken from lineup.js: the two modules import each other, and this runs first)
 const $ = (id) => document.getElementById(id);
@@ -74,23 +75,47 @@ export function forget() { published.clear(); }
 async function readPublished(id) {
   published.set(id, null);
   const a = await call('GET', `/api/inputs/${encodeURIComponent(id)}/publish`);
-  published.set(id, a.ok ? a.body : { error: a.error });
+  // (a new input before its first review has no key yet: 404, said as such)
+  published.set(id, a.ok ? a.body : a.status === 404 ? { none: true } : { error: a.error });
   L.draw();
 }
 
-/** An RTMP or SRT input's "Send to" and key rows, from what the server says of it. */
-function sendRows(x) {
-  if (x.isNew) return '<div class="row"><span class="lbl">Send to</span><span class="dim">Made when applied</span></div>';
+/** What the server says of a push input's key, read once (null while it is read). */
+function publishOf(x) {
   if (!published.has(x.id)) readPublished(x.id);
-  const p = published.get(x.id);
-  if (!p) return '<div class="row"><span class="lbl">Send to</span><span class="dim">Reading…</span></div>';
-  if (p.error) return `<div class="row"><span class="lbl">Send to</span><span class="err">${esc(p.error)}</span></div>`;
+  return published.get(x.id);
+}
+
+/** A field to copy from: the whole value selected at a click, and a Copy button. */
+const copyField = (id, v, label, cls = '') => `<input id="${esc(id)}" class="copy${cls}" readonly spellcheck="false" aria-label="${esc(label)}" value="${esc(v)}"> <button type="button" class="btn" data-copy="${esc(id)}">Copy</button>`;
+
+/** A push input's address with its key, as the sender takes it (null: no key yet). */
+function fullUrl(x, p) {
+  if (!p || p.none || p.error) return null;
+  return publishUrl(x, p.key_from === 'server' ? p.key : null);
+}
+
+/** An RTMP or SRT input's publish rows: the URL with the key in it, the key, New key. A new
+ * input's key is made at its first review, before Apply (owner, 2026-12-08: "Made when
+ * applied" was no use to someone setting up the sender). */
+function sendRows(x) {
+  const p = publishOf(x);
+  const lbl = (t, h) => `<span class="lbl">${t}${q(h)}</span>`;
+  const help = `publish_${x.kind}`;
+  if (!p) return `<div class="row">${lbl('Publish URL', help)}<span class="dim">Reading…</span></div>`;
+  if (p.error) return `<div class="row">${lbl('Publish URL', help)}<span class="err">${esc(p.error)}</span></div>`;
+  if (p.none) {
+    return `<div class="row">${lbl('Publish URL', help)}<span class="val">Press <b>Review changes</b> to make this input’s ${x.kind === 'rtmp' ? 'stream key' : 'passphrase'}. The URL with it shows here, to set up the sender before you apply.</span></div>`;
+  }
   const what = x.kind === 'rtmp' ? 'Stream key' : 'Passphrase';
   const key = p.key_from === 'server'
-    ? `<code>${esc(p.key)}</code> <button type="button" class="btn" id="new-key" data-new-key="${esc(x.id)}">New key</button>`
-    : p.key_from === 'host' ? 'Set on the host' : 'None';
-  return `<div class="row"><span class="lbl">Send to</span><code class="url">${esc(publishUrl(x, p.key_from === 'server' ? p.key : null))}</code></div>
-    <div class="row"><span class="lbl">${what}</span><span>${key}</span></div>`;
+    ? `${copyField(`pk-${x.id}`, p.key, what, ' k')}${x.isNew ? '' : ` <button type="button" class="btn" data-new-key="${esc(x.id)}">New key</button>`}`
+    : p.key_from === 'host' ? 'Set in the host file' : 'None';
+  const note = x.isNew
+    ? '<div class="row"><span class="lbl"></span><span class="val">Set the sender to this URL now: Apply keeps this key.</span></div>'
+    : '';
+  return `<div class="row">${lbl('Publish URL', help)}<span class="fld">${copyField(`pu-${x.id}`, fullUrl(x, p), 'Publish URL')}</span></div>
+    <div class="row">${lbl(what, 'key')}<span class="fld">${key}</span></div>${note}`;
 }
 
 /** A UDP port of the host's `[listen] udp_ports` that no UDP input has (now or pending). */
@@ -156,9 +181,11 @@ export function drawTable() {
         + ` <button type="button" class="btn" data-remove="${esc(x.id)}" aria-label="Remove ${esc(x.id)}"${blocked ? ' disabled title="Used by a program: move its programs to another input first"' : ''}>Remove</button>`
         + (dirty ? ` <button type="button" class="btn" data-revert="${esc(x.id)}" aria-label="Revert ${esc(x.id)}">Revert</button>` : '');
     }
-    // (the key stays on the input's own page; the list says where it is)
+    // (a push input: the whole address a sender takes, its key in it; owner, 2026-12-08:
+    // "just show the key! this is an admin interface")
+    const url = !main && !x.removed ? fullUrl(x, publishOf(x)) : null;
     const source = !main
-      ? `<code>${esc(publishUrl(x))}</code>${x.kind === 'rtmp' ? ' <span class="dim">+ stream key</span>' : ''}`
+      ? (url ? `<code class="url">${esc(url)}</code>` : x.isNew ? '<span class="dim">key made at review</span>' : `<code>${esc(publishUrl(x))}</code>`)
       : x.removed
       ? esc(L.inOwn(x, main))
       : `<input id="${fid}" class="f-src" aria-label="${esc(x.id)} ${LABEL[main].toLowerCase()}" data-f="${main}" spellcheck="false" placeholder="${esc(PLACEHOLDER[main])}" value="${esc(L.inValue(x, main))}">`;
@@ -179,19 +206,23 @@ export function drawTable() {
   drawAll();
 }
 
-/** The settings of every input: where they are decoded, how their time is matched. */
+/** The settings of every input: where they are decoded, how their time is matched, and SRT's
+ * receive buffer (shown while an SRT input exists or it is set). */
 function drawAll() {
   const host = $('inputs-all-rows');
   const pend = L.pending();
   const ch = (f) => pend.find((x) => x.what === 'inputs' && x.field === f);
   const v = (f) => (L.S.drafts.has(`@${f}`) ? L.S.drafts.get(`@${f}`) : L.S.lineup?.input?.[f] ?? '');
+  // (a plant-wide setting inherits from nothing: each value once, the one in force chosen;
+  // until 2026-12-08 an empty "GPU" stood before GPU and CPU, the first one twice)
   const row = (f, label, choices) => L.formRow(ch(f), f, label,
-    `<select id="pf-${f}" data-f="${f}">${L.opt('', v(f), choices.find(([c]) => c === L.INPUT_DEFAULT[f])?.[1] ?? L.INPUT_DEFAULT[f])}${choices.map(([c, t]) => L.opt(c, v(f), t)).join('')}</select>`);
+    `<select id="pf-${f}" data-f="${f}">${L.plainOptions(choices, v(f) || L.INPUT_DEFAULT[f])}</select>`);
+  const srt = L.inputs().some((x) => x.kind === 'srt' && !x.removed) || v('srt_buffer_ms') !== '';
   L.keepFocus(host, () => {
     host.innerHTML = row('decode', 'Decode', [['gpu', 'GPU'], ['cpu', 'CPU']])
       + row('clock', 'Clock', [['follow', 'Follow'], ['lock', 'Lock']])
-      + L.formRow(ch('srt_buffer_ms'), 'srt_buffer_ms', 'SRT latency',
-        `<input id="pf-srt_buffer_ms" data-f="srt_buffer_ms" type="number" step="1" min="20" max="5000" placeholder="${L.INPUT_DEFAULT.srt_buffer_ms}" value="${esc(v('srt_buffer_ms'))}">`, 'ms');
+      + (srt ? L.formRow(ch('srt_buffer_ms'), 'srt_buffer_ms', 'SRT receive buffer',
+        `<input id="pf-srt_buffer_ms" data-f="srt_buffer_ms" type="number" step="1" min="20" max="5000" placeholder="${L.INPUT_DEFAULT.srt_buffer_ms}" value="${esc(v('srt_buffer_ms'))}">`, 'ms') : '');
   });
 }
 
@@ -207,13 +238,9 @@ export function drawForm(x) {
     const c = x.removed ? `<span>${esc(L.inOwn(x, f) || '—')}</span>` : control(x, f, `pf-${f}`);
     return L.formRow(ch(f), f, label, c, UNIT[f] ?? '');
   }).join('');
-  const help = {
-    udp: '<h4>Address</h4><p>The address and port to listen on, as <code>0.0.0.0:5004</code>, or a multicast group.</p><h4>Sender</h4><p>Takes datagrams from this address only.</p>',
-    srt: '<h4>Send to</h4><p>One caller at a time; a new caller replaces the old one.</p><h4>Passphrase</h4><p>New key cuts off the caller using the old one. A passphrase set on the host takes precedence. SRT latency is under All inputs.</p>',
-    rtmp: '<h4>Send to</h4><p>In OBS, the server is the URL up to the application; the stream key is the rest.</p><h4>Stream key</h4><p>New key cuts off the sender using the old one. A key set on the host takes precedence.</p>',
-    hls: '<h4>URL</h4><p>A multivariant or media playlist.</p><h4>Max variant</h4><p>The highest variant to take.</p>',
-    file: '<h4>Path</h4><p>An MPEG-TS, Matroska or MP4 file, played in a loop.</p>',
-  }[x.kind];
+  // (what the page cannot change here, said where the person looks for it: help names only
+  // controls this page has; owner, 2026-12-08, on a Remove entry beside no Remove button)
+  const intro = `<p>The id and the kind are set when the input is added. To change them, add another input and move its programs to it.</p>${allowed(x.kind)}<p>Press <b>?</b> beside a field for its help.</p>`;
   $('lineup-crumb').innerHTML = `<a href="#inputs">Inputs</a> › ${esc(x.id)}`;
   host.dataset.what = 'input';
   host.dataset.id = x.id;
@@ -228,12 +255,7 @@ export function drawForm(x) {
         <div class="sec"><h3>Source</h3><div class="rows">${L.MAIN_FIELD[x.kind] ? '' : sendRows(x)}${fields}</div></div>
         <div class="sec"><h3>Used by</h3><div class="rows"><div class="row">${used.length ? usedHtml(used) : '<span class="dim">No program uses it.</span>'}</div></div></div>
       </div>
-      <aside class="help" aria-label="Help">
-        ${help}
-        ${allowed(x.kind)}
-        <h4>Id and kind</h4><p>Fixed. To change them, add a new input and move the programs to it.</p>
-        <h4>Remove</h4><p>Move the programs that use it to another input first.</p>
-      </aside>
+      ${aside(intro)}
     </div>`;
   });
 }
@@ -251,7 +273,7 @@ export function updateNow() {
 
 /** Makes a new key for an input (POST /api/inputs/{id}/key: a reload), after asking. */
 async function newKey(id) {
-  if (!confirm(`Make a new key for ${id}? The sender using the old key is cut off.`)) return;
+  if (!confirm(`Make a new key for ${id}? A sender still using the old key is disconnected.`)) return;
   const a = await call('POST', `/api/inputs/${encodeURIComponent(id)}/key`);
   // (its answer is a reload's, as POST /api/reload gives it: the report itself, or an error)
   const rep = a.body?.result ? { status: a.status, body: { report: a.body }, error: a.error } : a;
@@ -260,10 +282,29 @@ async function newKey(id) {
   L.draw();
 }
 
+/** Copies a field's value: the clipboard where the page may use it (a secure page), else the
+ * selection and the browser's copy. */
+async function copy(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.focus();
+  el.select();
+  try {
+    if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(el.value);
+    else document.execCommand('copy');
+  } catch { /* selected: the person copies it */ }
+}
+
 export function bind() {
-  $('lineup-form').addEventListener('click', (e) => {
+  $('page-lineup').addEventListener('click', (e) => {
     const b = e.target.closest('[data-new-key]');
     if (b) newKey(b.dataset.newKey);
+    const c = e.target.closest('[data-copy]');
+    if (c) copy(c.dataset.copy);
+  });
+  // (a field to copy from is selected whole at a click)
+  $('page-lineup').addEventListener('focusin', (e) => {
+    if (e.target.classList?.contains('copy')) e.target.select();
   });
   const kind = $('ai-kind');
   kind.innerHTML = L.KINDS.map((k) => L.opt(k, 'udp', L.KIND_NAME[k])).join('');
