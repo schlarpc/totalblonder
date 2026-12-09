@@ -388,7 +388,6 @@ fn eit0_run(busy: &[u16], seconds: u64) -> (u64, String, u64, u64, u64) {
 /// 90 s or so (the RRT's 10 s and EIT-0's 450 ms meet every 90 s). Here, before the fix: 506,
 /// 503 and 510 ms in 185 s.
 #[test]
-#[ignore = "finding: EIT-0 goes over 500 ms after the instance before when base tables have just spent the budget (A/65 §7.1; SCTE 54 §7.8.1.2)"]
 fn eit0_keeps_its_interval_beside_a_busy_carousel() {
     let (late, lines, overruns, base, gap) = eit0_run(&[4], 185);
     assert_eq!(overruns, 0, "the tables keep their periods");

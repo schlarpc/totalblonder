@@ -104,7 +104,9 @@ enum Class {
     /// share. Until 2026-12-08 it was of the guide's class and waited behind every later EIT
     /// that fell due with it, up to 530 ms when EIT-4 and later came round. An EIT-0 that
     /// cannot keep its period (a guide larger than the share) is of the guide's class again,
-    /// so it does not hold the rest of the guide.
+    /// so it does not hold the rest of the guide. It spends what the base tables will not
+    /// need before the bucket could fill again ([`Carousel::base_soon`]), the rest of the
+    /// guide only from a full bucket.
     GuideNow,
     /// EIT and ETT PIDs.
     Guide,
@@ -925,6 +927,25 @@ impl Carousel {
         }
     }
 
+    /// The packets of the base tables (every class but the guide's) that wait to be sent or
+    /// fall due by STC `until`: what EIT-0 leaves in the bucket for them (a table waiting
+    /// counts whole, though part of it may have gone).
+    fn base_soon(&self, until: u64) -> u64 {
+        let mut n: u64 = 0;
+        for e in &self.entries {
+            if e.dormant || Class::of(e.kind) == Class::Guide || !(e.queued || e.next_due <= until)
+            {
+                continue;
+            }
+            let packets = match e.kind {
+                EntryKind::Table(_) => e.sections.iter().map(Section::packets).sum::<usize>(),
+                EntryKind::Stt => 1,
+            };
+            n = n.saturating_add(packets as u64);
+        }
+        n
+    }
+
     /// The table packet for the slot at STC `now`, if one is due and admitted: of the PIDs
     /// whose buffers and the budget admit a packet, the first class, and in it the most overdue.
     pub fn next_packet(&mut self, now: u64, wall: Option<&WallClock>) -> Option<Packet> {
@@ -932,6 +953,32 @@ impl Carousel {
         self.enqueue_due(now, wall);
         let any = self.budget.ready(now);
         let full = self.budget.full(now);
+        // EIT-0 while it keeps its period: what the base tables leave of the bucket, beyond
+        // what they will need before it could fill again (the refill of a whole bucket at the
+        // budget's rate). Until 2026-12-09 it spent only from a full bucket, as the rest of the
+        // guide does, and after a base burst (a kilobyte RRT every 10 s) waited for all of it
+        // to come back: up to 87 ms against the 50 ms its 450 ms period leaves of the 500
+        // SCTE 54 §7.8.1.2 and A/65 §7.1 recommend.
+        let mut now_room = full;
+        let eit0_waits = || {
+            self.pids.iter().any(|q| {
+                q.pending.front().is_some_and(|h| {
+                    !h.switch
+                        && self.entries.get(h.entry).is_some_and(|e| {
+                            e.kind == EntryKind::Table(TableKind::Eit(0))
+                                && now.saturating_sub(h.due) < e.period
+                        })
+                })
+            })
+        };
+        if !full && any && eit0_waits() {
+            let rate = u128::from(self.budget.rate().max(1));
+            let refill = u128::from(BURST) * 1504 * u128::from(STC_HZ) / rate;
+            let until = now.saturating_add(u64::try_from(refill).unwrap_or(u64::MAX));
+            let keep = self.base_soon(until).min(BURST - 1);
+            let credit = self.budget.credit(now);
+            now_room = credit >= u128::from(keep + 1) * 188 * 8 * u128::from(STC_HZ);
+        }
         let mut best: Option<((Class, u64), usize)> = None;
         for (i, q) in self.pids.iter_mut().enumerate() {
             let Some(head) = q.pending.front() else {
@@ -964,11 +1011,13 @@ impl Carousel {
             ) {
                 continue;
             }
-            // The guide spends only what the base tables have left in a full bucket; a switch
-            // goes whatever the budget holds (one section, once per change of a stream).
+            // The guide spends only what the base tables have left in a full bucket (EIT-0 while
+            // it keeps its period, what they will not need soon); a switch goes whatever the
+            // budget holds (one section, once per change of a stream).
             let allowed = match class {
                 Class::Switch => true,
-                Class::GuideNow | Class::Guide => full,
+                Class::GuideNow => now_room,
+                Class::Guide => full,
                 _ => any,
             };
             if !allowed {

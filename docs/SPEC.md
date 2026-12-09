@@ -1348,7 +1348,12 @@ what the base tables leave of the budget (§6.5). In the guide, EIT-0 goes first
 its period (an instance that has waited less than 450 ms): it is the guide's one table with an
 interval, 500 ms recommended (A/65 §7.1; SCTE 54 §7.8.1.2), and behind the later EITs that
 fall due with it, at about 5 ms a packet from the budget, it came 530 ms apart (until
-2026-12-08; `tests/sim.rs` `eit0_keeps_its_interval_when_the_later_eits_fall_due`). An EIT-0
+2026-12-08; `tests/sim.rs` `eit0_keeps_its_interval_when_the_later_eits_fall_due`). The rest
+of the guide spends only from a full bucket; EIT-0, while it keeps its period, spends what the
+base tables will not need before the bucket could fill again (the packets of every base table
+waiting or due within the refill of a whole bucket). After a base burst (a kilobyte RRT every
+10 s) it waited for the whole bucket, up to 87 ms, and came 503 to 510 ms apart every 90 s
+(until 2026-12-09; `tests/sim.rs` `eit0_keeps_its_interval_beside_a_busy_carousel`). An EIT-0
 larger than the guide's share cannot keep its period whatever goes first; it then waits its
 turn with the rest of the guide, which it would otherwise hold back for good.
 
