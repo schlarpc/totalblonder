@@ -173,15 +173,20 @@
         <h2>Pending changes</h2>
         <div id="pending"></div>
         <div class="actions">
-          <button type="button" class="btn pri" id="btn-check" disabled>Check</button>
-          <button type="button" class="btn" id="btn-apply" disabled>Apply</button>
+          <button type="button" class="btn pri" id="btn-check" disabled>Review Changes</button>
           <button type="button" class="btn" id="btn-discard" disabled>Cancel Changes</button>
           <button type="button" class="btn" id="btn-reread" title="Read the line-up again and keep your changes">Re-read</button>
         </div>
       </section>
-      <section class="box">
-        <h2>Result</h2>
-        <div id="report" class="report" aria-live="polite"><p class="quiet">Nothing checked yet.</p></div>
+      <!-- the review: what the pending changes do, with Apply; then an apply's result -->
+      <section class="box" id="review-box" hidden>
+        <h2 id="review-h">Review</h2>
+        <div id="report" class="report" aria-live="polite"></div>
+        <p class="note" id="review-stale" hidden>The changes differ from this review. Review them again to apply them.</p>
+        <div class="actions" id="review-actions" hidden>
+          <button type="button" class="btn pri" id="btn-apply" hidden>Apply</button>
+          <button type="button" class="btn" id="btn-review-close" hidden>Back to Editing</button>
+        </div>
       </section>
     </section>
 

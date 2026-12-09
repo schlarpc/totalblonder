@@ -183,6 +183,7 @@ tr.is-removed td.c-act { text-decoration: none; }
 .form { display: flex; align-items: stretch; }
 .fields { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 .fields > .sec:last-child { flex: 1 0 auto; }
+.fields > .rows { flex: 0 0 auto; }
 .help { flex: 0 0 230px; background: #f3f5f8; border-left: 1px solid #d2d9e2; padding: 8px 12px; font-size: 11px; color: #2a3440; }
 .help h4 { margin: 0 0 2px; font-size: 11px; color: var(--title); }
 .help p { margin: 0 0 9px; }
@@ -198,6 +199,7 @@ tr.is-removed td.c-act { text-decoration: none; }
 .addrow .lbl { white-space: nowrap; }
 /* a value to copy (a publish URL, a key): read-only, as wide as it needs */
 .main .row input.copy { width: 100%; max-width: 40em; font: 11px var(--f-num); background: #f7f8fa; }
+.main .row input.copy.k { width: 24em; }
 .sec { display: flex; flex-wrap: wrap; border-bottom: 1px solid #d2d9e2; }
 .sec:last-child { border-bottom: 0; }
 .sec h3 { flex: 0 0 130px; margin: 0; padding: 7px 10px; font-size: 12px; color: var(--title); background: var(--th); border-right: 1px solid #d2d9e2; }

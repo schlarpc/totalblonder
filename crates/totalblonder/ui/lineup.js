@@ -68,7 +68,8 @@ export const S = {
   // new inputs (id → kind), carriers (id), programs (id → its carrier's id)
   added: { input: new Map(), carrier: new Set(), program: new Map() },
   removed: { input: new Set(), carrier: new Set(), program: new Set() },
-  checked: null,  // the patch the last Check planned
+  checked: null,  // the patch the last review planned (Apply sends exactly this)
+  review: null,   // the review shown: {outcome}, or null
   busy: false,
   live: null,
   changedUnder: false,
@@ -670,14 +671,14 @@ export function onLive(live) {
   if (S.generation == null) S.generation = runOf(live);
   // (the server restarted: the report on the page is the server before's)
   if (S.started != null && live.started_at_unix_ms !== S.started) {
-    $('report').innerHTML = '<p class="quiet">Nothing checked yet.</p>';
+    closeReview();
   }
   S.started = live.started_at_unix_ms;
   if (runOf(live) !== S.generation) {
     if (pending().length === 0 && !S.busy) { load(); return; }
     if (!S.changedUnder) {
       S.changedUnder = true;
-      showErr('The line-up changed on the server. Re-read it, then check again; your changes are kept.');
+      showErr('The line-up changed on the server. Re-read it, then review your changes again; they are kept.');
       drawActions();
     }
   }
@@ -1020,13 +1021,37 @@ export function drawPending() {
   drawActions();
 }
 
+/**
+ * Where the review of the pending changes stands (owner's walkthrough, 2026-12-08: Apply sat
+ * disabled beside Check with nothing to say why). Review Changes runs the dry run and shows
+ * the plan; the plan offers Apply, bound to exactly the patch reviewed (its signature, and the
+ * line-up's ETag as If-Match):
+ * - `none`: no review shown;
+ * - `busy`: a review or an apply is under way;
+ * - `ready`: the plan is the pending changes' as they are: Apply;
+ * - `stale`: the changes differ from the reviewed plan: review again;
+ * - `refused`: the review found errors or what needs a restart: no Apply.
+ */
+export function reviewState({ review, busy, n, checked, sig }) {
+  if (!review) return 'none';
+  if (busy) return 'busy';
+  if (review.outcome !== 'planned') return 'refused';
+  if (n === 0 || checked !== sig) return 'stale';
+  return 'ready';
+}
+
 function drawActions() {
   const n = pending().length;
-  const can = n > 0 && S.checked === signature() && !S.busy;
-  $('btn-apply').disabled = !can;
-  $('btn-apply').classList.toggle('is-on', can);
+  const st = reviewState({ review: S.review, busy: S.busy, n, checked: S.checked, sig: S.review ? signature() : null });
   $('btn-check').disabled = n === 0 || S.busy;
+  $('btn-check').textContent = st === 'stale' ? 'Review Again' : 'Review Changes';
   $('btn-discard').disabled = n === 0 || S.busy;
+  $('btn-apply').hidden = st !== 'ready' && st !== 'busy';
+  $('btn-apply').disabled = st !== 'ready';
+  $('btn-review-close').hidden = st === 'none';
+  $('btn-review-close').disabled = S.busy;
+  $('review-stale').hidden = st !== 'stale';
+  $('review-actions').hidden = st === 'none' || (st === 'busy' && !S.review);
 }
 
 /** "20.2 NEWS", as the operator knows a program. */
@@ -1044,9 +1069,11 @@ function changeLabel(c) {
   const field = (within === 'captions' && FIELD_NAME[`captions_${last}`]) || FIELD_NAME[last] || last.replace(/_/g, ' ');
   const at = c.path ?? [];
   if (!c.program && at[0] === 'input' && at.length >= 3) return `Input ${at[2]}: ${at.length > 3 ? field : c.change}`;
-  if (!c.program && at[0] === 'carrier' && at.length >= 2) return `Carrier ${at[1]}: ${at.length > 2 ? field : c.change}`;
+  // (a carrier changed whole: one the reload takes off and makes again)
+  if (!c.program && at[0] === 'carrier' && at.length >= 2) return `Carrier ${at[1]}: ${at.length > 2 ? field : c.change === 'changed' ? 'made anew' : c.change}`;
   if (c.program) return `${programLabel(c.program)}: ${c.key.endsWith('program[]') ? `${c.change} (${c.url.split('/').slice(0, 2).join(' ')})` : field}`;
-  if (c.key.startsWith('modulator_plan')) return `Modulator plan, ${field}: ${c.change}`;
+  if (at[0] === 'modulator_plan' && at[1] === 'rf_module' && at[2] != null) return `RF module ${at[2]}: ${at.length > 3 ? field.toLowerCase() : c.change}`;
+  if (at[0] === 'modulator_plan') return `Modulator: ${field.toLowerCase()}`;
   return `${field}: ${c.change}`;
 }
 
@@ -1055,6 +1082,80 @@ function changeLabel(c) {
 function list(title, items) {
   if (!items || !items.length) return '';
   return `<div class="rep-h">${esc(title)}</div><ul class="rep-list">${items.map((i) => `<li>${i}</li>`).join('')}</ul>`;
+}
+
+/** A program's id at the start of a report's line, as the operator knows it ("20.2 NEWS"). */
+const withLabel = (line) => line.replace(/^([^\s:]+):/, (m, id) => (liveProgram(id) || programs().some((e) => e.p.id === id) ? `${programLabel(id)}:` : m));
+
+/**
+ * A reload's actions in the operator's words (owner's walkthrough, 2026-12-08: "Would do
+ * inputs? Would do modulator: no write? … this text is dreadful"): a step said as "Step 1:"
+ * where there are several; what is the server's own bookkeeping left out (a step's reason, the
+ * supervisor restarted, the plan taken, Stream Info compared); the modulator's writes said in
+ * two lines, its slots and its RF settings; a program by its channel and name.
+ */
+export function actionWords(actions) {
+  const out = [];
+  const slots = new Map(); // step prefix → [slot texts]
+  const rf = new Map();
+  for (const raw of actions) {
+    const m = raw.match(/^step (\d+) of (\d+): (.*)$/);
+    const step = m && Number(m[2]) > 1 ? `Step ${m[1]}: ` : '';
+    const line = m ? m[3] : raw;
+    if (/^\(.*\)$/.test(line)) continue;
+    if (/^modulator supervisor: restarts/.test(line) || line === 'modulator plan' || /^modulator: the supervisor at /.test(line) || /^modulator: Stream Info checked/.test(line)) continue;
+    let w = line.match(/^modulator \(apply mode\): stream table write(?:, where the box differs)?: (.*)$/);
+    if (w) {
+      const s = w[1].replace(/^(slots? [\d, ]+): stream (?:udp|rtp):\/\/([^,]+), name (.*)$/i, '$1 $2 ($3)');
+      if (!slots.has(step)) { slots.set(step, []); out.push({ step, slots: true }); }
+      slots.get(step).push(s);
+      continue;
+    }
+    w = line.match(/^modulator \(apply mode\): RF plan write(?:, where the box differs)?: (.*)$/);
+    if (w) {
+      if (!rf.has(step)) { rf.set(step, []); out.push({ step, rf: true }); }
+      rf.get(step).push(w[1]);
+      continue;
+    }
+    w = line.match(/^modulator \(report mode\): no write; (.*)$/);
+    if (w) { out.push({ step, text: `Modulator (report mode, not written): ${w[1]}` }); continue; }
+    if (line === 'tables (names, guide, ratings)') { out.push({ step, text: 'Channel names, guide and ratings updated' }); continue; }
+    if (line === 'inputs') { out.push({ step, text: 'Inputs updated' }); continue; }
+    const t = withLabel(line);
+    out.push({ step, text: t.charAt(0).toUpperCase() + t.slice(1) });
+  }
+  return out.map((x) => {
+    if (x.slots) return `${x.step}Modulator slots, where the box differs: ${slots.get(x.step).join('; ')}`;
+    if (x.rf) return `${x.step}Modulator RF settings, where the box differs: ${rf.get(x.step).join('; ')}`;
+    return `${x.step}${x.text}`;
+  });
+}
+
+/** What a report's result says to the operator. */
+const OUTCOME = { planned: 'Ready to apply', applied: 'Applied', started: 'Applying', unchanged: 'Nothing changes', refused: 'Refused', invalid: 'Not valid', failed: 'Failed' };
+
+/**
+ * The report's "On the air": what viewers see first, a line for each change that does
+ * something on air; then the changes that do nothing on air, in one line. A carrier the reload
+ * makes anew is one of the changes (the server's report says it).
+ */
+export function onAir(changes) {
+  const said = [];
+  for (const c of changes) {
+    const label = changeLabel(c);
+    const same = said.find((x) => x.label === label && x.impact === c.impact);
+    if (same) same.n += 1;
+    else said.push({ label, impact: c.impact, n: 1 });
+  }
+  const quiet = (x) => /^nothing on air/.test(x.impact);
+  const loud = said.filter((x) => !quiet(x));
+  const calm = said.filter(quiet);
+  const items = loud.map(({ label, impact, n }) => `<span>${esc(label)}${n > 1 ? ` ×${n}` : ''}</span><span class="sub">${esc(impact)}</span>`);
+  if (calm.length) {
+    const names = calm.map(({ label, n }) => `${label}${n > 1 ? ` ×${n}` : ''}`).join('; ');
+    items.push(loud.length ? `<span class="dim">No effect on air: ${esc(names)}</span>` : `<span>Nothing goes off the air.</span><span class="sub">${esc(names)}</span>`);
+  }
+  return items;
 }
 
 /** Shows an answer of a write: its reload report as the API gives it, or its error. */
@@ -1080,39 +1181,37 @@ function inPageWords(m) {
   return String(m ?? '').replace(/\b(video\.)?([a-z_]+)\b/g, (w, _v, k) => (FIELD_NAME[k] && k.includes('_') ? FIELD_NAME[k] : w));
 }
 
+/** Shows an answer of a write in the review box: its reload report, or its error. `what`
+ * names it (Review, Apply, New key); a review's box is titled Review, the others Result. */
 export function report(a, what) {
   const host = $('report');
+  $('review-box').hidden = false;
+  $('review-h').textContent = what === 'Review' ? 'Review' : 'Result';
   const r = a.body?.report;
   if (!r) {
-    host.innerHTML = `<div class="rep-head"><span class="outcome out-error">refused</span><span class="rep-meta">${esc(what)}</span></div><p class="err">${esc(a.error)}</p>`;
+    host.innerHTML = `<div class="rep-head"><span class="outcome out-error">Refused</span><span class="rep-meta">${esc(what)}</span></div><p class="err">${esc(a.error)}</p>`;
     return;
   }
   const meta = [what, clock(r.at_unix * 1000)];
   if (r.id != null) meta.push(`reload ${r.id}`);
-  let html = `<div class="rep-head"><span class="outcome out-${esc(r.result)}">${esc(r.result)}</span><span class="rep-meta">${esc(meta.join(' · '))}</span></div>`;
-  if (r.steps && (r.steps.of > 1 || r.result === 'started')) html += `<p class="rep-meta">steps ${r.steps.done} of ${r.steps.of}${r.result === 'started' ? ' · in flight' : ''}</p>`;
+  const word = r.result === 'started' && r.steps ? `Applying, step ${r.steps.done + 1} of ${r.steps.of}` : OUTCOME[r.result] ?? r.result;
+  let html = `<div class="rep-head"><span class="outcome out-${esc(r.result)}">${esc(word)}</span><span class="rep-meta">${esc(meta.join(' · '))}</span></div>`;
   if (r.error && !r.errors.length) html += `<p class="err">${esc(r.error)}</p>`;
   html += list('Errors', r.errors.map((e) => `<span>${esc(inPageWords(e.message))}</span>${whereOf(e.url) ? `<span class="sub">${esc(whereOf(e.url))}</span>` : ''}`));
-  html += list('Refused', r.refusals.map((x) => `${esc(x.subject)}: ${esc(x.message)}`));
-  // (one line for changes that read alike: a plan's four RF modules added are one line, ×4)
-  const said = [];
-  for (const c of r.changes) {
-    const label = changeLabel(c);
-    const same = said.find((x) => x.label === label && x.impact === c.impact);
-    if (same) same.n += 1;
-    else said.push({ label, impact: c.impact, c, n: 1 });
-  }
-  html += list('On the air', said.map(({ label, impact, n }) => `<span>${esc(label)}${n > 1 ? ` ×${n}` : ''}</span><span class="sub">${esc(impact)}</span>`));
-  html += list(r.result === 'planned' ? 'Would do' : 'Done', r.actions.map(esc));
-  html += list('Still to do', r.pending.map(esc));
+  html += list('Needs a restart', r.refusals.map((x) => `${esc(x.subject)}: ${esc(x.message)}`));
+  // (what viewers see first, then what changes)
+  html += list('On the air', onAir(r.changes));
+  html += list(r.result === 'planned' ? 'Changes' : 'Done', actionWords(r.actions).map(esc));
+  html += list('Still to do', actionWords(r.pending).map(esc));
   html += list('Waits for', r.waiting.map(esc));
-  html += list('Notes', r.notes.map(esc));
+  html += list(r.notes.length > 1 ? 'Notes' : 'Note', r.notes.map(esc));
   if (a.body.error) html += `<p class="err">${esc(a.body.error.message)}</p>`;
   host.innerHTML = html;
 }
 
 // ------------------------------------------------------------------ actions
 
+/** Review Changes: the dry run of the pending changes, its plan shown with Apply. */
 async function check() {
   const { ops } = patch();
   if (!ops.length) return;
@@ -1120,10 +1219,21 @@ async function check() {
   const sig = signature();
   const a = await call('PATCH', '/api/lineup?dry_run=1', { body: ops, type: 'application/json-patch+json' });
   S.busy = false;
-  report(a, 'Check');
+  report(a, 'Review');
   // (a new push input's key is made by the review: read it again)
   inputsView.forget();
-  S.checked = a.ok && a.body?.report?.result === 'planned' ? sig : null;
+  const planned = a.ok && a.body?.report?.result === 'planned';
+  S.checked = planned ? sig : null;
+  S.review = { outcome: planned ? 'planned' : a.body?.report?.result ?? 'refused' };
+  draw();
+  $('review-box').scrollIntoView({ block: 'nearest' });
+}
+
+/** Closes the review: the pending changes stay. */
+function closeReview() {
+  S.review = null;
+  S.checked = null;
+  $('review-box').hidden = true;
   drawActions();
 }
 
@@ -1139,6 +1249,7 @@ function clearAll() {
   S.checked = null;
 }
 
+/** Apply: exactly the patch reviewed (its signature), on the line-up the review read (If-Match). */
 async function apply() {
   const { ops } = patch();
   if (!ops.length || S.checked !== signature()) return;
@@ -1146,17 +1257,19 @@ async function apply() {
   const a = await call('PATCH', '/api/lineup', {
     body: ops, type: 'application/json-patch+json', headers: S.etag ? { 'If-Match': quoted(S.etag) } : {},
   });
+  // (the review is done with: what is shown now is the apply's result)
+  S.review = null;
   report(a, 'Apply');
   if (a.status === 202) {
     const loc = a.headers.get('Location') || (a.body?.report?.id != null ? `/api/reloads/${a.body.report.id}` : null);
     if (loc) await follow(loc, a);
   }
   S.busy = false;
+  S.checked = null;
   if (a.ok) {
     clearAll();
     await load();
   } else {
-    S.checked = null;
     drawActions();
   }
 }
@@ -1194,7 +1307,7 @@ export function planSummary(p) {
   const rf = p.rf ?? (p.rf_module ?? []).map((m) => m.first_rf_channel);
   const mods = p.mods ?? (p.rf_module ?? []).map((m) => ({ modulation: m.modulation ?? '256b', channel_plan: m.channel_plan ?? 'std' }));
   // (a module's modulation and channel plan said where they are not QAM-256 and STD)
-  const odd = mods.map((m, i) => (m.modulation !== '256b' || m.channel_plan !== 'std' ? `module ${i + 1} ${m.modulation.toUpperCase()} ${m.channel_plan.toUpperCase()}` : null)).filter(Boolean);
+  const odd = mods.map((m, i) => (m.modulation !== '256b' || m.channel_plan !== 'std' ? `module ${i + 1} ${m.modulation === '64b' ? 'QAM-64' : 'QAM-256'} ${m.channel_plan.toUpperCase()}` : null)).filter(Boolean);
   return `${p.level_dbmv} dBmV, RF ${rf.join(', ')}${odd.length ? `; ${odd.join(', ')}` : ''}`;
 }
 
@@ -1322,7 +1435,8 @@ export function bind() {
   });
   $('btn-check').addEventListener('click', check);
   $('btn-apply').addEventListener('click', apply);
-  $('btn-discard').addEventListener('click', () => { clearAll(); draw(); });
+  $('btn-discard').addEventListener('click', () => { clearAll(); closeReview(); draw(); });
+  $('btn-review-close').addEventListener('click', closeReview);
   $('btn-reread').addEventListener('click', () => { S.checked = null; load(); });
 }
 
