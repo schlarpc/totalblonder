@@ -82,6 +82,92 @@ pub fn h264(d: &Path, size: &str, frames: u32, extra: &[&str]) -> PathBuf {
     out
 }
 
+/// An MPEG-2 video elementary stream of `frames` pictures of testsrc2 at `size` and 25 Hz,
+/// with B pictures (two between anchors) and a GOP of 12.
+pub fn mpeg2(d: &Path, size: &str, frames: u32) -> PathBuf {
+    let out = d.join(format!("v-{size}-{frames}.m2v"));
+    if !out.exists() {
+        let n = frames.to_string();
+        let src = format!("testsrc2=size={size}:rate=25");
+        let o = out.to_str().unwrap().to_owned();
+        ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &src,
+            "-frames:v",
+            &n,
+            "-c:v",
+            "mpeg2video",
+            "-bf",
+            "2",
+            "-g",
+            "12",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mpeg2video",
+            &o,
+        ]);
+    }
+    out
+}
+
+/// Access units of an MPEG-2 video elementary stream, in coded order, each with its picture's
+/// place in display order: an access unit starts at a sequence header, a GOP header not
+/// after a sequence header, or a picture header after neither (H.262 §6.2.1); the place is
+/// the pictures of the GOPs before plus the picture's `temporal_reference` (§6.3.9).
+pub fn split_m2v(b: &[u8]) -> Vec<(u64, Vec<u8>)> {
+    let mut starts = Vec::new();
+    let mut header = false;
+    let mut i = 0;
+    while i + 4 < b.len() {
+        if b[i] != 0 || b[i + 1] != 0 || b[i + 2] != 1 {
+            i += 1;
+            continue;
+        }
+        match b[i + 3] {
+            0xB3 => {
+                starts.push(i);
+                header = true;
+            }
+            0xB8 | 0x00 => {
+                if !header {
+                    starts.push(i);
+                }
+                header = b[i + 3] == 0xB8;
+            }
+            0xB5 | 0xB2 => {}
+            _ => header = false,
+        }
+        i += 3;
+    }
+    starts.push(b.len());
+    let units: Vec<Vec<u8>> = starts.windows(2).map(|w| b[w[0]..w[1]].to_vec()).collect();
+    let (mut gop_base, mut gop_len) = (0u64, 0u64);
+    units
+        .into_iter()
+        .map(|u| {
+            let mut tr = None;
+            for k in 0..u.len().saturating_sub(5) {
+                if u[k..k + 3] == [0, 0, 1] && u[k + 3] == 0xB8 {
+                    gop_base += gop_len;
+                    gop_len = 0;
+                }
+                if u[k..k + 3] == [0, 0, 1] && u[k + 3] == 0x00 {
+                    tr = Some((u64::from(u[k + 4]) << 2) | u64::from(u[k + 5] >> 6));
+                    break;
+                }
+            }
+            gop_len += 1;
+            (
+                gop_base + tr.expect("a picture header in every access unit"),
+                u,
+            )
+        })
+        .collect()
+}
+
 /// AAC in ADTS, stereo 48 kHz, `secs` seconds of two tones.
 pub fn aac(d: &Path, secs: u32) -> PathBuf {
     let out = d.join(format!("a-{secs}.aac"));

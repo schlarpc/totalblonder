@@ -85,6 +85,71 @@ fn h264_and_aac_match_ffmpeg() {
     dec.shutdown(Duration::from_secs(2));
 }
 
+/// H.222.0 §2.7.4 asks for a PTS at most 0.7 s apart, not on every picture, and §2.7.5 lets
+/// a PES go without one: a DVD remuxed to MPEG-TS has a PTS on one picture in five. Each of
+/// the others still has its presentation time (§2.4.3.7, `tp_n(k)`): the time of the picture
+/// before it in display order plus that picture's display period (H.262 §6.3.10's frame
+/// rate, `repeat_first_field`). The worker gives each picture that time.
+///
+/// Until 2026-12-09 such a picture came out with no time (libav's best effort has none to
+/// give without a PTS or DTS), and the server drops a picture without a time (`live.rs`):
+/// a PAL DVD clip aired at five pictures a second, each shown for six ticks.
+#[test]
+#[ignore = "fails: pictures whose PES has no PTS come out with no time (H.222.0 §2.4.3.7, §2.7.4)"]
+fn pictures_without_a_pts_are_timed_after_the_one_before() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let d = dir("sparse-pts");
+    // MPEG-2 at 25 Hz with B pictures (90 kHz: 3600 a picture); H.264 at 30 Hz (3000)
+    let m2v = split_m2v(&std::fs::read(mpeg2(&d, "176x144", 48)).unwrap());
+    let avc = split_aud(&std::fs::read(h264(&d, "176x144", 48, &[])).unwrap());
+    let cases = [
+        (tb_media::CodecId::Mpeg2Video, 3600, m2v),
+        (
+            tb_media::CodecId::H264,
+            3000,
+            avc.into_iter()
+                .enumerate()
+                .map(|(k, u)| (k as u64, u))
+                .collect(),
+        ),
+    ];
+    for (codec, period, units) in cases {
+        let n = units.len();
+        assert_eq!(n, 48, "{codec:?}: access units");
+        let mut evs = vec![tb_media::InputEvent::Streams(vec![video_stream(0, codec)])];
+        // a PTS on the first picture and on every fifth after it (as the DVD has), no DTS
+        // and no duration (as `tb_tsin` gives a PES without them)
+        for (k, (place, data)) in units.into_iter().enumerate() {
+            let timed = k % 5 == 0;
+            let pts = timed.then_some(place as i64 * period);
+            evs.push(tb_media::InputEvent::Packet(tb_media::Packet {
+                stream: tb_media::StreamIndex(0),
+                pts,
+                dts: None,
+                duration: None,
+                keyframe: k == 0,
+                data,
+            }));
+        }
+        evs.push(end());
+        let mut dec = spawn(config());
+        let mut times = Vec::new();
+        let mut on_frame = |f: Decoded| {
+            if let Decoded::Video(v) = f {
+                times.push(v.desc.pts);
+            }
+        };
+        send_all(&mut dec, evs, &mut on_frame);
+        drain(&mut dec, &mut on_frame, Duration::from_secs(30));
+        dec.shutdown(Duration::from_secs(2));
+        // every picture, in display order, each one period after the one before
+        let want: Vec<Option<i64>> = (0..n as i64).map(|k| Some(k * period)).collect();
+        assert_eq!(times, want, "{codec:?}: the pictures' times");
+    }
+}
+
 #[test]
 fn frames_outlive_their_worker_and_slots_come_back() {
     if !have_ffmpeg() {
