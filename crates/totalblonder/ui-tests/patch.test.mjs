@@ -99,3 +99,24 @@ test("an unchanged plan sends nothing for the modulator", () => {
   L.stagePlan({ level_dbmv: 38, rf: [30, 40, 50, 60], mods: [{ modulation: "256b", channel_plan: "std" }, { modulation: "256b", channel_plan: "std" }, { modulation: "64b", channel_plan: "std" }, { modulation: "256b", channel_plan: "std" }] });
   assert.deepEqual(patch().ops, []);
 });
+
+// GUIDE §4 (raster, aspect: keys of the video table) and §12 (passthrough: true or false on
+// the program). Walkthrough 2026-12-08, F9: the program's page could set none of them.
+test("a program's raster, aspect and passthrough are sent as the lineup keeps them", () => {
+  reset(PLANT);
+  S.drafts.set(pk("news", "raster"), "format");
+  S.drafts.set(pk("news", "aspect"), "4:3");
+  S.drafts.set(pk("news", "passthrough"), "true");
+  const { ops } = patch();
+  assert.deepEqual(ops, [
+    { op: "add", path: "/carrier/1/program/news/passthrough", value: true },
+    { op: "add", path: "/carrier/1/program/news/video", value: { raster: "format", aspect: "4:3" } },
+  ]);
+  reset({ ...PLANT, carrier: [{ ...PLANT.carrier[0], program: [{ ...PLANT.carrier[0].program[0], passthrough: true, video: { format: "480i", aspect: "16:9" } }] }] });
+  S.drafts.set(pk("news", "passthrough"), "false");
+  S.drafts.set(pk("news", "aspect"), "");
+  assert.deepEqual(patch().ops, [
+    { op: "replace", path: "/carrier/1/program/news/passthrough", value: false },
+    { op: "remove", path: "/carrier/1/program/news/video/aspect" },
+  ]);
+});

@@ -16,12 +16,15 @@ import * as audio from './audio.js';
 export const $ = (id) => document.getElementById(id);
 
 /** The fields a program's row and form edit (`number` and `source_id` while it is new). */
-const FIELDS = ['virtual_channel', 'short_name', 'long_name', 'carrier', 'format', 'codec', 'max_kbps', 'min_kbps', 'weight', 'live_input', 'standby_input', 'audio', 'captions_from', 'captions_file', 'captions_language', 'number', 'source_id'];
+const FIELDS = ['virtual_channel', 'short_name', 'long_name', 'carrier', 'format', 'codec', 'max_kbps', 'min_kbps', 'weight', 'live_input', 'standby_input', 'audio', 'raster', 'aspect', 'passthrough', 'captions_from', 'captions_file', 'captions_language', 'number', 'source_id'];
 /** The plant's defaults the Line-up page edits (`[defaults]`). */
 export const DEFAULT_FIELDS = ['format', 'max_kbps', 'standby_input', 'audio'];
 export const dk = (f) => `d:|${f}`;
 /** The fields kept in a `video` table (a program's or a carrier's). */
-export const VIDEO = { format: 'format', codec: 'codec', max_kbps: 'max_kbps', min_kbps: 'min_kbps', weight: 'weight' };
+export const VIDEO = { format: 'format', codec: 'codec', max_kbps: 'max_kbps', min_kbps: 'min_kbps', weight: 'weight', raster: 'raster', aspect: 'aspect' };
+/** The size and shape a program codes (GUIDE §4): the input's, else the format's / one aspect. */
+const RASTER_NAME = { input: 'Input', format: 'Format' };
+const ASPECT_NAME = { input: 'Input', '4:3': '4:3', '16:9': '16:9' };
 /** The video codecs, as the loader names them and as the pages say them. */
 export const CODEC_NAME = { mpeg2: 'MPEG-2', h264: 'H.264' };
 /** Whether the statmux runs once the pending changes are made (`[statmux] enabled`; off by
@@ -47,6 +50,8 @@ export const CARRIER_FIELDS = ['destination', 'interface_address', 'tsid', 'form
 const NUMBER = new Set(['max_kbps', 'min_kbps', 'weight', 'max_variant_kbps', 'tsid', 'srt_buffer_ms', 'number', 'source_id']);
 /** Fields whose draft is JSON (a whole list). */
 const JSON_FIELDS = new Set(['audio']);
+/** Fields the lineup keeps as true or false (GUIDE §12: `passthrough`). */
+const BOOL = new Set(['passthrough']);
 /** Rates the line-up keeps in kbit/s and the page shows in Mb/s. */
 const KBPS = new Set(['max_kbps', 'min_kbps', 'max_variant_kbps']);
 
@@ -155,6 +160,8 @@ export function loaderDefault(f, format) {
   if (f === 'format') return '480i';
   if (f === 'codec') return 'mpeg2';
   if (f === 'weight') return '1';
+  if (f === 'raster' || f === 'aspect') return 'input';
+  if (f === 'passthrough') return 'false';
   if (f === 'captions_from') return 'auto';
   if (f === 'captions_language') return 'eng';
   if (f === 'min_kbps' || f === 'captions_file') return '';
@@ -306,7 +313,7 @@ export function pending() {
   return out;
 }
 
-const typedValue = (f, t) => (NUMBER.has(f) ? Number(t) : JSON_FIELDS.has(f) ? JSON.parse(t) : t);
+const typedValue = (f, t) => (NUMBER.has(f) ? Number(t) : BOOL.has(f) ? t === 'true' : JSON_FIELDS.has(f) ? JSON.parse(t) : t);
 
 /** The pending changes as one JSON Patch over the lineup (RFC 6902; SPEC §13.5.2). */
 export function patch() {
@@ -836,6 +843,9 @@ function drawForm(c, p) {
           ${row('codec', 'Codec', `<select id="pf-codec" data-f="codec">${opt('', v('codec'), `Default (${CODEC_NAME[inh('codec')] ?? inh('codec')})`)}${Object.entries(CODEC_NAME).map(([k, n]) => opt(k, v('codec'), n)).join('')}</select>`)}
           ${row('max_kbps', 'Max rate', `<input id="pf-max_kbps" data-f="max_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('max_kbps'))}" value="${esc(v('max_kbps'))}">`, 'Mb/s')}
           ${row('min_kbps', 'Floor rate', `<input id="pf-min_kbps" data-f="min_kbps" type="number" step="0.5" min="1" max="40" placeholder="${esc(inh('min_kbps') || (statmuxOn() ? 'the statmux\'s' : 'statmux off'))}" value="${esc(v('min_kbps'))}">`, 'Mb/s')}
+          ${row('raster', 'Raster', `<select id="pf-raster" data-f="raster">${opt('', v('raster'), `Default (${RASTER_NAME[inh('raster')] ?? inh('raster')})`)}${Object.entries(RASTER_NAME).map(([k, n]) => opt(k, v('raster'), n)).join('')}</select>`)}
+          ${row('aspect', 'Aspect', `<select id="pf-aspect" data-f="aspect">${opt('', v('aspect'), `Default (${ASPECT_NAME[inh('aspect')] ?? inh('aspect')})`)}${Object.entries(ASPECT_NAME).map(([k, n]) => opt(k, v('aspect'), n)).join('')}</select>`)}
+          ${row('passthrough', 'Passthrough', `<select id="pf-passthrough" data-f="passthrough">${opt('', v('passthrough'), `Default (${inh('passthrough') === 'true' ? 'On' : 'Off'})`)}${opt('true', v('passthrough'), 'On')}${opt('false', v('passthrough'), 'Off')}</select>`)}
           ${row('weight', 'Weight', `<input id="pf-weight" data-f="weight" type="number" step="0.1" max="10" placeholder="${esc(inh('weight'))}" value="${esc(v('weight'))}">`, statmuxOn() ? '' : 'statmux off')}
         </div></div>
         <div class="sec"><h3>Sources</h3><div class="rows">
@@ -857,6 +867,8 @@ function drawForm(c, p) {
         <h4>Codec</h4><p>MPEG-2 by default, which every cable TV decodes. H.264 takes about half the rate for the same picture; some older TVs cannot show it.</p>
         <h4>Floor rate, weight</h4><p>The statmux's (on the Line-up page, under Defaults): the least rate the program is granted, and its share of what is left beside the others. Without the statmux every program has its max rate.</p>
         <h4>Captions</h4><p>Automatic: the input's own captions, else its subtitles in the language set here. A file: an SRT, WebVTT, SCC or MCC file in a directory the host allows.</p>
+        <h4>Raster, aspect</h4><p>Input: the picture's own size and shape, when the format allows them. Format: the format's size (704×480 at 480i). 4:3 or 16:9: that shape, with bars.</p>
+        <h4>Passthrough</h4><p>On: the live input's video and audio go out untouched while they are compliant, encoded when not.</p>
         <h4>Max rate</h4><p>The most the statmux grants this program. Under load the encoder may lower the format first.</p>
         <h4>Carrier</h4><p>A move takes the program off one carrier and onto another. Check says what viewers see.</p>
         <h4>Inputs</h4><p>An input that is not listed is added on the <a href="#inputs">Inputs</a> page, in the same changes.</p>
@@ -886,20 +898,20 @@ const FIELD_NAME = {
   min_kbps: 'Floor rate', long_name: 'Long name', source_id: 'Source id', number: 'Program number',
   bind: 'Address', sender: 'Sender', app: 'Application', srt_buffer_ms: 'SRT latency', url: 'URL',
   max_variant_kbps: 'Max variant', path: 'Path', destination: 'Destination', interface_address: 'Interface',
-  tsid: 'TSID', plan: 'Plan', codec: 'Codec', weight: 'Weight', captions_from: 'Captions from', captions_file: 'Captions file', captions_language: 'Captions language', statmux: 'Statmux', level_dbmv: 'Output level', rf_module: 'RF module', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
+  tsid: 'TSID', plan: 'Plan', codec: 'Codec', weight: 'Weight', raster: 'Raster', aspect: 'Aspect', passthrough: 'Passthrough', captions_from: 'Captions from', captions_file: 'Captions file', captions_language: 'Captions language', statmux: 'Statmux', level_dbmv: 'Output level', rf_module: 'RF module', decode: 'Decode', clock: 'Clock', mode: 'Mode', audio: 'Audio', '@added': 'Added', '@removed': 'Removed',
 };
 const FIELD_KEY = {
   virtual_channel: 'virtual_channel', short_name: 'short_name', carrier: '(moved)', format: 'video.format',
   max_kbps: 'video.max_kbps', live_input: 'live_input', standby_input: 'standby_input',
   long_name: 'long_name', audio: 'audio', number: 'number', source_id: 'source_id', '@added': '', '@removed': '',
-  codec: 'video.codec', min_kbps: 'video.min_kbps', weight: 'video.weight',
+  codec: 'video.codec', min_kbps: 'video.min_kbps', weight: 'video.weight', raster: 'video.raster', aspect: 'video.aspect', passthrough: 'passthrough',
   captions_from: 'captions.from', captions_file: 'captions.file', captions_language: 'captions.language',
 };
 const UNIT = { srt_buffer_ms: ' ms' };
 
 /** A pending change's value as the operator reads it. */
 /** A value as the pages say it: a codec's or a captions source's name, else itself. */
-const named = (f, v) => (f === 'codec' ? CODEC_NAME[v] ?? v : f === 'captions_from' ? (CAPTIONS_FROM.find(([k]) => k === v)?.[1] ?? v) : v);
+const named = (f, v) => (f === 'codec' ? CODEC_NAME[v] ?? v : f === 'raster' ? RASTER_NAME[v] ?? v : f === 'aspect' ? ASPECT_NAME[v] ?? v : f === 'passthrough' ? (v === 'true' ? 'On' : 'Off') : f === 'captions_from' ? (CAPTIONS_FROM.find(([k]) => k === v)?.[1] ?? v) : v);
 
 export function showValue(x, v, side = 'to') {
   if (x.what === 'statmux') return v === 'true' ? 'On' : 'Off';
@@ -920,7 +932,7 @@ export function showValue(x, v, side = 'to') {
   if (v === '') {
     if (x.what === 'program') {
       // (what a program inherits: its video's format and ceiling, its standby input)
-      if (!['format', 'max_kbps', 'standby_input', 'codec', 'min_kbps', 'weight', 'captions_from', 'captions_language'].includes(x.field)) return 'None';
+      if (!['format', 'max_kbps', 'standby_input', 'codec', 'min_kbps', 'weight', 'raster', 'aspect', 'passthrough', 'captions_from', 'captions_language'].includes(x.field)) return 'None';
       // (the From side: what the program runs with now, before a pending move)
       const inh = side === 'from' ? inheritedNow(x.id, x.field) : inherited(x.id, x.field);
       if (x.field === 'standby_input') return `Default (${standbyName(inh)})`;
