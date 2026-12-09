@@ -86,8 +86,10 @@ function publishOf(x) {
   return published.get(x.id);
 }
 
-/** A field to copy from: the whole value selected at a click, and a Copy button. */
-const copyField = (id, v, label, cls = '') => `<input id="${esc(id)}" class="copy${cls}" readonly spellcheck="false" aria-label="${esc(label)}" value="${esc(v)}"> <button type="button" class="btn" data-copy="${esc(id)}">Copy</button>`;
+/** A field to copy from: one line, read-only, the whole value selected at a click (a long one
+ * scrolls inside the field, never wraps; owner, 2026-12-08: "don't let the srt and rtmp source
+ * lines wrap"), and a Copy button beside it. */
+const copyField = (id, v, label, cls = '') => `<span class="copyf${cls}"><input id="${esc(id)}" class="copy" readonly spellcheck="false" aria-label="${esc(label)}" value="${esc(v)}"><button type="button" class="btn" data-copy="${esc(id)}">Copy</button></span>`;
 
 /** A push input's address with its key, as the sender takes it (null: no key yet). */
 function fullUrl(x, p) {
@@ -185,7 +187,7 @@ export function drawTable() {
     // "just show the key! this is an admin interface")
     const url = !main && !x.removed ? fullUrl(x, publishOf(x)) : null;
     const source = !main
-      ? (url ? `<code class="url">${esc(url)}</code>` : x.isNew ? '<span class="dim">key made at review</span>' : `<code>${esc(publishUrl(x))}</code>`)
+      ? (url ? copyField(`pt-${fid}`, url, `${x.id} publish URL`, ' f-src') : x.isNew ? '<span class="dim">key made at review</span>' : copyField(`pt-${fid}`, publishUrl(x), `${x.id} publish URL`, ' f-src'))
       : x.removed
       ? esc(L.inOwn(x, main))
       : `<input id="${fid}" class="f-src" aria-label="${esc(x.id)} ${LABEL[main].toLowerCase()}" data-f="${main}" spellcheck="false" placeholder="${esc(PLACEHOLDER[main])}" value="${esc(L.inValue(x, main))}">`;

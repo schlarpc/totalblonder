@@ -162,8 +162,6 @@ a.btn:hover { color: var(--ink); }
 .lineup .c-id code { font-size: 11px; }
 .inputs td, .carriers td { white-space: nowrap; }
 .inputs td.c-used, .carriers td.c-used { white-space: normal; }
-/* a publish URL with its key wraps in its column, not past the actions */
-.inputs code.url { white-space: normal; overflow-wrap: anywhere; }
 /* a source fills its column (a long path shows whole where there is room); a TSID shows its hex */
 .inputs .f-src { width: 100%; min-width: 22em; } .carriers .f-dst { width: 16em; } .carriers .f-num { width: 9em; }
 /* a program or a user named whole on one line: a list breaks between them */
@@ -174,7 +172,6 @@ tr.is-removed td.c-act { text-decoration: none; }
 .addrow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 6px 8px; border-top: 1px solid var(--rule); }
 .addrow input { width: 14em; }
 .addrow .err { padding: 0; }
-.row code.url { word-break: break-all; }
 .row input.f-lang { width: 4em; }
 .aud .row select { min-width: 0; }
 /* a value of more than a few words wraps under itself, in the column of the fields */
@@ -202,9 +199,13 @@ tr.is-removed td.c-act { text-decoration: none; }
 .hq:hover { border-color: var(--link); }
 .hq[aria-expanded="true"] { background: var(--nav-on); color: var(--band-edge); border-color: var(--bar-edge); }
 .addrow .lbl { white-space: nowrap; }
-/* a value to copy (a publish URL, a key): read-only, as wide as it needs */
-.main .row input.copy { width: 100%; max-width: 40em; font: 11px var(--f-num); background: #f7f8fa; }
-.main .row input.copy.k { width: 24em; }
+/* a value to copy (a publish URL, a key): one read-only line that scrolls inside itself, its
+   Copy button beside it */
+.copyf { display: inline-flex; align-items: center; gap: 4px; width: 100%; max-width: 40em; }
+.copyf.k { width: 24em; }
+.copyf.f-src { max-width: none; }
+.main input.copy { flex: 1 1 auto; min-width: 0; background: #f7f8fa; }
+.copyf .btn { flex: none; }
 .sec { display: flex; flex-wrap: wrap; border-bottom: 1px solid #d2d9e2; }
 .sec:last-child { border-bottom: 0; }
 .sec h3 { flex: 0 0 130px; margin: 0; padding: 7px 10px; font-size: 12px; color: var(--title); background: var(--th); border-right: 1px solid #d2d9e2; }
