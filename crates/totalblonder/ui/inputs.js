@@ -105,7 +105,7 @@ function sendRows(x) {
   if (!p) return `<div class="row">${lbl('Publish URL', help)}<span class="dim">Reading…</span></div>`;
   if (p.error) return `<div class="row">${lbl('Publish URL', help)}<span class="err">${esc(p.error)}</span></div>`;
   if (p.none) {
-    return `<div class="row">${lbl('Publish URL', help)}<span class="val">Press <b>Review changes</b> to make this input’s ${x.kind === 'rtmp' ? 'stream key' : 'passphrase'}. The URL with it shows here, to set up the sender before you apply.</span></div>`;
+    return `<div class="row">${lbl('Publish URL', help)}<span class="val">Press <b>Review Changes</b> to make this input’s ${x.kind === 'rtmp' ? 'stream key' : 'passphrase'}. The URL with it shows here, to set up the sender before you apply.</span></div>`;
   }
   const what = x.kind === 'rtmp' ? 'Stream key' : 'Passphrase';
   const key = p.key_from === 'server'
