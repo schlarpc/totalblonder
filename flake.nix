@@ -116,6 +116,22 @@
           done
           touch $out
         '';
+        # what the line-up editor sends passes its tests (crates/totalblonder/ui-tests,
+        # node --test)
+        ui-js =
+          let
+            src = lib.fileset.toSource {
+              root = ./crates/totalblonder;
+              fileset = lib.fileset.unions [
+                ./crates/totalblonder/ui
+                ./crates/totalblonder/ui-tests
+              ];
+            };
+          in
+          pkgs.runCommand "ui-js" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+            node --test ${src}/ui-tests/*.test.mjs
+            touch $out
+          '';
         # the player's modules parse, and its audio ring and clock arithmetic pass their tests
         # (crates/tb-player/web-tests, node --test)
         player-js =

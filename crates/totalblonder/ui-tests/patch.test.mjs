@@ -1,0 +1,101 @@
+// What the line-up editor sends (ui/lineup.js `patch()`): one JSON Patch over the lineup,
+// whose paths must name what the lineup has. Run: node --test crates/totalblonder/ui-tests
+// (the flake's check `ui-js`).
+//
+// The clauses checked:
+// - SPEC §13.5.2: a path segment after an array of tables names an element by its id where
+//   the elements have one, else by its place, from 1 (`audio`, `rf_module`).
+// - GUIDE §4 (Captions): a program's captions are one table,
+//   `captions = { from, file, language }`, inherited key by key as `video` is.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+
+// lineup.js and the modules it imports reach for the page only when they draw.
+// (an element that takes whatever is drawn into it)
+const element = () => ({ innerHTML: "", textContent: "", hidden: false, disabled: false, value: "", dataset: {}, style: {},
+  classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, addEventListener() {}, querySelector: () => null,
+  querySelectorAll: () => [], contains: () => false, setAttribute() {}, removeAttribute() {}, focus() {} });
+globalThis.document = { getElementById: element, addEventListener() {}, activeElement: null, querySelector: () => null, querySelectorAll: () => [] };
+globalThis.window = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.location = { hash: "" };
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.sessionStorage = globalThis.localStorage;
+
+const L = await import("../ui/lineup.js");
+const { S, pk, patch } = L;
+
+function reset(lineup) {
+  S.lineup = structuredClone(lineup);
+  S.drafts = new Map();
+  S.added = { input: new Map(), carrier: new Set(), program: new Map() };
+  S.removed = { input: new Set(), carrier: new Set(), program: new Set() };
+  S.checked = null;
+}
+
+const PLANT = {
+  carrier: [{ id: 1, destination: "udp://239.10.0.1:5000", program: [{ number: 1, id: "news", short_name: "NEWS", virtual_channel: "20.1" }] }],
+  input: { file: [{ id: "f", path: "/srv/a.ts" }] },
+};
+
+/** No key of a program's own table is one of the editor's names for a captions field. */
+function noFlatCaptions(ops) {
+  for (const o of ops) {
+    const keys = [o.path.split("/").pop(), ...(o.value && typeof o.value === "object" ? Object.keys(o.value) : [])];
+    for (const k of keys) assert.ok(!/^captions_/.test(k), `${o.op} ${o.path} names ${k}: ${JSON.stringify(o)}`);
+  }
+}
+
+test("an existing program's captions are set in its captions table (GUIDE §4)", () => {
+  reset(PLANT);
+  S.drafts.set(pk("news", "captions_from"), "file");
+  S.drafts.set(pk("news", "captions_file"), "/srv/a.srt");
+  S.drafts.set(pk("news", "captions_language"), "eng");
+  const { ops } = patch();
+  noFlatCaptions(ops);
+  assert.deepEqual(ops, [{ op: "add", path: "/carrier/1/program/news/captions", value: { from: "file", file: "/srv/a.srt", language: "eng" } }]);
+});
+
+test("a new program's captions are set in its captions table (GUIDE §4)", { skip: "walkthrough 2026-12-08 F10: a new program's captions fields are sent flat" }, () => {
+  reset(PLANT);
+  const err = L.addProgram("1", "movies");
+  assert.equal(err, null);
+  S.drafts.set(pk("movies", "live_input"), "f");
+  S.drafts.set(pk("movies", "captions_from"), "file");
+  S.drafts.set(pk("movies", "captions_file"), "/srv/a.srt");
+  S.drafts.set(pk("movies", "captions_language"), "spa");
+  const { ops } = patch();
+  noFlatCaptions(ops);
+  const add = ops.find((o) => o.op === "add" && o.path === "/carrier/1/program/movies");
+  assert.ok(add, JSON.stringify(ops));
+  assert.deepEqual(add.value.captions, { from: "file", file: "/srv/a.srt", language: "spa" });
+});
+
+const WITH_PLAN = {
+  ...PLANT,
+  modulator_plan: {
+    mode: "apply",
+    level_dbmv: 38,
+    rf_module: [{ first_rf_channel: 30 }, { first_rf_channel: 40 }, { first_rf_channel: 50, modulation: "64b" }, { first_rf_channel: 60 }],
+  },
+};
+
+test("a change of the modulator's plan names each RF module by its place from 1 (SPEC §13.5.2)", { skip: "walkthrough 2026-12-08 F16: the plan's modules are named from 0" }, () => {
+  reset(WITH_PLAN);
+  L.stagePlan({ level_dbmv: 36, rf: [30, 44, 50, 60], mods: [{ modulation: "256b", channel_plan: "std" }, { modulation: "256b", channel_plan: "std" }, { modulation: "64b", channel_plan: "std" }, { modulation: "256b", channel_plan: "std" }] });
+  const { ops } = patch();
+  const places = ops.filter((o) => o.path.startsWith("/modulator_plan/rf_module/")).map((o) => Number(o.path.split("/")[3]));
+  assert.ok(places.length > 0, JSON.stringify(ops));
+  for (const n of places) assert.ok(n >= 1 && n <= 4, `rf_module/${n}: ${JSON.stringify(ops)}`);
+  assert.ok(ops.some((o) => o.op === "replace" && o.path === "/modulator_plan/rf_module/2/first_rf_channel" && o.value === 44), JSON.stringify(ops));
+  assert.ok(ops.some((o) => o.op === "replace" && o.path === "/modulator_plan/level_dbmv" && o.value === 36), JSON.stringify(ops));
+  // module 3 keeps its QAM-64: nothing removes or changes it
+  assert.ok(!ops.some((o) => o.path === "/modulator_plan/rf_module/3/modulation"), JSON.stringify(ops));
+});
+
+test("an unchanged plan sends nothing for the modulator", () => {
+  reset(WITH_PLAN);
+  L.stagePlan({ level_dbmv: 38, rf: [30, 40, 50, 60], mods: [{ modulation: "256b", channel_plan: "std" }, { modulation: "256b", channel_plan: "std" }, { modulation: "64b", channel_plan: "std" }, { modulation: "256b", channel_plan: "std" }] });
+  assert.deepEqual(patch().ops, []);
+});
