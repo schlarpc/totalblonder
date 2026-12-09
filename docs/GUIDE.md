@@ -102,6 +102,12 @@ it the server runs all the same, says so once in its log ("no real-time scheduli
 under a decoding load its datagrams go out late: gaps on the wire, a "stream has gaps"
 alarm. `totalblonder --check --env` says which it has.
 
+**Stopping off NixOS.** Stop the server with SIGTERM or SIGINT to the server alone, or to its
+whole group: it ends its encoder and decoder workers itself and each carrier with its
+streams, and the workers ignore those signals. In a systemd unit of your own set
+`KillMode=mixed`, as the NixOS unit does, so whatever is left once the server has exited is
+killed.
+
 Do not put the system's library directory on `LD_LIBRARY_PATH` yourself: its C library
 replaces the server's and the server does not start. `totalblonder --bench` prints where the
 libraries came from on its first line.
