@@ -6022,7 +6022,11 @@ real-time storm covers (STATUS).
 control API's own paths (segments, and the URL's form under `/api/lineup/`): `changes`, one
 per key the reload changes (`{path, url, key, class, change, program, impact}`: `change` is
 `added`, `changed` or `removed`, `program` the program's id, `impact` what viewers see in a
-few words, from GUIDE §15's table); `errors`, why it is invalid (`{path, url, message, file,
+few words, from GUIDE §15's table; a carrier's or `[defaults]`' value of a key a program
+inherits that no program takes, in the old file or the new one, is "nothing on air; no
+program uses this carrier setting now" (or "this default"), whatever its class: until
+2026-12-08 such a carrier's format read "that program freezes or goes black for about 1 s",
+`reload::keys::changed_keys`); `errors`, why it is invalid (`{path, url, message, file,
 line, column}`: the loader's key path, which names a program by its number, is given by the
 program's id); `refusals`, why it is refused (`{step, path, url, subject, message}`). In
 `keys` an element added or taken off is said first: `removed: carrier[1].program[news]
