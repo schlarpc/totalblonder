@@ -1634,3 +1634,84 @@ fn a_program_a_reload_adds_has_its_source_control() {
     );
     server.stop_and_check(&[]);
 }
+
+/// A stop ends a carrier with all its streams together when one of its programs passes its
+/// input's video (SPEC §12): no PID of the carrier is silent for more than 1 s (TR 101 290
+/// §5.2.1 item 1.6), nor a video or audio PID without a PTS for more than 700 ms (§5.2.2 item
+/// 2.5; H.222.0 §2.7.4), before the carrier's last packet. Production on nixark, 2026-12-09
+/// (a restart at 18:55:44 UTC): carrier 13, whose program dvd passes an MPEG-2 file, ran 1.2 s
+/// longer than the other carriers, its other programs' streams all silent for the last
+/// 0.7 s to 1 s of it (11 S2 PTS-REPETITION, 6 S1 PID-MISSING), dvd's video alone going on.
+/// Here: carrier 1's program p passes a file of the server's own MPEG-2 (made offline here,
+/// and compliant), a beside it is encoded; the server is stopped while p passes.
+#[test]
+#[ignore = "finding: a passing program's stream goes on past the others' at a stop (TR 101 290 1.6, 2.5)"]
+fn a_stop_ends_a_passing_program_with_the_others() {
+    let worker = Path::new(env!("CARGO_BIN_EXE_totalblonder")).with_file_name("tb-avworker");
+    if !worker.is_file() {
+        let why = format!("SKIPPED: no {} (build tb-avworker)", worker.display());
+        assert!(
+            std::env::var_os("TB_ALLOW_SKIP").is_some(),
+            "this test cannot run here: {why} (TB_ALLOW_SKIP=1 lets it skip)"
+        );
+        eprintln!("SKIPPED, NOT A PASS: {why}");
+        return;
+    }
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    // the input: 30 s of the server's own MPEG-2, offline
+    let made = d.join("made");
+    let gen_text = format!(
+        "[tuning.gpu]\nkind = \"{gpu}\"\n[[carrier]]\nid = 1\n\
+         destination = \"udp://239.1.1.1:5000\"\n\
+         [[carrier.program]]\nnumber = 1\nid = \"g\"\nshort_name = \"G\"\n\
+         virtual_channel = \"20.7\"\nsource_id = 7\n\
+         video = {{ format = \"480i\", max_kbps = 4000 }}\naudio = [ {{ rate_kbps = 192 }} ]\n"
+    );
+    std::fs::write(d.join("gen.toml"), gen_text).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_totalblonder"))
+        .arg("--config")
+        .arg(d.join("gen.toml"))
+        .args(["--offline", "30", "--out"])
+        .arg(&made)
+        .env_remove("STATE_DIRECTORY")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::copy(made.join("carrier-1.ts"), d.join("pass.ts")).unwrap();
+    let control = free_port();
+    let base = plant(d, &gpu, &format!("[control]\nbind = \"{control}\"\n"));
+    let text = base.replace(
+        "[[carrier]]\nid = 2",
+        &format!(
+            "[[carrier.program]]\nnumber = 2\nid = \"p\"\nshort_name = \"P\"\n\
+                 virtual_channel = \"20.16\"\nsource_id = 16\nlive_input = \"x\"\n\
+                 video = {{ format = \"480i\", max_kbps = 6000, passthrough = true }}\n\
+                 audio = [ {{ rate_kbps = 192 }} ]\n\
+                 [[input.file]]\nid = \"x\"\npath = \"{}\"\n\
+                 [[carrier]]\nid = 2",
+            d.join("pass.ts").display()
+        ),
+    );
+    assert_ne!(text, base);
+    let server = Server::start(d, &gpu, &text, control);
+    // (the gate wants 10 s of a compliant stream before it passes)
+    assert!(
+        wait_for(Duration::from_secs(40), || {
+            server
+            .log()
+            .contains("service=p carrier=1 program=2 channel=20.16 stream=video codec=mpeg2 from=transcoding to=passing")
+        }),
+        "program p does not pass:\n{}",
+        server.log_tail()
+    );
+    // (stopped 5 s into the passing: `stop_and_check` waits 3 s, and checks the carriers'
+    // files, which end at the stop, and the server's own findings)
+    std::thread::sleep(Duration::from_secs(2));
+    server.stop_and_check(&[]);
+}
