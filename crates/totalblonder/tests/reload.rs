@@ -1034,6 +1034,110 @@ fn two_caption_languages_on_air() {
     assert_eq!(s1.reassembler().seq_breaks, 0);
 }
 
+/// Each change of the text a receiver shows, with the presentation time (90 kHz) of the
+/// picture that made it.
+type ShownChanges = Vec<(i64, String)>;
+
+/// What a receiver shows of CC1 and of CEA-708 service 1 through `pics` (display order): each
+/// change of the text on the screen, the first state (nothing) left out.
+fn shown_changes(pics: &[common::CaptionedPicture]) -> (ShownChanges, ShownChanges) {
+    use tb_captions::cea608::Channel;
+    use tb_captions::cea608::decode::Decoder as Dec608;
+    use tb_captions::cea708::ServiceNumber;
+    use tb_captions::cea708::decode::Decoder as Dec708;
+    let mut cc1 = Dec608::new(Channel::Cc1);
+    let mut s1 = Dec708::new(ServiceNumber::new(1).unwrap());
+    let (mut t1, mut u1): (ShownChanges, ShownChanges) = (Vec::new(), Vec::new());
+    let push = |v: &mut ShownChanges, pts: i64, t: String| {
+        if v.last().map_or(!t.is_empty(), |(_, l)| *l != t) {
+            v.push((pts, t));
+        }
+    };
+    for p in pics {
+        for c in &p.constructs {
+            let (valid, ty, data) = (c[0] & 0x04 != 0, c[0] & 0x03, [c[1], c[2]]);
+            match ty {
+                0 if valid && cc1.feed(data) => push(&mut t1, p.pts, cc1.text().trim().into()),
+                0 | 1 => {}
+                _ => {
+                    if s1.feed(valid, ty, data) {
+                        push(&mut u1, p.pts, s1.svc.text().trim().into());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cc1.parity_errors, 0);
+    assert_eq!(s1.reassembler().seq_breaks, 0);
+    (t1, u1)
+}
+
+/// An encoder switch with the same caption source goes on showing the same caption (GUIDE §4:
+/// the clear is for a change of caption source, "what the old source put on the screen is
+/// cleared"; here the source does not change). A reload changes b's `max_kbps` (a new encoder
+/// session, SPEC §12.1) while a caption of its live input's subtitle file is on the screen:
+/// a receiver shows it without a break (no EDM on CC1, no DeleteWindows on CEA-708 service 1
+/// before the cue's end), and the next caption comes in time with the pictures: six seconds
+/// after the first, as the cues say, within two frames (67 ms; CTA-608-E B.11.7 calls 1 to 4
+/// frames unobjectionable, and the captioner places a cue within a field period: a frame for
+/// the rounding of each of the two times). The pictures between have the input's time: the
+/// switch freezes the picture and the input goes on, so the output's time of an input picture
+/// is the same before and after the switch.
+#[test]
+#[ignore = "fault: an encoder switch leaves the captioner behind the input by the switch's \
+            gap (no pictures given to it until the new stream's first); it then sets itself to \
+            the input's time anew, which erases the caption on the screen and sends it again; \
+            GUIDE §4 clears only for a change of caption source"]
+fn an_encoder_switch_keeps_the_caption_on_the_screen() {
+    let (gpu, _card) = gpu();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let srt = d.join("b.srt");
+    // (on the input's clock: on air from about 3 s, `source::FallbackTimes::promote_after`)
+    std::fs::write(
+        &srt,
+        "1\n00:00:04,000 --> 00:00:09,000\nBefore and after\n\n\
+         2\n00:00:10,000 --> 00:00:11,000\nAfter the switch\n",
+    )
+    .unwrap();
+    let file = subtitled_input(d, &srt);
+    let with = |kbps: u32| {
+        plant(
+            &gpu,
+            false,
+            &file,
+            "A",
+            // (the format's raster and aspect: no encoder switch when the input comes on)
+            &format!(
+                "format = \"480i\", max_kbps = {kbps}, raster = \"format\", aspect = \"4:3\" }}\n\
+                 live_input = \"f\"\ncaptions = {{ from = \"input_subtitles\""
+            ),
+        )
+    };
+    let base = with(4000);
+    let r = run_inputs(d, "cc-switch", &base, &[(6.0, with(5000))], 14.0);
+    assert_eq!(r.results, vec!["applied"]);
+    clean(&r.ts[0], "captions across a switch");
+    // (the switch was made: two encoder sessions)
+    m2v_clean(&r.ts[0], 0x41, 2);
+    let pics = captions_announced(&r.ts[0], 0x40, 0x41, "captions across a switch");
+    let (t1, u1) = shown_changes(&pics);
+    eprintln!("CC1: {t1:?}\nservice 1: {u1:?}");
+    for (what, seen) in [("CC1", &t1), ("CEA-708 service 1", &u1)] {
+        let texts: Vec<&str> = seen.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["Before and after", "", "After the switch", ""],
+            "{what}: {seen:?}"
+        );
+        let apart_ms = (seen[2].0 - seen[0].0) as f64 / 90.0;
+        assert!(
+            (apart_ms - 6000.0).abs() <= 2.0 * 1001.0 / 30.0,
+            "{what}: the captions {apart_ms:.0} ms apart, not 6000: {seen:?}"
+        );
+    }
+}
+
 /// A second reload that changes the video entry again while the first one's switch is still
 /// on its way (its new stream's first access unit not yet coded) must not separate any PMT
 /// from the MGT and CVCT that describe it: the storm's `VCT-SLD` (SPEC §13.4). Each switch
