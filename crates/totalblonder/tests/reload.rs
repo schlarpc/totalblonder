@@ -2898,7 +2898,7 @@ fn a_channel_s_identity_changes_in_the_tables_alone() {
         r.reports[0]
             .actions
             .iter()
-            .any(|l| l.starts_with("b: its channel number")),
+            .any(|l| l.starts_with("b: channel number")),
         "{:?}",
         r.reports[0]
     );
@@ -2974,16 +2974,18 @@ fn a_passing_program_changes_in_one_reload() {
     let r = run_opt(d, "pc", &base, &[(at, changed)], secs, true, true);
     let plan = &r.reports[0];
     assert_eq!(plan.steps, (0, 3), "{plan:?}");
+    // (a step's line for b lists what changes, each item whole: "video" is the encoder's
+    // switch, not "video entry in the tables")
     for (k, what) in [
-        (1, "its passthrough made anew"),
-        (2, "video (encoder switch)"),
+        (1, "passthrough"),
+        (2, "video"),
         (2, "audio tracks"),
-        (3, "its passthrough made anew"),
+        (3, "passthrough"),
     ] {
         assert!(
-            plan.actions
-                .iter()
-                .any(|l| l.starts_with(&format!("step {k} of 3: b:")) && l.contains(what)),
+            plan.actions.iter().any(|l| l
+                .strip_prefix(&format!("step {k} of 3: b: "))
+                .is_some_and(|items| items.split(", ").any(|i| i == what))),
             "step {k}: {what}: {plan:?}"
         );
     }
@@ -3064,7 +3066,7 @@ fn a_carrier_is_made_anew_in_one_reload() {
                 && plan
                     .actions
                     .iter()
-                    .any(|l| l.starts_with("step 2 of 2: carrier 2 (tsid 1911): added")),
+                    .any(|l| l.starts_with("step 2 of 2: carrier 2: added, TSID 1911")),
             "{plan:?}"
         );
         assert!(
